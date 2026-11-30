@@ -13,8 +13,8 @@ processes. You do not set them yourself.
 
 | Variable | What it does | Accepted values | Default | Read in |
 | --- | --- | --- | --- | --- |
-| `CRUMB_FULLSCREEN` | Opts into the alternate-screen (full-screen) view. | Any value except empty, `0`, `off`, `false` or `no` (case-insensitive) turns it on. | Off, so Crumb runs inline in the terminal's scrollback. | `crates/crumb-cli/src/main.rs` (`fullscreen_requested`) |
-| `CRUMB_INLINE` | Forces the inline view. When it is set to anything, including an empty value, it wins over `CRUMB_FULLSCREEN`. | Any value. Only whether it is set matters. | Unset. | `crates/crumb-cli/src/main.rs` (`fullscreen_requested`) |
+| `CRUMB_FULLSCREEN` | Turns the alternate-screen (full-screen) view off when set to an off value. | `0`, `off`, `false` or `no` (case-insensitive) runs Crumb inline. Any other value, or unset, keeps full screen. | On, except in screen-reader mode, which always runs inline. | `crates/crumb-cli/src/main.rs` (`fullscreen_requested`) |
+| `CRUMB_INLINE` | Forces the inline view, in the terminal's scrollback. When it is set to anything, including an empty value, it wins over `CRUMB_FULLSCREEN`. | Any value. Only whether it is set matters. | Unset. | `crates/crumb-cli/src/main.rs` (`fullscreen_requested`) |
 | `CRUMB_NOTIFICATIONS` | Turns the end-of-task terminal notification off. | `0`, `off`, `false` or `no` (case-insensitive) disables it. Any other value, or unset, leaves it on. | On. | `crates/crumb-cli/src/notify.rs` (`sequence`) |
 | `CRUMB_PLAIN` | Plain output: no color and no rich rendering. Crumb also goes plain on its own when it is not attached to a terminal. | Any value except empty, `0`, `false` or `no`. | Off. | `crates/crumb-ui/src/lib.rs` (`UiSettings::from_environment`) |
 | `CRUMB_SCREEN_READER` | Screen-reader output: plain text, reduced motion and no startup branding. | Any value except empty, `0`, `false` or `no`. | Off. | `crates/crumb-ui/src/lib.rs` (`UiSettings::from_environment`) |

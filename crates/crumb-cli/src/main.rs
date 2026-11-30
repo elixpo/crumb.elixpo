@@ -1335,26 +1335,36 @@ fn sandbox_launcher(config: &AgentConfig) -> Option<PathBuf> {
     wanted.then(std::env::current_exe).and_then(Result::ok)
 }
 
-/// Crumb runs inline by default, in the terminal's normal scrollback, so the
-/// terminal's own scrolling, search and selection work. `CRUMB_FULLSCREEN=1`
-/// opts into the alternate-screen view; `CRUMB_INLINE` always wins.
+/// Crumb runs full screen by default, in the alternate screen, like other
+/// terminal agents. `CRUMB_INLINE` (any value) or `CRUMB_FULLSCREEN` set to
+/// `0`, `off`, `false` or `no` keeps it inline in the terminal's scrollback.
 fn fullscreen_requested(env: &dyn Fn(&str) -> Option<String>) -> bool {
-    let on = |value: Option<String>| {
+    let off = |value: Option<String>| {
         value.is_some_and(|value| {
-            !matches!(
+            matches!(
                 value.trim().to_ascii_lowercase().as_str(),
-                "" | "0" | "off" | "false" | "no"
+                "0" | "off" | "false" | "no"
             )
         })
     };
-    env("CRUMB_INLINE").is_none() && on(env("CRUMB_FULLSCREEN"))
+    env("CRUMB_INLINE").is_none() && !off(env("CRUMB_FULLSCREEN"))
+}
+
+/// The session's renderer, and whether it uses the alternate screen. Screen
+/// readers follow the scrollback, not a redrawn alternate screen, so they
+/// always stay inline.
+fn session_display(interactive: bool) -> (Renderer, bool) {
+    let settings = UiSettings::from_environment(interactive);
+    let fullscreen = interactive
+        && settings.output != crumb_ui::OutputMode::ScreenReader
+        && fullscreen_requested(&|name| std::env::var(name).ok());
+    (Renderer::new(settings), fullscreen)
 }
 
 fn run_managed_repl(resume_session: Option<&str>) -> Result<ReplOutcome> {
     let (started_at, stdin, stdout) = (Instant::now(), io::stdin(), io::stdout());
     let interactive = stdin.is_terminal() && stdout.is_terminal();
-    let renderer = Renderer::new(UiSettings::from_environment(interactive));
-    let fullscreen = interactive && fullscreen_requested(&|name| std::env::var(name).ok());
+    let (renderer, fullscreen) = session_display(interactive);
     let screen = AlternateScreenGuard::enter(fullscreen)?;
     let (platform, initial_cwd) = (Platform::current(), current_process_dir()?);
     if interactive && !confirm_folder_trust(renderer, &initial_cwd, fullscreen)? {
@@ -14827,7 +14837,7 @@ mod tests {
     };
 
     #[test]
-    fn crumb_runs_inline_unless_fullscreen_is_requested() {
+    fn crumb_runs_full_screen_unless_inline_is_requested() {
         let env = |vars: &'static [(&'static str, &'static str)]| {
             move |name: &str| {
                 vars.iter()
@@ -14835,11 +14845,12 @@ mod tests {
                     .map(|(_, value)| (*value).to_owned())
             }
         };
-        assert!(!super::fullscreen_requested(&env(&[])));
+        assert!(super::fullscreen_requested(&env(&[])));
         assert!(super::fullscreen_requested(&env(&[(
             "CRUMB_FULLSCREEN",
             "1"
         )])));
+        assert!(!super::fullscreen_requested(&env(&[("CRUMB_INLINE", "")])));
         assert!(!super::fullscreen_requested(&env(&[(
             "CRUMB_FULLSCREEN",
             "0"
