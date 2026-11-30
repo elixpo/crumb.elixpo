@@ -3,6 +3,14 @@
 This file records notable public changes to Crumb. Until the first stable
 release, behavior and interfaces may change without compatibility guarantees.
 
+## Unreleased
+
+### Terminal
+
+- Crumb runs full screen by default again, like other terminal agents. Set
+  `CRUMB_INLINE=1` (or `CRUMB_FULLSCREEN=0`) to keep it inline in your
+  terminal's scrollback. Screen-reader mode always runs inline.
+
 ## 1.5.2 - 2026-11-21
 
 ### Terminal
