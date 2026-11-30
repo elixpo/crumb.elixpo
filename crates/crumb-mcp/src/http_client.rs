@@ -383,8 +383,9 @@ fn perform_request(
         Err(_) if request.retry_safe => send().map_err(|error| sanitized_http_error(&error))?,
         Err(error) => return Err(sanitized_http_error(&error)),
     };
-    if !response.status().is_success() {
-        bail!("external MCP HTTP request failed");
+    let status = response.status();
+    if !status.is_success() {
+        bail!("external MCP HTTP request failed with status {status}");
     }
     let session_id = response
         .headers()
@@ -393,10 +394,7 @@ fn perform_request(
         .transpose()
         .context("external MCP session ID is invalid")?;
     if request.expected_id.is_none() {
-        if response.status().is_success() {
-            return Ok((Value::Null, session_id));
-        }
-        bail!("external MCP HTTP request failed");
+        return Ok((Value::Null, session_id));
     }
     let content_type = response
         .headers()
@@ -811,7 +809,7 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("external MCP HTTP request failed"),
+                .contains("external MCP HTTP request failed with status 302 Found"),
             "redirect produces a controlled HTTP error; received: {error:#}"
         );
         let configured_requests = configured
