@@ -313,7 +313,7 @@ fn run_command_line_action() -> Result<bool> {
         return Ok(true);
     }
     if let Some(exec) = parse_exec_request(&arguments)? {
-        run_agent_exec(&current_process_dir()?, &exec, &mut io::stdout().lock())?;
+        run_exec_command(&exec)?;
         return Ok(true);
     }
     if let Some(command) = parse_acp_command(&arguments)? {
@@ -440,7 +440,15 @@ struct ExecRequest {
     request: String,
 }
 
-fn parse_exec_request(arguments: &[OsString]) -> Result<Option<ExecRequest>> {
+/// What a `crumb exec` command line asks for.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum ExecCommand {
+    /// Print the usage text without starting a turn.
+    Help,
+    Run(ExecRequest),
+}
+
+fn parse_exec_request(arguments: &[OsString]) -> Result<Option<ExecCommand>> {
     let Some(command) = arguments.first() else {
         return Ok(None);
     };
@@ -465,6 +473,7 @@ fn parse_exec_request(arguments: &[OsString]) -> Result<Option<ExecRequest>> {
             _ => (argument, None),
         };
         match argument {
+            "--help" | "-h" if inline_value.is_none() => return Ok(Some(ExecCommand::Help)),
             "--json" => output = ExecOutput::Json,
             "--stream-json" => output = ExecOutput::StreamJson,
             "--resume" | "--model" | "--approvals" => {
@@ -509,13 +518,23 @@ fn parse_exec_request(arguments: &[OsString]) -> Result<Option<ExecRequest>> {
     if request.trim().is_empty() {
         bail!(EXEC_USAGE);
     }
-    Ok(Some(ExecRequest {
+    Ok(Some(ExecCommand::Run(ExecRequest {
         output,
         resume,
         model,
         approvals,
         request,
-    }))
+    })))
+}
+
+fn run_exec_command(command: &ExecCommand) -> Result<()> {
+    match command {
+        ExecCommand::Help => writeln!(io::stdout().lock(), "{EXEC_USAGE}")?,
+        ExecCommand::Run(exec) => {
+            run_agent_exec(&current_process_dir()?, exec, &mut io::stdout().lock())?;
+        }
+    }
+    Ok(())
 }
 
 /// A runtime for one non-interactive turn, as `crumb exec` and the
@@ -14949,6 +14968,7 @@ mod tests {
     use crumb_memory::{MemoryScope, MemorySet, MemoryStore};
     use crumb_profile::{ProfileSelectionStore, ProfileStore};
 
+    use super::ExecCommand;
     use super::{
         AcpCommand, ArtifactModalAction, ArtifactModalBounds, COMPOSER_PLACEHOLDER, CaptureOutcome,
         ComposerDock, CrumbEditMode, CrumbHighlighter, CrumbPrompt, DiscoverySource, ExecOutput,
@@ -15115,10 +15135,53 @@ mod tests {
         assert_eq!(parse(&[]).unwrap(), None);
     }
 
+    fn parse_command(arguments: &[&str]) -> anyhow::Result<Option<ExecCommand>> {
+        parse_exec_request(&arguments.iter().map(OsString::from).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn exec_arguments_print_usage_for_help_before_the_request() {
+        let request = |text: &str| {
+            Some(ExecCommand::Run(ExecRequest {
+                output: ExecOutput::Text,
+                resume: None,
+                model: None,
+                approvals: None,
+                request: text.to_owned(),
+            }))
+        };
+        for help in ["--help", "-h"] {
+            assert_eq!(
+                parse_command(&["exec", help]).unwrap(),
+                Some(ExecCommand::Help),
+                "exec {help}"
+            );
+            assert_eq!(
+                parse_command(&["exec", "--json", "--resume", "crumb-1", help]).unwrap(),
+                Some(ExecCommand::Help),
+                "exec --json --resume crumb-1 {help}"
+            );
+            assert_eq!(parse_command(&["exec", "--", help]).unwrap(), request(help));
+            assert_eq!(
+                parse_command(&["exec", "explain", help]).unwrap(),
+                request(&format!("explain {help}"))
+            );
+        }
+        assert_eq!(
+            parse_command(&["exec", "--help=x"]).unwrap(),
+            request("--help=x")
+        );
+        assert!(parse_command(&["exec", "--resume", "--help"]).is_err());
+    }
+
     #[test]
     fn exec_arguments_support_plain_json_and_flag_like_requests() {
         fn parse(arguments: &[&str]) -> anyhow::Result<Option<ExecRequest>> {
-            parse_exec_request(&arguments.iter().map(OsString::from).collect::<Vec<_>>())
+            Ok(match parse_command(arguments)? {
+                Some(ExecCommand::Run(request)) => Some(request),
+                Some(ExecCommand::Help) => panic!("{arguments:?} unexpectedly asked for help"),
+                None => None,
+            })
         }
         let request = |output, resume: Option<&str>, model: Option<(&str, &str)>, text: &str| {
             Some(ExecRequest {
