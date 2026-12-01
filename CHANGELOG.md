@@ -3,6 +3,25 @@
 This file records notable public changes to Crumb. Until the first stable
 release, behavior and interfaces may change without compatibility guarantees.
 
+## 1.5.4 - 2026-12-01
+
+### Terminal
+
+- Command output no longer shows leftovers of terminal escape sequences.
+  `git log` printed a stray `=` before its first line because its pager
+  switches keypad mode; `tput sgr0` left `(B` behind the same way.
+
+### Agent
+
+- A correct answer is no longer replaced by the raw contents of a file the
+  agent read. A word ending a sentence in that file, such as "merging.",
+  was mistaken for an identifier the answer had misquoted, so the answer
+  was sent back to be corrected and the turn ended with the file instead.
+
+### Documentation
+
+- The README opens with a recording of a Crumb session.
+
 ## 1.5.3 - 2026-12-01
 
 ### Terminal
