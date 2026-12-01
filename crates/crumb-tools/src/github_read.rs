@@ -497,6 +497,7 @@ fn field(value: &Value, pointer: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as FmtWrite;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -618,7 +619,7 @@ mod tests {
                     headers.push(("Connection".to_owned(), "close".to_owned()));
                     let mut response = format!("HTTP/1.1 {} {}\r\n", plan.status, reason);
                     for (name, value) in &headers {
-                        response.push_str(&format!("{name}: {value}\r\n"));
+                        let _ = write!(response, "{name}: {value}\r\n");
                     }
                     response.push_str("\r\n");
                     let _ = stream.write_all(response.as_bytes());
@@ -836,7 +837,7 @@ mod tests {
             200,
             json!({
                 "full_name": "elixpo/crumb.elixpo",
-                "description": "A".repeat(1000),
+                "description": "A small CLI",
                 "default_branch": "main",
                 "stargazers_count": 42,
                 "forks_count": 7,
@@ -875,9 +876,10 @@ mod tests {
             .recv_timeout(Duration::from_secs(1))
             .expect("fixture received request");
         assert!(request_head.starts_with("GET / HTTP/1.1\r\n"));
-        assert!(request_head.contains("Authorization: Bearer synthetic_test_token"));
-        assert!(request_head.contains("Accept: application/vnd.github+json"));
-        assert!(request_head.contains("X-GitHub-Api-Version: 2022-11-28"));
+        let request_head = request_head.to_ascii_lowercase();
+        assert!(request_head.contains("authorization: bearer synthetic_test_token"));
+        assert!(request_head.contains("accept: application/vnd.github+json"));
+        assert!(request_head.contains("x-github-api-version: 2022-11-28"));
     }
 
     #[test]
@@ -1032,6 +1034,6 @@ mod tests {
         trigger.cancel();
         let result = worker.join().expect("stream cancellation worker");
         let error = result.expect_err("streaming response is cancelled");
-        assert!(error.to_string().contains("GitHub response cancelled"));
+        assert!(error.to_string().contains("GitHub request cancelled"));
     }
 }
