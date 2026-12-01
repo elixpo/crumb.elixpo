@@ -3,6 +3,88 @@
 This file records notable public changes to Crumb. Until the first stable
 release, behavior and interfaces may change without compatibility guarantees.
 
+## 1.5.5 - 2026-12-01
+
+1.5.4 was prepared but never published; its changes ship here.
+
+### Sign-in
+
+- `crumb auth login` now only signs in to your crumb.elixpo account, and
+  always succeeds. If Pollinations isn't connected yet, it says where to
+  connect it; once you have, Crumb picks it up on your next request with no
+  second sign-in. The account sign-in is kept in the OS credential store.
+- `/auth status` shows both the account and Pollinations; `/auth logout`
+  removes both.
+
+### Editors
+
+- Every editor is offered a browser sign-in through the Agent Client
+  Protocol, not only editors that support terminal sign-in. This also lets
+  Crumb be listed in the ACP Registry.
+
+### Terminal
+
+- Command output no longer shows leftovers of terminal escape sequences.
+  `git log` printed a stray `=` before its first line because its pager
+  switches keypad mode; `tput sgr0` left `(B` behind the same way.
+- Progress lines that redraw themselves, such as the sign-in spinner, show
+  only their latest state in the full-screen view instead of every frame.
+- `crumb exec --help` prints the usage instead of sending "--help" to the
+  model as a request.
+
+### Agent
+
+- A correct answer is no longer replaced by the raw contents of a file the
+  agent read. A word ending a sentence in that file, such as "merging.",
+  was mistaken for an identifier the answer had misquoted.
+- Looking up a checkpoint that doesn't exist no longer creates
+  `.crumb/checkpoints` in the project.
+
+### Documentation and website
+
+- The README opens with a recording of a Crumb session and credits
+  Pollinations with its badge.
+- crumb.elixpo.com is redesigned, with full documentation: installation,
+  slash commands, shortcuts, approvals, sessions, skills, MCP, hooks,
+  headless mode, editor integration, sandbox, configuration and a CLI
+  reference.
+
+## 1.5.3 - 2026-12-01
+
+### Terminal
+
+- Crumb runs full screen by default again, like other terminal agents. Set
+  `CRUMB_INLINE=1` (or `CRUMB_FULLSCREEN=0`) to keep it inline in your
+  terminal's scrollback. Screen-reader mode always runs inline.
+- Tool output and streamed answers stay aligned while a turn is running.
+  Multi-line output such as a directory listing used to step to the right
+  on every line, and tabs in tool output pushed long rows past the edge.
+
+### Agent
+
+- Errors from external MCP servers over HTTP say which status the server
+  returned (for example `302 Found`), and a non-2xx response stops the
+  request before Crumb reads anything else from it. Redirects are never
+  followed, so credentials are not sent to another host.
+
+### Install
+
+- Windows: Crumb is available from a Scoop bucket:
+  `scoop bucket add elixpo https://github.com/elixpo/crumb.elixpo` then
+  `scoop install elixpo/crumb`.
+
+### Documentation
+
+- `docs/reference/environment.md` lists every `CRUMB_*` environment
+  variable, with its accepted values and default.
+- `docs/reference/spawned-processes.md` lists every process Crumb starts and
+  how each one is confined.
+
+### Dependencies
+
+- rustls 0.23.46, sigstore 0.17, landlock 0.4.8 and other compatible
+  updates.
+
 ## 1.5.2 - 2026-11-21
 
 ### Terminal
