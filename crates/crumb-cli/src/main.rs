@@ -3006,6 +3006,7 @@ fn sanitize_terminal_text(input: &str, preserve_sgr: bool) -> String {
             continue;
         }
         if character == '\x1b' {
+            skip_escape_sequence(&mut characters);
             continue;
         }
         if character == '\n' || character == '\t' || !character.is_control() {
@@ -3013,6 +3014,35 @@ fn sanitize_terminal_text(input: &str, preserve_sgr: bool) -> String {
         }
     }
     output
+}
+
+/// Skips the rest of an escape sequence other than CSI and OSC, whose `ESC`
+/// was just read, so none of its characters reach the screen. Pagers and
+/// `tput` send sequences such as `ESC =` (keypad mode), `ESC >` and `ESC (B`
+/// (character set); dropping only the `ESC` used to leave `=`, `>` or `(B`
+/// in front of the output.
+fn skip_escape_sequence(characters: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    // DCS, SOS, PM and APC carry a string that ends at ST (`ESC \`) or BEL.
+    if characters
+        .next_if(|next| matches!(next, 'P' | 'X' | '^' | '_'))
+        .is_some()
+    {
+        while let Some(character) = characters.next() {
+            if character == '\x07' {
+                break;
+            }
+            if character == '\x1b' && characters.next_if_eq(&'\\').is_some() {
+                break;
+            }
+        }
+        return;
+    }
+    // Otherwise: any intermediate bytes, then one final byte (ECMA-48 5.3).
+    while characters
+        .next_if(|next| ('\u{20}'..='\u{2f}').contains(next))
+        .is_some()
+    {}
+    characters.next_if(|next| ('\u{30}'..='\u{7e}').contains(next));
 }
 
 struct CapturedOutput<'a> {
@@ -15367,6 +15397,22 @@ mod tests {
         let sanitized = sanitize_transcript_output(output);
 
         assert_eq!(sanitized, "\x1b[31mred\x1b[0m\nnext");
+    }
+
+    #[test]
+    fn escape_sequences_leave_no_characters_behind() {
+        // What `git log` prints through its pager: keypad mode on, the log,
+        // keypad mode off.
+        let pager = "\x1b[?1h\x1b=\rcd3a593 release\x1b[m\r\n\x1b[K\x1b[?1l\x1b>";
+        assert_eq!(sanitize_transcript_output(pager), "cd3a593 release\x1b[m\n");
+
+        // Character set selection (`tput sgr0`), cursor save/restore, and a
+        // DCS string.
+        let other = "\x1b(Bplain\x1b7saved\x1b8\x1bPq#0;2;0;0;0\x1b\\done";
+        assert_eq!(sanitize_transcript_output(other), "plainsaveddone");
+
+        // A lone ESC at the end of a chunk is dropped without panicking.
+        assert_eq!(sanitize_transcript_output("text\x1b"), "text");
     }
 
     #[test]
