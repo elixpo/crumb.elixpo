@@ -2,21 +2,37 @@ import Link from 'next/link'
 import { currentUser } from '@/lib/auth'
 import { config } from '@/lib/cloudflare'
 import { AccountMenu } from './AccountMenu'
+import { GitHubIcon } from './GitHubIcon'
+import { MobileNav } from './MobileNav'
+
+export const NAV_LINKS = [
+  { href: '/features', label: 'Features' },
+  { href: '/skills', label: 'Skills' },
+  { href: '/plugins', label: 'Plugins' },
+  { href: '/docs', label: 'Docs' },
+  { href: '/connect', label: 'Connect' },
+] as const
+
+const REPO = 'https://github.com/elixpo/crumb.elixpo'
 
 export async function SiteHeader() {
   const user = await currentUser().catch(() => null)
   const accountsOrigin = (await config()).accountsOrigin
   return <header className="site-header">
-    <div className="nav-shell">
+    <div className="container header-inner">
       <Link className="brand" href="/" aria-label="Crumb home">
-        <img className="brand-logo" src="/favicon.ico" alt="" width="32" height="32" />
-        <span>crumb</span><span className="brand-badge">NLT</span>
+        <img className="brand-logo" src="/icon-192.png" alt="" width="28" height="28" />
+        <span>Crumb</span>
       </Link>
-      <nav className="desktop-nav" aria-label="Main navigation">
-        <Link href="/features">Features</Link><Link href="/skills">Skills</Link><Link href="/plugins">Plugins</Link><Link href="/profile/connectors">Pollinations</Link><Link href="/docs">Docs</Link><Link href="/about">About</Link>
+      <nav className="primary-nav" aria-label="Main">
+        {NAV_LINKS.map(link => <Link key={link.href} href={link.href}>{link.label}</Link>)}
       </nav>
-      <div className="nav-actions">
-        {user ? <AccountMenu name={user.displayName} email={user.email} avatarUrl={`${accountsOrigin}/api/avatar/${encodeURIComponent(user.id)}`} accountsOrigin={accountsOrigin} /> : <Link className="button button-small" href="/login">Sign in</Link>}
+      <div className="header-actions">
+        <a className="icon-link" href={REPO} target="_blank" rel="noreferrer" aria-label="Crumb on GitHub"><GitHubIcon size={18} /></a>
+        {user
+          ? <AccountMenu name={user.displayName} email={user.email} avatarUrl={`${accountsOrigin}/api/avatar/${encodeURIComponent(user.id)}`} accountsOrigin={accountsOrigin} />
+          : <Link className="button button-small" href="/login">Sign in</Link>}
+        <MobileNav links={[...NAV_LINKS]} signedIn={Boolean(user)} />
       </div>
     </div>
   </header>
