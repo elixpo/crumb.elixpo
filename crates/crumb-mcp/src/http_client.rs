@@ -151,7 +151,8 @@ impl StreamableHttpClient {
         if limits.max_response_bytes == 0 || limits.max_tools == 0 {
             bail!("MCP limits must be positive");
         }
-        let runtime = tokio::runtime::Builder::new_current_thread()
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
             .enable_all()
             .build()
             .context("external MCP HTTP runtime is unavailable")?;
