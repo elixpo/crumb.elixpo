@@ -12507,40 +12507,50 @@ const fn modality_name(modality: Modality) -> &'static str {
     }
 }
 
+/// Signs in to the crumb.elixpo account in the browser and saves what the
+/// terminal needs. Used by `crumb auth login` and by editors through ACP.
+///
+/// # Errors
+///
+/// Returns an error when sign-in fails or the credential store is unavailable.
+pub(crate) fn sign_in(writer: &mut dyn Write) -> Result<()> {
+    let store = OsCredentialStore::new()?;
+    let account = OsCredentialStore::account()?;
+    match device_auth::connect(writer, &account)? {
+        device_auth::Connector::Connected(secret) => {
+            login(&store, &secret)?;
+            writeln!(
+                writer,
+                "✓ Signed in to crumb.elixpo. Pollinations is connected, so the agent is ready."
+            )?;
+            writeln!(writer, "  Ask Crumb anything in plain English.")?;
+        }
+        device_auth::Connector::NotConnected => {
+            // A token from an earlier connection no longer matches the account.
+            let _ = store.delete();
+            writeln!(writer, "✓ Signed in to crumb.elixpo.")?;
+            writeln!(
+                writer,
+                "Pollinations isn't connected to your account yet. To use the agent:"
+            )?;
+            writeln!(
+                writer,
+                "  1. Open {} and choose Connect Pollinations.",
+                device_auth::connect_page()
+            )?;
+            writeln!(
+                writer,
+                "  2. Come back and ask Crumb anything. It picks up the connection on its own; no need to sign in again."
+            )?;
+        }
+    }
+    writer.flush()?;
+    Ok(())
+}
+
 fn handle_auth(action: AuthAction, writer: &mut dyn Write) -> Result<()> {
     match action {
-        AuthAction::Login => {
-            let store = OsCredentialStore::new()?;
-            let account = OsCredentialStore::account()?;
-            match device_auth::connect(writer, &account)? {
-                device_auth::Connector::Connected(secret) => {
-                    login(&store, &secret)?;
-                    writeln!(
-                        writer,
-                        "✓ Signed in to crumb.elixpo. Pollinations is connected, so the agent is ready."
-                    )?;
-                    writeln!(writer, "  Ask Crumb anything in plain English.")?;
-                }
-                device_auth::Connector::NotConnected => {
-                    // A token from an earlier connection no longer matches the account.
-                    let _ = store.delete();
-                    writeln!(writer, "✓ Signed in to crumb.elixpo.")?;
-                    writeln!(
-                        writer,
-                        "Pollinations isn't connected to your account yet. To use the agent:"
-                    )?;
-                    writeln!(
-                        writer,
-                        "  1. Open {} and choose Connect Pollinations.",
-                        device_auth::connect_page()
-                    )?;
-                    writeln!(
-                        writer,
-                        "  2. Come back and ask Crumb anything. It picks up the connection on its own; no need to sign in again."
-                    )?;
-                }
-            }
-        }
+        AuthAction::Login => sign_in(writer)?,
         AuthAction::Status => {
             if pollinations_environment_key().is_some() {
                 writeln!(
