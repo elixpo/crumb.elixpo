@@ -823,6 +823,15 @@ impl AcpBackend for RuntimeBackend {
         let capacity = usize::try_from(open.config.limits.max_activity_events)
             .unwrap_or(usize::MAX)
             .max(1);
+        // Pick up a Pollinations connection made on the website after signing in.
+        if crate::selected_text_route(&open.config)
+            .is_some_and(|route| route.provider == "pollinations")
+            && let Some(message) =
+                crate::pollinations_access_message(&crate::ensure_pollinations(&open.config))
+        {
+            open.runtime = Some(runtime);
+            return Err(anyhow!(message));
+        }
         if let Err(error) = runtime.prepare_local_job(open.config.mode, &open.cwd) {
             open.runtime = Some(runtime);
             return Err(error);
