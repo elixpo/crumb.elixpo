@@ -20,6 +20,7 @@ const COLUMNS = [
   ] },
   { title: 'Project', links: [
     { href: '/about', label: 'About' },
+    { href: '/contribute', label: 'Contribute' },
     { href: REPO, label: 'Source code', external: true },
     { href: `${REPO}/issues`, label: 'Issues', external: true },
     { href: 'https://status.elixpo.com', label: 'Status', external: true },

@@ -5,7 +5,7 @@ import './globals.css'
 const sans = Geist({ subsets: ['latin'], variable: '--font-sans' })
 const mono = Geist_Mono({ subsets: ['latin'], variable: '--font-mono' })
 const siteUrl = 'https://crumb.elixpo.com'
-const title = 'Crumb — your terminal, with an agent that asks before it acts'
+const title = 'Crumb — the terminal that speaks your language'
 const description = 'Crumb is an open-source terminal with a built-in AI agent. Keep using Bash, Zsh or PowerShell, ask in plain English when you want help, and approve anything risky. Written in Rust.'
 
 export const metadata: Metadata = {

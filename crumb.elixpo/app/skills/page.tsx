@@ -1,8 +1,10 @@
 import Link from 'next/link'
+import { ChapterHero } from '@/app/components/ChapterHero'
 import { CommandLine } from '@/app/components/CopyButton'
 import { SiteFooter } from '@/app/components/SiteFooter'
 import { SiteHeader } from '@/app/components/SiteHeader'
 import { SkillIcon } from '@/app/components/SkillIcon'
+import { NextChapter, PlainWords } from '@/app/components/Story'
 import { marketplacePackages } from '@/lib/marketplace'
 import { pageMetadata } from '@/lib/seo'
 
@@ -10,40 +12,47 @@ const REPO = 'https://github.com/elixpo/crumb.elixpo'
 
 export const metadata = pageMetadata({
   title: 'Skills',
-  description: 'Install skills that teach Crumb\'s agent repeatable ways of working, such as code review and Rust maintenance.',
+  description: 'Skills are written instructions that teach Crumb\'s agent to do a job your way, every time. Install them from the marketplace.',
   path: '/skills',
   keywords: ['AI terminal skills', 'coding agent skills', 'terminal workflows', 'developer automation'],
 })
 
-const PLANNED = [
-  { icon: 'database' as const, title: 'Database debugger', copy: 'Check schemas and migrations, spot likely mistakes, and keep every database change reviewable.' },
-  { icon: 'repository' as const, title: 'Repository operator', copy: 'Help with branches, commits, releases and CI results, with every push left to you.' },
-  { icon: 'incident' as const, title: 'Incident investigator', copy: 'Gather diagnostics, build a timeline and suggest safe recovery steps.' },
+const STEPS = [
+  { title: 'Look around', copy: 'See every skill, what it is for and what it needs.', command: '/marketplace' },
+  { title: 'Install one', copy: 'Crumb checks the files first. Nothing turns on yet.', command: '/marketplace install crumb/code-review' },
+  { title: 'Turn it on', copy: 'Switch it on once you have read what it does. Off again any time.', command: '/skills load code-review' },
 ]
 
-const STEPS = [
-  { title: 'Browse', copy: 'See every package, what it does and what it needs.', command: '/marketplace' },
-  { title: 'Install', copy: 'Files are checked against the catalog. Nothing turns on yet.', command: '/marketplace install crumb/code-review' },
-  { title: 'Turn it on', copy: 'Enable the skill after reviewing it. Unload it any time.', command: '/skills load code-review' },
+const PLANNED = [
+  { icon: 'database' as const, title: 'Database helper', copy: 'Check database changes for likely mistakes and keep every change easy to review.' },
+  { icon: 'repository' as const, title: 'Release helper', copy: 'Prepare releases and changelogs, leaving every publish step to you.' },
+  { icon: 'incident' as const, title: 'Outage investigator', copy: 'Collect clues, build a timeline and suggest safe ways to recover.' },
 ]
 
 const skills = marketplacePackages.filter(entry => entry.skills?.length)
 
 export default function SkillsPage() {
-  return <><SiteHeader /><main className="page">
-    <div className="container">
-      <header className="page-head">
-        <p className="eyebrow">Skills</p>
-        <h1>Teach the agent how you like work done.</h1>
-        <p className="lead">A skill is a set of instructions for a repeatable job: what to look at, which tools help, and when to stop and ask you. Skills install from the marketplace inside Crumb and stay off until you turn them on.</p>
-        <div className="button-row">
-          <Link className="button" href="/connect">Set up Crumb</Link>
-          <a className="button button-secondary" href={`${REPO}/issues/new?template=skill.yml`} target="_blank" rel="noreferrer">Request a skill</a>
-        </div>
-      </header>
+  return <><SiteHeader /><main className="story-page">
+    <ChapterHero
+      href="/skills"
+      eyebrow="Skills"
+      title="Teach Crumb to do a job your way, every time."
+      lead="A skill is a short set of written instructions for one kind of job: what to look at, which steps to take, and when to stop and ask you. Install one from the marketplace and the agent follows it whenever that job comes up."
+    >
+      <div className="button-row">
+        <a className="button" href="#available">See available skills</a>
+        <a className="button button-secondary" href={`${REPO}/issues/new?template=skill.yml`} target="_blank" rel="noreferrer">Suggest a skill</a>
+      </div>
+    </ChapterHero>
 
-      <section className="section-tight">
-        <h2 className="subhead">Add a skill in three commands</h2>
+    <div className="container story-body">
+      <PlainWords>
+        <p>Think of a skill as a <strong>recipe</strong>. Without one, the agent cooks with good general sense. With one, it follows the steps you trust, like &ldquo;always run the tests before saying it&apos;s done&rdquo;. Skills are plain text, so anyone can read exactly what one tells the agent to do.</p>
+      </PlainWords>
+
+      <section className="story-section">
+        <h2 className="story-heading">Add a skill in three steps</h2>
+        <p className="story-intro">Type these inside Crumb. Lines starting with <code>/</code> are Crumb&apos;s own commands.</p>
         <ol className="card-grid card-grid-3 numbered-cards">
           {STEPS.map((step, index) => <li className="card" key={step.title}>
             <span className="step-number">{index + 1}</span>
@@ -54,8 +63,8 @@ export default function SkillsPage() {
         </ol>
       </section>
 
-      <section className="section-tight">
-        <h2 className="subhead">Available now</h2>
+      <section className="story-section" id="available">
+        <h2 className="story-heading">Available now</h2>
         <div className="card-grid card-grid-2">
           {skills.map(skill => <article className="card package-card" key={skill.id}>
             <div className="package-head"><SkillIcon kind="code" /><div><h3>{skill.display_name}</h3><code>{skill.id}</code></div><span className="version-chip">v{skill.version}</span></div>
@@ -66,8 +75,9 @@ export default function SkillsPage() {
         </div>
       </section>
 
-      <section className="section-tight">
-        <h2 className="subhead">Planned</h2>
+      <section className="story-section">
+        <h2 className="story-heading">Coming next</h2>
+        <p className="story-intro">These are being shaped now. If one matches how you work, your example requests help us get it right.</p>
         <div className="card-grid card-grid-3">
           {PLANNED.map(skill => <article className="card" key={skill.title}>
             <div className="package-head"><SkillIcon kind={skill.icon} /><div><h3>{skill.title}</h3></div><span className="status-chip">Planned</span></div>
@@ -76,10 +86,18 @@ export default function SkillsPage() {
         </div>
       </section>
 
-      <div className="cta-band">
-        <div><h2>Missing a workflow?</h2><p>Tell us the job, a few example requests and the access it would need.</p></div>
-        <div className="button-row"><a className="button button-inverse" href={`${REPO}/issues/new?template=skill.yml`} target="_blank" rel="noreferrer">Propose a skill</a></div>
-      </div>
+      <section className="story-section help-band">
+        <div>
+          <h2>You don&apos;t need to code to write a skill.</h2>
+          <p>Describe a job you repeat, give two or three example requests, and say what the agent should never do. That description is most of the skill; we help turn it into one.</p>
+        </div>
+        <div className="button-row">
+          <a className="button" href={`${REPO}/issues/new?template=skill.yml`} target="_blank" rel="noreferrer">Describe a workflow</a>
+          <Link className="button button-secondary" href="/contribute">Other ways to help</Link>
+        </div>
+      </section>
+
+      <NextChapter href="/skills" />
     </div>
   </main><SiteFooter /></>
 }

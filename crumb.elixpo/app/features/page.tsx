@@ -1,6 +1,8 @@
 import Link from 'next/link'
+import { ChapterHero } from '@/app/components/ChapterHero'
 import { SiteFooter } from '@/app/components/SiteFooter'
 import { SiteHeader } from '@/app/components/SiteHeader'
+import { NextChapter, PlainWords } from '@/app/components/Story'
 import { pageMetadata } from '@/lib/seo'
 
 export const metadata = pageMetadata({
@@ -57,28 +59,34 @@ const ROUTING = [
 ]
 
 export default function FeaturesPage() {
-  return <><SiteHeader /><main className="page">
-    <div className="container">
-      <header className="page-head">
-        <p className="eyebrow">Features</p>
-        <h1>A real terminal first, with an agent when you want one.</h1>
-        <p className="lead">Everything Crumb adds sits on top of the shell you already use. Here is what that includes today.</p>
-        <div className="button-row">
-          <Link className="button" href="/docs/getting-started">Get started</Link>
-          <Link className="button button-secondary" href="/docs/security">How Crumb stays safe</Link>
-        </div>
-      </header>
+  return <><SiteHeader /><main className="story-page">
+    <ChapterHero
+      href="/features"
+      eyebrow="Features"
+      title="Everything Crumb does, on top of the terminal you already have."
+      lead="Crumb never replaces your shell. It adds an agent that can read your project, take the steps a job needs and check its own work, and it shows you each risky action before it happens."
+    >
+      <div className="button-row">
+        <Link className="button" href="/docs/getting-started">Get started</Link>
+        <Link className="button button-secondary" href="/docs/security">How Crumb stays safe</Link>
+      </div>
+    </ChapterHero>
 
-      {GROUPS.map(group => <section className="section-tight" key={group.title}>
-        <h2 className="subhead">{group.title}</h2>
+    <div className="container story-body">
+      <PlainWords title="New to terminals?">
+        <p>A <strong>terminal</strong> is the text window where you type instructions to your computer, like <code>ls</code> to list files. Crumb is a terminal that also understands plain English: type &ldquo;why is my site not loading?&rdquo; and its agent looks into it, while ordinary commands still work exactly as you type them.</p>
+      </PlainWords>
+
+      {GROUPS.map(group => <section className="story-section" key={group.title}>
+        <h2 className="story-heading">{group.title}</h2>
         <div className="card-grid card-grid-4">
           {group.items.map(item => <article className="card" key={item.title}><h3>{item.title}</h3><p>{item.copy}</p></article>)}
         </div>
       </section>)}
 
-      <section className="section-tight split">
+      <section className="story-section split">
         <div>
-          <h2 className="subhead">Predictable routing</h2>
+          <h2 className="story-heading">Predictable routing</h2>
           <p className="muted">Each line is checked on your machine first. Commands go straight to your shell; only requests in plain English reach the agent.</p>
         </div>
         <div className="table-card" role="table" aria-label="What handles each kind of input">
@@ -87,10 +95,7 @@ export default function FeaturesPage() {
         </div>
       </section>
 
-      <div className="cta-band">
-        <div><h2>Shape it to your work.</h2><p>Skills show the agent how; plugins give it tools.</p></div>
-        <div className="button-row"><Link className="button button-inverse" href="/skills">Browse skills</Link><Link className="button button-ghost" href="/plugins">Browse plugins</Link></div>
-      </div>
+      <NextChapter href="/features" />
     </div>
   </main><SiteFooter /></>
 }

@@ -1,6 +1,7 @@
 import { cookies } from 'next/headers'
 import Link from 'next/link'
 import { redirect } from 'next/navigation'
+import { ChapterHero } from '@/app/components/ChapterHero'
 import { SiteFooter } from '@/app/components/SiteFooter'
 import { SiteHeader } from '@/app/components/SiteHeader'
 import { currentUser } from '@/lib/auth'
@@ -50,13 +51,9 @@ export default async function SessionsPage({ searchParams }: { searchParams: Pro
   const result = (await searchParams).result
   const notice = typeof result === 'string' ? RESULTS[result] : undefined
 
-  return <><SiteHeader /><main className="page">
-    <div className="container narrow">
-      <header className="page-head">
-        <p className="eyebrow">Account</p>
-        <h1>Website sessions</h1>
-        <p className="lead">Browsers signed in to crumb.elixpo.com. Signing one out here doesn&apos;t affect your terminal or your Pollinations connection.</p>
-      </header>
+  return <><SiteHeader /><main className="story-page">
+    <ChapterHero href="/profile/sessions" eyebrow="Account" title="Website sessions" art="key" lead="Browsers signed in to crumb.elixpo.com. Signing one out here doesn't affect your terminal or your Pollinations connection." />
+    <div className="container narrow story-body">
       {notice && <div className={`notice notice-${notice.tone}`} role="status">{notice.text}</div>}
       <section className="panel">
         <div className="panel-head"><h2>{activeSessions.length} active {activeSessions.length === 1 ? 'session' : 'sessions'}</h2><Link href="/connect">Connection settings →</Link></div>

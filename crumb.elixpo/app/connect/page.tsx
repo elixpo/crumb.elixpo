@@ -1,8 +1,10 @@
 import Link from 'next/link'
-import { ConnectionPair, PollinationsMark } from '@/app/components/BrandMarks'
+import { ConnectionPair, PollinationsGlyph, PollinationsLockup } from '@/app/components/BrandMarks'
 import { CommandLine } from '@/app/components/CopyButton'
 import { SiteFooter } from '@/app/components/SiteFooter'
+import { ShaderBackdrop } from '@/app/components/ShaderBackdrop'
 import { SiteHeader } from '@/app/components/SiteHeader'
+import { ChapterBar, NextChapter } from '@/app/components/Story'
 import { MODEL_POLICY } from '@/lib/model-policy'
 import { pageMetadata } from '@/lib/seo'
 import { setupState } from '@/lib/setup-state'
@@ -40,7 +42,8 @@ export default async function ConnectPage({ searchParams }: { searchParams: Prom
   const notice = NOTICES[result]
   const reference = typeof params.error_ref === 'string' ? params.error_ref.replace(/[^a-z0-9-]/gi, '').slice(0, 16) : ''
 
-  return <><SiteHeader /><main className="page">
+  return <><SiteHeader /><ChapterBar href="/connect" /><main className="page page-with-shader">
+    <div className="page-shader" aria-hidden="true"><ShaderBackdrop /></div>
     <div className="container narrow">
       <header className="page-head page-head-center">
         <ConnectionPair connected={Boolean(pollinations)} size={64} />
@@ -67,11 +70,11 @@ export default async function ConnectPage({ searchParams }: { searchParams: Prom
         <li className={`connect-step ${pollinations ? 'done' : user ? 'current' : ''}`}>
           <span className="connect-step-marker">{pollinations ? '✓' : '2'}</span>
           <div className="connect-step-body">
-            <div className="connect-step-title"><PollinationsMark size={28} /><h2>Connect Pollinations</h2></div>
+            <h2>Connect Pollinations</h2>
+            <div className="provider-row"><PollinationsLockup height={22} /><span className={`status-chip ${pollinations ? 'ok' : ''}`}>{pollinations ? 'Connected' : 'Not connected'}</span></div>
             {pollinations
               ? <>
                 <dl className="detail-list">
-                  <div><dt>Status</dt><dd><span className="status-chip ok">Connected</span></dd></div>
                   <div><dt>Access until</dt><dd>{date(pollinations.expiresAt)}</dd></div>
                   <div><dt>Permissions</dt><dd><code>{pollinations.scope || 'profile usage'}</code></dd></div>
                 </dl>
@@ -82,7 +85,7 @@ export default async function ConnectPage({ searchParams }: { searchParams: Prom
               </>
               : <><p>You&apos;ll go to Pollinations to approve access, then come back here. Crumb asks only to read your profile and usage, and to use the models listed below.</p>
                 {user
-                  ? <a className="button" href="/api/integrations/pollinations/connect">Connect Pollinations</a>
+                  ? <a className="button button-pollinations" href="/api/integrations/pollinations/connect"><PollinationsGlyph size={18} inverse />Continue to pollinations.ai</a>
                   : <span className="button button-disabled" aria-disabled="true">Sign in first</span>}</>}
           </div>
         </li>
@@ -119,6 +122,7 @@ export default async function ConnectPage({ searchParams }: { searchParams: Prom
         </article>
         <article className="card">
           <h3>Models the agent can use</h3>
+          <p className="powered-by">Served by <PollinationsLockup height={14} /></p>
           <dl className="model-list">
             <div><dt>Text</dt><dd>{MODEL_POLICY.text.join(', ')}</dd></div>
             <div><dt>Web search</dt><dd>{MODEL_POLICY.webSearch.join(', ')}</dd></div>
@@ -129,6 +133,7 @@ export default async function ConnectPage({ searchParams }: { searchParams: Prom
       </section>
 
       <p className="page-foot">To cut off access everywhere, disconnect here and revoke Crumb in your <a href="https://enter.pollinations.ai" target="_blank" rel="noreferrer">Pollinations account ↗</a>. Browser sign-ins are listed under <Link href="/profile/sessions">website sessions</Link>. Details in the <Link href="/docs/pollinations">Pollinations guide</Link>.</p>
+      <NextChapter href="/connect" />
     </div>
   </main><SiteFooter /></>
 }

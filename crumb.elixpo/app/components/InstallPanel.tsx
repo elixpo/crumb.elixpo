@@ -34,7 +34,6 @@ export function InstallPanel({ initialPlatform, version }: { initialPlatform: Pl
     <div className="install-panel-head">
       <h2 id="install-title">Install Crumb</h2>
       <span className="version-chip">v{version}</span>
-    </div>
     <div className="segmented" role="tablist" aria-label="Operating system">
       {ORDER.map(item => <button
         key={item}
@@ -44,6 +43,7 @@ export function InstallPanel({ initialPlatform, version }: { initialPlatform: Pl
         className={item === platform ? 'active' : ''}
         onClick={() => { setPicked(true); setPlatform(item); setMethodId(PLATFORMS[item].methods[0].id) }}
       >{PLATFORMS[item].label}</button>)}
+    </div>
     </div>
     <div className="install-methods" role="radiogroup" aria-label="Install method">
       {methods.map((item, index) => <button
