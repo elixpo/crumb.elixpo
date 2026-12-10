@@ -115,6 +115,7 @@ mod provider_discovery;
 mod provider_projection;
 mod session_resume;
 mod sessions_view;
+mod shell_command;
 mod shell_completion;
 mod terminal_setup;
 

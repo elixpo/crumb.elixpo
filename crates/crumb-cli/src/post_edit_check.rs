@@ -14,8 +14,13 @@ use std::time::{Duration, Instant};
 use crumb_agent::{CancellationToken, CheckSettings};
 use crumb_harness::TurnVerifier;
 
+use crate::shell_command::shell_command;
+
 /// Diagnostics sent back to the model are capped at this many bytes.
 const MAX_REPORT_BYTES: usize = 8 * 1024;
+/// `program` of a configured `checks.command`, whose one argument is a shell
+/// command line rather than an argument vector.
+const SHELL: &str = "<shell>";
 
 /// One concrete check command for a workspace.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -57,11 +62,8 @@ fn detect(
         if command.is_empty() {
             return None;
         }
-        return Some(if cfg!(windows) {
-            make("cmd", &["/C", command], command)
-        } else {
-            make("sh", &["-c", command], command)
-        });
+        // Started through `shell_command`, see `CommandVerifier::command`.
+        return Some(make(SHELL, &[command], command));
     }
     let has = |name: &str| workspace.join(name).is_file();
     if has("Cargo.toml") && available("cargo") {
@@ -103,14 +105,25 @@ fn on_path(program: &str) -> bool {
     })
 }
 
+impl CommandVerifier {
+    fn command(&self) -> Command {
+        if self.program == SHELL {
+            return shell_command(&self.args[0]);
+        }
+        let mut command = Command::new(&self.program);
+        command.args(&self.args);
+        command
+    }
+}
+
 impl TurnVerifier for CommandVerifier {
     fn label(&self) -> String {
         self.label.clone()
     }
 
     fn verify(&self, cancellation: &CancellationToken) -> Option<String> {
-        let mut child = Command::new(&self.program)
-            .args(&self.args)
+        let mut child = self
+            .command()
             .current_dir(&self.workspace)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
