@@ -18,10 +18,14 @@ use crumb_llm::{
 };
 use tokio::time::Instant;
 
+mod custom_agents;
 mod parallel;
 mod team;
 mod worktree;
 
+pub use custom_agents::{
+    CustomAgent, CustomAgentSet, MAX_CUSTOM_AGENT_NAME_BYTES, narrow_tools, parse_definition,
+};
 pub use parallel::{
     ParallelAgentConfig, ParallelAgentLimits, WriteToolFactory, parse_team_progress,
     register_parallel_agent_tool, team_progress_label,
