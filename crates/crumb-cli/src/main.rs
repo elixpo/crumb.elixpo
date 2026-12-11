@@ -106,6 +106,7 @@ mod choice_dialog;
 mod completion;
 mod composer_artifacts;
 mod context;
+mod custom_commands;
 mod device_auth;
 mod hooks;
 mod init_command;
@@ -1664,8 +1665,22 @@ fn handle_repl_event(
             Ok(outcome)
         }
         InputEvent::NativeInput(command) if command.trim().is_empty() => Ok(None),
-        InputEvent::NativeInput(command) => handle_input(&command, context),
+        InputEvent::NativeInput(command) => handle_native_input(&command, context),
     }
+}
+
+/// Runs a custom slash command as an agent request, or handles the line as
+/// ordinary input when it names none.
+fn handle_native_input(
+    command: &str,
+    context: &mut InputContext<'_>,
+) -> Result<Option<ReplOutcome>> {
+    if let Some(request) = custom_commands::expand_input(command, context.cwd)? {
+        let config = load_effective_agent_config(context.cwd, context.writer)?;
+        dispatch_explicit_agent_request(command, &request, &config, Vec::new(), context)?;
+        return Ok(None);
+    }
+    handle_input(command, context)
 }
 
 /// The main agent's line on the agent map: folder, model pack, context use.
@@ -1889,28 +1904,47 @@ fn run_interactive_skill(command: &str, context: &mut InputContext<'_>) -> Resul
     let (selector, request) = parse_interactive_skill_run(command)?;
     let config = load_effective_agent_config(context.cwd, context.writer)?;
     let resolved = exact_skill_run_config(context.cwd, &config, selector)?;
+    dispatch_explicit_agent_request(
+        command,
+        request,
+        &resolved.config,
+        vec![resolved.receipt],
+        context,
+    )
+}
+
+/// Sends `request` to the agent exactly like input forced with the `:`
+/// prefix, optionally selecting skills for that turn, and records `command`
+/// in history. Shared by `/skill run` and custom slash commands.
+fn dispatch_explicit_agent_request(
+    command: &str,
+    request: &str,
+    config: &AgentConfig,
+    skills: Vec<SelectedSkill>,
+    context: &mut InputContext<'_>,
+) -> Result<()> {
     let mut decision = RouteDecision {
         route: InputRoute::Agent,
         reason: RouteReason::ExplicitAgentPrefix,
         payload: request.to_owned(),
         suggestion: None,
     };
-    prepare_agent_context(&mut decision, context, &resolved.config)?;
-    let decision = context
-        .command_context
-        .attach_to(decision, &resolved.config);
-    if context.agent_runtime.is_none() {
-        *context.agent_runtime = Some(AgentRuntime::new()?);
+    prepare_agent_context(&mut decision, context, config)?;
+    let decision = context.command_context.attach_to(decision, config);
+    if !skills.is_empty() {
+        if context.agent_runtime.is_none() {
+            *context.agent_runtime = Some(AgentRuntime::new()?);
+        }
+        context
+            .agent_runtime
+            .as_mut()
+            .context("agent runtime is unavailable")?
+            .select_skills_for_next_turn(skills)?;
     }
-    context
-        .agent_runtime
-        .as_mut()
-        .context("agent runtime is unavailable")?
-        .select_skills_for_next_turn(vec![resolved.receipt])?;
     let terminal = AgentTerminal::from_input(context);
     handle_agent_boundary(
         &decision,
-        &resolved.config,
+        config,
         context.cwd,
         context.agent_runtime,
         context.renderer,
@@ -6340,7 +6374,10 @@ fn handle_builtin(
             shutdown_session(session.take())?;
             return Ok(Some(ReplOutcome::Exit));
         }
-        BuiltInCommand::Help => show_slash_help(writer)?,
+        BuiltInCommand::Help => {
+            show_slash_help(writer)?;
+            custom_commands::write_help(cwd, writer)?;
+        }
         BuiltInCommand::History(action) => show_history(history, &action, writer)?,
         BuiltInCommand::Platform => {
             writeln!(writer, "{platform}")?;
