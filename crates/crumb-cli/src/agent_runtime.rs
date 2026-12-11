@@ -2215,6 +2215,7 @@ impl AgentRuntime {
                 registry: Some(self.team.clone()),
                 project_instructions: project_instructions.clone(),
                 write_tools_for: Some(helper_tool_factory(config)),
+                custom_agents: crate::custom_agents::load(&workspace),
             },
         )?;
         let harness = with_turn_checks(

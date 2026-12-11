@@ -168,6 +168,10 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         description: "show one helper (/agents 2) or job (/agents job 1)",
     },
     SlashCommand {
+        usage: "/agents defined",
+        description: "list custom agent types from .crumb/agents and ~/.crumb/agents",
+    },
+    SlashCommand {
         usage: "/sessions",
         description: "browse, resume, and rename sessions in this folder",
     },

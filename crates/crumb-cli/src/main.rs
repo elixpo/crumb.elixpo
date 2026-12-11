@@ -106,6 +106,7 @@ mod choice_dialog;
 mod completion;
 mod composer_artifacts;
 mod context;
+mod custom_agents;
 mod custom_commands;
 mod device_auth;
 mod hooks;
@@ -1706,6 +1707,9 @@ fn agent_map_main_label(workspace: &Path, config: &AgentConfig, context_tokens: 
 
 /// `/agents` draws the agent map; `/agents N` and `/agents job N` show one entry.
 fn agents_command_text(command: &str, context: &InputContext<'_>) -> String {
+    if command.strip_prefix("/agents").map(str::trim) == Some("defined") {
+        return custom_agents::list_text(context.cwd);
+    }
     let Some(runtime) = context.agent_runtime.as_ref() else {
         return "◆ No agents have run in this session yet.".to_owned();
     };
@@ -1721,8 +1725,12 @@ fn agents_command_text(command: &str, context: &InputContext<'_>) -> String {
 /// The agent map as a panel: helpers and jobs as rows; Enter or a click
 /// opens one entry's details, and Esc closes.
 fn show_agent_map_panel(context: &mut InputContext<'_>) -> Result<()> {
+    let hint = custom_agents::hint(context.cwd);
     let Some(runtime) = context.agent_runtime.as_ref() else {
         writeln!(context.writer, "◆ No agents have run in this session yet.")?;
+        if let Some(hint) = hint {
+            writeln!(context.writer, "{hint}")?;
+        }
         return Ok(());
     };
     let config = read_agent_config(context.cwd).unwrap_or_default();
@@ -1737,6 +1745,9 @@ fn show_agent_map_panel(context: &mut InputContext<'_>) -> Result<()> {
             "◆ Agent map · {} · no helpers or background jobs yet",
             map.view().main
         )?;
+        if let Some(hint) = hint {
+            writeln!(context.writer, "{hint}")?;
+        }
     }
     if context.fullscreen {
         // The panel drew over the bottom of the screen.
