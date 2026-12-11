@@ -155,12 +155,15 @@ fn configured_approvals(config: &AgentConfig) -> ConfiguredApprovals {
         .with_mcp_tools(config.permissions.allow_mcp_tools.clone())
 }
 
+/// The session's permission mode decides first; the configured policy and
+/// the interactive prompt handle whatever it defers.
 fn turn_approvals(
     config: &AgentConfig,
     interactive: Option<InteractiveApprovalBroker>,
+    workspace: &Path,
 ) -> Arc<dyn ApprovalBroker> {
     let configured = configured_approvals(config);
-    match interactive {
+    let policy: Arc<dyn ApprovalBroker> = match interactive {
         Some(interactive) => Arc::new(TurnApprovals {
             configured,
             interactive,
@@ -168,7 +171,8 @@ fn turn_approvals(
             started: std::time::Instant::now(),
         }),
         None => Arc::new(configured),
-    }
+    };
+    crate::permission_mode::guard(policy, workspace)
 }
 
 /// Builds the native chat client for any `OpenAI` chat-completions provider,
@@ -1910,7 +1914,7 @@ impl AgentRuntime {
         let config = &application.config;
         config.validate()?;
         let mut tools = self.turn_tool_host(&workspace, config, interaction.questions)?;
-        let approvals = turn_approvals(config, interaction.interactive);
+        let approvals = turn_approvals(config, interaction.interactive, &workspace);
         self.ensure_session(&workspace, config.mode)?;
         let background = self.background_jobs(&workspace, config)?;
         crumb_tools::register_background_tools(&mut tools, background.clone())?;
@@ -1955,6 +1959,7 @@ impl AgentRuntime {
         let mut trusted_context = trusted_context;
         trusted_context.extend(background.context_summary());
         trusted_context.extend(self.resume_brief.take());
+        trusted_context.extend(crate::permission_mode::turn_context());
         let dispatched_request = if native {
             request
         } else {
@@ -2331,7 +2336,7 @@ impl AgentRuntime {
             session_id,
             model: &route.model,
             reasoning_effort: effort,
-            mode: config.mode,
+            mode: crate::permission_mode::external_mode(config.mode),
             workspace_write: config
                 .permissions
                 .allow_workspace_tools
