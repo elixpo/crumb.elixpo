@@ -191,7 +191,7 @@ fn native_turn_runtime() -> Result<tokio::runtime::Runtime> {
         .context("failed to start native Harness runtime")
 }
 
-fn native_chat_provider(
+pub(crate) fn native_chat_provider(
     name: &str,
     provider_config: &crumb_agent::ProviderConfig,
 ) -> Result<Arc<dyn crumb_llm::LlmProvider>> {
