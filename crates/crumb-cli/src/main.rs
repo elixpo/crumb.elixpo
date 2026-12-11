@@ -122,6 +122,7 @@ mod provider_projection;
 mod session_resume;
 mod sessions_view;
 mod shell_completion;
+mod status_line;
 mod terminal_setup;
 mod vim_mode;
 
@@ -2190,6 +2191,7 @@ impl FullscreenTranscript {
         cwd: &Path,
         runtime: Option<&AgentRuntime>,
     ) -> Result<()> {
+        status_line::refresh_soon(runtime.and_then(AgentRuntime::active_session_id));
         refresh_context_footer(
             self.renderer,
             platform,
@@ -2754,6 +2756,9 @@ fn initialize_transcript(
     context_tokens: u64,
     writer: &mut dyn Write,
 ) -> Result<(u16, Arc<Mutex<TranscriptState>>)> {
+    if fullscreen {
+        status_line::enable();
+    }
     let (header_rows, startup_transcript) = if fullscreen {
         let mut startup = Vec::new();
         let header_rows = render_startup(
@@ -2797,7 +2802,11 @@ fn initialize_transcript(
         state.append(startup.trim_end_matches('\n'));
         render_transcript_view(&state, renderer, header_rows)?;
     }
-    Ok((header_rows, Arc::new(Mutex::new(state))))
+    let state = Arc::new(Mutex::new(state));
+    if fullscreen {
+        attach_status_line_redraw(renderer, &state, header_rows);
+    }
+    Ok((header_rows, state))
 }
 
 fn refresh_context_footer(
@@ -2854,8 +2863,57 @@ fn context_footer_status(
         cached_percent: usage.cached_percent,
     };
     let width = size().map_or(100, |(columns, _)| columns);
-    let items = footer_items(&startup, GitSegment::discover(cwd).as_ref(), width);
+    let git = GitSegment::discover(cwd);
+    let items = footer_items(&startup, git.as_ref(), width);
+    let items = status_line::footer_items(
+        items,
+        config.status_line.command.as_deref(),
+        || status_line::Payload {
+            cwd: cwd.to_path_buf(),
+            workspace: agent_config_location(cwd).1,
+            model: status_line::ModelInfo {
+                id: text_route.map(|route| route.model.clone()),
+                display_name: startup.model.map(str::to_owned),
+            },
+            mode: startup.mode.to_owned(),
+            effort: startup.effort.unwrap_or("default").to_owned(),
+            session_id: status_line::session_id(),
+            context_tokens: startup.context_tokens,
+            context_budget_tokens: startup.session_budget_tokens,
+            git_branch: git.map(|git| git.branch),
+            version: startup.version.to_owned(),
+        },
+        width,
+    );
     (renderer.render_footer_items(&items, width), items)
+}
+
+/// Lets a finished status-line run redraw the fullscreen footer.
+fn attach_status_line_redraw(
+    renderer: Renderer,
+    transcript: &Arc<Mutex<TranscriptState>>,
+    header_rows: u16,
+) {
+    let transcript = Arc::downgrade(transcript);
+    status_line::attach(Box::new(move |items| {
+        let Some(transcript) = transcript.upgrade() else {
+            return;
+        };
+        let mut state = transcript
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let width = size().map_or(100, |(columns, _)| columns);
+        state.footer_context = renderer.render_footer_items(&items, width);
+        state.footer_items = items;
+        let mut frame = b"\x1b7".to_vec();
+        if render_transcript_footer_with_writer(&mut frame, &state, renderer, header_rows).is_ok() {
+            frame.extend_from_slice(b"\x1b8");
+            let _frame = crumb_ui::lock_terminal_output();
+            let mut stdout = io::stdout();
+            let _ = stdout.write_all(&frame);
+            let _ = stdout.flush();
+        }
+    }));
 }
 
 fn runtime_context_tokens(runtime: Option<&AgentRuntime>) -> u64 {
