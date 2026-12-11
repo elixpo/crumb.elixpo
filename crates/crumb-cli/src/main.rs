@@ -122,6 +122,7 @@ mod provider_projection;
 mod rewind;
 mod session_resume;
 mod sessions_view;
+mod shell_command;
 mod shell_completion;
 mod status_line;
 mod terminal_setup;
