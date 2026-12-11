@@ -1108,12 +1108,16 @@ mod tests {
     fn retries_only_idempotent_mcp_requests() {
         let discovery_fixture =
             Fixture::start_with_behavior(false, FixtureBehavior::DropFirst("tools/list"));
-        StreamableHttpClient::connect(
+        // `connect` only initializes the session; discovery is a separate request.
+        let tools = StreamableHttpClient::connect(
             &discovery_fixture.url,
             None,
             StreamableHttpLimits::default(),
         )
+        .expect("client connects")
+        .discover()
         .expect("tool discovery retries once");
+        assert_eq!(tools.len(), 1);
         wait_for_request(&discovery_fixture, "tools/list");
         wait_for_request(&discovery_fixture, "tools/list");
         assert_eq!(
