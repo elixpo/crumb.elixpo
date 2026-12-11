@@ -108,6 +108,7 @@ mod composer_artifacts;
 mod context;
 mod device_auth;
 mod hooks;
+mod next_reply;
 mod notify;
 mod post_edit_check;
 mod project_instructions;
@@ -2546,6 +2547,7 @@ fn read_repl_submission(
     ))?;
     Ok(match signal {
         Signal::Success(command) => {
+            next_reply::clear();
             let (request, display) = editor.materialize_pastes(&command, cwd)?;
             ReplSubmission::Input(crumb_repl::classify_input(&request), Some(display))
         }
@@ -3251,6 +3253,7 @@ fn handle_input(command: &str, context: &mut InputContext<'_>) -> Result<Option<
     match outcome {
         CommandOutcome::Completed(completion) => {
             *context.last_exit_code = Some(completion.exit_code);
+            next_reply::after_shell_command(command, completion.exit_code);
             context
                 .command_context
                 .record(command, completion.exit_code, &captured_output);
@@ -4162,12 +4165,34 @@ fn observe_agent_turn(
     }
     render_coding_summary(&render_state.file_edits, renderer, writer, terminal)?;
     let (runtime, result) = task.finish()?;
+    record_turn_prediction(
+        result.as_ref().ok(),
+        interruption,
+        &render_state,
+        context.workspace,
+    );
     Ok(TurnObservation::Finished(
         Box::new(runtime),
         result,
         interruption,
         render_state.streamed_response,
     ))
+}
+
+/// Predicts the next reply from a finished turn; interrupted turns suggest nothing.
+fn record_turn_prediction(
+    result: Option<&crumb_harness_dsh::RunResult>,
+    interruption: TurnInterruption,
+    render_state: &HarnessRenderState,
+    workspace: &Path,
+) {
+    next_reply::after_agent_turn(
+        result
+            .filter(|_| interruption == TurnInterruption::None)
+            .map(|result| result.final_response.as_str()),
+        !render_state.file_edits.is_empty(),
+        workspace,
+    );
 }
 
 /// Renders agent events already queued, for up to one frame, then repaints
@@ -13376,7 +13401,11 @@ fn crumb_keybindings() -> reedline::Keybindings {
     keybindings.add_binding(
         KeyModifiers::NONE,
         KeyCode::Tab,
+        // A visible ghost suggestion (the predicted next reply on an empty
+        // line, or history while typing) is accepted first; otherwise Tab
+        // opens or advances the completion menu as before.
         ReedlineEvent::UntilFound(vec![
+            ReedlineEvent::HistoryHintComplete,
             ReedlineEvent::Menu("completion_menu".to_owned()),
             ReedlineEvent::MenuNext,
         ]),
@@ -14153,6 +14182,8 @@ struct CrumbPrompt {
 struct CrumbHinter {
     history: DefaultHinter,
     placeholder_visible: bool,
+    /// The predicted next reply shown in the empty composer, if any.
+    prediction: Option<String>,
     paste_artifacts: Arc<Mutex<PendingComposerArtifacts>>,
     composer_input_rows: Arc<AtomicU16>,
 }
@@ -14172,10 +14203,30 @@ impl CrumbHinter {
         Self {
             history: DefaultHinter::default().with_style(Style::new().fg(Color::DarkGray)),
             placeholder_visible: false,
+            prediction: None,
             paste_artifacts,
             composer_input_rows,
         }
     }
+}
+
+/// The predicted next reply, resolving history-based rules against the
+/// composer history (newest entries last).
+fn predicted_reply(history: &dyn History) -> Option<String> {
+    next_reply::current(|command| {
+        let query = reedline::SearchQuery::everything(reedline::SearchDirection::Backward, None);
+        let mut entries = history
+            .search(reedline::SearchQuery {
+                limit: Some(500),
+                ..query
+            })
+            .ok()?;
+        entries.reverse();
+        next_reply::successor_in(
+            entries.iter().map(|item| item.command_line.as_str()),
+            command,
+        )
+    })
 }
 
 impl Hinter for CrumbHinter {
@@ -14200,6 +14251,22 @@ impl Hinter for CrumbHinter {
             input_rows.min(FULLSCREEN_COMPOSER_ROWS.saturating_sub(5).max(1)),
             Ordering::Relaxed,
         );
+        self.prediction = None;
+        if line.is_empty()
+            && !has_artifacts
+            && let Some(prediction) = predicted_reply(history)
+        {
+            let available = usize::from(columns.saturating_sub(6))
+                .saturating_sub(artifact_width + usize::from(artifact_width > 0));
+            let shown = truncate_chars(&format!("{prediction}  ⇥ Tab"), available);
+            self.placeholder_visible = true;
+            self.prediction = Some(prediction);
+            return if use_ansi_coloring {
+                Style::new().fg(Color::DarkGray).paint(shown).to_string()
+            } else {
+                shown
+            };
+        }
         if let Some(placeholder) =
             composer_placeholder_hint(line, has_artifacts, artifact_width, columns)
         {
@@ -14221,7 +14288,9 @@ impl Hinter for CrumbHinter {
     }
 
     fn complete_hint(&self) -> String {
-        if self.placeholder_visible {
+        if let Some(prediction) = &self.prediction {
+            prediction.clone()
+        } else if self.placeholder_visible {
             String::new()
         } else {
             self.history.complete_hint()
