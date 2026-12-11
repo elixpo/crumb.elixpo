@@ -231,7 +231,10 @@ mod tests {
     use crate::CancellationToken;
     use crate::tools::{ApprovalBroker, ApprovalDecision, ApprovalRequest, RiskClass};
 
+    #[cfg(not(windows))]
     const ROOT: &str = "/work/project";
+    #[cfg(windows)]
+    const ROOT: &str = r"C:\work\project";
 
     fn request(tool: &str, risk: RiskClass) -> ApprovalRequest {
         ApprovalRequest {
@@ -288,18 +291,20 @@ mod tests {
     #[test]
     fn accept_edits_allows_only_workspace_file_edits() {
         let mode = PermissionMode::AcceptEdits;
-        for path in ["src/main.rs", "./notes.md", "/work/project/src/lib.rs"] {
+        let inside = format!("{ROOT}/src/lib.rs");
+        for path in ["src/main.rs", "./notes.md", inside.as_str()] {
             assert_eq!(
                 decide(mode, "edit_file", RiskClass::WriteWorkspace, path),
                 Some(ApprovalDecision::AllowOnce),
                 "{path}"
             );
         }
+        let sibling = format!("{ROOT}-other/a");
         for path in [
             "../escape.rs",
             "/etc/passwd",
             "src/../../x",
-            "/work/project-other/a",
+            sibling.as_str(),
             "",
         ] {
             assert_eq!(
