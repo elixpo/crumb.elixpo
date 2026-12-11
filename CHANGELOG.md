@@ -3,6 +3,18 @@
 This file records notable public changes to Crumb. Until the first stable
 release, behavior and interfaces may change without compatibility guarantees.
 
+## Unreleased
+
+### Composer
+
+- The empty input box now suggests a likely next reply: why a failed command
+  failed, the project's test command after the agent edits files, `yes, go
+  ahead` when the agent asks to continue, or the command you usually run next.
+  Tab fills it in and Enter sends it. It uses local rules only, with no model
+  call; `CRUMB_SUGGESTIONS=off` turns it off.
+- Tab now also accepts grey history suggestions while typing, before falling
+  back to the completion menu.
+
 ## 1.5.5 - 2026-12-01
 
 1.5.4 was prepared but never published; its changes ship here.
