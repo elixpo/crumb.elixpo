@@ -1316,6 +1316,7 @@ fn workspace_read_host(
     };
     register_github_issue_tool(&mut host, github_limits)?;
     register_github_read_tool(&mut host, github_limits)?;
+    crumb_tools::register_github_write_tool(&mut host, github_limits)?;
     let search_route = config
         .models
         .get(&Modality::WebSearch)
@@ -4935,7 +4936,7 @@ fn resolve_tool_approval(
                 )?;
                 return Ok(());
             }
-            TerminalKeyCode::Char('a') if request.risk != RiskClass::PeerCommunication => {
+            TerminalKeyCode::Char('a') if !one_shot_approval(request.risk) => {
                 persist_tool_permission(workspace, &request)?;
                 let accepted = pending.allow_once();
                 writeln!(
@@ -4950,7 +4951,7 @@ fn resolve_tool_approval(
                 )?;
                 return Ok(());
             }
-            TerminalKeyCode::Char('s') if request.risk != RiskClass::PeerCommunication => {
+            TerminalKeyCode::Char('s') if !one_shot_approval(request.risk) => {
                 persist_permission_mode(workspace, ApprovalMode::SensitiveOnly)?;
                 let accepted = pending.allow_once();
                 writeln!(
@@ -4960,7 +4961,7 @@ fn resolve_tool_approval(
                 )?;
                 return Ok(());
             }
-            TerminalKeyCode::Char('f') if request.risk != RiskClass::PeerCommunication => {
+            TerminalKeyCode::Char('f') if !one_shot_approval(request.risk) => {
                 persist_permission_mode(workspace, ApprovalMode::FullAccess)?;
                 let accepted = pending.allow_once();
                 writeln!(
@@ -4989,8 +4990,25 @@ fn resolve_tool_approval(
     }
 }
 
+/// Risks that may only be allowed once: no "always allow" key and no
+/// switching to a broader approval mode from their prompt.
+fn one_shot_approval(risk: RiskClass) -> bool {
+    risk == RiskClass::PeerCommunication || risk.always_asks()
+}
+
 fn approval_prompt_for_request(renderer: Renderer, pending: &PendingApproval) -> String {
     let request = pending.request();
+    if request.risk.always_asks() {
+        let preview = (request.tool == crumb_tools::GITHUB_WRITE)
+            .then(|| crumb_tools::github_write_preview(pending.arguments()))
+            .flatten()
+            .unwrap_or_else(|| "The request is invalid and will fail without posting.".to_owned());
+        return renderer.outward_approval_prompt(
+            &request.tool,
+            &request.arguments_digest,
+            &preview,
+        );
+    }
     if request.risk == RiskClass::PeerCommunication {
         return renderer.peer_approval_prompt(
             &request.tool,
@@ -5155,6 +5173,7 @@ const fn approval_risk_label(risk: RiskClass) -> &'static str {
         RiskClass::SystemMutation => "system mutation",
         RiskClass::Destructive => "destructive",
         RiskClass::CredentialSensitive => "credential sensitive",
+        RiskClass::OutwardWrite => "posts as you",
     }
 }
 
@@ -6018,6 +6037,8 @@ fn finished_tool_activity(
         ("github_issue", false) => "GitHub fetch failed",
         ("github", true) => "Read GitHub",
         ("github", false) => "GitHub read failed",
+        ("github_write", true) => "Posted to GitHub",
+        ("github_write", false) => "GitHub post failed",
         ("write_file", true) => "Edited file",
         ("write_file", false) => "Edit failed",
         ("list_peer_agents", true) => "Listed peer agents",
@@ -7963,6 +7984,7 @@ fn show_agent_tools(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
         ("web_fetch", "network", true),
         ("github_issue", "network", true),
         ("github", "network", true),
+        ("github_write", "posts as you · always asks", true),
         (
             "web_search",
             "network",
@@ -7991,14 +8013,15 @@ fn show_agent_tools(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
         ) || config.permissions.allow_network_tools.contains(name)
             || config.permissions.allow_workspace_tools.contains(name)
             || config.permissions.allow_execution_tools.contains(name);
-        let (marker, policy) =
-            if explicitly_granted || config.permissions.mode == ApprovalMode::FullAccess {
-                ("●", "")
-            } else if config.permissions.mode == ApprovalMode::SensitiveOnly {
-                ("◐", " · asks if sensitive")
-            } else {
-                ("○", "")
-            };
+        let (marker, policy) = if name == crumb_tools::GITHUB_WRITE {
+            ("○", "")
+        } else if explicitly_granted || config.permissions.mode == ApprovalMode::FullAccess {
+            ("●", "")
+        } else if config.permissions.mode == ApprovalMode::SensitiveOnly {
+            ("◐", " · asks if sensitive")
+        } else {
+            ("○", "")
+        };
         writeln!(
             writer,
             "  {marker} {name:<18} {risk}{policy}{}",

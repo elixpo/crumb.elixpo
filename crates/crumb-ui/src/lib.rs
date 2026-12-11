@@ -1320,6 +1320,36 @@ impl Renderer {
         )
     }
 
+    /// Renders a one-shot approval for an action other people will see. The
+    /// preview (what will be posted, and where) is shown in full, and no
+    /// persistent tool or permission-mode elevation is offered.
+    #[must_use]
+    pub fn outward_approval_prompt(&self, name: &str, digest: &str, preview: &str) -> String {
+        let short_digest = digest.get(..12).unwrap_or(digest);
+        if self.settings.output == OutputMode::ScreenReader {
+            return format!(
+                "Approval required for {name}, which posts publicly as you, request {short_digest}. {preview}. Enter or y allows this once; n or escape denies."
+            );
+        }
+        let mut prompt = format!(
+            "  {}  {}\n  {} {}",
+            self.paint("[ CRUMB ]", "38;2;255;255;204;48;5;53;1"),
+            self.paint("Post this as you?", "33;1"),
+            self.paint("╰──▶", "33;1"),
+            self.paint(name, "1"),
+        );
+        for line in preview.lines() {
+            let _ = write!(prompt, "\n     {}", self.paint(line, "36;1"));
+        }
+        let _ = write!(
+            prompt,
+            "\n     {}\n     {}",
+            self.paint(&format!("always asks · request {short_digest}"), "2"),
+            self.paint("Enter/y once · n/Esc deny", "2"),
+        );
+        prompt
+    }
+
     /// Renders a one-shot peer-exchange approval without offering persistent
     /// tool or permission-mode elevation.
     #[must_use]
@@ -3072,6 +3102,14 @@ mod tests {
         assert_eq!(
             renderer.peer_approval_prompt("send_peer_message", "0123456789abcdef", Some("Miso")),
             "  [ CRUMB ]  Allow this peer exchange once?\n  ╰──▶ send_peer_message\n     peer Miso\n     risk peer communication · request 0123456789ab\n     Enter/y once · n/Esc deny"
+        );
+        assert_eq!(
+            renderer.outward_approval_prompt(
+                "github_write",
+                "0123456789abcdef",
+                "GitHub comment as you\nrepo   o/r\nbody:\n  │ Thanks"
+            ),
+            "  [ CRUMB ]  Post this as you?\n  ╰──▶ github_write\n     GitHub comment as you\n     repo   o/r\n     body:\n       │ Thanks\n     always asks · request 0123456789ab\n     Enter/y once · n/Esc deny"
         );
     }
 
