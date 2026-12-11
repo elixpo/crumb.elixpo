@@ -424,6 +424,10 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         description: "inspect agent permissions",
     },
     SlashCommand {
+        usage: "/permissions session ",
+        description: "set default, accept-edits, or plan for this session",
+    },
+    SlashCommand {
         usage: "/permissions always-ask",
         description: "ask before every privileged tool",
     },

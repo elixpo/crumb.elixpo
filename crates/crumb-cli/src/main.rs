@@ -113,6 +113,7 @@ mod init_command;
 mod next_reply;
 mod next_reply_model;
 mod notify;
+mod permission_mode;
 mod post_edit_check;
 mod project_instructions;
 mod provider_discovery;
@@ -1456,7 +1457,7 @@ fn run_managed_repl(resume_session: Option<&str>) -> Result<ReplOutcome> {
     loop {
         transcript.capture_cursor();
         let cwd = active_cwd(session.as_ref())?;
-        let status = repl_prompt_status(&cwd, fullscreen);
+        let status = permission_mode::decorate_status(repl_prompt_status(&cwd, fullscreen));
         let prompt = render_repl_prompt(renderer, &cwd, platform, last_exit_code, fullscreen);
         transcript.position_composer()?;
         let submission = read_repl_submission(
@@ -2607,6 +2608,10 @@ fn read_repl_submission(
         }
         Signal::HostCommand(command) if command == "crumb:transcript-down" => {
             ReplSubmission::Scroll(TranscriptScroll::Down)
+        }
+        Signal::HostCommand(command) if command == permission_mode::CYCLE_HOST_COMMAND => {
+            permission_mode::cycle();
+            ReplSubmission::Retry
         }
         Signal::HostCommand(command) if command.starts_with("crumb:toggle-tool-output:") => command
             .rsplit(':')
@@ -7157,6 +7162,12 @@ fn show_reserved(
             configure_session_attachment(command, cwd, runtime, false, writer)?;
         }
         "/tools" => show_agent_tools(cwd, writer)?,
+        command
+            if command.split_whitespace().nth(1) == Some("session")
+                && command.starts_with("/permissions ") =>
+        {
+            permission_mode::handle_command(command, writer)?;
+        }
         command if command == "/permissions" || command.starts_with("/permissions ") => {
             configure_permissions(command, cwd, writer)?;
         }
@@ -13510,6 +13521,13 @@ fn crumb_keybindings() -> reedline::Keybindings {
         KeyCode::PageDown,
         ReedlineEvent::ExecuteHostCommand("crumb:transcript-down".to_owned()),
     );
+    for modifiers in [KeyModifiers::NONE, KeyModifiers::SHIFT] {
+        keybindings.add_binding(
+            modifiers,
+            KeyCode::BackTab,
+            ReedlineEvent::ExecuteHostCommand(permission_mode::CYCLE_HOST_COMMAND.to_owned()),
+        );
+    }
     keybindings
 }
 
