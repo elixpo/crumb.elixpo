@@ -119,6 +119,7 @@ mod post_edit_check;
 mod project_instructions;
 mod provider_discovery;
 mod provider_projection;
+mod rewind;
 mod session_resume;
 mod sessions_view;
 mod shell_completion;
@@ -1644,6 +1645,10 @@ fn handle_repl_event(
             }
             Ok(None)
         }
+        InputEvent::BuiltIn(BuiltInCommand::Reserved(command)) if command == "/rewind" => {
+            rewind::handle_rewind_command(context)?;
+            Ok(None)
+        }
         InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
             if command == "/sessions" || command == "/sessions all" =>
         {
@@ -2601,6 +2606,11 @@ fn read_repl_submission(
     editor.composer_input_rows.store(1, Ordering::Relaxed);
     let repaint = editor.editor.repaint_signal();
     next_reply_model::attach_repaint(Box::new(move || repaint.request_repaint()));
+    if let Some(text) = rewind::take_composer_prefill() {
+        editor
+            .editor
+            .run_edit_commands(&[EditCommand::Clear, EditCommand::InsertString(text)]);
+    }
     let signal = editor.editor.read_line(&CrumbPrompt::new(
         prompt.to_owned(),
         format!("{status}  "),
@@ -2622,6 +2632,16 @@ fn read_repl_submission(
         Signal::CtrlD => {
             editor.discard_pastes();
             ReplSubmission::Exit
+        }
+        Signal::HostCommand(command) if command == rewind::ESCAPE_HOST_COMMAND => {
+            if rewind::register_escape(editor.editor.current_buffer_contents().is_empty()) {
+                ReplSubmission::Input(
+                    crumb_repl::classify_input("/rewind"),
+                    Some("/rewind".to_owned()),
+                )
+            } else {
+                ReplSubmission::Retry
+            }
         }
         Signal::HostCommand(command) if command == "crumb:transcript-up" => {
             ReplSubmission::Scroll(TranscriptScroll::Up)
@@ -6538,6 +6558,7 @@ fn show_slash_help(writer: &mut dyn Write) -> Result<()> {
                 "/peers",
                 "/peer",
                 "/session",
+                "/rewind",
                 "/review",
                 "/jobs",
                 "/background",
@@ -13587,6 +13608,16 @@ fn crumb_keybindings() -> reedline::Keybindings {
         KeyModifiers::CONTROL,
         KeyCode::Char('o'),
         ReedlineEvent::OpenEditor,
+    );
+    // Esc still closes menus and clears a selection; it then tells the host,
+    // which opens /rewind on a second press within 500 ms on an empty composer.
+    keybindings.add_binding(
+        KeyModifiers::NONE,
+        KeyCode::Esc,
+        ReedlineEvent::Multiple(vec![
+            ReedlineEvent::Esc,
+            ReedlineEvent::ExecuteHostCommand(rewind::ESCAPE_HOST_COMMAND.to_owned()),
+        ]),
     );
     keybindings.add_binding(
         KeyModifiers::NONE,

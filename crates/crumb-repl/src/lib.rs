@@ -288,6 +288,10 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         description: "discard one exact fetched peer file and receipt",
     },
     SlashCommand {
+        usage: "/rewind",
+        description: "go back to before an earlier message (or press Esc twice)",
+    },
+    SlashCommand {
         usage: "/review",
         description: "review Crumb-owned edits",
     },

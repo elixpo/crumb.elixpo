@@ -403,6 +403,12 @@ fn validate_relative_path(path: &Path) -> Result<PathBuf> {
     Ok(path.to_path_buf())
 }
 
+/// Whether `path` or `content` looks like a credential that must never be
+/// copied into checkpoint data.
+pub(crate) fn credential_sensitive(path: &Path, content: &[u8]) -> bool {
+    ensure_checkpoint_safe(path, Some(content), b"").is_err()
+}
+
 fn ensure_checkpoint_safe(path: &Path, before: Option<&[u8]>, after: &[u8]) -> Result<()> {
     let name = path
         .file_name()
