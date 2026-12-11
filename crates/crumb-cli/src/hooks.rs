@@ -8,12 +8,14 @@
 
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use crumb_agent::{CancellationToken, HookCommand, HookSettings, TurnStatus};
 use crumb_harness::ToolHooks;
 use serde_json::{Value, json};
+
+use crate::shell_command::shell_command;
 
 /// Text taken from a hook's stderr is capped at this many bytes.
 const MAX_HOOK_TEXT: usize = 2 * 1024;
@@ -146,13 +148,7 @@ fn run_hook(
     payload: &Value,
     cancellation: &CancellationToken,
 ) -> HookOutcome {
-    let (shell, flag) = if cfg!(windows) {
-        ("cmd", "/C")
-    } else {
-        ("sh", "-c")
-    };
-    let Ok(mut child) = Command::new(shell)
-        .args([flag, &hook.command])
+    let Ok(mut child) = shell_command(&hook.command)
         .current_dir(workspace)
         .env("CRUMB_HOOK_EVENT", event)
         .env("CRUMB_WORKSPACE", workspace)
