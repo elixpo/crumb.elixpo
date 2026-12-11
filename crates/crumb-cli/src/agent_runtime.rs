@@ -550,6 +550,8 @@ pub struct AgentRuntime {
     team: crumb_harness::TeamRegistry,
     /// The active session's background jobs, readable while a turn runs.
     jobs_slot: Arc<Mutex<Option<crumb_tools::BackgroundJobs>>>,
+    /// Saves files' previous content per turn so `/rewind` can restore them.
+    turn_checkpoints: crumb_tools::TurnCheckpoints,
 }
 
 /// Live state behind the agent map, safe to read from the terminal thread
@@ -1008,6 +1010,7 @@ impl AgentRuntime {
             resume_brief: None,
             team: crumb_harness::TeamRegistry::default(),
             jobs_slot: std::sync::Arc::default(),
+            turn_checkpoints: crumb_tools::TurnCheckpoints::default(),
         })
     }
 
@@ -1559,6 +1562,59 @@ impl AgentRuntime {
         crate::session_resume::user_recap(saved.as_ref())
     }
 
+    /// The user messages of the active session's conversation, oldest first.
+    #[must_use]
+    pub fn rewind_messages(&self, workspace: &Path) -> Vec<String> {
+        self.native_conversation
+            .as_ref()
+            .map(Conversation::snapshot)
+            .or_else(|| {
+                crate::session_resume::load_conversation(&self.rewind_session_folder(workspace)?)
+            })
+            .map(|snapshot| snapshot.turns.into_iter().map(|turn| turn.user).collect())
+            .unwrap_or_default()
+    }
+
+    /// The active session's folder, where its conversation and rewind
+    /// checkpoints are kept.
+    #[must_use]
+    pub fn rewind_session_folder(&self, workspace: &Path) -> Option<PathBuf> {
+        let workspace = std::fs::canonicalize(workspace).ok()?;
+        Some(session_root(&workspace).join(self.active_session_id()?))
+    }
+
+    /// Removes the newest `back` messages from the conversation, in memory
+    /// and on disk, returning the oldest removed user message.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when there is no session or its files cannot be saved.
+    pub fn rewind_conversation(&mut self, workspace: &Path, back: usize) -> Result<Option<String>> {
+        let folder = self
+            .rewind_session_folder(workspace)
+            .context("no active agent session")?;
+        let facts = crumb_tools::detach_conversation(&folder, back)?;
+        let mut message = None;
+        if let Some(conversation) = self.native_conversation.as_mut() {
+            let mut snapshot = conversation.snapshot();
+            message = crate::rewind::truncate_snapshot(&mut snapshot, back, &facts);
+            *conversation =
+                Conversation::restore(HarnessLimits::default().max_history_turns, snapshot);
+        }
+        if let Some(mut saved) = crate::session_resume::load_conversation(&folder) {
+            let saved_message = crate::rewind::truncate_snapshot(&mut saved, back, &facts);
+            crate::session_resume::save_conversation(&folder, &saved)?;
+            if self.native_conversation.is_none() {
+                message = saved_message;
+                self.native_conversation = Some(Conversation::restore(
+                    HarnessLimits::default().max_history_turns,
+                    saved,
+                ));
+            }
+        }
+        Ok(message)
+    }
+
     /// The request that was running when this session last stopped.
     #[must_use]
     pub fn interrupted_request(&self, workspace: &Path) -> Option<String> {
@@ -1832,6 +1888,12 @@ impl AgentRuntime {
         if let Some(asker) = questions {
             crumb_agent::register_ask_user_tool(&mut tools, asker)?;
         }
+        crate::rewind::attach_turn_checkpoints(
+            &mut tools,
+            workspace,
+            config.limits.max_file_write_bytes,
+            &self.turn_checkpoints,
+        )?;
         Ok(tools)
     }
 
@@ -2192,12 +2254,7 @@ impl AgentRuntime {
             .as_ref()
             .context("agent session is unavailable")?;
         let workspace = session.workspace().to_path_buf();
-        // The task list lives with the session so a resumed session keeps it.
-        let tasks = crumb_agent::TaskBoard::persisted(
-            session_root(&workspace)
-                .join(session.id().as_str())
-                .join("tasks.json"),
-        );
+        let tasks = session_task_board(&workspace, session.id().as_str());
         crumb_agent::register_update_tasks_tool(&mut tools, tasks.clone())?;
         let harness_limits = native_harness_limits(config)?;
         let project_instructions = crate::project_instructions::load(&workspace);
@@ -2249,6 +2306,8 @@ impl AgentRuntime {
         if save {
             crate::session_resume::mark_turn_started(&folder, request)?;
         }
+        let rewind =
+            crate::rewind::begin_turn(&self.turn_checkpoints, &workspace, &folder, conversation);
         let outcome = runtime.block_on(
             harness.run_turn(
                 self.session
@@ -2261,6 +2320,7 @@ impl AgentRuntime {
             ),
         );
         crate::session_resume::mark_turn_finished(&folder);
+        rewind.finish(outcome.is_ok(), conversation);
         if save && outcome.is_ok() {
             crate::session_resume::save_conversation(&folder, &conversation.snapshot())?;
         }
@@ -3423,6 +3483,11 @@ fn new_session_id() -> Result<SessionId> {
     SessionId::new(format!("crumb-{}-{timestamp}", std::process::id()))
 }
 
+/// The task list lives with the session so a resumed session keeps it.
+fn session_task_board(workspace: &Path, session_id: &str) -> crumb_agent::TaskBoard {
+    crumb_agent::TaskBoard::persisted(session_root(workspace).join(session_id).join("tasks.json"))
+}
+
 #[cfg(test)]
 mod tests {
     /// Serves keep-alive HTTP/1.1 responses until the test ends.
@@ -3873,6 +3938,7 @@ mod tests {
             resume_brief: None,
             team: crumb_harness::TeamRegistry::default(),
             jobs_slot: std::sync::Arc::default(),
+            turn_checkpoints: crumb_tools::TurnCheckpoints::default(),
         }
     }
 
@@ -4549,6 +4615,43 @@ mod tests {
 
         assert_eq!(runtime.token_usage().0, 5_700);
         assert_eq!(runtime.last_response(), Some("done"));
+    }
+
+    #[test]
+    fn rewinding_the_conversation_truncates_memory_and_the_saved_file() {
+        let directory = tempfile::tempdir().expect("workspace");
+        let workspace = directory
+            .path()
+            .canonicalize()
+            .expect("canonical workspace");
+        drop(persisted_session(&workspace, "session-rewind"));
+        let folder = super::session_root(&workspace).join("session-rewind");
+        let snapshot = crumb_harness::ConversationSnapshot {
+            turns: ["first", "second", "third"]
+                .into_iter()
+                .map(|user| crumb_harness::SavedTurn {
+                    user: user.to_owned(),
+                    assistant: format!("did {user}"),
+                })
+                .collect(),
+            ..crumb_harness::ConversationSnapshot::default()
+        };
+        crate::session_resume::save_conversation(&folder, &snapshot).expect("saved");
+        let mut runtime = isolated_runtime();
+        runtime
+            .resume(&workspace, "session-rewind")
+            .expect("resume");
+        assert_eq!(
+            runtime.rewind_messages(&workspace),
+            vec!["first", "second", "third"]
+        );
+
+        let message = runtime.rewind_conversation(&workspace, 2).expect("rewound");
+        assert_eq!(message.as_deref(), Some("second"));
+        assert_eq!(runtime.rewind_messages(&workspace), vec!["first"]);
+        let saved = crate::session_resume::load_conversation(&folder).expect("saved file");
+        assert_eq!(saved.turns.len(), 1);
+        assert_eq!(saved.turns[0].user, "first");
     }
 
     #[test]

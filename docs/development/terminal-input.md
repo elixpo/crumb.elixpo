@@ -21,6 +21,8 @@ pick a helper or background job and press Enter for its details, Esc to close.
 - `Tab` opens the width-bounded `/` or `@` suggestion menu.
 - `Ctrl+R` searches command history.
 - `Ctrl+C` cancels the current input or active agent turn.
+- `Esc` twice within half a second on an empty composer opens `/rewind`
+  (see [rewind.md](rewind.md)). A single `Esc` still closes menus.
 
 Multiline input is passed unchanged to deterministic routing. Native shell
 syntax remains owned by Bash, Zsh, or PowerShell.
