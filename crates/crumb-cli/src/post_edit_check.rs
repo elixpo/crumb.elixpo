@@ -298,6 +298,70 @@ mod tests {
         assert_eq!(cancelled.verify(&token), None);
     }
 
+    #[cfg(windows)]
+    fn cmd(root: &Path, command: &str, timeout: Duration) -> CommandVerifier {
+        let settings = CheckSettings {
+            command: Some(command.to_owned()),
+            ..settings()
+        };
+        CommandVerifier {
+            timeout,
+            ..detect(root, &settings, &|_| false).expect("configured check")
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reports_failures_and_passes_successes_through_cmd() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let token = CancellationToken::default();
+        let failing = cmd(
+            root.path(),
+            "echo error: broken>&2& exit 1",
+            Duration::from_secs(5),
+        );
+        assert_eq!(failing.verify(&token).as_deref(), Some("error: broken\r\n"));
+
+        // `echo` writes to stdout, which is reported too.
+        let chatty = cmd(
+            root.path(),
+            "echo warning: odd & exit 1",
+            Duration::from_secs(5),
+        );
+        assert_eq!(
+            chatty.verify(&token).as_deref().map(str::trim),
+            Some("warning: odd")
+        );
+
+        let passing = cmd(root.path(), "echo fine", Duration::from_secs(5));
+        assert_eq!(passing.verify(&token), None);
+
+        let silent = cmd(root.path(), "exit 3", Duration::from_secs(5));
+        assert!(
+            silent
+                .verify(&token)
+                .expect("failure")
+                .contains("exited with")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn timeouts_and_cancellation_give_no_verdict_through_cmd() {
+        // Runs for about five seconds, like `sleep 5`.
+        const SLOW: &str = "ping -n 6 127.0.0.1 >nul & exit 1";
+        let root = tempfile::tempdir().expect("tempdir");
+        let started = Instant::now();
+        let slow = cmd(root.path(), SLOW, Duration::from_millis(200));
+        assert_eq!(slow.verify(&CancellationToken::default()), None);
+
+        let token = CancellationToken::default();
+        token.cancel();
+        let cancelled = cmd(root.path(), SLOW, Duration::from_secs(10));
+        assert_eq!(cancelled.verify(&token), None);
+        assert!(started.elapsed() < Duration::from_secs(4));
+    }
+
     #[test]
     fn long_reports_keep_the_beginning() {
         let output = "error: first\n".repeat(2_000);
