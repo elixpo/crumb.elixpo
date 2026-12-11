@@ -3,7 +3,7 @@
 This file records notable public changes to Crumb. Until the first stable
 release, behavior and interfaces may change without compatibility guarantees.
 
-## Unreleased
+## 1.6.0 - 2026-12-11
 
 ### Agent
 
