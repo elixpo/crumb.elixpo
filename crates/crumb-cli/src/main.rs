@@ -108,6 +108,7 @@ mod composer_artifacts;
 mod context;
 mod device_auth;
 mod hooks;
+mod init_command;
 mod next_reply;
 mod next_reply_model;
 mod notify;
@@ -1611,6 +1612,11 @@ fn handle_repl_event(
         {
             run_interactive_skill(&command, context)?;
             Ok(None)
+        }
+        InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
+            if init_command::parse(&command).is_some() =>
+        {
+            init_command::run(&command, context).map(|()| None)
         }
         InputEvent::BuiltIn(BuiltInCommand::Reserved(command)) if command == "/terminal-setup" => {
             terminal_setup::run(context.writer)?;
@@ -6405,6 +6411,7 @@ fn show_slash_help(writer: &mut dyn Write) -> Result<()> {
         (
             "AGENT",
             &[
+                "/init",
                 "/mode",
                 "/model",
                 "/pack",
