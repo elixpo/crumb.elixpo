@@ -55,6 +55,6 @@ export default function ConfigurationPage() {
     <p>Things that follow you across projects live under <code>~/.crumb/</code>: user-scope marketplace installs, persona profiles, approved memory and the session index.</p>
 
     <h2 id="instructions">Project instructions</h2>
-    <p>Crumb also follows <code>AGENTS.md</code> files from the repository root down to the current folder, the cross-tool convention for telling coding agents about a project. <code>CLAUDE.md</code> is used when there is no <code>AGENTS.md</code>.</p>
+    <p>Crumb also follows <code>AGENTS.md</code> files from the repository root down to the current folder, the cross-tool convention for telling coding agents about a project. <code>CLAUDE.md</code> is used when there is no <code>AGENTS.md</code>. Run <code>/init</code> to have the agent write a starter <code>AGENTS.md</code> from your build files, README and CI config, or merge in an existing <code>CLAUDE.md</code>, <code>.cursorrules</code> or Copilot instructions file. The file is read again on every turn, so the agent follows it right away.</p>
   </article>
 }

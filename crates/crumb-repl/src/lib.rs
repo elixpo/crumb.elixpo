@@ -112,6 +112,14 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         description: "search native history",
     },
     SlashCommand {
+        usage: "/init",
+        description: "have the agent write or improve AGENTS.md",
+    },
+    SlashCommand {
+        usage: "/init ",
+        description: "write AGENTS.md with extra focus, e.g. /init the Rust crates",
+    },
+    SlashCommand {
         usage: "/mode",
         description: "select auto, negotiate, or plan mode",
     },
@@ -853,6 +861,12 @@ mod tests {
         assert_eq!(
             classify_input("/mode auto"),
             InputEvent::BuiltIn(BuiltInCommand::Reserved("/mode auto".to_owned()))
+        );
+        assert_eq!(
+            classify_input("/init focus on the Rust crates \n"),
+            InputEvent::BuiltIn(BuiltInCommand::Reserved(
+                "/init focus on the Rust crates".to_owned()
+            ))
         );
     }
 
