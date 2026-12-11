@@ -90,7 +90,7 @@ use crumb_ui::{
 use directories::BaseDirs;
 use nu_ansi_term::{Color, Style};
 use reedline::{
-    Completer, DefaultHinter, EditCommand, EditMode, Editor, Emacs, FileBackedHistory, Highlighter,
+    Completer, DefaultHinter, EditCommand, EditMode, Editor, FileBackedHistory, Highlighter,
     Hinter, History, HistoryItem, IdeMenu, KeyCode, KeyModifiers, Menu, MenuBuilder, MenuEvent,
     MenuSettings, Painter, Prompt, PromptEditMode, PromptHistorySearch, PromptHistorySearchStatus,
     Reedline, ReedlineEvent, ReedlineMenu, ReedlineRawEvent, Signal, StyledText, Suggestion,
@@ -122,6 +122,7 @@ mod session_resume;
 mod sessions_view;
 mod shell_completion;
 mod terminal_setup;
+mod vim_mode;
 
 use agent_runtime::{
     AgentRuntime, PeerDeliveryInspection, PeerDiscardedFile, PeerImportedFile, PeerInspectionKind,
@@ -1622,6 +1623,12 @@ fn handle_repl_event(
         }
         InputEvent::BuiltIn(BuiltInCommand::Reserved(command)) if command == "/terminal-setup" => {
             terminal_setup::run(context.writer)?;
+            Ok(None)
+        }
+        InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
+            if command == "/vim" || command.starts_with("/vim ") =>
+        {
+            vim_mode::run_command(&command, context.writer)?;
             Ok(None)
         }
         InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
@@ -13405,6 +13412,7 @@ fn create_line_editor(
             interactive_history.save(HistoryItem::from_command_line(entry.command))?;
         }
     }
+    vim_mode::load_saved();
     let keybindings = crumb_keybindings();
     let (paste_artifacts, composer_dock) =
         composer_artifact_state(fullscreen, renderer, Arc::clone(&transcript), header_rows);
@@ -13547,7 +13555,7 @@ fn composer_artifact_state(
 }
 
 struct CrumbEditMode {
-    emacs: Emacs,
+    keymap: vim_mode::ComposerKeymap,
     dock: Option<ComposerDock>,
     paste_artifacts: Arc<Mutex<PendingComposerArtifacts>>,
     preview_modal: Option<ArtifactPreviewModal>,
@@ -13591,7 +13599,7 @@ impl CrumbEditMode {
         paste_artifacts: Arc<Mutex<PendingComposerArtifacts>>,
     ) -> Self {
         Self {
-            emacs: Emacs::new(keybindings),
+            keymap: vim_mode::ComposerKeymap::new(keybindings),
             dock,
             paste_artifacts,
             preview_modal: None,
@@ -13724,12 +13732,12 @@ impl EditMode for CrumbEditMode {
                 ReedlineEvent::ExecuteHostCommand(format!("crumb:toggle-tool-output:{}", mouse.row))
             }
             event => ReedlineRawEvent::try_from(event)
-                .map_or(ReedlineEvent::None, |event| self.emacs.parse_event(event)),
+                .map_or(ReedlineEvent::None, |event| self.keymap.parse_event(event)),
         }
     }
 
     fn edit_mode(&self) -> PromptEditMode {
-        self.emacs.edit_mode()
+        self.keymap.edit_mode()
     }
 }
 
@@ -14428,7 +14436,7 @@ impl Prompt for CrumbPrompt {
         let input_rows = self.composer_input_rows.load(Ordering::Relaxed);
         let mut prompt = aligned_composer_prompt(
             &self.rendered,
-            &self.right,
+            &vim_mode::decorate_status(&self.right),
             columns,
             rows,
             input_rows,
@@ -14460,7 +14468,7 @@ impl Prompt for CrumbPrompt {
         if self.anchor_to_composer {
             Cow::Borrowed("")
         } else {
-            Cow::Borrowed(&self.right)
+            vim_mode::decorate_status(&self.right)
         }
     }
 
