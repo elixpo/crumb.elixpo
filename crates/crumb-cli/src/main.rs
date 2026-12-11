@@ -109,6 +109,7 @@ mod context;
 mod device_auth;
 mod hooks;
 mod next_reply;
+mod next_reply_model;
 mod notify;
 mod post_edit_check;
 mod project_instructions;
@@ -2537,6 +2538,8 @@ fn read_repl_submission(
     editor.workspace.set(cwd);
     set_composer_folder(cwd);
     editor.composer_input_rows.store(1, Ordering::Relaxed);
+    let repaint = editor.editor.repaint_signal();
+    next_reply_model::attach_repaint(Box::new(move || repaint.request_repaint()));
     let signal = editor.editor.read_line(&CrumbPrompt::new(
         prompt.to_owned(),
         format!("{status}  "),
@@ -3850,6 +3853,8 @@ fn execute_agent_sequence(
         active_runtime = returned_runtime;
         live_context_tokens = active_runtime.token_usage().0;
         notify::turn_finished(turn_started, result.is_ok());
+        let quiet = terminal.interactive && steering.is_empty();
+        suggest_next_reply(&result, interruption, quiet, &persisted_request, config);
         match finish_agent_turn(
             &result,
             interruption,
@@ -3885,6 +3890,19 @@ fn execute_agent_sequence(
     }
     *runtime = Some(active_runtime);
     Ok(())
+}
+
+/// Offers the opt-in model suggestion after a clean turn with nothing queued.
+fn suggest_next_reply(
+    result: &Result<crumb_harness_dsh::RunResult>,
+    interruption: TurnInterruption,
+    quiet: bool,
+    request: &str,
+    config: &AgentConfig,
+) {
+    let settled = quiet && interruption == TurnInterruption::None;
+    let answer = result.as_ref().ok().filter(|_| settled);
+    next_reply_model::after_turn(request, answer, config);
 }
 
 enum AgentSequenceStep {
@@ -7974,6 +7992,15 @@ fn show_provider_usage(
         "  estimated {} session tokens (used only when provider usage is absent)",
         compact_token_count(estimated)
     )?;
+    let (suggest_input, suggest_output) = next_reply_model::usage();
+    if suggest_input > 0 || suggest_output > 0 {
+        writeln!(
+            writer,
+            "  suggest   {} input · {} output tokens for next-reply suggestions (not counted above)",
+            compact_token_count(suggest_input),
+            compact_token_count(suggest_output)
+        )?;
+    }
     Ok(())
 }
 
@@ -14245,6 +14272,10 @@ impl Hinter for CrumbHinter {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             (artifacts.has_artifacts(), artifacts.composer_prefix_width())
         };
+        if !line.is_empty() {
+            // Typing supersedes a model suggestion still on its way.
+            next_reply_model::invalidate();
+        }
         let columns = size().map_or(80, |(columns, _)| columns);
         let input_rows = composer_visual_rows(line, artifact_width, columns);
         self.composer_input_rows.store(

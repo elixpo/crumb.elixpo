@@ -3,7 +3,9 @@
 //! The prediction appears as ghost text in the empty composer; Tab fills it
 //! in and Enter sends it. It never calls a model, reads the network, or
 //! blocks the prompt: every rule is a few string checks or one bounded scan
-//! of the already-loaded history. `CRUMB_SUGGESTIONS=off` disables it.
+//! of the already-loaded history. `CRUMB_SUGGESTIONS=off` disables it, and
+//! `CRUMB_SUGGESTIONS=model` adds an opt-in model fallback for agent turns the
+//! rules cannot predict (see `next_reply_model`).
 
 use std::path::Path;
 use std::sync::RwLock;
@@ -33,6 +35,8 @@ fn enabled() -> bool {
 }
 
 fn store(prediction: Option<Prediction>) {
+    // Whatever happened supersedes a model suggestion still on its way.
+    crate::next_reply_model::invalidate();
     if let Ok(mut slot) = NEXT_REPLY.write() {
         *slot = prediction.filter(|_| enabled());
     }
@@ -41,6 +45,18 @@ fn store(prediction: Option<Prediction>) {
 /// Forgets the prediction, for example once the user submits a line.
 pub(crate) fn clear() {
     store(None);
+}
+
+/// Whether a suggestion is pending.
+pub(crate) fn has_prediction() -> bool {
+    NEXT_REPLY.read().is_ok_and(|slot| slot.is_some())
+}
+
+/// Shows a model-made suggestion. The caller has checked it is still current.
+pub(crate) fn offer(text: String) {
+    if let Ok(mut slot) = NEXT_REPLY.write() {
+        *slot = enabled().then_some(Prediction::Ready(text));
+    }
 }
 
 /// Records a finished native shell command.
