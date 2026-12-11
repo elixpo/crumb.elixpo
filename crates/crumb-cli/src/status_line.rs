@@ -1,7 +1,8 @@
 //! The user-configured status line in the fullscreen footer.
 //!
 //! `status_line.command` in `.crumb/agent.json` names a command that Crumb
-//! runs through the platform shell (`sh -c`, or `cmd /C` on Windows) with a
+//! runs through the platform shell (`sh -c`, or `cmd /S /C` on Windows, with
+//! its quotes kept) with a
 //! JSON description of the session on stdin. The first line of its stdout
 //! replaces the footer's context meter.
 //!
@@ -17,7 +18,7 @@
 
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -25,6 +26,8 @@ use std::time::{Duration, Instant};
 
 use crumb_ui::FooterItem;
 use serde::Serialize;
+
+use crate::shell_command::shell_command;
 
 /// How long the command may run before it is killed.
 pub(crate) const TIMEOUT: Duration = Duration::from_millis(500);
@@ -216,13 +219,7 @@ fn finish_refresh(command: &str, payload: &Payload) {
 /// if it cannot start, exits unsuccessfully, or outlives `timeout` (it is
 /// then killed).
 pub(crate) fn run_command(command: &str, payload: &Payload, timeout: Duration) -> Option<String> {
-    let (shell, flag) = if cfg!(windows) {
-        ("cmd", "/C")
-    } else {
-        ("sh", "-c")
-    };
-    let mut child = Command::new(shell)
-        .args([flag, command])
+    let mut child = shell_command(command)
         .current_dir(&payload.cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -342,6 +339,22 @@ mod tests {
         assert_eq!(
             run_command("echo nope; exit 1", &payload(root.path()), TIMEOUT),
             None
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_commands_keep_their_quotes() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let output = run_command(
+            r#"echo "main | 3 files""#,
+            &payload(root.path()),
+            Duration::from_secs(5),
+        );
+
+        assert_eq!(
+            output.as_deref().map(str::trim_end),
+            Some(r#""main | 3 files""#)
         );
     }
 }
