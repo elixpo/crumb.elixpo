@@ -24,7 +24,8 @@ pub use config::{
     CompatibilityFlag, CredentialReference, HarnessConfig, HookCommand, HookSettings, LiveConfig,
     MistakePolicy, Modality, ModelPack, ModelRoute, OptimizerConfig, ProviderCompatibility,
     ProviderConfig, ProviderHeader, ProviderModel, ProviderProtocol, ProviderRetryPolicy,
-    ProviderTransport, SessionSettings, SkillConfig, StructuredEncoding, ToolPermissions,
+    ProviderTransport, SessionSettings, SkillConfig, StatusLineSettings, StructuredEncoding,
+    ToolPermissions,
 };
 pub use harness::{HarnessTurnRequest, ModelCapabilities};
 pub use jobs::{

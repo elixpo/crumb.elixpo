@@ -113,6 +113,34 @@ to some tools (empty or `"*"` means all), and `timeout_secs` defaults to 30.
 Any other exit status, a timeout or a hook that cannot start lets the call
 proceed. Hooks can only block or annotate: they never approve a call or widen
 permissions.
+## Status line
+
+`status_line.command` in `.crumb/agent.json` replaces the fullscreen footer's
+context meter with the first line of a user command's stdout; pack, mode and
+effort stay on the right:
+
+```json
+"status_line": {"command": "~/.crumb/status.sh"}
+```
+
+The command runs with `sh -c` (`cmd /C` on Windows) in the current folder and
+gets a JSON object on stdin: `cwd`, `workspace`, `model` (`id`,
+`display_name`), `mode`, `effort`, `session_id`, `context_tokens`,
+`context_budget_tokens`, `git_branch` (both `null` when unknown) and
+`version`. SGR colour codes are kept; other control characters and escape
+sequences are stripped, and the line is truncated to the terminal width.
+
+It never blocks startup or rendering: it runs on a background thread, is
+killed after 500 ms, and its last output is cached. It is refreshed at the end
+of each turn, when the folder changes, and otherwise at most every 3 seconds.
+A command that fails, times out, or prints nothing silently restores the
+default footer.
+
+The command is user configuration that runs in the user's interactive
+context, like a shell prompt hook. It is not an agent tool, so it is neither
+sandboxed nor subject to approval; project settings apply only in a folder
+the user trusted.
+
 ## Command sandbox
 
 On Linux, agent shell commands and background jobs start through
