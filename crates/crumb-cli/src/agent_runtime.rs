@@ -2254,12 +2254,7 @@ impl AgentRuntime {
             .as_ref()
             .context("agent session is unavailable")?;
         let workspace = session.workspace().to_path_buf();
-        // The task list lives with the session so a resumed session keeps it.
-        let tasks = crumb_agent::TaskBoard::persisted(
-            session_root(&workspace)
-                .join(session.id().as_str())
-                .join("tasks.json"),
-        );
+        let tasks = session_task_board(&workspace, session.id().as_str());
         crumb_agent::register_update_tasks_tool(&mut tools, tasks.clone())?;
         let harness_limits = native_harness_limits(config)?;
         let project_instructions = crate::project_instructions::load(&workspace);
@@ -3486,6 +3481,11 @@ fn new_session_id() -> Result<SessionId> {
         .context("system clock is before the Unix epoch")?
         .as_millis();
     SessionId::new(format!("crumb-{}-{timestamp}", std::process::id()))
+}
+
+/// The task list lives with the session so a resumed session keeps it.
+fn session_task_board(workspace: &Path, session_id: &str) -> crumb_agent::TaskBoard {
+    crumb_agent::TaskBoard::persisted(session_root(workspace).join(session_id).join("tasks.json"))
 }
 
 #[cfg(test)]

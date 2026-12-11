@@ -1569,48 +1569,48 @@ fn resume_agent_runtime(cwd: &Path, session_id: Option<&str>) -> Result<Option<A
     Ok(Some(runtime))
 }
 
+#[derive(Clone, Copy)]
+enum PeerCommandKind {
+    Task,
+    Read,
+    Action,
+    File,
+}
+
+fn peer_command_kind(command: &str) -> Option<PeerCommandKind> {
+    let is = |name: &str| command == name || command.starts_with(&format!("{name} "));
+    if command == "/peer tasks" || is("/peer task") {
+        Some(PeerCommandKind::Task)
+    } else if command == "/peer inbox" || command == "/peer responses" || is("/peer inspect") {
+        Some(PeerCommandKind::Read)
+    } else if is("/peer accept") || is("/peer reject") || is("/peer ack") {
+        Some(PeerCommandKind::Action)
+    } else if is("/peer file fetch") || is("/peer file import") || is("/peer file discard") {
+        Some(PeerCommandKind::File)
+    } else {
+        None
+    }
+}
+
+fn handle_peer_reserved(command: &str, context: &mut InputContext<'_>) -> Result<()> {
+    match peer_command_kind(command) {
+        Some(PeerCommandKind::Task) => show_peer_task_command(command, context),
+        Some(PeerCommandKind::Read) => show_peer_read_command(command, context),
+        Some(PeerCommandKind::Action) => handle_peer_action(command, context),
+        Some(PeerCommandKind::File) => handle_peer_file_command(command, context),
+        None => Ok(()),
+    }
+}
+
 fn handle_repl_event(
     event: InputEvent,
     context: &mut InputContext<'_>,
 ) -> Result<Option<ReplOutcome>> {
     match event {
         InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
-            if command == "/peer tasks"
-                || command == "/peer task"
-                || command.starts_with("/peer task ") =>
+            if peer_command_kind(&command).is_some() =>
         {
-            show_peer_task_command(&command, context)?;
-            Ok(None)
-        }
-        InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
-            if command == "/peer inbox"
-                || command == "/peer responses"
-                || command == "/peer inspect"
-                || command.starts_with("/peer inspect ") =>
-        {
-            show_peer_read_command(&command, context)?;
-            Ok(None)
-        }
-        InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
-            if command == "/peer accept"
-                || command.starts_with("/peer accept ")
-                || command == "/peer reject"
-                || command.starts_with("/peer reject ")
-                || command == "/peer ack"
-                || command.starts_with("/peer ack ") =>
-        {
-            handle_peer_action(&command, context)?;
-            Ok(None)
-        }
-        InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
-            if command == "/peer file fetch"
-                || command.starts_with("/peer file fetch ")
-                || command == "/peer file import"
-                || command.starts_with("/peer file import ")
-                || command == "/peer file discard"
-                || command.starts_with("/peer file discard ") =>
-        {
-            handle_peer_file_command(&command, context)?;
+            handle_peer_reserved(&command, context)?;
             Ok(None)
         }
         InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
