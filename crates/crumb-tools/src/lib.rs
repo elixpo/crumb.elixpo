@@ -8,6 +8,7 @@ mod code_search;
 mod disposable;
 mod github;
 mod github_read;
+mod github_write;
 mod sandbox;
 mod shell;
 mod stack_detection;
@@ -31,6 +32,7 @@ pub use code_search::{CodeSearchLimits, register_code_search_tool};
 pub use disposable::{DisposableToolConfig, register_disposable_tool};
 pub use github::{GitHubIssueLimits, register_github_issue_tool};
 pub use github_read::{GITHUB, register_github_read_tool};
+pub use github_write::{GITHUB_WRITE, github_write_preview, register_github_write_tool};
 pub use sandbox::{
     SANDBOX_EXEC_ARG, SandboxExec, parse_sandbox_exec, restrict_current_thread, writable_paths,
 };

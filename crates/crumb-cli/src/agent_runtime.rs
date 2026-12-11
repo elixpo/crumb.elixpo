@@ -87,12 +87,16 @@ impl ApprovalBroker for TurnApprovals {
         if configured == ApprovalDecision::AllowOnce {
             return configured;
         }
+        // Outward writes are approved one call at a time, even when the
+        // model repeats identical arguments.
+        let remember = !request.risk.always_asks();
         let key = (request.tool.clone(), request.arguments_digest.clone());
-        if self
-            .approved
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains(&key)
+        if remember
+            && self
+                .approved
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(&key)
         {
             return ApprovalDecision::AllowOnce;
         }
@@ -100,7 +104,7 @@ impl ApprovalBroker for TurnApprovals {
             crate::notify::notify("Crumb needs your approval");
         }
         let decision = self.interactive.decide(request, arguments, cancellation);
-        if decision == ApprovalDecision::AllowOnce {
+        if remember && decision == ApprovalDecision::AllowOnce {
             self.approved
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)

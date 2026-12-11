@@ -134,6 +134,29 @@ The sandbox is skipped in full-access mode, with
 `"permissions": {"sandbox": false}`, on kernels without Landlock, and on other
 platforms (macOS Seatbelt is a follow-up). Network access is not restricted
 yet. The interactive shell is never sandboxed.
+## GitHub write actions
+
+`github_write` posts to GitHub as the signed-in user: `create_pr` (head, base,
+title, body, draft), `comment` on an issue or pull request, `reply` to a pull
+request review comment, and `label` to add labels. It uses the same
+credentials as the read-only `github` tool (`GH_TOKEN`, `GITHUB_TOKEN`, or the
+`gh auth token` login); the token goes only to `api.github.com`, never into
+tool output, the approval prompt, or logs. Without a token it posts nothing
+and tells the model to ask for `gh auth login`.
+
+The tool carries the `OutwardWrite` risk class (`RiskClass::always_asks`).
+`ConfiguredApprovals` never allows it, whatever the mode (`full-access`
+included) or per-tool grants, so every call reaches the user. The prompt shows
+the repository, the target, the title or labels, and the full body exactly as
+it will be posted, and offers only "once" or "deny": no always-allow key, no
+mode switch, and an approval is never reused for a repeated identical call.
+Bodies over 16 KiB, and titles, labels or bodies with terminal control or
+text-direction characters, are refused before the prompt, so what the user
+reads is what GitHub receives. Without an interactive user, as in `crumb
+exec` or the MCP server, it is denied. Like other situational tools it is held
+back from the prompt (reachable through `load_tools`) unless the request
+mentions a PR, comment, reply, label or post.
+
 ## Write helpers in worktrees
 
 `spawn_agents` with `access: "write"` runs each helper in its own git
