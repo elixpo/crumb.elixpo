@@ -9747,10 +9747,12 @@ fn apply_builtin_model_packs(config: &mut AgentConfig) {
                     .any(|candidate| candidate.id == model)
             })
     };
+    // Every model here is free for Pollinations users without paid credit, so
+    // a new account can use each pack before topping up.
     if ![
-        "nova-fast",
-        "qwen-coder",
-        "Circuit-Overtime/OreoLook",
+        "openai/gpt-5.4-nano",
+        "openai/gpt-5.3-codex",
+        "openai/gpt-6.1-sol",
         "flux",
         "klein",
     ]
@@ -9764,15 +9766,15 @@ fn apply_builtin_model_packs(config: &mut AgentConfig) {
         model: model.to_owned(),
         reasoning_effort: None,
     };
-    let balanced_router = if has_model("nova") {
-        "nova"
+    let balanced_router = if has_model("openai/gpt-6-luna") {
+        "openai/gpt-6-luna"
     } else {
-        "qwen-coder"
+        "openai/gpt-5.3-codex"
     };
     for (id, label, router, image) in [
-        ("quick", "Quick Crumb", "nova-fast", "flux"),
+        ("quick", "Quick Crumb", "openai/gpt-5.4-nano", "flux"),
         ("balanced", "Balanced Crumb", balanced_router, "klein"),
-        ("deep", "Deep Crumb", "Circuit-Overtime/OreoLook", "klein"),
+        ("deep", "Deep Crumb", "openai/gpt-6.1-sol", "klein"),
     ] {
         config
             .model_packs
@@ -9780,9 +9782,9 @@ fn apply_builtin_model_packs(config: &mut AgentConfig) {
             .or_insert_with(|| ModelPack {
                 label: label.to_owned(),
                 router: route(router),
-                vision: route("Circuit-Overtime/OreoLook"),
+                vision: route("openai/gpt-6.1-sol"),
                 image_generation: route(image),
-                coder: route("qwen-coder"),
+                coder: route("openai/gpt-5.3-codex"),
                 voice: None,
                 transcription: has_model("whisper").then(|| route("whisper")),
                 text_to_speech: has_model("elevenflash").then(|| route("elevenflash")),
@@ -15886,10 +15888,10 @@ mod tests {
             "https://example.invalid/v1",
         );
         provider.models = [
-            "nova-fast",
-            "nova",
-            "qwen-coder",
-            "Circuit-Overtime/OreoLook",
+            "openai/gpt-5.4-nano",
+            "openai/gpt-6-luna",
+            "openai/gpt-5.3-codex",
+            "openai/gpt-6.1-sol",
             "flux",
             "klein",
         ]
@@ -15908,7 +15910,7 @@ mod tests {
                 .expect("balanced pack")
                 .router
                 .model,
-            "nova"
+            "openai/gpt-6-luna"
         );
     }
 
@@ -15926,10 +15928,10 @@ mod tests {
             "https://example.invalid/v1",
         );
         provider.models = [
-            ("nova-fast", 128_000),
-            ("nova", 1_048_576),
-            ("qwen-coder", 262_144),
-            ("Circuit-Overtime/OreoLook", 262_144),
+            ("openai/gpt-5.4-nano", 128_000),
+            ("openai/gpt-6-luna", 1_048_576),
+            ("openai/gpt-5.3-codex", 262_144),
+            ("openai/gpt-6.1-sol", 262_144),
             ("flux", 32_000),
             ("klein", 32_000),
         ]
@@ -15941,14 +15943,15 @@ mod tests {
         })
         .collect();
         config.providers.insert("pollinations".to_owned(), provider);
-        config
-            .models
-            .insert(Modality::Text, vec![route("nova-fast"), route("nova")]);
+        config.models.insert(
+            Modality::Text,
+            vec![route("openai/gpt-5.4-nano"), route("openai/gpt-6-luna")],
+        );
 
         apply_builtin_model_packs(&mut config);
 
         let selected = super::selected_text_route(&config).expect("balanced route");
-        assert_eq!(selected.model, "nova");
+        assert_eq!(selected.model, "openai/gpt-6-luna");
         assert_eq!(
             super::context_token_budget(&config, Some(selected)),
             256_000
@@ -15956,7 +15959,7 @@ mod tests {
 
         config.active_model_pack = Some("quick".to_owned());
         let selected = super::selected_text_route(&config).expect("quick route");
-        assert_eq!(selected.model, "nova-fast");
+        assert_eq!(selected.model, "openai/gpt-5.4-nano");
         assert_eq!(
             super::context_token_budget(&config, Some(selected)),
             128_000
