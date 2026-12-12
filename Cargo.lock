@@ -743,6 +743,7 @@ dependencies = [
  "anyhow",
  "crumb-agent",
  "crumb-llm",
+ "dunce",
  "serde",
  "serde_json",
  "tempfile",
