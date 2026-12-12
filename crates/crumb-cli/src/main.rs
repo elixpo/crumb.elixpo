@@ -9662,8 +9662,17 @@ fn parse_credential_reference(value: &str) -> Result<CredentialReference> {
             account: account.to_owned(),
         });
     }
+    if let Some(path) = value.strip_prefix("file:") {
+        let path = PathBuf::from(path);
+        if !path.is_absolute() {
+            return Err(anyhow!(
+                "file references need an absolute path, such as file:/home/you/.crumb/pollinations.key"
+            ));
+        }
+        return Ok(CredentialReference::File { path });
+    }
     Err(anyhow!(
-        "credentials must be references: env:NAME or keyring:SERVICE/ACCOUNT"
+        "credentials must be references: env:NAME, keyring:SERVICE/ACCOUNT or file:/ABSOLUTE/PATH"
     ))
 }
 
@@ -16449,6 +16458,11 @@ mod tests {
         assert!(parse_provider_header("Bearer raw-secret").is_err());
         assert!(parse_credential_reference("env:CUSTOM_API_KEY").is_ok());
         assert!(parse_provider_header("public:Crumb").is_ok());
+        assert!(matches!(
+            parse_credential_reference("file:/home/you/.crumb/pollinations.key"),
+            Ok(CredentialReference::File { .. })
+        ));
+        assert!(parse_credential_reference("file:pollinations.key").is_err());
     }
 
     #[test]
