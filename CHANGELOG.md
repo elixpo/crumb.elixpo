@@ -3,6 +3,15 @@
 This file records notable public changes to Crumb. Until the first stable
 release, behavior and interfaces may change without compatibility guarantees.
 
+## Unreleased
+
+### Pollinations
+
+- Crumb also reads a Pollinations key from `~/.crumb/pollinations.key` when
+  `POLLINATIONS_API_KEY` is unset, before the `/auth login` connection. A
+  setup tool such as `polli harness crumb on` writes a scoped key there; the
+  file must be readable by its owner only.
+
 ## 1.7.0 - 2026-12-13
 
 ### Pollinations
