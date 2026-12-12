@@ -5,7 +5,7 @@ Start here if you are new: [Newcomer guide](NEWCOMERS.md).
 ## Product
 
 - [AI-Native Cross-Platform Shell](product/master-plan.md): architecture, milestones, and acceptance criteria.
-- [Crumb product direction](product/direction.md): the settled autonomous, self-hosted harness boundary.
+- [Crumb product direction](product/direction.md): the settled autonomous harness boundary.
 - [Input namespaces and connector catalog](product/input-namespaces-and-connectors.md): `/` commands, `@` references, and connector rollout.
 
 ## Guides
