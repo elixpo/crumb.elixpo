@@ -6471,6 +6471,9 @@ fn handle_builtin(
     match command {
         BuiltInCommand::Auth(action) => handle_auth(action, writer)?,
         BuiltInCommand::Connectors => handle_auth(AuthAction::Status, writer)?,
+        BuiltInCommand::PollinationsConnectors(enabled) => {
+            configure_pollinations_connectors(cwd, enabled, writer)?;
+        }
         BuiltInCommand::Context => show_context(agent_runtime.as_ref(), writer)?,
         BuiltInCommand::Exit => {
             shutdown_session(session.take())?;
@@ -11120,6 +11123,53 @@ fn configure_graphify_mcp(
     Ok(())
 }
 
+const POLLINATIONS_CONNECTORS_ID: &str = "pollinations-connectors";
+const POLLINATIONS_CONNECTORS_URL: &str = "https://gen.pollinations.ai/mcp/composio";
+const POLLINATIONS_CONNECTORS_SETUP: &str = "https://enter.pollinations.ai/account#connectors";
+
+/// Adds or toggles Pollinations' hosted Connectors MCP server, which runs
+/// tools in the user's own Gmail, Slack, Notion, Calendar, GitHub and other
+/// accounts. Crumb stores no connector secrets: the server authenticates with
+/// the Pollinations key, which falls back to the `/auth login` connection.
+/// Each tool call still goes through Crumb's normal approval rules.
+fn configure_pollinations_connectors(
+    cwd: &Path,
+    enabled: bool,
+    writer: &mut dyn Write,
+) -> Result<()> {
+    update_agent_config(cwd, |config| {
+        if let Some(server) = config
+            .mcp_servers
+            .iter_mut()
+            .find(|server| server.id == POLLINATIONS_CONNECTORS_ID)
+        {
+            server.enabled = enabled;
+        } else if enabled {
+            config.mcp_servers.push(McpServer {
+                id: POLLINATIONS_CONNECTORS_ID.to_owned(),
+                transport: McpTransport::StreamableHttp,
+                command: PathBuf::new(),
+                arguments: Vec::new(),
+                url: Some(POLLINATIONS_CONNECTORS_URL.to_owned()),
+                credential: Some(CredentialReference::Environment {
+                    name: "POLLINATIONS_API_KEY".to_owned(),
+                }),
+                enabled: true,
+            });
+        }
+        Ok(())
+    })?;
+    if enabled {
+        writeln!(
+            writer,
+            "◆ Pollinations connectors on. Connect Gmail, Slack, Notion and more at {POLLINATIONS_CONNECTORS_SETUP}"
+        )?;
+    } else {
+        writeln!(writer, "◇ Pollinations connectors off")?;
+    }
+    Ok(())
+}
+
 fn render_graph_evidence(evidence: &GraphEvidence, writer: &mut dyn Write) -> Result<()> {
     if evidence.nodes.is_empty() {
         writeln!(writer, "◇ No graph evidence found")?;
@@ -15329,6 +15379,10 @@ mod tests {
         validate_marketplace_response, visible_tool_activity, workspace_read_host,
         write_block_with_line_break, write_bounded_response_delta_for_width, write_stream_event,
     };
+    use super::{
+        POLLINATIONS_CONNECTORS_ID, POLLINATIONS_CONNECTORS_SETUP, POLLINATIONS_CONNECTORS_URL,
+        configure_pollinations_connectors, load_raw_agent_config,
+    };
     use crate::agent_runtime::{
         PeerDeliveryInspection, PeerDiscardedFile, PeerImportedFile, PeerInboxSummary,
         PeerInspectionKind, PeerInspectionPart, PeerQuarantinedFile, PeerTaskSummary,
@@ -15748,6 +15802,44 @@ mod tests {
             status_tone_for_output("crumb.elixpo account connected"),
             crumb_ui::StatusTone::Success
         );
+    }
+
+    #[test]
+    fn pollinations_connectors_toggle_one_credential_reference_server() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut output = Vec::new();
+        let connectors = |workspace: &std::path::Path| {
+            load_raw_agent_config(workspace)
+                .expect("config loads")
+                .mcp_servers
+                .into_iter()
+                .filter(|server| server.id == POLLINATIONS_CONNECTORS_ID)
+                .collect::<Vec<_>>()
+        };
+
+        configure_pollinations_connectors(workspace.path(), false, &mut output)
+            .expect("turning off an absent server is a no-op");
+        assert!(connectors(workspace.path()).is_empty());
+
+        configure_pollinations_connectors(workspace.path(), true, &mut output).expect("on");
+        configure_pollinations_connectors(workspace.path(), true, &mut output).expect("on again");
+        let servers = connectors(workspace.path());
+        assert_eq!(servers.len(), 1, "turning on twice adds one server");
+        assert!(servers[0].enabled);
+        assert_eq!(
+            servers[0].transport,
+            crumb_agent::McpTransport::StreamableHttp
+        );
+        assert_eq!(servers[0].url.as_deref(), Some(POLLINATIONS_CONNECTORS_URL));
+        assert!(matches!(
+            &servers[0].credential,
+            Some(CredentialReference::Environment { name }) if name == "POLLINATIONS_API_KEY"
+        ));
+
+        configure_pollinations_connectors(workspace.path(), false, &mut output).expect("off");
+        assert!(!connectors(workspace.path())[0].enabled);
+        let output = String::from_utf8(output).expect("UTF-8 output");
+        assert!(output.contains(POLLINATIONS_CONNECTORS_SETUP));
     }
 
     #[test]
