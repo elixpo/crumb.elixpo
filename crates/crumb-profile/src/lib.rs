@@ -734,6 +734,18 @@ mod tests {
     }
 
     #[test]
+    fn credential_key_substring_matching_rejects_max_tokens() {
+        // Known behaviour flagged in review of #401: key matching is a
+        // substring check, so `max_tokens` is rejected as a credential
+        // even though it is not itself a credential. Pin the current
+        // behaviour here; changing it is tracked separately.
+        let profile = profile_with(|profile| {
+            profile.extra.insert("max_tokens".to_owned(), json!(42));
+        });
+        assert!(validate_profile(&profile).is_err());
+    }
+
+    #[test]
     fn credential_markers_are_rejected_in_string_values_ignoring_case() {
         for marker in [
             "-----BEGIN PRIVATE KEY",
