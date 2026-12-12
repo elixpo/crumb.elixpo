@@ -1259,7 +1259,13 @@ mod tests {
             ))
             .expect("file reference parses")
         };
-        config("/home/user/.crumb/pollinations.key")
+        // `/home/...` has no drive, so it is not absolute on Windows.
+        let absolute = if cfg!(windows) {
+            "C:/Users/user/.crumb/pollinations.key"
+        } else {
+            "/home/user/.crumb/pollinations.key"
+        };
+        config(absolute)
             .validate()
             .expect("absolute path validates");
         assert!(config("pollinations.key").validate().is_err());

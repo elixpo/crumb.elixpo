@@ -15828,7 +15828,7 @@ mod tests {
 
         configure_pollinations_connectors(workspace.path(), false, &mut output)
             .expect("turning off an absent server is a no-op");
-        assert!(connectors(workspace.path()).is_empty());
+        assert_eq!(connectors(workspace.path()), Vec::new());
 
         configure_pollinations_connectors(workspace.path(), true, &mut output).expect("on");
         configure_pollinations_connectors(workspace.path(), true, &mut output).expect("on again");
@@ -16550,8 +16550,14 @@ mod tests {
         assert!(parse_provider_header("Bearer raw-secret").is_err());
         assert!(parse_credential_reference("env:CUSTOM_API_KEY").is_ok());
         assert!(parse_provider_header("public:Crumb").is_ok());
+        // `/home/...` has no drive, so it is not absolute on Windows.
+        let key = if cfg!(windows) {
+            "file:C:/Users/you/.crumb/pollinations.key"
+        } else {
+            "file:/home/you/.crumb/pollinations.key"
+        };
         assert!(matches!(
-            parse_credential_reference("file:/home/you/.crumb/pollinations.key"),
+            parse_credential_reference(key),
             Ok(CredentialReference::File { .. })
         ));
         assert!(parse_credential_reference("file:pollinations.key").is_err());
