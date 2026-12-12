@@ -240,8 +240,30 @@ fn file_secret(path: &std::path::Path) -> Result<SecretString> {
 
 fn resolve_environment_credential(name: &str) -> Result<SecretString> {
     prefer_environment_or_pollinations_oauth(name, environment_secret(name, "credential"), || {
+        if let Some(secret) = harness_key()? {
+            return Ok(Some(secret));
+        }
         Ok(OsCredentialStore::new()?.get()?)
     })
+}
+
+/// File a setup tool such as `polli harness crumb on` writes with a scoped
+/// Pollinations key. It ranks after the environment variable and before the
+/// `/auth login` connection, and must be readable by its owner only.
+const HARNESS_KEY_FILE: &str = ".crumb/pollinations.key";
+
+fn harness_key() -> Result<Option<SecretString>> {
+    match directories::BaseDirs::new() {
+        Some(dirs) => harness_key_at(&dirs.home_dir().join(HARNESS_KEY_FILE)),
+        None => Ok(None),
+    }
+}
+
+fn harness_key_at(path: &std::path::Path) -> Result<Option<SecretString>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    file_secret(path).map(Some)
 }
 
 fn prefer_environment_or_pollinations_oauth(
@@ -386,7 +408,34 @@ mod tests {
     use anyhow::anyhow;
     use crumb_auth::SecretString;
 
-    use super::{file_secret, prefer_environment_or_pollinations_oauth, project_provider};
+    use super::{
+        file_secret, harness_key_at, prefer_environment_or_pollinations_oauth, project_provider,
+    };
+
+    #[test]
+    fn harness_key_file_is_optional_and_owner_only() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("pollinations.key");
+        assert!(harness_key_at(&path).expect("absent file").is_none());
+
+        std::fs::write(&path, "sk_harness\n").expect("write key");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
+                .expect("loosen permissions");
+            assert!(
+                harness_key_at(&path).is_err(),
+                "a readable key fails closed"
+            );
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+                .expect("restrict permissions");
+        }
+        let key = harness_key_at(&path)
+            .expect("key reads")
+            .expect("key present");
+        assert_eq!(key.expose(), "sk_harness");
+    }
 
     #[test]
     fn file_credentials_read_a_trimmed_owner_only_key() {
