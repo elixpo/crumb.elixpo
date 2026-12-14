@@ -611,10 +611,9 @@ mod tests {
         );
         assert_eq!(config["agent"]["build"]["steps"], 4);
         assert_eq!(config["agent"]["plan"]["steps"], 4);
-        assert!(
-            launch(CodingBackend::Codex)
-                .environment(Path::new("/tmp/isolated"))
-                .is_empty()
+        assert_eq!(
+            launch(CodingBackend::Codex).environment(Path::new("/tmp/isolated")),
+            Vec::<(&str, String)>::new()
         );
     }
 
