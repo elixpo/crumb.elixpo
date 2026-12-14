@@ -759,6 +759,7 @@ dependencies = [
  "crumb-harness-dsh",
  "rustix",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
