@@ -132,6 +132,11 @@ export default async function ConnectPage({ searchParams }: { searchParams: Prom
         </article>
       </section>
 
+      <section className="panel">
+        <div className="panel-head"><h2>Next: connect your apps</h2><Link href="/connectors">Connectors →</Link></div>
+        <p>With Pollinations connected, the agent can also work in Gmail, Google Calendar, Slack, Notion, GitHub and more. You connect each app at Pollinations and approve every action in Crumb.</p>
+      </section>
+
       <p className="page-foot">To cut off access everywhere, disconnect here and revoke Crumb in your <a href="https://enter.pollinations.ai" target="_blank" rel="noreferrer">Pollinations account ↗</a>. Browser sign-ins are listed under <Link href="/profile/sessions">website sessions</Link>. Details in the <Link href="/docs/pollinations">Pollinations guide</Link>.</p>
       <NextChapter href="/connect" />
     </div>
