@@ -2395,6 +2395,7 @@ impl AgentRuntime {
             workspace,
             mcp_command: &crumb_program,
             session_id,
+            provider: &route.provider,
             model: &route.model,
             reasoning_effort: effort,
             mode: crate::permission_mode::external_mode(config.mode),
