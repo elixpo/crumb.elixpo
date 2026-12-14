@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -292,32 +293,41 @@ impl StreamableHttpClient {
             .runtime
             .lock()
             .map_err(|_| anyhow!("external MCP HTTP runtime is unavailable"))?;
-        runtime
-            .block_on(async {
-                match tokio::time::timeout(
-                    timeout,
-                    perform_request(
-                        &self.client,
-                        &self.endpoint,
-                        self.credential.as_deref(),
-                        session_id.as_deref(),
-                        maximum,
-                        &request,
-                        cancellation,
-                    ),
-                )
-                .await
-                {
-                    Ok(result) => result,
-                    Err(_) => bail!("external MCP request timed out"),
-                }
-            })
-            .and_then(|result| {
-                if cancellation.is_cancelled() {
-                    bail!("external MCP request cancelled");
-                }
-                Ok(result)
-            })
+        let runtime: &tokio::runtime::Runtime = &runtime;
+        // Native turns call tools on a Tokio worker thread, where blocking on
+        // another runtime panics, so each request runs on its own thread.
+        thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    runtime.block_on(async {
+                        match tokio::time::timeout(
+                            timeout,
+                            perform_request(
+                                &self.client,
+                                &self.endpoint,
+                                self.credential.as_deref(),
+                                session_id.as_deref(),
+                                maximum,
+                                &request,
+                                cancellation,
+                            ),
+                        )
+                        .await
+                        {
+                            Ok(result) => result,
+                            Err(_) => bail!("external MCP request timed out"),
+                        }
+                    })
+                })
+                .join()
+                .map_err(|_| anyhow!("external MCP HTTP request failed"))?
+        })
+        .and_then(|result| {
+            if cancellation.is_cancelled() {
+                bail!("external MCP request cancelled");
+            }
+            Ok(result)
+        })
     }
 
     fn update_session(&self, session_id: Option<String>) -> Result<()> {
@@ -853,6 +863,39 @@ mod tests {
             .expect("approved remote call");
         assert_eq!(output.text, "called");
         assert_eq!(fixture.calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn remote_calls_work_from_inside_an_async_runtime() {
+        let fixture = Fixture::start(false);
+        let mut host = ToolHost::default();
+        let diagnostics = register_streamable_http_servers(
+            &mut host,
+            &[fixture.server()],
+            StreamableHttpLimits::default(),
+            |_| unreachable!("fixture has no credential"),
+        );
+        assert_eq!(diagnostics, []);
+        let approvals = ConfiguredApprovals::default()
+            .with_mcp_tools(["mcp__remote__echo".to_owned()].into_iter().collect());
+        // Native turns call tools on a Tokio worker thread.
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("turn runtime");
+        let output = runtime
+            .block_on(async {
+                host.call(
+                    "mcp__remote__echo",
+                    &json!({}),
+                    AgentMode::Auto,
+                    &approvals,
+                    &CancellationToken::default(),
+                )
+            })
+            .expect("remote call from inside a runtime");
+        assert_eq!(output.text, "called");
     }
 
     #[test]
