@@ -58,7 +58,7 @@ export default function SlashCommandsPage() {
     <h2 id="account">Account and system</h2>
     <OptionTable rows={[
       [<code key="1">/auth</code>, <><code>login</code>, <code>status</code>, <code>logout</code>. See <Link key="l" href="/docs/authentication">Signing in</Link>.</>],
-      [<code key="2">/connectors</code>, <>Show connected services such as Pollinations. <code>on</code> and <code>off</code> switch Pollinations Connectors (Gmail, Slack, Notion and more) for this project. See <Link key="l" href="/connectors">Connectors</Link>.</>],
+      [<code key="2">/connectors</code>, <>Show connected services. <code>on</code> and <code>off</code> switch Crumb&apos;s connectors (Gmail, Slack, Notion and more) for this project. See <Link key="l" href="/connect">Connect</Link>.</>],
       [<code key="3">/config</code>, 'Show and change provider and harness settings.'],
       [<code key="4">/doctor</code>, <>Check the agent setup and report problems. See <Link key="l" href="/docs/troubleshooting">Troubleshooting</Link>.</>],
       [<code key="5">/terminal-setup</code>, 'Set up Shift+Enter for a new line in VS Code\'s terminal.'],
