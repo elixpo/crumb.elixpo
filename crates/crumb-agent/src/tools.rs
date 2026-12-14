@@ -62,8 +62,21 @@ pub struct McpServer {
     pub url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential: Option<CredentialReference>,
+    /// Sign in with OAuth instead of a stored credential. Tokens live in the
+    /// operating system keyring, never in configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth: Option<McpOAuth>,
     #[serde(default)]
     pub enabled: bool,
+}
+
+/// OAuth settings for a remote MCP server.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpOAuth {
+    /// Scopes to request; empty lets the server choose.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
 }
 
 /// Transport that owns execution for a tool.

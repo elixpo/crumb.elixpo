@@ -111,6 +111,7 @@ mod custom_commands;
 mod device_auth;
 mod hooks;
 mod init_command;
+mod mcp_command;
 mod next_reply;
 mod next_reply_model;
 mod notify;
@@ -247,6 +248,8 @@ Usage:
                                 Sign in to your crumb.elixpo account
   crumb acp                     Run as an Agent Client Protocol agent (for editors)
   crumb mcp serve               Run Crumb as an MCP server (stdio)
+  crumb mcp list|add|login|logout|remove
+                                Manage remote MCP servers and their sign-ins
   crumb review export <id|all>  Export edit checkpoints for review
   crumb completions <shell>     Print a completion script (bash, zsh, fish, powershell)
   crumb jobs list|tick|run <id> Manage scheduled jobs
@@ -321,7 +324,7 @@ const COMMAND_USAGE: &[(&str, &str)] = &[
         "usage: crumb completions <bash|zsh|fish|powershell>",
     ),
     ("jobs", "usage: crumb jobs list|tick|run <id>"),
-    ("mcp", "usage: crumb mcp serve"),
+    ("mcp", mcp_command::USAGE),
     ("review", "usage: crumb review export <id|all>"),
 ];
 
@@ -359,6 +362,10 @@ fn run_command_line_action() -> Result<bool> {
     }
     if matches!(arguments.as_slice(), [group, action] if group == "mcp" && action == "serve") {
         serve_mcp()?;
+        return Ok(true);
+    }
+    if let Some(command) = mcp_command::parse(&arguments)? {
+        mcp_command::run(command, &current_process_dir()?, &mut io::stdout().lock())?;
         return Ok(true);
     }
     if let [group, shell] = arguments.as_slice()
@@ -1268,6 +1275,7 @@ fn register_external_mcp_servers(
             max_response_bytes: max_bytes,
             max_tools: 128,
         },
+        &(Arc::new(crumb_mcp::KeyringTokenStore) as Arc<dyn crumb_mcp::OAuthTokenStore>),
         provider_projection::resolve_credential_secret,
     ));
     Ok(diagnostics)
@@ -11139,6 +11147,7 @@ fn configure_graphify_mcp(
                 arguments: vec![argument],
                 url: None,
                 credential: None,
+                oauth: None,
                 enabled,
             });
         }
@@ -11178,6 +11187,7 @@ fn configure_pollinations_connectors(
                 credential: Some(CredentialReference::Environment {
                     name: "POLLINATIONS_API_KEY".to_owned(),
                 }),
+                oauth: None,
                 enabled: true,
             });
         }
@@ -12589,6 +12599,7 @@ fn register_installed_package(
                     arguments: entry.arguments.clone(),
                     url: entry.url.clone(),
                     credential: None,
+                    oauth: None,
                     enabled: false,
                 });
             }
@@ -12771,6 +12782,7 @@ fn replace_marketplace_components(
                 arguments: entry.arguments.clone(),
                 url: entry.url.clone(),
                 credential: None,
+                oauth: None,
                 enabled: false,
             });
         }
@@ -15504,7 +15516,7 @@ mod tests {
             "usage: crumb completions <bash|zsh|fish|powershell>"
         );
         assert_eq!(error(&["review"]), "usage: crumb review export <id|all>");
-        assert_eq!(error(&["mcp"]), "usage: crumb mcp serve");
+        assert_eq!(error(&["mcp"]), super::mcp_command::USAGE);
         assert_eq!(
             error(&["--resume", "a", "b"]),
             "usage: crumb --resume <session-id>"
@@ -15876,6 +15888,7 @@ mod tests {
             arguments: Vec::new(),
             url: None,
             credential: None,
+            oauth: None,
             enabled,
         };
         let mut config = AgentConfig::default();
