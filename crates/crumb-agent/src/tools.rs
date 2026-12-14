@@ -296,7 +296,11 @@ impl ApprovalBroker for ConfiguredApprovals {
 
 fn sensitive_request(request: &ApprovalRequest, arguments: &serde_json::Value) -> bool {
     match request.risk {
-        RiskClass::ReadOnly | RiskClass::NetworkAccess | RiskClass::WriteWorkspace => false,
+        RiskClass::ReadOnly | RiskClass::WriteWorkspace => false,
+        // A remote MCP tool can do anything its server offers, such as
+        // sending mail or posting messages, so it asks unless granted.
+        // Crumb's own network tools only read and stay automatic.
+        RiskClass::NetworkAccess => request.tool.starts_with("mcp__"),
         RiskClass::ProcessExecution => match request.tool.as_str() {
             "run_shell" => arguments
                 .get("command")
@@ -1005,6 +1009,44 @@ mod tests {
         }
         assert!(RiskClass::OutwardWrite.always_asks());
         assert!(!RiskClass::SystemMutation.always_asks());
+    }
+
+    #[test]
+    fn sensitive_only_asks_before_remote_mcp_tools_unless_granted() {
+        let cancellation = CancellationToken::default();
+        let network = |tool: &str| ApprovalRequest {
+            tool: tool.to_owned(),
+            risk: RiskClass::NetworkAccess,
+            arguments_digest: "digest".to_owned(),
+        };
+        let remote = network("mcp__pollinations-connectors__COMPOSIO_MULTI_EXECUTE_TOOL");
+        let sensitive = ConfiguredApprovals::default().with_mode(ApprovalMode::SensitiveOnly);
+        assert_eq!(
+            sensitive.decide(&remote, &serde_json::json!({}), &cancellation),
+            ApprovalDecision::Deny,
+            "a remote MCP tool can send mail or post messages, so it asks"
+        );
+        assert_eq!(
+            sensitive.decide(
+                &network("web_search"),
+                &serde_json::json!({}),
+                &cancellation
+            ),
+            ApprovalDecision::AllowOnce,
+            "Crumb's own read-only network tools stay automatic"
+        );
+        let granted = sensitive.with_mcp_tools(BTreeSet::from([remote.tool.clone()]));
+        assert_eq!(
+            granted.decide(&remote, &serde_json::json!({}), &cancellation),
+            ApprovalDecision::AllowOnce,
+            "an explicit /plugins allow grant still applies"
+        );
+        assert_eq!(
+            ConfiguredApprovals::default()
+                .with_mode(ApprovalMode::FullAccess)
+                .decide(&remote, &serde_json::json!({}), &cancellation),
+            ApprovalDecision::AllowOnce
+        );
     }
 
     #[test]
