@@ -10,6 +10,7 @@ const COLUMNS = [
     { href: '/skills', label: 'Skills' },
     { href: '/plugins', label: 'Plugins' },
     { href: '/connect', label: 'Connect' },
+    { href: '/connectors', label: 'Connectors' },
     { href: `${REPO}/releases`, label: 'Releases', external: true },
   ] },
   { title: 'Docs', links: [
