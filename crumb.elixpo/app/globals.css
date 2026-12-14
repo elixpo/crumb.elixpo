@@ -256,23 +256,24 @@ body::before {
 .command-line {
   display: flex; align-items: center; gap: 10px;
   min-height: 46px; padding: 6px 6px 6px 14px;
-  border: 1px solid var(--terminal-line); border-radius: 10px;
-  background: var(--terminal); color: var(--terminal-text);
+  border: 1px solid var(--line-strong); border-radius: 10px;
+  background: var(--soft); color: var(--ink);
 }
+.code-panel .command-line { background: var(--paper); }
 .command-line code {
   flex: 1; min-width: 0; overflow-x: auto;
   padding: 0; border: 0; background: none; color: inherit;
   font-size: 0.8125rem; line-height: 1.5; white-space: nowrap; scrollbar-width: none;
 }
 .command-line code::-webkit-scrollbar { display: none; }
-.command-prompt { margin-right: 10px; color: #7d7d77; user-select: none; }
+.command-prompt { margin-right: 10px; color: var(--accent); user-select: none; }
 .copy-button {
   flex: none; display: inline-flex; align-items: center; gap: 6px;
   height: 32px; padding: 0 10px;
-  border: 1px solid #3a3a37; border-radius: 7px; background: #222220; color: #d8d7d1;
+  border: 1px solid var(--line-strong); border-radius: 7px; background: var(--paper); color: var(--ink-2);
   font-size: 0.75rem; font-weight: 600; cursor: pointer;
 }
-.copy-button:hover { background: #2e2e2c; color: #fff; }
+.copy-button:hover { background: var(--soft-2); color: var(--ink); }
 .copy-button svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
 
 .segmented {
@@ -833,13 +834,13 @@ kbd { padding: 1px 6px; border: 1px solid var(--line-strong); border-bottom-widt
 .docs-content pre { position: relative; }
 .code-copy {
   position: absolute; top: 8px; right: 8px; height: 26px; padding: 0 9px;
-  border: 1px solid #3a3a37; border-radius: 6px; background: #222220; color: #cfcdc6;
+  border: 1px solid var(--line-strong); border-radius: 6px; background: var(--paper); color: var(--ink-2);
   font: 600 0.6875rem var(--font-sans), sans-serif; cursor: pointer; opacity: 0; transition: opacity 0.15s;
 }
 .docs-content pre:hover .code-copy, .code-copy:focus-visible { opacity: 1; }
-.code-copy:hover { color: #fff; background: #2e2e2c; }
+.code-copy:hover { color: var(--ink); background: var(--soft-2); }
 .code-block { margin: 14px 0 18px; }
-.code-block figcaption { padding: 8px 14px; border: 1px solid var(--terminal-line); border-bottom: 0; border-radius: 10px 10px 0 0; background: #1d1d1b; color: #a9a8a1; font: 500 0.75rem var(--font-mono), monospace; }
+.code-block figcaption { padding: 8px 14px; border: 1px solid var(--line-strong); border-bottom: 1px solid var(--line); border-radius: 10px 10px 0 0; background: var(--paper); color: var(--muted); font: 500 0.75rem var(--font-mono), monospace; }
 .code-block figcaption + pre { margin-top: 0; border-top-left-radius: 0; border-top-right-radius: 0; }
 .code-block pre { margin: 0; }
 
@@ -948,8 +949,8 @@ kbd { padding: 1px 6px; border: 1px solid var(--line-strong); border-bottom-widt
 .docs-content article a { color: var(--accent-ink); text-decoration: underline; text-underline-offset: 3px; }
 .docs-content pre {
   margin: 14px 0 18px; padding: 16px 18px; overflow-x: auto;
-  border: 1px solid var(--terminal-line); border-radius: 10px;
-  background: var(--terminal); color: var(--terminal-text); line-height: 1.65;
+  border: 1px solid var(--line-strong); border-radius: 10px;
+  background: var(--soft); color: var(--ink); line-height: 1.65;
 }
 .docs-content pre code { font-size: 0.8125rem; }
 .docs-eyebrow { color: var(--accent-ink) !important; font-size: var(--text-sm) !important; font-weight: 600; }
@@ -1080,11 +1081,6 @@ kbd { padding: 1px 6px; border: 1px solid var(--line-strong); border-bottom-widt
 }
 .or-intro { margin: 0 auto 4px; text-align: center; }
 
-/* Commands and config on this page use the light theme. */
-.connectors-body .command-line { border-color: var(--line-strong); background: var(--soft); color: var(--ink); }
-.connectors-body .command-prompt { color: var(--subtle); }
-.connectors-body .copy-button { border-color: var(--line-strong); background: var(--paper); color: var(--ink-2); }
-.connectors-body .copy-button:hover { background: var(--soft-2); color: var(--ink); }
 .config-block { margin-top: 6px; overflow: hidden; border: 1px solid var(--line-strong); border-radius: 10px; background: var(--soft); }
 .config-block-head {
   display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 6px 6px 6px 14px;
