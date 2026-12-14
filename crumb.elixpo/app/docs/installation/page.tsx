@@ -1,5 +1,4 @@
 import Link from 'next/link'
-import { PlainWords } from '@/app/components/Story'
 import { pageMetadata } from '@/lib/seo'
 import { Callout, Code, OptionTable } from '../DocsKit'
 
@@ -10,7 +9,7 @@ export default function InstallationPage() {
     <p className="docs-eyebrow">Getting started</p>
     <h1>Installation</h1>
     <p className="docs-lede">Crumb is a single program called <code>crumb</code>. Pick whichever install method you already use; they all give you the same program.</p>
-    <PlainWords><p>If you&apos;re unsure, use the install script for your system below. It needs no administrator rights and puts Crumb in your user folder.</p></PlainWords>
+    <div className="page-intro"><p>If you&apos;re unsure, use the install script for your system below. It needs no administrator rights and puts Crumb in your user folder.</p></div>
 
     <h2 id="requirements">Requirements</h2>
     <ul>

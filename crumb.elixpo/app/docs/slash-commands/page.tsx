@@ -1,5 +1,4 @@
 import Link from 'next/link'
-import { PlainWords } from '@/app/components/Story'
 import { pageMetadata } from '@/lib/seo'
 import { Callout, OptionTable } from '../DocsKit'
 
@@ -10,7 +9,7 @@ export default function SlashCommandsPage() {
     <p className="docs-eyebrow">Using Crumb</p>
     <h1>Slash commands</h1>
     <p className="docs-lede">Lines that start with <code>/</code> are Crumb&apos;s own commands. They never go to your shell, and only <code>/init</code> sends a prompt to the model. Type <code>/</code> and press <kbd>Tab</kbd> to browse them, or run <code>/help</code>.</p>
-    <PlainWords><p>Slash commands are Crumb&apos;s settings menu, typed instead of clicked: <code>/model</code> to see which AI model is in use, <code>/permissions</code> to see what the agent may do, <code>/exit</code> to leave.</p></PlainWords>
+    <div className="page-intro"><p>Slash commands are Crumb&apos;s settings menu, typed instead of clicked: <code>/model</code> to see which AI model is in use, <code>/permissions</code> to see what the agent may do, <code>/exit</code> to leave.</p></div>
 
     <h2 id="shell">Shell</h2>
     <OptionTable rows={[

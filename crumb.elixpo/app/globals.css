@@ -673,14 +673,9 @@ body::before {
 .story-intro { max-width: 680px; margin-bottom: 22px; color: var(--muted); }
 .story-section > .card-grid, .story-section > .flow-diagram { margin-top: 22px; }
 
-.plain-words {
-  display: flex; gap: 16px; padding: 20px 22px; border: 1px solid #ecdcc0; border-radius: var(--radius);
-  background: linear-gradient(135deg, #fffaf0, #fff);
-}
-.plain-words-icon { display: grid; place-items: center; width: 40px; height: 40px; flex: none; border-radius: 11px; background: #fdf0d5; color: #9a5b00; }
-.plain-words-icon svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
-.plain-words strong { display: block; margin-bottom: 4px; color: #7a4800; font-size: var(--text-sm); }
-.plain-words p { color: var(--ink-2); font-size: 1.0625rem; line-height: 1.7; }
+/* A short opening paragraph under the hero, as plain text. */
+.page-intro { display: grid; gap: 12px; max-width: 760px; }
+.page-intro p { color: var(--ink-2); font-size: 1.0625rem; line-height: 1.7; }
 
 .flow-diagram { position: relative; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; margin: 0; padding: 0; list-style: none; }
 .flow-diagram::before {
@@ -764,9 +759,9 @@ body::before {
 .timeline strong { font-size: var(--text-lg); }
 .timeline span { color: var(--muted); }
 
-/* Docs: reading path, guide pager, plain-words boxes inside articles. */
-.docs-content article .plain-words { margin: 24px 0 8px; }
-.docs-content article .plain-words a, .docs-content article .docs-path a, .docs-content .docs-pager a { text-decoration: none; color: inherit; }
+/* Docs: reading path and guide pager inside articles. */
+.docs-content article .page-intro { margin: 20px 0 8px; }
+.docs-content article .docs-path a, .docs-content .docs-pager a { text-decoration: none; color: inherit; }
 .docs-content article ol.docs-path { display: grid; gap: 12px; margin: 16px 0 8px; padding: 0; list-style: none; }
 .docs-path a {
   display: flex; align-items: center; gap: 18px; padding: 16px 20px;
