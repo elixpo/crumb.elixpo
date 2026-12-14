@@ -6,7 +6,6 @@ import { ChapterHero } from '@/app/components/ChapterHero'
 import { CommandLine } from '@/app/components/CopyButton'
 import { SiteFooter } from '@/app/components/SiteFooter'
 import { SiteHeader } from '@/app/components/SiteHeader'
-import { PlainWords } from '@/app/components/Story'
 import { pageMetadata } from '@/lib/seo'
 import { setupState } from '@/lib/setup-state'
 
@@ -105,10 +104,6 @@ export default async function ConnectorsPage() {
     </div>
 
     <div className="container story-body connectors-body">
-      <PlainWords>
-        <p>An <strong>agent</strong> is the part that thinks and does the work. A <strong>service</strong> is an app the agent can reach for you, such as your mail. You open each door yourself, and Crumb asks before the agent steps through.</p>
-      </PlainWords>
-
       <section className="story-section connector-section" id="agents">
         <p className="eyebrow">Agents</p>
         <h2 className="story-heading">The agent that does the work</h2>
