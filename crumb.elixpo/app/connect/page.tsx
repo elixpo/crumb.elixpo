@@ -262,6 +262,7 @@ export default async function ConnectPage({ searchParams }: { searchParams: Prom
         </div>
       </section>
 
+      <p className="page-foot">Looking for tools that run on your machine, such as a database tool? Those are <Link href="/plugins">plugins</Link>.</p>
       <p className="page-foot">This page can&apos;t show which apps you have connected yet; the connector page does. How the connectors server is added is in the <Link href="/docs/mcp">MCP guide</Link>. Brand icons from <a href="https://simpleicons.org" target="_blank" rel="noreferrer">Simple Icons</a>; trademarks belong to their owners.</p>
       <NextChapter href="/connect" />
     </div>
