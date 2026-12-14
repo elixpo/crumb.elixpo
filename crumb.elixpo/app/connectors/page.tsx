@@ -1,4 +1,7 @@
 import Link from 'next/link'
+import type { ReactNode } from 'react'
+import { BrandIcon, type BrandSlug, type GlyphName } from '@/app/components/BrandIcon'
+import { ConnectionPair, PollinationsGlyph, PollinationsLockup } from '@/app/components/BrandMarks'
 import { ChapterHero } from '@/app/components/ChapterHero'
 import { CommandLine } from '@/app/components/CopyButton'
 import { SiteFooter } from '@/app/components/SiteFooter'
@@ -7,24 +10,48 @@ import { PlainWords } from '@/app/components/Story'
 import { pageMetadata } from '@/lib/seo'
 import { setupState } from '@/lib/setup-state'
 
+const REPO = 'https://github.com/elixpo/crumb.elixpo'
 const MANAGE_URL = 'https://enter.pollinations.ai/account#connectors'
 
 export const metadata = pageMetadata({
   title: 'Connectors',
-  description: 'Let Crumb\'s agent work in Gmail, Google Calendar, Slack, Notion, GitHub and other apps through Pollinations Connectors, with every action approved by you.',
+  description: 'Connect Crumb to Pollinations, to coding agents such as Codex and Claude Code, and to Gmail, Google Calendar, Slack, Notion, GitHub and more, with every action approved by you.',
   path: '/connectors',
-  keywords: ['AI terminal connectors', 'Gmail AI agent', 'Slack AI agent', 'Notion AI agent', 'MCP connectors'],
+  keywords: ['AI terminal connectors', 'Codex', 'Claude Code', 'Gmail AI agent', 'Slack AI agent', 'Notion AI agent', 'MCP connectors'],
 })
 
-/** Apps people ask for most. Pollinations offers many more; the full list is on its account page. */
-const APPS = [
-  { mark: 'GM', name: 'Gmail', copy: 'Find and summarize mail, and draft replies for you to check.' },
-  { mark: 'CA', name: 'Google Calendar', copy: 'Look up your schedule and suggest or create events.' },
-  { mark: 'SL', name: 'Slack', copy: 'Read channels you belong to and post messages you approve.' },
-  { mark: 'NO', name: 'Notion', copy: 'Search pages and databases, and add notes to them.' },
-  { mark: 'GH', name: 'GitHub', copy: 'Work with your issues and pull requests, and commit to a branch.' },
-  { mark: 'GD', name: 'Google Drive', copy: 'Find files and read documents you point it to.' },
-  { mark: 'GS', name: 'Google Sheets', copy: 'Read a sheet, or add and update rows.' },
+type Icon = { brand: BrandSlug } | { glyph: GlyphName }
+
+interface Agent {
+  icon: Icon
+  name: string
+  role: string
+  copy: string
+  /** How to set it up: a command, a link, or nothing yet. */
+  setup?: { commands?: string[]; href: string; label: string; external?: boolean }
+}
+
+/** Agents other than Pollinations, in the order people ask for them. */
+const AGENTS: Agent[] = [
+  { icon: { glyph: 'terminal' }, name: 'Codex CLI', role: 'Runs Crumb\'s turns', copy: 'Send the agent\'s work through the Codex CLI instead of Crumb\'s own harness. Crumb still owns permissions, the sandbox and approvals.', setup: { href: `${REPO}/blob/main/docs/examples/agent-config-codex.json`, label: 'Example config', external: true } },
+  { icon: { brand: 'claude' }, name: 'Claude Code', role: 'Uses Crumb · runs Crumb\'s turns', copy: 'Hand Crumb a whole task from Claude Code with the Crumb plugin, or run Crumb\'s turns through Claude Code.', setup: { commands: ['/plugin marketplace add elixpo/crumb.elixpo', '/plugin install crumb@elixpo'], href: `${REPO}/tree/main/integrations/claude-code`, label: 'Plugin guide', external: true } },
+  { icon: { brand: 'zedindustries' }, name: 'Zed and ACP editors', role: 'Uses Crumb', copy: 'Use Crumb as the agent inside Zed and other editors that speak the Agent Client Protocol.', setup: { commands: ['crumb acp'], href: '/docs/editors', label: 'Editor guide' } },
+  { icon: { brand: 'modelcontextprotocol' }, name: 'Any MCP client', role: 'Uses Crumb', copy: 'Run Crumb as an MCP server so any agent that speaks MCP can read your project or hand Crumb a task.', setup: { commands: ['crumb mcp serve'], href: '/docs/mcp#serve', label: 'MCP guide' } },
+  { icon: { brand: 'opencode' }, name: 'OpenCode', role: 'Coming soon', copy: 'Working with OpenCode is planned. Tell us how you would use it together with Crumb.' },
+  { icon: { brand: 'googlegemini' }, name: 'Gemini CLI', role: 'Coming soon', copy: 'Working with the Gemini CLI is planned. Tell us how you would use it together with Crumb.' },
+]
+
+interface Service { icon: Icon; name: string; copy: string }
+
+/** The most requested apps. Pollinations offers many more on its own page. */
+const SERVICES: Service[] = [
+  { icon: { brand: 'gmail' }, name: 'Gmail', copy: 'Find and summarize mail, and draft replies for you to check.' },
+  { icon: { brand: 'googlecalendar' }, name: 'Google Calendar', copy: 'Look up your schedule and suggest or create events.' },
+  { icon: { glyph: 'chat' }, name: 'Slack', copy: 'Read channels you belong to and post messages you approve.' },
+  { icon: { brand: 'notion' }, name: 'Notion', copy: 'Search pages and databases, and add notes to them.' },
+  { icon: { brand: 'github' }, name: 'GitHub', copy: 'Work with your issues and pull requests, and commit to a branch.' },
+  { icon: { brand: 'googledrive' }, name: 'Google Drive', copy: 'Find files and read documents you point it to.' },
+  { icon: { brand: 'googlesheets' }, name: 'Google Sheets', copy: 'Read a sheet, or add and update rows.' },
 ]
 
 const FACTS = [
@@ -33,68 +60,112 @@ const FACTS = [
   { title: 'Off by default, easy to remove', copy: 'Nothing connects until you switch it on. /connectors off removes the agent\'s access in that project; disconnect an app at Pollinations to cut it off everywhere.' },
 ]
 
+function iconFor(icon: Icon) {
+  return 'brand' in icon ? <BrandIcon brand={icon.brand} /> : <BrandIcon glyph={icon.glyph} />
+}
+
+function Row({ icon, name, tag, copy, action, children }: { icon: Icon; name: string; tag?: ReactNode; copy: string; action: ReactNode; children?: ReactNode }) {
+  return <li className="connector-row">
+    {iconFor(icon)}
+    <div className="connector-row-body">
+      <h3>{name}{tag}</h3>
+      <p>{copy}</p>
+      {children}
+    </div>
+    <div className="connector-row-action">{action}</div>
+  </li>
+}
+
+function external(href: string, label: string, className = 'button button-secondary button-small') {
+  return <a className={className} href={href} target="_blank" rel="noreferrer">{label} ↗</a>
+}
+
 export default async function ConnectorsPage() {
   const { user, pollinations } = await setupState()
+  const connectHref = user ? '/api/integrations/pollinations/connect' : '/login?return_to=%2Fconnectors'
 
   return <><SiteHeader /><main className="story-page">
     <ChapterHero
       href="/connectors"
       art="plug"
       eyebrow="Connectors"
-      title={<>Let the agent work in the apps you already use.</>}
-      lead="Connectors give Crumb's agent tools for Gmail, Google Calendar, Slack, Notion, GitHub and more. You connect each app once at Pollinations, switch connectors on in Crumb, and approve every action."
+      title={<>Connect Crumb to the agents and apps you already use.</>}
+      lead="Pollinations powers Crumb's own agent. Coding agents such as Codex and Claude Code can work with Crumb, and through Pollinations the agent can reach Gmail, Slack, Notion, GitHub and more. Every action still asks you first."
     >
       <div className="button-row">
-        <a className="button" href={MANAGE_URL} target="_blank" rel="noreferrer">Manage your apps at Pollinations ↗</a>
-        <a className="button button-secondary" href="#setup">How to set it up</a>
+        <a className="button" href="#agents">Agents</a>
+        <a className="button button-secondary" href="#services">Services</a>
       </div>
     </ChapterHero>
 
-    <div className="container story-body">
+    <div className="scroll-cue-wrap">
+      <a className="scroll-cue" href="#agents" aria-label="Scroll to the connectors">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg>
+      </a>
+    </div>
+
+    <div className="container story-body connectors-body">
       <PlainWords>
-        <p>A connector is a door between the agent and one of your apps. Pollinations keeps the keys to those doors. Crumb only asks Pollinations to open one when you approve a step, such as &ldquo;summarize my unread mail&rdquo;.</p>
+        <p>An <strong>agent</strong> is the part that thinks and does the work. A <strong>service</strong> is an app the agent can reach for you, such as your mail. You open each door yourself, and Crumb asks before the agent steps through.</p>
       </PlainWords>
 
-      <section className="story-section">
-        <h2 className="story-heading">Apps you can connect</h2>
-        <p className="story-intro">The most requested ones. Pollinations lists many more; search for any app on its <a href={MANAGE_URL} target="_blank" rel="noreferrer">connectors page ↗</a>.</p>
-        <div className="card-grid card-grid-2">
-          {APPS.map(app => <article className="card" key={app.name}>
-            <div className="package-head"><span className="mark-badge">{app.mark}</span><div><h3>{app.name}</h3></div></div>
-            <p>{app.copy}</p>
-          </article>)}
-        </div>
+      <section className="story-section connector-section" id="agents">
+        <p className="eyebrow">Agents</p>
+        <h2 className="story-heading">The agent that does the work</h2>
+        <p className="story-intro">Pollinations is Crumb&apos;s primary agent provider. Other coding agents are optional: they can run Crumb&apos;s turns, or use Crumb as a tool, while Crumb keeps the permissions.</p>
+
+        <article className={`pollinations-feature${pollinations ? ' is-connected' : ''}`}>
+          <div className="pollinations-feature-head">
+            <ConnectionPair connected={Boolean(pollinations)} size={48} />
+            <div>
+              <p className="pollinations-feature-tags"><span className="primary-chip">Primary</span><span className={`status-chip ${pollinations ? 'ok' : ''}`}>{pollinations ? 'Connected' : 'Not connected'}</span></p>
+              <h3><PollinationsLockup height={22} /></h3>
+            </div>
+          </div>
+          <p>The models behind Crumb&apos;s own agent: text, web search, images and speech. Pollinations also hosts the connectors for the services below. Connect once in your browser, then run <code>/auth login</code> in Crumb; no keys to copy.</p>
+          <div className="button-row">
+            {pollinations
+              ? <><Link className="button button-pollinations" href="/connect"><PollinationsGlyph size={18} inverse />Manage connection</Link>{external(MANAGE_URL, 'Pollinations account', 'button button-secondary')}</>
+              : <a className="button button-pollinations" href={connectHref}><PollinationsGlyph size={18} inverse />{user ? 'Connect Pollinations' : 'Sign in to connect'}</a>}
+          </div>
+        </article>
+
+        <ul className="connector-list">
+          {AGENTS.map(agent => <Row
+            key={agent.name}
+            icon={agent.icon}
+            name={agent.name}
+            tag={<span className={`connector-tag${agent.setup ? '' : ' soon'}`}>{agent.role}</span>}
+            copy={agent.copy}
+            action={agent.setup
+              ? (agent.setup.external ? external(agent.setup.href, agent.setup.label) : <Link className="button button-secondary button-small" href={agent.setup.href}>{agent.setup.label}</Link>)
+              : external(`${REPO}/issues/new?template=plugin.yml`, 'Ask for it')}
+          >{agent.setup?.commands?.map(command => <CommandLine key={command} command={command} prompt={command.startsWith('/') ? '›' : '$'} />)}</Row>)}
+        </ul>
       </section>
 
-      <section className="story-section" id="setup">
-        <h2 className="story-heading">Set it up in three steps</h2>
-        <ol className="connect-steps">
-          <li className={`connect-step ${pollinations ? 'done' : 'current'}`}>
-            <span className="connect-step-marker">{pollinations ? '✓' : '1'}</span>
-            <div className="connect-step-body">
-              <h3>Connect Crumb to Pollinations</h3>
-              {pollinations
-                ? <p>Done: your Pollinations connection is active{user ? <> for <strong>{user.displayName}</strong></> : null}.</p>
-                : <p>Connectors run on your Pollinations account. <Link href="/connect">Connect Pollinations</Link> and sign in from your terminal with <code>/auth login</code>.</p>}
-            </div>
+      <section className="story-section connector-section" id="services">
+        <p className="eyebrow">Services</p>
+        <h2 className="story-heading">Apps the agent can work in</h2>
+        <p className="story-intro">Services connect through Pollinations Connectors. Each Connect button opens your Pollinations connectors page, where you pick the app and sign in to it. That is also where you see what is connected.</p>
+        {!pollinations && <div className="connector-notice" role="status">Services run on your Pollinations account, so <a href="#agents">connect Pollinations</a> first.</div>}
+
+        <ul className="connector-list">
+          {SERVICES.map(service => <Row key={service.name} icon={service.icon} name={service.name} copy={service.copy} action={external(MANAGE_URL, 'Connect', 'button button-small')} />)}
+          <li className="connector-row connector-row-more">
+            <span className="brand-icon brand-icon-glyph" aria-hidden="true"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"><path d="M12 5v14M5 12h14" /></svg></span>
+            <div className="connector-row-body"><h3>Many more apps</h3><p>Pollinations lists hundreds of apps. Search for the one you need on its connectors page.</p></div>
+            <div className="connector-row-action">{external(MANAGE_URL, 'Browse apps')}</div>
           </li>
-          <li className={`connect-step ${pollinations ? 'current' : ''}`}>
-            <span className="connect-step-marker">2</span>
-            <div className="connect-step-body">
-              <h3>Connect your apps at Pollinations</h3>
-              <p>Open your <a href={MANAGE_URL} target="_blank" rel="noreferrer">Pollinations connectors ↗</a> and connect the apps you want. This is also where you check what is connected, and disconnect an app.</p>
-            </div>
-          </li>
-          <li className="connect-step">
-            <span className="connect-step-marker">3</span>
-            <div className="connect-step-body">
-              <h3>Switch connectors on in Crumb</h3>
-              <p>Use Crumb 1.7.2 or later; check with <code>crumb --version</code>. In the project folder, run:</p>
-              <CommandLine command="/connectors on" prompt="›" />
-              <p className="muted">Then ask in plain words, such as &ldquo;what&apos;s on my calendar tomorrow?&rdquo;. If an app isn&apos;t connected yet, the agent gives you a sign-in link; it works for 10 minutes. Turn connectors off again with <code>/connectors off</code>.</p>
-            </div>
-          </li>
-        </ol>
+        </ul>
+
+        <div className="connector-switch">
+          <div>
+            <h3>Then switch connectors on in Crumb</h3>
+            <p className="muted">Use Crumb 1.7.2 or later (<code>crumb --version</code>). In the project folder, run the command, then ask in plain words, such as &ldquo;what&apos;s on my calendar tomorrow?&rdquo;. If an app isn&apos;t connected yet, the agent gives you a sign-in link that works for 10 minutes.</p>
+          </div>
+          <CommandLine command="/connectors on" prompt="›" />
+        </div>
       </section>
 
       <section className="story-section">
@@ -104,7 +175,7 @@ export default async function ConnectorsPage() {
         </div>
       </section>
 
-      <p className="page-foot">Connection status is shown at Pollinations for now; this page can&apos;t read it yet. Details on how the server is added are in the <Link href="/docs/mcp">MCP guide</Link>.</p>
+      <p className="page-foot">Crumb can&apos;t read which services you have connected yet, so that view stays on Pollinations for now. How the connectors server is added is in the <Link href="/docs/mcp">MCP guide</Link>. Brand icons from <a href="https://simpleicons.org" target="_blank" rel="noreferrer">Simple Icons</a>; trademarks belong to their owners.</p>
     </div>
   </main><SiteFooter /></>
 }
