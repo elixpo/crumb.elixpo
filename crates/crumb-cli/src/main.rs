@@ -57,7 +57,7 @@ use crumb_marketplace::{
     SigstoreVerifier, UpdateStatus, bundled_catalog, verify_package_files,
 };
 use crumb_mcp::{
-    McpDispatcher, StdioMcpLimits, StreamableHttpLimits, register_stdio_servers,
+    McpDiagnostic, McpDispatcher, StdioMcpLimits, StreamableHttpLimits, register_stdio_servers,
     register_streamable_http_servers, serve_stdio,
 };
 use crumb_memory::{
@@ -1207,32 +1207,7 @@ fn serve_mcp() -> Result<()> {
     let search_api_key = configured_pollinations_runtime_key(&config);
     let mut host = workspace_read_host(&workspace, &config, search_api_key, None)?;
     agent_tool::register_crumb_agent_tool(&mut host, &workspace, &config)?;
-    let mut diagnostics = register_stdio_servers(
-        &mut host,
-        &config.mcp_servers,
-        &workspace,
-        StdioMcpLimits {
-            startup_timeout: Duration::from_secs(config.limits.max_harness_initialize_seconds),
-            request_timeout: Duration::from_secs(config.limits.max_wall_time_seconds),
-            shutdown_timeout: Duration::from_secs(config.limits.max_harness_shutdown_seconds),
-            max_frame_bytes: usize::try_from(config.limits.max_output_bytes)
-                .context("max_output_bytes exceeds this platform's address space")?,
-            max_tools: 128,
-        },
-    );
-    diagnostics.extend(register_streamable_http_servers(
-        &mut host,
-        &config.mcp_servers,
-        StreamableHttpLimits {
-            startup_timeout: Duration::from_secs(config.limits.max_harness_initialize_seconds),
-            request_timeout: Duration::from_secs(config.limits.max_wall_time_seconds),
-            max_response_bytes: usize::try_from(config.limits.max_output_bytes)
-                .context("max_output_bytes exceeds this platform's address space")?,
-            max_tools: 128,
-        },
-        provider_projection::resolve_credential_secret,
-    ));
-    for diagnostic in diagnostics {
+    for diagnostic in register_external_mcp_servers(&mut host, &workspace, &config)? {
         eprintln!(
             "warning: MCP {} · {}",
             diagnostic.server_id, diagnostic.message
@@ -1258,6 +1233,44 @@ fn serve_mcp() -> Result<()> {
         &mut io::stdout().lock(),
         &cancellation,
     )
+}
+
+/// Starts the project's enabled MCP servers and adds their tools to `host`.
+/// A server that fails is skipped and reported as a redacted diagnostic, so
+/// one broken server never takes the agent down.
+fn register_external_mcp_servers(
+    host: &mut ToolHost,
+    workspace: &Path,
+    config: &AgentConfig,
+) -> Result<Vec<McpDiagnostic>> {
+    let max_bytes = usize::try_from(config.limits.max_output_bytes)
+        .context("max_output_bytes exceeds this platform's address space")?;
+    let startup_timeout = Duration::from_secs(config.limits.max_harness_initialize_seconds);
+    let request_timeout = Duration::from_secs(config.limits.max_wall_time_seconds);
+    let mut diagnostics = register_stdio_servers(
+        host,
+        &config.mcp_servers,
+        workspace,
+        StdioMcpLimits {
+            startup_timeout,
+            request_timeout,
+            shutdown_timeout: Duration::from_secs(config.limits.max_harness_shutdown_seconds),
+            max_frame_bytes: max_bytes,
+            max_tools: 128,
+        },
+    );
+    diagnostics.extend(register_streamable_http_servers(
+        host,
+        &config.mcp_servers,
+        StreamableHttpLimits {
+            startup_timeout,
+            request_timeout,
+            max_response_bytes: max_bytes,
+            max_tools: 128,
+        },
+        provider_projection::resolve_credential_secret,
+    ));
+    Ok(diagnostics)
 }
 
 fn workspace_read_host(
@@ -15851,6 +15864,32 @@ mod tests {
         assert!(!connectors(workspace.path())[0].enabled);
         let output = String::from_utf8(output).expect("UTF-8 output");
         assert!(output.contains(POLLINATIONS_CONNECTORS_SETUP));
+    }
+
+    #[test]
+    fn external_mcp_servers_report_failures_without_failing_the_turn() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let server = |id: &str, enabled: bool| crumb_agent::McpServer {
+            id: id.to_owned(),
+            transport: crumb_agent::McpTransport::Stdio,
+            command: workspace.path().join("crumb-definitely-missing-mcp-server"),
+            arguments: Vec::new(),
+            url: None,
+            credential: None,
+            enabled,
+        };
+        let mut config = AgentConfig::default();
+        config.limits.max_harness_initialize_seconds = 1;
+        config.mcp_servers = vec![server("broken", true), server("switched-off", false)];
+        let mut host = crumb_agent::ToolHost::default();
+
+        let diagnostics =
+            super::register_external_mcp_servers(&mut host, workspace.path(), &config)
+                .expect("a broken server is a diagnostic, not an error");
+
+        assert_eq!(diagnostics.len(), 1, "disabled servers are not started");
+        assert_eq!(diagnostics[0].server_id, "broken");
+        assert_eq!(host.tools().count(), 0);
     }
 
     #[test]
