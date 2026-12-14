@@ -499,13 +499,13 @@ body::before {
 .glow-red { width: 520px; height: 360px; top: -120px; left: calc(50% - 560px); background: rgb(229 64 46 / 32%); }
 .glow-violet { width: 520px; height: 360px; top: -80px; right: calc(50% - 560px); background: rgb(124 77 255 / 22%); }
 .hero-center { display: grid; justify-items: center; gap: 16px; text-align: center; }
-.hero-center h1 { max-width: 920px; font-size: clamp(2.25rem, 4.6vw, 3.6rem); }
+.hero-center h1 { max-width: 1100px; font-size: clamp(2.25rem, 4.6vw, 3.6rem); }
 .hero-center h1 em {
   font-style: normal;
   background: linear-gradient(100deg, var(--accent) 10%, #c2185b 55%, #7c4dff 100%);
   -webkit-background-clip: text; background-clip: text; color: transparent;
 }
-.hero-center .lead { max-width: 780px; margin: 0 auto; font-size: clamp(1rem, 1.4vw, 1.125rem); }
+.hero-center .lead { max-width: 920px; margin: 0 auto; font-size: clamp(1rem, 1.4vw, 1.125rem); }
 .hero-center .button-row { justify-content: center; }
 .announce {
   display: inline-flex; align-items: center; gap: 10px;
@@ -516,10 +516,10 @@ body::before {
 .announce:hover { border-color: var(--line-strong); color: var(--ink); }
 .announce span { padding: 2px 9px; border-radius: 999px; background: var(--ink); color: #fff; font-size: 0.6875rem; font-weight: 650; }
 .button-large { min-height: 50px; padding: 0 26px; font-size: 0.9375rem; border-radius: 12px; }
-.hero-setup { width: 100%; max-width: 700px; margin-top: 6px; text-align: left; }
+.hero-setup { width: 100%; max-width: 1040px; margin-top: 6px; text-align: left; }
 .hero-setup .setup-card { gap: 12px; padding: 20px 22px; }
 .hero-copy { display: grid; gap: 22px; }
-.hero-proof { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px 22px; margin: 0; padding: 0; list-style: none; color: var(--muted); font-size: var(--text-sm); }
+.hero-proof { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px 22px; margin: 0; padding: 0; list-style: none; color: var(--ink-2); font-size: var(--text-sm); }
 .hero-proof li { display: inline-flex; align-items: center; gap: 8px; }
 .hero-proof li::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: var(--ok); }
 
@@ -615,7 +615,9 @@ body::before {
 /* ---------- Story: chapters, illustrations, WebGL backdrop ---------- */
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
 .shader-backdrop { position: absolute; inset: 0; width: 100%; height: 100%; display: block; image-rendering: pixelated; image-rendering: crisp-edges; }
-.hero-backdrop .shader-backdrop { opacity: 1; }
+.hero-backdrop .shader-backdrop { opacity: 0.3; }
+/* A soft white wash behind the hero copy keeps every line readable. */
+.hero-backdrop::after { content: ''; position: absolute; inset: 0; background: radial-gradient(ellipse 55% 60% at 50% 38%, rgb(255 255 255 / 88%), rgb(255 255 255 / 40%) 70%, transparent); }
 
 /* A full-width strip in normal flow, directly under the navbar. Not sticky:
    pinned, it covered each chapter's headline while scrolling. */
