@@ -1,5 +1,4 @@
 import Link from 'next/link'
-import { PlainWords } from '@/app/components/Story'
 import { pageMetadata } from '@/lib/seo'
 import { Callout, Code, OptionTable } from '../DocsKit'
 
@@ -10,7 +9,7 @@ export default function ConfigurationPage() {
     <p className="docs-eyebrow">Reference</p>
     <h1>Configuration</h1>
     <p className="docs-lede">Project settings live in <code>.crumb/agent.json</code>. Crumb looks for it in the current folder and its parents, and reads it again before every request, so changes apply right away.</p>
-    <PlainWords><p>You don&apos;t need this file to use Crumb. Without one, sensible defaults apply. Add one to a project when you want to change something for everyone who works on it.</p></PlainWords>
+    <div className="page-intro"><p>You don&apos;t need this file to use Crumb. Without one, sensible defaults apply. Add one to a project when you want to change something for everyone who works on it.</p></div>
 
     <h2 id="example">A small example</h2>
     <Code title=".crumb/agent.json">{`{
