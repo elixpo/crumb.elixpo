@@ -824,11 +824,16 @@ name = "crumb-mcp"
 version = "1.7.2"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "crumb-agent",
  "crumb-auth",
+ "getrandom 0.4.4",
  "reqwest",
+ "serde",
  "serde_json",
+ "sha2",
  "tokio",
+ "url",
 ]
 
 [[package]]
