@@ -3,6 +3,22 @@
 This file records notable public changes to Crumb. Until the first stable
 release, behavior and interfaces may change without compatibility guarantees.
 
+## Unreleased
+
+### MCP
+
+- `crumb mcp add <id>` knows Atlassian, Context7, GitLab, Hugging Face,
+  Linear, Neon, Notion, Sentry, Supabase and Vercel, so no URL is needed;
+  `crumb mcp add <id> <url>` still adds any other server.
+- Sign-in works with more real servers: those that only accept confidential
+  clients (GitLab, Supabase, Hugging Face), those built for the older
+  2025-03-26 specification (Atlassian), and those where sign-in is optional
+  (Hugging Face, Context7). The `resource` parameter is now sent exactly as
+  the server advertises it.
+- Without a keyring (headless Linux, builds without one) sign-ins are kept
+  in owner-only files under `~/.crumb/mcp-oauth` instead of failing after
+  the browser step.
+
 ## 1.8.0 - 2026-12-16
 
 ### MCP
