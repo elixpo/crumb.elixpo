@@ -3,6 +3,15 @@
 This file records notable public changes to Crumb. Until the first stable
 release, behavior and interfaces may change without compatibility guarantees.
 
+## Unreleased
+
+### Pollinations
+
+- The built-in model packs now use `~/.crumb/pollinations.key` too. In 1.7.1
+  and 1.7.2 only a provider with an explicit `env:POLLINATIONS_API_KEY`
+  credential read the file, so with the default config Crumb still showed
+  "run /auth login" after `polli harness crumb on`.
+
 ## 1.7.2 - 2026-12-14
 
 ### Security
