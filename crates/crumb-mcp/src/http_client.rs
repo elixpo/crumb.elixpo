@@ -69,7 +69,7 @@ where
                 .as_deref()
                 .context("external MCP HTTP URL is missing")
                 .and_then(|url| OAuthBearer::load(url, Arc::clone(oauth_store)))
-                .map(|bearer| Some(Bearer::OAuth(bearer)))
+                .map(|bearer| Some(Bearer::OAuth(Box::new(bearer))))
         } else {
             server
                 .credential
@@ -103,7 +103,7 @@ fn diagnostic(server: &McpServer, error: &anyhow::Error) -> McpDiagnostic {
 /// How requests to one server are authorized.
 enum Bearer {
     Static(SecretString),
-    OAuth(OAuthBearer),
+    OAuth(Box<OAuthBearer>),
 }
 
 impl Bearer {
