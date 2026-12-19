@@ -103,6 +103,7 @@ mod agent_runtime;
 mod agent_tool;
 mod bundled_skills;
 mod choice_dialog;
+mod compaction;
 mod completion;
 mod composer_artifacts;
 mod context;
@@ -1667,6 +1668,12 @@ fn handle_repl_event(
                 let text = agents_command_text(&command, context);
                 writeln!(context.writer, "{text}")?;
             }
+            Ok(None)
+        }
+        InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
+            if command == "/compact" || command.starts_with("/compact ") =>
+        {
+            compaction::run_command(&command, context)?;
             Ok(None)
         }
         InputEvent::BuiltIn(BuiltInCommand::Reserved(command)) if command == "/rewind" => {
@@ -4249,6 +4256,7 @@ fn execute_agent_sequence(
                 renderer,
                 writer,
                 terminal,
+                compaction_notice: active_runtime.take_compaction_notice(),
             },
         )? {
             AgentSequenceStep::Continue(next_request) => {
@@ -4300,6 +4308,8 @@ struct AgentTurnUi<'a> {
     renderer: Renderer,
     writer: &'a mut dyn Write,
     terminal: &'a AgentTerminal,
+    /// Shown after the answer when the turn compacted the conversation.
+    compaction_notice: Option<compaction::CompactionNotice>,
 }
 
 fn finish_agent_turn(
@@ -4311,6 +4321,7 @@ fn finish_agent_turn(
 ) -> Result<AgentSequenceStep> {
     match interruption {
         TurnInterruption::Steered => {
+            write_compaction_notice(ui)?;
             writeln!(
                 ui.writer,
                 "{}",
@@ -4341,6 +4352,7 @@ fn finish_agent_turn(
             } else {
                 render_agent_result(result, ui.renderer, ui.writer)?;
             }
+            write_compaction_notice(ui)?;
             Ok(if result.is_ok() {
                 AgentSequenceStep::RunFollowUps
             } else {
@@ -4348,6 +4360,13 @@ fn finish_agent_turn(
             })
         }
     }
+}
+
+fn write_compaction_notice(ui: &mut AgentTurnUi<'_>) -> Result<()> {
+    if let Some(notice) = ui.compaction_notice.take() {
+        writeln!(ui.writer, "{}", notice.text())?;
+    }
+    Ok(())
 }
 
 enum TurnObservation {
@@ -7010,6 +7029,7 @@ fn show_slash_help(writer: &mut dyn Write) -> Result<()> {
                 "/peer",
                 "/session",
                 "/rewind",
+                "/compact",
                 "/review",
                 "/jobs",
                 "/background",

@@ -37,6 +37,7 @@ export default function SlashCommandsPage() {
       [<code key="11">/cancel</code>, 'Cancel the running or paused turn.'],
       [<code key="12">/jobs</code>, <>Inspect, create, schedule and cancel background jobs.</>],
       [<code key="13">/cost</code>, 'Show token usage for this session.'],
+      [<code key="15">/compact</code>, <>Replace all but the latest turn with a short summary written by the model, to free context. Add a focus to steer it: <code>/compact the failing tests</code>. Crumb also does this on its own when the context is nearly full and says so after the answer; files changed and commands run are always kept, and if the summary fails the older turns are dropped without one.</>],
       [<code key="14">/instance</code>, <>Show this workspace&apos;s Crumb identity, or rename it. <code>/peers</code> and <code>/peer</code> work with other instances.</>],
     ]} />
 
