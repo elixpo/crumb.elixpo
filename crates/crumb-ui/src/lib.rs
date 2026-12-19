@@ -2153,16 +2153,28 @@ fn animate_activity(
     }
 }
 
+/// Draws the live activity line in place. Autowrap is off while drawing, so
+/// a label wider than the terminal (a long shell command) is clipped at the
+/// edge instead of wrapping, which would leave a stale copy on every tick.
 fn write_activity_line(line: &str, row: Option<u16>) {
-    let rendered = if let Some(row) = row {
-        format!("\x1b7\x1b[{};1H\x1b[2K  {line}\x1b8", row.saturating_add(1))
-    } else {
-        format!("\r\x1b[2K{line}")
-    };
+    let rendered = activity_line_frame(line, row);
     let _frame = lock_terminal_output();
     let mut terminal = io::stderr();
     let _ = terminal.write_all(rendered.as_bytes());
     let _ = terminal.flush();
+}
+
+fn activity_line_frame(line: &str, row: Option<u16>) -> String {
+    const NO_WRAP: &str = "\x1b[?7l";
+    const WRAP: &str = "\x1b[?7h";
+    if let Some(row) = row {
+        format!(
+            "\x1b7\x1b[{};1H\x1b[2K{NO_WRAP}  {line}{WRAP}\x1b8",
+            row.saturating_add(1)
+        )
+    } else {
+        format!("\r\x1b[2K{NO_WRAP}{line}{WRAP}")
+    }
 }
 
 fn clear_activity_line(row: Option<u16>) {
@@ -3490,6 +3502,15 @@ mod tests {
             renderer.peer_approval_prompt("share_peer_file", "fedcba9876543210", Some("Oreo")),
             "Peer communication approval required for share_peer_file, request fedcba987654. Enter or y allows this exchange once; n or escape denies. Selected peer: Oreo."
         );
+    }
+
+    #[test]
+    fn activity_lines_are_drawn_without_autowrap() {
+        let inline = super::activity_line_frame("Running command · $ long", None);
+        assert_eq!(inline, "\r\x1b[2K\x1b[?7lRunning command · $ long\x1b[?7h");
+        let pinned = super::activity_line_frame("Reading", Some(9));
+        assert!(pinned.starts_with("\x1b7\x1b[10;1H\x1b[2K\x1b[?7l"));
+        assert!(pinned.ends_with("\x1b[?7h\x1b8"));
     }
 
     #[test]
