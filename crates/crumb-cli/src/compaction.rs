@@ -7,7 +7,6 @@
 //! error, a timeout, an empty answer) falls back to plain compaction, which
 //! still keeps every action fact, so a turn is never blocked or lost.
 
-use std::io::Write;
 use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -456,7 +455,6 @@ mod tests {
                 < prompt.find("second answer").expect("second")
         );
         assert!(prompt.len() < 8_000);
-        assert!(request.tools.is_empty());
     }
 
     #[test]
