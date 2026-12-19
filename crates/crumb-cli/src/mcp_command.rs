@@ -53,7 +53,7 @@ const GITHUB_DEFAULT_SCOPES: &[&str] = &["repo", "read:org"];
 
 /// How long `crumb mcp login github` waits for the code to be approved;
 /// GitHub's codes expire after 15 minutes.
-const DEVICE_LOGIN_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+const DEVICE_LOGIN_TIMEOUT: Duration = Duration::from_mins(15);
 
 fn github_client_id() -> Option<String> {
     std::env::var(GITHUB_CLIENT_ID_VARIABLE)
