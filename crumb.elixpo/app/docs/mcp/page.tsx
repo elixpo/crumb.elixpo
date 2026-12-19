@@ -50,6 +50,11 @@ export default function McpPage() {
     <h2 id="isolation">How servers are started</h2>
     <p>Local servers start in the project folder with a cleared environment: only <code>PATH</code> (and <code>SYSTEMROOT</code>, <code>WINDIR</code> on Windows) is passed through, so a server never sees your other environment variables or secrets.</p>
 
+    <h2 id="sign-in">Sign in to a hosted server</h2>
+    <p>Many services run their own MCP server that you sign in to instead of pasting a token. Add one by name and sign in from your shell:</p>
+    <Code>{'crumb mcp add github\ncrumb mcp login github'}</Code>
+    <p>Most servers open your browser and come back to Crumb on their own. GitHub shows a short code instead: enter it on <code>github.com/login/device</code> and approve Crumb. It asks for <code>repo</code> and <code>read:org</code>; add the server with <code>--scope public_repo</code> to limit it to public repositories. Sign-ins are kept in your system keyring, never in <code>.crumb/agent.json</code>, and agent commands can&apos;t read them. <code>crumb mcp logout github</code> removes it. <code>crumb mcp list</code> shows which servers are signed in.</p>
+
     <h2 id="marketplace">From the marketplace</h2>
     <Code>{'/marketplace install crumb/workspace-mcp'}</Code>
 
