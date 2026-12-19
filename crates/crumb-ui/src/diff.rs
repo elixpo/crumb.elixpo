@@ -309,12 +309,12 @@ mod tests {
 
     #[test]
     fn distant_changes_make_separate_hunks() {
-        let old = (1..=30).map(|n| format!("{n}\n")).collect::<String>();
+        let old = (1..=30).map(|n| n.to_string() + "\n").collect::<String>();
         let new = (1..=30)
             .map(|n| match n {
                 2 => "two\n".to_owned(),
                 28 => "twenty-eight\n".to_owned(),
-                n => format!("{n}\n"),
+                n => n.to_string() + "\n",
             })
             .collect::<String>();
         let rows = unified_diff(Some(&old), &new);
@@ -348,7 +348,11 @@ mod tests {
 
     #[test]
     fn long_diffs_are_cut_with_a_count_and_plain_mode_has_no_colour() {
-        let new = (1..=40).map(|n| format!("line {n}\n")).collect::<String>();
+        let new = (1..=40)
+            .map(|n| format!("line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
         let rows = unified_diff(None, &new);
         let block = plain().diff_block(&rows, 10, 80);
         assert_eq!(block.lines().count(), 11);
