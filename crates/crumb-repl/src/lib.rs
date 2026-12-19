@@ -320,6 +320,10 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         description: "go back to before an earlier message (or press Esc twice)",
     },
     SlashCommand {
+        usage: "/compact",
+        description: "summarise earlier turns to free context (add a focus to steer it)",
+    },
+    SlashCommand {
         usage: "/review",
         description: "review Crumb-owned edits",
     },
