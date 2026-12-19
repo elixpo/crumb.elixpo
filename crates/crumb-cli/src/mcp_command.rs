@@ -42,7 +42,7 @@ const GITHUB_MCP_URL: &str = "https://api.githubcopilot.com/mcp/";
 
 /// Public client ID of Crumb's GitHub OAuth app (device flow enabled). It is
 /// not a secret: it only names the app on GitHub's approval page.
-const GITHUB_CLIENT_ID: Option<&str> = None;
+const GITHUB_CLIENT_ID: Option<&str> = Some("Ov23liBjhgcfOr9fBmql");
 
 /// Overrides [`GITHUB_CLIENT_ID`], for builds and forks with their own app.
 const GITHUB_CLIENT_ID_VARIABLE: &str = "CRUMB_GITHUB_CLIENT_ID";
