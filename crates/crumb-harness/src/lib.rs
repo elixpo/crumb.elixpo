@@ -266,7 +266,7 @@ impl Conversation {
             .into_iter()
             .skip(skip)
             .collect();
-        conversation.summary = snapshot.summary.and_then(bounded_summary);
+        conversation.summary = snapshot.summary.as_deref().and_then(bounded_summary);
         conversation
     }
 
@@ -305,7 +305,7 @@ impl Conversation {
     /// Removes all but the newest `keep` turns. A `summary` of the removed
     /// turns replaces the previous one; without one the previous summary
     /// stays. Action facts, artifact references and skills are always kept.
-    pub fn compact_history_keeping(&mut self, keep: usize, summary: Option<String>) -> usize {
+    pub fn compact_history_keeping(&mut self, keep: usize, summary: Option<&str>) -> usize {
         let removed = self.turns.len().saturating_sub(keep);
         if removed > 0 {
             self.turns.drain(..removed);
@@ -585,7 +585,7 @@ fn render_selected_skill(skill: &SelectedSkill) -> String {
 
 /// Trims a summary and keeps it within [`MAX_SUMMARY_BYTES`]; empty ones are
 /// dropped.
-fn bounded_summary(summary: String) -> Option<String> {
+fn bounded_summary(summary: &str) -> Option<String> {
     let summary = summary.trim();
     if summary.is_empty() {
         return None;
@@ -6321,7 +6321,7 @@ mod tests {
         assert_eq!(older.len(), 2);
         assert_eq!(older[0].user, "first");
         assert_eq!(
-            conversation.compact_history_keeping(1, Some("  Wrote notes.md.  ".to_owned())),
+            conversation.compact_history_keeping(1, Some("  Wrote notes.md.  ")),
             2
         );
         assert_eq!(conversation.summary(), Some("Wrote notes.md."));
@@ -6351,11 +6351,11 @@ mod tests {
     fn a_long_compaction_summary_is_capped() {
         let mut conversation = Conversation::new(NonZeroUsize::new(5).expect("non-zero"));
         conversation.commit("first".to_owned(), "one".to_owned(), Vec::new());
-        conversation.compact_history_keeping(0, Some("x".repeat(MAX_SUMMARY_BYTES * 2)));
+        conversation.compact_history_keeping(0, Some(&"x".repeat(MAX_SUMMARY_BYTES * 2)));
         let summary = conversation.summary().expect("summary").to_owned();
         assert!(summary.len() <= MAX_SUMMARY_BYTES);
         assert!(summary.contains("summary shortened"));
-        conversation.compact_history_keeping(0, Some("   ".to_owned()));
+        conversation.compact_history_keeping(0, Some("   "));
         assert_eq!(conversation.summary(), Some(summary.as_str()));
     }
 

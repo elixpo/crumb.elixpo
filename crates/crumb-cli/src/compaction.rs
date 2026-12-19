@@ -151,11 +151,11 @@ pub(crate) fn compact(
             summariser.timeout,
         )
     });
-    let summarised = summary.is_some();
-    let turns = conversation.compact_history_keeping(keep, summary);
+    let has_summary = summary.is_some();
+    let turns = conversation.compact_history_keeping(keep, summary.as_deref());
     Some(CompactionNotice {
         turns,
-        summarised,
+        summarised: has_summary,
         automatic,
     })
 }
