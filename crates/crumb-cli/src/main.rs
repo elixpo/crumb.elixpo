@@ -2466,6 +2466,37 @@ impl TranscriptState {
         self.scroll_offset = self.scroll_offset.min(self.lines.len().saturating_sub(1));
     }
 
+    /// Updates the streaming block in place: its first `keep` lines stay,
+    /// the rest are replaced by `lines`.
+    fn update_live_block(&mut self, keep: usize, lines: &[String]) {
+        let previous = self.live_lines.min(self.lines.len());
+        let keep = keep.min(previous);
+        for _ in keep..previous {
+            self.lines.pop_back();
+        }
+        let added = keep + lines.len();
+        self.lines.extend(
+            lines
+                .iter()
+                .map(|line| TranscriptLine::plain(sanitize_transcript_output(line))),
+        );
+        // A reader scrolled into history stays on the same rows; only the
+        // net growth of the block counts as new content below them.
+        if self.scroll_offset > 0 {
+            self.scroll_offset = (self.scroll_offset + added).saturating_sub(previous);
+            self.unseen_lines = self
+                .unseen_lines
+                .saturating_add(added.saturating_sub(previous));
+        } else {
+            self.unseen_lines = 0;
+        }
+        self.live_lines = added;
+        while self.lines.len() > Self::MAX_LINES {
+            self.lines.pop_front();
+        }
+        self.scroll_offset = self.scroll_offset.min(self.lines.len().saturating_sub(1));
+    }
+
     /// Ends the streaming block so later output starts below it.
     fn close_live_block(&mut self) {
         self.live_lines = 0;
@@ -4350,6 +4381,12 @@ struct HarnessRenderState {
     streamed_column: usize,
     active_tool: Option<(String, Option<String>)>,
     file_edits: BTreeMap<String, (u64, u64)>,
+    /// The rendered lines of `live_text`, kept between deltas so each one
+    /// re-renders only the unfinished tail.
+    live_stream: crumb_ui::StreamingResponse,
+    /// When the live transcript was last painted, to cap repaints at one
+    /// per [`LIVE_FRAME`].
+    last_live_paint: Option<Instant>,
 }
 
 fn promote_agent_turn(
@@ -4520,17 +4557,13 @@ fn observe_agent_turn(
             context.live_context_tokens,
         )?;
     }
-    flush_live_transcript(
+    finish_live_transcript(
         &mut render_state,
         &mut input,
         &mut activity,
-        renderer,
         writer,
         terminal,
     )?;
-    if let Ok(mut transcript) = terminal.transcript.lock() {
-        transcript.close_live_block();
-    }
     let interruption = input.interruption;
     input.clear_line(writer)?;
     drop((enhanced_keys, raw_mode));
@@ -4773,7 +4806,8 @@ fn render_pending_activity(
             Err(std::sync::mpsc::RecvTimeoutError::Timeout)
         };
     }
-    if received_any {
+    // A quiet poll still paints a frame the throttle held back.
+    if received_any || render_state.transcript_dirty {
         flush_live_transcript(
             render_state,
             input,
@@ -4781,7 +4815,10 @@ fn render_pending_activity(
             renderer,
             writer,
             context.terminal,
+            false,
         )?;
+    }
+    if received_any {
         preserve_active_scroll(context, renderer, activity)?;
     }
     Ok(next == Err(std::sync::mpsc::RecvTimeoutError::Disconnected))
@@ -4982,6 +5019,7 @@ fn render_fullscreen_response(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if !continues && !state.live_text.is_empty() {
         state.live_text.clear();
+        state.live_stream = crumb_ui::StreamingResponse::default();
         transcript.close_live_block();
     }
     match event {
@@ -4992,7 +5030,9 @@ fn render_fullscreen_response(
             state.streamed_response = true;
             state.live_text.push_str(text);
             let visible = crumb_ui::visible_agent_text(&state.live_text);
-            transcript.set_live_block(&terminal_agent_response(renderer, &visible));
+            let width = size().map_or(80, |(columns, _)| columns);
+            let update = state.live_stream.update(renderer, &visible, width);
+            transcript.update_live_block(update.keep, &update.lines);
         }
         HarnessActivity::ResponseRevised => {
             transcript
@@ -5018,7 +5058,26 @@ fn render_fullscreen_response(
     true
 }
 
-/// Repaints the transcript once after a batch of streamed events.
+/// Draws the turn's final frame, which the repaint throttle never skips,
+/// and ends the streaming block.
+fn finish_live_transcript(
+    state: &mut HarnessRenderState,
+    input: &mut SteeringInput,
+    activity: &mut Option<crumb_ui::ActivityIndicator>,
+    writer: &mut dyn Write,
+    terminal: &AgentTerminal,
+) -> Result<()> {
+    let renderer = input.renderer;
+    flush_live_transcript(state, input, activity, renderer, writer, terminal, true)?;
+    if let Ok(mut transcript) = terminal.transcript.lock() {
+        transcript.close_live_block();
+    }
+    Ok(())
+}
+
+/// Repaints the transcript after a batch of streamed events, at most once
+/// per [`LIVE_FRAME`] unless `force`. A frame held back stays pending and
+/// is painted by a later call.
 fn flush_live_transcript(
     state: &mut HarnessRenderState,
     input: &mut SteeringInput,
@@ -5026,10 +5085,18 @@ fn flush_live_transcript(
     renderer: Renderer,
     writer: &mut dyn Write,
     terminal: &AgentTerminal,
+    force: bool,
 ) -> Result<()> {
-    if !std::mem::take(&mut state.transcript_dirty) {
+    if !state.transcript_dirty
+        || (!force
+            && state
+                .last_live_paint
+                .is_some_and(|painted| painted.elapsed() < LIVE_FRAME))
+    {
         return Ok(());
     }
+    state.transcript_dirty = false;
+    state.last_live_paint = Some(Instant::now());
     input.clear_line(writer)?;
     {
         let transcript = terminal
@@ -17497,6 +17564,28 @@ mod tests {
             .map(|(_, text)| text.as_str())
             .collect::<Vec<_>>();
         assert_eq!(texts, ["xxxxx", "last"]);
+    }
+
+    #[test]
+    fn the_live_block_keeps_its_settled_lines_and_replaces_the_tail() {
+        let mut transcript = TranscriptState::default();
+        transcript.append("before");
+        transcript.update_live_block(0, &["a".to_owned(), "b".to_owned()]);
+        transcript.update_live_block(1, &["b2".to_owned(), "c".to_owned()]);
+        let texts = |transcript: &TranscriptState| {
+            transcript
+                .lines
+                .iter()
+                .map(|line| line.text.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(texts(&transcript), ["before", "a", "b2", "c"]);
+        // Terminal controls in model text are removed line by line.
+        transcript.update_live_block(3, &["\x1b]0;title\x07d".to_owned()]);
+        assert_eq!(texts(&transcript), ["before", "a", "b2", "c", "d"]);
+        transcript.close_live_block();
+        transcript.update_live_block(0, &["next".to_owned()]);
+        assert_eq!(texts(&transcript), ["before", "a", "b2", "c", "d", "next"]);
     }
 
     #[test]
