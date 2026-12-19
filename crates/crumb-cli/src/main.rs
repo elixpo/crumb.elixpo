@@ -1263,7 +1263,7 @@ fn register_external_mcp_servers(
             request_timeout,
             shutdown_timeout: Duration::from_secs(config.limits.max_harness_shutdown_seconds),
             max_frame_bytes: max_bytes,
-            max_tools: 128,
+            max_tools: 256,
         },
     );
     diagnostics.extend(register_streamable_http_servers(
@@ -1273,7 +1273,7 @@ fn register_external_mcp_servers(
             startup_timeout,
             request_timeout,
             max_response_bytes: max_bytes,
-            max_tools: 128,
+            max_tools: 256,
         },
         &mcp_command::token_store(),
         provider_projection::resolve_credential_secret,
