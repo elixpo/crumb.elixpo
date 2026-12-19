@@ -1569,9 +1569,9 @@ mod tests {
         }
     }
 
-    /// One loopback server playing the MCP server, its resource metadata and
-    /// the authorization server, with or without dynamic registration.
     /// How the fixture's servers behave beyond the default 2025-11-25 flow.
+    /// Independent switches that tests combine, so plain bools read best.
+    #[allow(clippy::struct_excessive_bools)]
     #[derive(Clone, Copy, Default)]
     struct Flavor {
         dynamic_registration: bool,
@@ -1583,6 +1583,8 @@ mod tests {
         confidential_only: bool,
     }
 
+    /// One loopback server playing the MCP server, its resource metadata and
+    /// the authorization server.
     struct AuthFixture {
         address: String,
         registered_method: Arc<Mutex<Option<String>>>,
