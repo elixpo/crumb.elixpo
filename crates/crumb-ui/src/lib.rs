@@ -1121,7 +1121,7 @@ impl Renderer {
             .join("\n")
     }
 
-    fn command_output_line(&self, line: &str) -> String {
+    fn command_output_line(self, line: &str) -> String {
         if line.trim().is_empty() || line.contains('\x1b') {
             return line.to_owned();
         }
@@ -1152,7 +1152,7 @@ impl Renderer {
         )
     }
 
-    fn command_body(&self, body: &str) -> String {
+    fn command_body(self, body: &str) -> String {
         for (marker, style) in [("● ", "32;1"), ("○ ", "2")] {
             if let Some(rest) = body.strip_prefix(marker) {
                 return format!(
@@ -1164,8 +1164,7 @@ impl Renderer {
         }
         // `key      value` rows: the key and its padding are dimmed.
         if let Some(split) = body.find("  ")
-            && split > 0
-            && split <= 24
+            && (1..=24).contains(&split)
             && !body[..split].contains(FOOTER_SEPARATOR)
         {
             let value_start = body[split..]
@@ -1182,8 +1181,8 @@ impl Renderer {
 
     /// Highlights text between backticks and drops the backticks. Text with
     /// an unmatched backtick is returned as it is.
-    fn inline_code(&self, text: &str) -> String {
-        if text.matches('`').count() % 2 != 0 {
+    fn inline_code(self, text: &str) -> String {
+        if !text.matches('`').count().is_multiple_of(2) {
             return text.to_owned();
         }
         text.split('`')
@@ -1498,7 +1497,7 @@ impl Renderer {
     /// The first row of an approval prompt: the question, the tool and what
     /// identifies the request, on a yellow rail that sets it apart from the
     /// turn's activity.
-    fn approval_header(&self, question: &str, name: &str, meta: &str) -> String {
+    fn approval_header(self, question: &str, name: &str, meta: &str) -> String {
         format!(
             "  {}  {} {} {}",
             self.paint("│", "33"),
@@ -1508,7 +1507,7 @@ impl Renderer {
         )
     }
 
-    fn approval_detail(&self, detail: &str) -> String {
+    fn approval_detail(self, detail: &str) -> String {
         format!(
             "\n  {}    {}",
             self.paint("│", "33"),
@@ -1516,7 +1515,7 @@ impl Renderer {
         )
     }
 
-    fn approval_keys(&self, keys: &str) -> String {
+    fn approval_keys(self, keys: &str) -> String {
         format!("\n  {}    {}", self.paint("│", "33"), self.paint(keys, "2"))
     }
 
