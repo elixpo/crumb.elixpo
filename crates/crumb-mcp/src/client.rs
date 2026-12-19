@@ -510,8 +510,8 @@ mod tests {
     #[cfg(unix)]
     use super::StdioMcpClient;
     use super::{
-        StdioMcpLimits, parse_tool, parse_tool_output, read_frame, redacted_error,
-        register_stdio_servers,
+        MAX_TOOL_DESCRIPTION_BYTES, StdioMcpLimits, parse_tool, parse_tool_output, parse_tools,
+        read_frame, redacted_error, register_stdio_servers,
     };
 
     const ENVIRONMENT_TEST_CHILD: &str = "CRUMB_MCP_ENVIRONMENT_TEST_CHILD";
