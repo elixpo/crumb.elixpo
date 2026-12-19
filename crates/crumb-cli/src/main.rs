@@ -2340,8 +2340,8 @@ struct TranscriptState {
     next_tool_output_id: u64,
     scroll_offset: usize,
     unseen_lines: usize,
-    footer_context: String,
     /// What the footer shows, item by item, so a click can be explained.
+    /// The line is laid out when drawn, so it always fits the current width.
     footer_items: Vec<(FooterItem, String)>,
     /// Trailing lines that belong to the response block still streaming.
     live_lines: usize,
@@ -3038,14 +3038,9 @@ fn initialize_transcript(
             None,
         )
     };
-    let (footer_context, footer_items) = context_footer_status(
-        renderer,
-        platform,
-        cwd,
-        FooterUsage::context_only(context_tokens),
-    );
+    let footer_items =
+        context_footer_items(platform, cwd, FooterUsage::context_only(context_tokens));
     let mut state = TranscriptState {
-        footer_context,
         footer_items,
         ..TranscriptState::default()
     };
@@ -3072,22 +3067,20 @@ fn refresh_context_footer(
     if !fullscreen {
         return Ok(());
     }
-    let (footer, items) = context_footer_status(renderer, platform, cwd, usage);
+    let items = context_footer_items(platform, cwd, usage);
     let mut state = transcript
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    state.footer_context = footer;
     state.footer_items = items;
     render_transcript_footer(&state, renderer, header_rows)?;
     Ok(())
 }
 
-fn context_footer_status(
-    renderer: Renderer,
+fn context_footer_items(
     platform: Platform,
     cwd: &Path,
     usage: FooterUsage,
-) -> (String, Vec<(FooterItem, String)>) {
+) -> Vec<(FooterItem, String)> {
     let config = read_agent_config(cwd).unwrap_or_default();
     let instance = instance_store(cwd).load().ok();
     let text_route = selected_text_route(&config);
@@ -3116,7 +3109,7 @@ fn context_footer_status(
     let width = size().map_or(100, |(columns, _)| columns);
     let git = GitSegment::discover(cwd);
     let items = footer_items(&startup, git.as_ref(), width);
-    let items = status_line::footer_items(
+    status_line::footer_items(
         items,
         config.status_line.command.as_deref(),
         || status_line::Payload {
@@ -3135,8 +3128,7 @@ fn context_footer_status(
             version: startup.version.to_owned(),
         },
         width,
-    );
-    (renderer.render_footer_items(&items, width), items)
+    )
 }
 
 /// Lets a finished status-line run redraw the fullscreen footer.
@@ -3153,8 +3145,6 @@ fn attach_status_line_redraw(
         let mut state = transcript
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let width = size().map_or(100, |(columns, _)| columns);
-        state.footer_context = renderer.render_footer_items(&items, width);
         state.footer_items = items;
         let mut frame = b"\x1b7".to_vec();
         if render_transcript_footer_with_writer(&mut frame, &state, renderer, header_rows).is_ok() {
@@ -3569,6 +3559,10 @@ struct AgentTerminal {
     fullscreen: bool,
     transcript: Arc<Mutex<TranscriptState>>,
     header_rows: u16,
+    /// What the composer prompt is drawn from, so a resize can redraw it.
+    cwd: PathBuf,
+    platform: Platform,
+    last_exit_code: Option<i32>,
 }
 
 impl AgentTerminal {
@@ -3578,7 +3572,49 @@ impl AgentTerminal {
             fullscreen: context.fullscreen,
             transcript: Arc::clone(context.transcript),
             header_rows: context.header_rows,
+            cwd: context.cwd.to_path_buf(),
+            platform: context.platform,
+            last_exit_code: *context.last_exit_code,
         }
+    }
+
+    /// Redraws the composer frame at the current terminal size. It is drawn
+    /// once when a turn starts, so without this a resize leaves the borders
+    /// at the old width.
+    fn redraw_composer(&self, renderer: Renderer) -> Result<()> {
+        if !self.fullscreen {
+            return Ok(());
+        }
+        let (columns, _) = size()?;
+        let prompt = render_prompt(
+            renderer,
+            &self.cwd,
+            self.platform,
+            self.last_exit_code,
+            columns,
+            false,
+        );
+        let status = permission_mode::decorate_status(repl_prompt_status(&self.cwd, true));
+        render_idle_composer(renderer, self.header_rows, &prompt, &status)?;
+        Ok(())
+    }
+
+    /// Redraws the whole screen after a resize while a prompt waits: the
+    /// composer, the transcript reflowed to the new width, and the footer.
+    fn redraw_after_resize(&self, renderer: Renderer) -> Result<()> {
+        if !self.fullscreen {
+            return Ok(());
+        }
+        self.redraw_composer(renderer)?;
+        {
+            let state = self
+                .transcript
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            render_transcript_view(&state, renderer, self.header_rows)?;
+        }
+        refresh_active_footer(renderer, true)?;
+        Ok(())
     }
 }
 
@@ -5347,6 +5383,7 @@ fn handle_active_terminal_event(
         }
         TerminalEvent::Resize(_, _) => {
             if terminal.fullscreen {
+                terminal.redraw_composer(input.renderer)?;
                 // Lines wrap at draw time, so a resize reflows the transcript.
                 apply_active_transcript_action(
                     TranscriptAction::Redraw,
@@ -5512,7 +5549,9 @@ fn refresh_active_footer(renderer: Renderer, fullscreen: bool) -> io::Result<()>
 }
 
 fn fixed_footer_frame(row: u16, content: &str) -> String {
-    format!("\x1b7\x1b[{row};1H\x1b[2K{content}\x1b8")
+    // Autowrap is off while the row is drawn: text wider than the terminal
+    // is clipped at the edge instead of running into the next row.
+    format!("\x1b7\x1b[?7l\x1b[{row};1H\x1b[2K{content}\x1b[?7h\x1b8")
 }
 
 fn resolve_tool_approval(
@@ -5557,7 +5596,7 @@ fn resolve_tool_approval(
             continue;
         }
         if matches!(event, TerminalEvent::Resize(_, _)) {
-            refresh_active_footer(renderer, terminal.fullscreen)?;
+            terminal.redraw_after_resize(renderer)?;
         }
         let answer = match event {
             TerminalEvent::Key(key)
@@ -6328,9 +6367,9 @@ fn wait_for_paused_turn(
         }
         let event = read_terminal_event()?;
         if matches!(event, TerminalEvent::Resize(_, _)) {
+            terminal.redraw_after_resize(renderer)?;
             input.clear_line(writer)?;
             input.redraw(writer)?;
-            refresh_active_footer(renderer, terminal.fullscreen)?;
             continue;
         }
         if let TerminalEvent::Paste(text) = &event {
@@ -14044,7 +14083,8 @@ fn idle_composer_footer_frame(
     terminal_rows: u16,
     has_artifacts: bool,
 ) -> String {
-    let mut frame = String::new();
+    // Autowrap stays off for the fixed rows, as in fixed_footer_frame.
+    let mut frame = String::from("\x1b[?7l");
     let status_row = composer_status_row(composer_row).saturating_add(1);
     let context_row = composer_context_row(composer_row).saturating_add(1);
     let _ = write!(
@@ -14063,7 +14103,7 @@ fn idle_composer_footer_frame(
     let _ = write!(
         frame,
         "\x1b[{context_row};1H\x1b[2K{}",
-        state.footer_context
+        renderer.render_footer_items(&state.footer_items, columns)
     );
     let _ = write!(
         frame,
@@ -14076,6 +14116,7 @@ fn idle_composer_footer_frame(
             renderer.composer_hotkeys(columns)
         }
     );
+    frame.push_str("\x1b[?7h");
     frame
 }
 
@@ -16123,7 +16164,7 @@ mod tests {
     use super::{
         AcpCommand, ApprovalAnswer, ArtifactModalAction, ArtifactModalBounds, COMPOSER_PLACEHOLDER,
         CaptureOutcome, ComposerDock, CrumbEditMode, CrumbHighlighter, CrumbPrompt,
-        DiscoverySource, ExecOutput, ExecRequest, ExitGesture, MarketplaceContent,
+        DiscoverySource, ExecOutput, ExecRequest, ExitGesture, FooterItem, MarketplaceContent,
         PausedSubmission, PendingComposerArtifacts, Renderer, SessionCommandContext,
         SteeringAction, TerminalModeTracker, TranscriptAction, TranscriptCapture, TranscriptLine,
         TranscriptScroll, TranscriptState, UiSettings, active_scroll_direction,
@@ -18551,7 +18592,7 @@ mod tests {
 
         assert_eq!(
             frame,
-            "\x1b7\x1b[40;1H\x1b[2K  Type a follow-up · Enter steer · Ctrl+Enter queue · /pause · Ctrl+C cancel\x1b8"
+            "\x1b7\x1b[?7l\x1b[40;1H\x1b[2K  Type a follow-up · Enter steer · Ctrl+Enter queue · /pause · Ctrl+C cancel\x1b[?7h\x1b8"
         );
     }
 
@@ -18675,7 +18716,10 @@ mod tests {
     fn completion_palette_preserves_every_fixed_footer_row() {
         let renderer = Renderer::new(UiSettings::from_environment(false));
         let state = TranscriptState {
-            footer_context: "Model context · 3.3k / 64.0k".to_owned(),
+            footer_items: vec![(
+                FooterItem::Context,
+                "Model context · 3.3k / 64.0k".to_owned(),
+            )],
             ..TranscriptState::default()
         };
 
@@ -18690,10 +18734,30 @@ mod tests {
     }
 
     #[test]
+    fn fixed_rows_are_laid_out_for_the_current_width() {
+        let renderer = Renderer::new(UiSettings::from_environment(false));
+        let long = "Model context · 3.3k / 64.0k · git:feature/a-long-branch · full access";
+        let state = TranscriptState {
+            footer_items: vec![(FooterItem::Context, long.to_owned())],
+            ..TranscriptState::default()
+        };
+
+        let wide = completion_footer_frame(&state, renderer, 120, 30, 40);
+        let narrow = completion_footer_frame(&state, renderer, 40, 30, 40);
+
+        assert!(wide.contains(long));
+        // After the terminal narrows the line is fitted again, and autowrap
+        // is off so nothing can spill into the hotkey row below.
+        assert!(!narrow.contains(long));
+        assert!(narrow.starts_with("\x1b[?7l"));
+        assert!(narrow.ends_with("\x1b[?7h"));
+    }
+
+    #[test]
     fn history_navigation_prompt_repaints_the_fixed_footer() {
         let renderer = Renderer::new(UiSettings::from_environment(false));
         let transcript = Arc::new(Mutex::new(TranscriptState {
-            footer_context: "Model context · 0 / 256.0k".to_owned(),
+            footer_items: vec![(FooterItem::Context, "Model context · 0 / 256.0k".to_owned())],
             ..TranscriptState::default()
         }));
         let prompt = CrumbPrompt::new(
