@@ -13,6 +13,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crumb_platform::Platform;
 
+mod streaming;
+
+pub use streaming::{LiveUpdate, StreamingResponse};
+
 const WORDMARK: &str = r"░█████╗░██████╗░██╗░░░██╗███╗░░░███╗██████╗░
 ██╔══██╗██╔══██╗██║░░░██║████╗░████║██╔══██╗
 ██║░░╚═╝██████╔╝██║░░░██║██╔████╔██║██████╦╝
@@ -2272,16 +2276,37 @@ fn expand_tabs(line: &str) -> std::borrow::Cow<'_, str> {
 
 fn render_terminal_markdown(ui: Renderer, markdown: &str, content_width: usize) -> String {
     let mut output_lines = Vec::new();
-    let mut fence: Option<String> = None;
-    let mut mermaid_source = Vec::new();
-
+    let mut state = MarkdownState::default();
     for line in markdown.lines() {
+        state.push_line(ui, line, content_width, &mut output_lines);
+    }
+    state.finish(ui, content_width, &mut output_lines);
+    output_lines.join("\n")
+}
+
+/// What one markdown source line's rendering depends on from the lines
+/// before it: whether a code fence is open, and a mermaid diagram's source
+/// so far. Every other construct renders from its own line.
+#[derive(Clone, Debug, Default)]
+struct MarkdownState {
+    fence: Option<String>,
+    mermaid_source: Vec<String>,
+}
+
+impl MarkdownState {
+    fn push_line(
+        &mut self,
+        ui: Renderer,
+        line: &str,
+        content_width: usize,
+        output_lines: &mut Vec<String>,
+    ) {
         let trimmed = line.trim_start();
         if let Some(info) = trimmed.strip_prefix("```") {
-            if let Some(language) = fence.take() {
+            if let Some(language) = self.fence.take() {
                 if language.eq_ignore_ascii_case("mermaid") {
-                    render_mermaid_block(ui, &mermaid_source, content_width, &mut output_lines);
-                    mermaid_source.clear();
+                    render_mermaid_block(ui, &self.mermaid_source, content_width, output_lines);
+                    self.mermaid_source.clear();
                 } else {
                     output_lines.push(ui.paint("└─", "2"));
                 }
@@ -2299,24 +2324,25 @@ fn render_terminal_markdown(ui: Renderer, markdown: &str, content_width: usize) 
                         ui.paint(&label, "35;1")
                     ));
                 }
-                fence = Some(language.to_owned());
+                self.fence = Some(language.to_owned());
             }
-            continue;
+            return;
         }
 
-        if fence
+        if self
+            .fence
             .as_deref()
             .is_some_and(|language| language.eq_ignore_ascii_case("mermaid"))
         {
-            mermaid_source.push(line.to_owned());
-            continue;
+            self.mermaid_source.push(line.to_owned());
+            return;
         }
 
-        if fence.is_some() {
+        if self.fence.is_some() {
             for chunk in wrap_terminal_line(line, content_width.saturating_sub(2).max(1)) {
                 output_lines.push(format!("{} {chunk}", ui.paint("│", "2")));
             }
-            continue;
+            return;
         }
 
         for line in wrap_markdown_source_line(line, content_width) {
@@ -2324,14 +2350,16 @@ fn render_terminal_markdown(ui: Renderer, markdown: &str, content_width: usize) 
         }
     }
 
-    if let Some(language) = fence {
-        if language.eq_ignore_ascii_case("mermaid") {
-            render_mermaid_block(ui, &mermaid_source, content_width, &mut output_lines);
-        } else {
-            output_lines.push(ui.paint("└─", "2"));
+    /// Closes a fence the text left open.
+    fn finish(self, ui: Renderer, content_width: usize, output_lines: &mut Vec<String>) {
+        if let Some(language) = self.fence {
+            if language.eq_ignore_ascii_case("mermaid") {
+                render_mermaid_block(ui, &self.mermaid_source, content_width, output_lines);
+            } else {
+                output_lines.push(ui.paint("└─", "2"));
+            }
         }
     }
-    output_lines.join("\n")
 }
 
 fn render_mermaid_block(
