@@ -1104,6 +1104,100 @@ impl Renderer {
         )
     }
 
+    /// Styles the plain-text output of a slash command for the transcript.
+    /// A `◆ Title · details` header gets a cyan marker and a bold title,
+    /// `◇` notices match the turn notices, and the indented body moves under
+    /// the title with dim keys, coloured `●`/`○` markers and highlighted
+    /// `code`. Lines that already carry their own styling are left alone.
+    #[must_use]
+    pub fn command_output(&self, output: &str) -> String {
+        if self.settings.output == OutputMode::ScreenReader {
+            return output.to_owned();
+        }
+        output
+            .split('\n')
+            .map(|line| self.command_output_line(line))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn command_output_line(&self, line: &str) -> String {
+        if line.trim().is_empty() || line.contains('\x1b') {
+            return line.to_owned();
+        }
+        if let Some(header) = line.strip_prefix("◆ ") {
+            let (title, details) = header
+                .split_once(FOOTER_SEPARATOR)
+                .map_or((header, None), |(title, details)| (title, Some(details)));
+            let details = details.map_or_else(String::new, |details| {
+                self.paint(&format!("{FOOTER_SEPARATOR}{details}"), "2")
+            });
+            return format!(
+                "  {} {}{details}",
+                self.paint("◆", "36;1"),
+                self.paint(title, "1")
+            );
+        }
+        if let Some(notice) = line.strip_prefix("◇ ") {
+            return format!(
+                "  {} {}",
+                self.paint("◇", "36;1"),
+                self.paint(notice, "38;5;250")
+            );
+        }
+        // The body sits under the title; a bare message keeps the gutter.
+        line.strip_prefix("  ").map_or_else(
+            || format!("  {}", self.inline_code(line)),
+            |body| format!("    {}", self.command_body(body)),
+        )
+    }
+
+    fn command_body(&self, body: &str) -> String {
+        for (marker, style) in [("● ", "32;1"), ("○ ", "2")] {
+            if let Some(rest) = body.strip_prefix(marker) {
+                return format!(
+                    "{} {}",
+                    self.paint(marker.trim_end(), style),
+                    self.inline_code(rest)
+                );
+            }
+        }
+        // `key      value` rows: the key and its padding are dimmed.
+        if let Some(split) = body.find("  ")
+            && split > 0
+            && split <= 24
+            && !body[..split].contains(FOOTER_SEPARATOR)
+        {
+            let value_start = body[split..]
+                .find(|character: char| character != ' ')
+                .map_or(body.len(), |offset| split + offset);
+            return format!(
+                "{}{}",
+                self.paint(&body[..value_start], "2"),
+                self.inline_code(&body[value_start..])
+            );
+        }
+        self.inline_code(body)
+    }
+
+    /// Highlights text between backticks and drops the backticks. Text with
+    /// an unmatched backtick is returned as it is.
+    fn inline_code(&self, text: &str) -> String {
+        if text.matches('`').count() % 2 != 0 {
+            return text.to_owned();
+        }
+        text.split('`')
+            .enumerate()
+            .map(|(index, part)| {
+                if index % 2 == 1 {
+                    self.paint(part, "36")
+                } else {
+                    part.to_owned()
+                }
+            })
+            .collect()
+    }
+
     /// Renders a turn notice, such as a queued follow-up or a pause, on the
     /// same rail as the turn's tool activity.
     #[must_use]
@@ -3265,6 +3359,48 @@ mod tests {
                 assert!(bar.chars().count() <= usize::from(width), "{width}: {bar}");
             }
         }
+    }
+
+    #[test]
+    fn command_output_is_styled_by_shape() {
+        let plain = Renderer::new(UiSettings {
+            color: false,
+            output: OutputMode::Plain,
+            motion: MotionMode::Reduced,
+            branding: BrandingMode::Disabled,
+        });
+        let output = "◆ Model packs · 2 configured\n  ● Balanced (balanced) · fast\n  ○ Deep (deep)\n  level      full access\n  Switch with `/pack use <id>`\n◇ Nothing changed\n";
+
+        assert_eq!(
+            plain.command_output(output),
+            "  ◆ Model packs · 2 configured\n    ● Balanced (balanced) · fast\n    ○ Deep (deep)\n    level      full access\n    Switch with /pack use <id>\n  ◇ Nothing changed\n"
+        );
+
+        let colored = Renderer::new(UiSettings {
+            color: true,
+            output: OutputMode::Plain,
+            motion: MotionMode::Reduced,
+            branding: BrandingMode::Disabled,
+        });
+        let styled = colored.command_output(output);
+        assert!(styled.contains("\x1b[36;1m◆\x1b[0m \x1b[1mModel packs\x1b[0m"));
+        assert!(styled.contains("\x1b[32;1m●\x1b[0m"));
+        assert!(styled.contains("\x1b[2mlevel      \x1b[0mfull access"));
+        assert!(styled.contains("\x1b[36m/pack use <id>\x1b[0m"));
+        // Already styled lines and unmatched backticks are left as they are.
+        let raw = "\x1b[31mboom\x1b[0m\n  it`s fine";
+        assert_eq!(
+            colored.command_output(raw),
+            "\x1b[31mboom\x1b[0m\n    it`s fine"
+        );
+
+        let reader = Renderer::new(UiSettings {
+            color: true,
+            output: OutputMode::ScreenReader,
+            motion: MotionMode::Reduced,
+            branding: BrandingMode::Disabled,
+        });
+        assert_eq!(reader.command_output(output), output);
     }
 
     #[test]
