@@ -1851,6 +1851,47 @@ fn visible_width(text: &str) -> usize {
     }
 }
 
+/// Wraps one line of styled terminal text to `width` columns. Colour codes
+/// carry over to the continuation rows (each row ends with a reset), so a
+/// wrapped command keeps its colour; other escape sequences are dropped from
+/// wrapped lines. A line that already fits is returned unchanged.
+#[must_use]
+pub fn wrap_styled_line(text: &str, width: usize) -> Vec<String> {
+    const RESET: &str = "\x1b[0m";
+    if width == 0 || visible_width(text) <= width {
+        return vec![text.to_owned()];
+    }
+    let mut rows = Vec::new();
+    let mut row = String::new();
+    let mut row_width = 0;
+    let mut active: Vec<String> = Vec::new();
+    for piece in styled_pieces(text) {
+        match piece {
+            StyledPiece::Sgr(code) => {
+                if code == RESET || code == "\x1b[m" {
+                    active.clear();
+                } else {
+                    active.push(code.clone());
+                }
+                row.push_str(&code);
+            }
+            StyledPiece::Char(character) => {
+                if row_width == width {
+                    if !active.is_empty() {
+                        row.push_str(RESET);
+                    }
+                    rows.push(std::mem::replace(&mut row, active.concat()));
+                    row_width = 0;
+                }
+                row.push(character);
+                row_width += 1;
+            }
+        }
+    }
+    rows.push(row);
+    rows
+}
+
 /// Splits `text` at the last space that keeps the first part within `width`.
 fn split_terminal_words(text: &str, width: usize) -> (String, String) {
     if text.chars().count() <= width {
@@ -3502,6 +3543,17 @@ mod tests {
             renderer.peer_approval_prompt("share_peer_file", "fedcba9876543210", Some("Oreo")),
             "Peer communication approval required for share_peer_file, request fedcba987654. Enter or y allows this exchange once; n or escape denies. Selected peer: Oreo."
         );
+    }
+
+    #[test]
+    fn styled_lines_wrap_to_width_and_keep_their_colour() {
+        assert_eq!(super::wrap_styled_line("short", 10), ["short"]);
+        assert_eq!(super::wrap_styled_line("abcdefgh", 3), ["abc", "def", "gh"]);
+        assert_eq!(
+            super::wrap_styled_line("\x1b[90mabcdef\x1b[0m!", 4),
+            ["\x1b[90mabcd\x1b[0m", "\x1b[90mef\x1b[0m!"]
+        );
+        assert_eq!(super::wrap_styled_line("anything", 0), ["anything"]);
     }
 
     #[test]

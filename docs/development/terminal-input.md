@@ -17,7 +17,13 @@ pick a helper or background job and press Enter for its details, Esc to close.
 
 - `Enter` submits the current command or natural-language request.
 - `Alt+Enter` or `Shift+Enter` inserts a newline.
-- `Ctrl+O` opens the current buffer in `$VISUAL`, then `$EDITOR`.
+- `Ctrl+G` opens the current buffer in `$VISUAL`, then `$EDITOR`.
+- `PageUp` and `PageDown` scroll the fullscreen conversation half a screen;
+  the mouse wheel scrolls three lines. `Ctrl+Home` and `Ctrl+End` jump to
+  the oldest and the latest output.
+- `Ctrl+O` expands or collapses the latest tool output; clicking a tool
+  output row toggles that one. Long lines wrap to the window and reflow
+  when it is resized.
 - `Tab` opens the width-bounded `/` or `@` suggestion menu.
 - `Ctrl+R` searches command history.
 - `Ctrl+C` cancels the current input or active agent turn.
@@ -37,9 +43,9 @@ prompt without a restart and is saved as `"editing_mode": "vi"` in
 In Vim editing the composer starts each session in insert mode; `Esc` enters
 normal mode and `i` or `a` returns to insert mode. The composer status shows
 `INSERT`, `NORMAL` or `VISUAL`. Every Crumb shortcut above (the `/`, `@` and
-`?` menus, `Tab`, the new-line chords, `Ctrl+O`, `PageUp` and `PageDown`)
+`?` menus, `Tab`, the new-line chords, `Ctrl+G`, `Ctrl+O`, `PageUp` and `PageDown`)
 works in insert mode. Normal mode keeps the ones that do not type text, such
-as `Tab`, `Ctrl+O` and transcript scrolling, and leaves the rest of the keys
+as `Tab`, `Ctrl+G`, `Ctrl+O` and transcript scrolling, and leaves the rest of the keys
 to Vim's own commands.
 
 ## Accessibility environment
