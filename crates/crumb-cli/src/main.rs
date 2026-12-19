@@ -4585,14 +4585,7 @@ fn handle_pending_prompts(
         indicator.finish();
     }
     if let Some(pending) = approval {
-        resolve_tool_approval(
-            pending,
-            renderer,
-            writer,
-            terminal.interactive,
-            terminal.fullscreen,
-            workspace,
-        )?;
+        resolve_tool_approval(pending, renderer, writer, terminal, workspace)?;
     }
     if let Some(pending) = question {
         answer_agent_question(pending, renderer, writer, terminal)?;
@@ -5350,100 +5343,167 @@ fn resolve_tool_approval(
     pending: PendingApproval,
     renderer: Renderer,
     writer: &mut dyn Write,
-    interactive: bool,
-    fullscreen: bool,
+    terminal: &AgentTerminal,
     workspace: &Path,
 ) -> Result<()> {
-    let request = pending.request().clone();
     if let Some(assessment) = pending_shell_assessment(&pending) {
         write_shell_impact(writer, &assessment)?;
     }
     let prompt = approval_prompt_for_request(renderer, &pending);
     turn_line!(writer, "{prompt}")?;
     writer.flush()?;
-    if !interactive {
+    if !terminal.interactive {
         let _ = pending.deny();
         turn_line!(writer, "◇ Tool denied · interactive approval unavailable")?;
         return Ok(());
     }
-    loop {
+    let mut pending = Some(pending);
+    while let Some(waiting) = pending.take() {
         let event = read_terminal_event()?;
-        if matches!(event, TerminalEvent::Resize(_, _)) {
-            refresh_active_footer(renderer, fullscreen)?;
+        // The wheel and page keys scroll the transcript so the user can
+        // check what the agent did; the prompt waits for its keys.
+        if terminal.fullscreen
+            && let Some(direction) = active_scroll_direction(&event)
+        {
+            scroll_during_approval(direction, renderer, terminal)?;
+            pending = Some(waiting);
             continue;
         }
-        let TerminalEvent::Key(key) = event else {
+        if matches!(event, TerminalEvent::Resize(_, _)) {
+            refresh_active_footer(renderer, terminal.fullscreen)?;
+        }
+        let answer = match event {
+            TerminalEvent::Key(key)
+                if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
+            {
+                approval_answer(key.code, key.modifiers, waiting.request().risk)
+            }
+            _ => None,
+        };
+        let Some(answer) = answer else {
+            pending = Some(waiting);
             continue;
         };
-        if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
-            continue;
+        if terminal.fullscreen {
+            // The answer is written at the end of the transcript; show it.
+            scroll_during_approval(TranscriptScroll::Bottom, renderer, terminal)?;
         }
-        match key.code {
-            TerminalKeyCode::Enter | TerminalKeyCode::Char('y') => {
-                let accepted = pending.allow_once();
-                turn_line!(
-                    writer,
-                    "◇ Tool {}",
-                    if accepted {
-                        "allowed once"
-                    } else {
-                        "request expired"
-                    }
-                )?;
-                return Ok(());
-            }
-            TerminalKeyCode::Char('a') if !one_shot_approval(request.risk) => {
-                persist_tool_permission(workspace, &request)?;
-                let accepted = pending.allow_once();
-                turn_line!(
-                    writer,
-                    "◇ {} · {}",
-                    if accepted {
-                        "Tool allowed"
-                    } else {
-                        "Request expired"
-                    },
-                    request.tool
-                )?;
-                return Ok(());
-            }
-            TerminalKeyCode::Char('s') if !one_shot_approval(request.risk) => {
-                persist_permission_mode(workspace, ApprovalMode::SensitiveOnly)?;
-                let accepted = pending.allow_once();
-                turn_line!(
-                    writer,
-                    "◇ Permission level · ask on sensitive commands{}",
-                    if accepted { "" } else { " · request expired" }
-                )?;
-                return Ok(());
-            }
-            TerminalKeyCode::Char('f') if !one_shot_approval(request.risk) => {
-                persist_permission_mode(workspace, ApprovalMode::FullAccess)?;
-                let accepted = pending.allow_once();
-                turn_line!(
-                    writer,
-                    "◇ Permission level · full access{}",
-                    if accepted { "" } else { " · request expired" }
-                )?;
-                return Ok(());
-            }
-            TerminalKeyCode::Esc | TerminalKeyCode::Char('n') => {
-                let denied = pending.deny();
-                turn_line!(
-                    writer,
-                    "◇ Tool {}",
-                    if denied { "denied" } else { "request expired" }
-                )?;
-                return Ok(());
-            }
-            TerminalKeyCode::Char('c') if key.modifiers.contains(TerminalModifiers::CONTROL) => {
-                let _ = pending.deny();
-                turn_line!(writer, "◇ Tool denied")?;
-                return Ok(());
-            }
-            _ => {}
-        }
+        record_approval_answer(answer, waiting, writer, workspace)?;
     }
+    Ok(())
+}
+
+/// A key's answer to a tool approval prompt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ApprovalAnswer {
+    Once,
+    /// Saved for the project: always allow this tool.
+    AlwaysTool,
+    /// Saved for the project: approval mode.
+    Mode(ApprovalMode),
+    Deny,
+}
+
+fn approval_answer(
+    code: TerminalKeyCode,
+    modifiers: TerminalModifiers,
+    risk: RiskClass,
+) -> Option<ApprovalAnswer> {
+    let saving = !one_shot_approval(risk);
+    Some(match code {
+        TerminalKeyCode::Enter | TerminalKeyCode::Char('y') => ApprovalAnswer::Once,
+        TerminalKeyCode::Char('a') if saving => ApprovalAnswer::AlwaysTool,
+        TerminalKeyCode::Char('s') if saving => ApprovalAnswer::Mode(ApprovalMode::SensitiveOnly),
+        TerminalKeyCode::Char('f') if saving => ApprovalAnswer::Mode(ApprovalMode::FullAccess),
+        TerminalKeyCode::Esc | TerminalKeyCode::Char('n') => ApprovalAnswer::Deny,
+        TerminalKeyCode::Char('c') if modifiers.contains(TerminalModifiers::CONTROL) => {
+            ApprovalAnswer::Deny
+        }
+        _ => return None,
+    })
+}
+
+/// Applies an approval answer, saving it to the project's agent settings
+/// when it is a lasting one, and says so in the transcript.
+fn record_approval_answer(
+    answer: ApprovalAnswer,
+    pending: PendingApproval,
+    writer: &mut dyn Write,
+    workspace: &Path,
+) -> Result<()> {
+    let request = pending.request().clone();
+    let saved = match answer {
+        ApprovalAnswer::AlwaysTool => {
+            persist_tool_permission(workspace, &request)?;
+            Some(format!("always allow {}", request.tool))
+        }
+        ApprovalAnswer::Mode(mode) => {
+            persist_permission_mode(workspace, mode)?;
+            Some(
+                if mode == ApprovalMode::FullAccess {
+                    "full access"
+                } else {
+                    "ask only for sensitive actions"
+                }
+                .to_owned(),
+            )
+        }
+        ApprovalAnswer::Once | ApprovalAnswer::Deny => None,
+    };
+    let current = if answer == ApprovalAnswer::Deny {
+        pending.deny()
+    } else {
+        pending.allow_once()
+    };
+    let outcome = match (answer, current) {
+        (_, false) => "Request expired",
+        (ApprovalAnswer::Deny, true) => "Tool denied",
+        (ApprovalAnswer::Once, true) => "Tool allowed once",
+        (_, true) => "Tool allowed",
+    };
+    match saved {
+        Some(saved) => turn_line!(
+            writer,
+            "◇ {outcome} · saved for this project: {saved} · {}",
+            agent_config_label(workspace)
+        )?,
+        None => turn_line!(writer, "◇ {outcome}")?,
+    }
+    Ok(())
+}
+
+/// The project's agent settings file, relative to the workspace when it
+/// is inside it.
+fn agent_config_label(workspace: &Path) -> String {
+    let (path, _) = agent_config_location(workspace);
+    let shown = path.strip_prefix(workspace).unwrap_or(&path);
+    shown
+        .display()
+        .to_string()
+        .chars()
+        .filter(|character| !character.is_control())
+        .collect()
+}
+
+/// Scrolls the transcript while an approval prompt waits for its answer.
+fn scroll_during_approval(
+    direction: TranscriptScroll,
+    renderer: Renderer,
+    terminal: &AgentTerminal,
+) -> io::Result<()> {
+    let mut state = terminal
+        .transcript
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if direction == TranscriptScroll::Bottom && state.scroll_offset == 0 {
+        return Ok(());
+    }
+    state.scroll(direction, terminal.header_rows);
+    render_transcript_view(&state, renderer, terminal.header_rows)?;
+    if state.scroll_offset == 0 {
+        position_after_transcript(&state, terminal.header_rows)?;
+    }
+    refresh_active_footer(renderer, true)
 }
 
 /// Risks that may only be allowed once: no "always allow" key and no
@@ -15729,13 +15789,14 @@ mod tests {
 
     use super::ExecCommand;
     use super::{
-        AcpCommand, ArtifactModalAction, ArtifactModalBounds, COMPOSER_PLACEHOLDER, CaptureOutcome,
-        ComposerDock, CrumbEditMode, CrumbHighlighter, CrumbPrompt, DiscoverySource, ExecOutput,
-        ExecRequest, ExitGesture, MarketplaceContent, PausedSubmission, PendingComposerArtifacts,
-        Renderer, SessionCommandContext, SteeringAction, TerminalModeTracker, TranscriptAction,
-        TranscriptCapture, TranscriptLine, TranscriptScroll, TranscriptState, UiSettings,
-        active_scroll_direction, active_transcript_action, agent_config_location,
-        aligned_composer_prompt, apply_builtin_model_packs, apply_exec_overrides,
+        AcpCommand, ApprovalAnswer, ArtifactModalAction, ArtifactModalBounds, COMPOSER_PLACEHOLDER,
+        CaptureOutcome, ComposerDock, CrumbEditMode, CrumbHighlighter, CrumbPrompt,
+        DiscoverySource, ExecOutput, ExecRequest, ExitGesture, MarketplaceContent,
+        PausedSubmission, PendingComposerArtifacts, Renderer, SessionCommandContext,
+        SteeringAction, TerminalModeTracker, TranscriptAction, TranscriptCapture, TranscriptLine,
+        TranscriptScroll, TranscriptState, UiSettings, active_scroll_direction,
+        active_transcript_action, agent_config_label, agent_config_location,
+        aligned_composer_prompt, apply_builtin_model_packs, apply_exec_overrides, approval_answer,
         artifact_modal_action, builtin_agent_config, bundled_catalog, compact_folder,
         completion_footer_frame, completion_menu_composer_frame, completion_overlay_rows,
         composer_anchor_row, composer_anchor_sequence, composer_placeholder_for,
@@ -17039,6 +17100,52 @@ mod tests {
         .expect("workspace tools are registered");
 
         assert!(host.tools().any(|tool| tool.name == "web_search"));
+    }
+
+    #[test]
+    fn approval_keys_map_to_answers_and_one_shot_risks_are_never_saved() {
+        use crumb_agent::{ApprovalMode, RiskClass};
+        let write = RiskClass::WriteWorkspace;
+        let answer = approval_answer;
+        assert_eq!(
+            answer(KeyCode::Char('y'), KeyModifiers::NONE, write),
+            Some(ApprovalAnswer::Once)
+        );
+        assert_eq!(
+            answer(KeyCode::Char('a'), KeyModifiers::NONE, write),
+            Some(ApprovalAnswer::AlwaysTool)
+        );
+        assert_eq!(
+            answer(KeyCode::Char('f'), KeyModifiers::NONE, write),
+            Some(ApprovalAnswer::Mode(ApprovalMode::FullAccess))
+        );
+        assert_eq!(
+            answer(KeyCode::Char('c'), KeyModifiers::CONTROL, write),
+            Some(ApprovalAnswer::Deny)
+        );
+        assert_eq!(
+            answer(
+                KeyCode::Char('a'),
+                KeyModifiers::NONE,
+                RiskClass::PeerCommunication
+            ),
+            None
+        );
+        assert_eq!(answer(KeyCode::PageUp, KeyModifiers::NONE, write), None);
+    }
+
+    #[test]
+    fn saved_approvals_name_the_project_settings_file() {
+        let dir = tempfile::tempdir().expect("temporary workspace");
+        std::fs::create_dir(dir.path().join(".crumb")).expect("settings directory");
+        std::fs::write(dir.path().join(".crumb").join("agent.json"), "{}").expect("settings");
+        assert_eq!(
+            agent_config_label(dir.path()),
+            std::path::Path::new(".crumb")
+                .join("agent.json")
+                .display()
+                .to_string()
+        );
     }
 
     #[test]

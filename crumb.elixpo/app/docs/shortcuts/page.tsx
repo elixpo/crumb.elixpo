@@ -42,10 +42,11 @@ export default function ShortcutsPage() {
     <h2 id="approvals">Approval prompts</h2>
     <OptionTable head={['Key', 'Answer']} rows={[
       [<span key="1"><K>Enter</K> or <K>y</K></span>, 'Allow this once.'],
-      [<K key="2">a</K>, 'Always allow this tool.'],
-      [<K key="3">s</K>, 'Switch to sensitive-only: ask only for sensitive actions from now on.'],
-      [<K key="4">f</K>, 'Switch to full access: stop asking.'],
-      [<span key="5"><K>n</K> or <K>Esc</K></span>, 'Deny.'],
+      [<K key="2">a</K>, <>Always allow this tool. Saved for this project in <code>.crumb/agent.json</code>.</>],
+      [<K key="3">s</K>, <>Switch to sensitive-only: ask only for sensitive actions from now on. Saved for this project.</>],
+      [<K key="4">f</K>, <>Switch to full access: stop asking. Saved for this project.</>],
+      [<span key="5"><K>n</K>, <K>Esc</K> or <K>Ctrl + C</K></span>, 'Deny.'],
+      [<span key="6"><K>PgUp</K> / <K>PgDn</K> / wheel</span>, 'Scroll the conversation to check what the agent did; the prompt waits for your answer.'],
     ]} />
 
     <h2 id="pickers">Pickers</h2>
