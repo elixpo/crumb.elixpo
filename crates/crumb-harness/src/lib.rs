@@ -1,6 +1,6 @@
 //! Bounded, non-interactive agent harness for embedded Crumb consumers.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::error::Error;
 use std::fmt;
 use std::future::Future;
@@ -1525,20 +1525,62 @@ fn split_turn_tools(
         return (Vec::new(), Vec::new());
     }
     let words = message_words(user_message);
-    let (offered, deferred): (Vec<_>, Vec<_>) = tools
+    let mut server_sizes = BTreeMap::<&str, usize>::new();
+    for tool in tools.tools() {
+        if let Some(server) = mcp_server_of(&tool.name) {
+            *server_sizes.entry(server).or_default() += 1;
+        }
+    }
+    let (mut offered, mut deferred): (Vec<_>, Vec<_>) = tools
         .tools()
         .map(|tool| ToolDefinition {
             name: tool.name.clone(),
             description: tool.description.clone(),
             input_schema: tool.input_schema.clone(),
         })
-        .partition(|tool| situational_tool_relevant(&tool.name, &words));
+        .partition(|tool| {
+            situational_tool_relevant(&tool.name, &words)
+                && mcp_tool_offered(&tool.name, &words, &server_sizes)
+        });
     // A host made only of situational tools (an isolated peer turn's clock)
     // gains nothing from deferral.
     if offered.is_empty() {
-        return (deferred, Vec::new());
+        if deferred.len() <= MAX_OFFERED_TOOLS {
+            return (deferred, Vec::new());
+        }
+        std::mem::swap(&mut offered, &mut deferred);
+    }
+    if offered.len() >= MAX_OFFERED_TOOLS {
+        let overflow = offered.split_off(MAX_OFFERED_TOOLS - 1);
+        deferred.extend(overflow);
     }
     (offered, deferred)
+}
+
+/// `OpenAI`-compatible providers reject requests with more than 128 tools; one
+/// slot stays free for `load_tools`.
+const MAX_OFFERED_TOOLS: usize = 128;
+
+/// Servers with more tools than this stay behind `load_tools` even when the
+/// request names them, so one large server cannot crowd out the rest.
+const MAX_MCP_TOOLS_OFFERED_PER_SERVER: usize = 32;
+
+/// `linear` for `mcp__linear__ListIssues`.
+fn mcp_server_of(name: &str) -> Option<&str> {
+    name.strip_prefix("mcp__")?.split("__").next()
+}
+
+/// MCP tools are offered up front only when the request names their server
+/// and the server is small; the rest wait behind `load_tools`, so a large
+/// connector does not fill every prompt.
+fn mcp_tool_offered(name: &str, words: &[String], server_sizes: &BTreeMap<&str, usize>) -> bool {
+    let Some(server) = mcp_server_of(name) else {
+        return true;
+    };
+    words.iter().any(|word| word == server)
+        && server_sizes
+            .get(server)
+            .is_some_and(|size| *size <= MAX_MCP_TOOLS_OFFERED_PER_SERVER)
 }
 
 const LOAD_TOOLS: &str = "load_tools";
@@ -1547,11 +1589,11 @@ fn load_tools_definition(deferred: &[ToolDefinition]) -> ToolDefinition {
     let catalog = deferred
         .iter()
         .map(|tool| {
-            let summary = tool
-                .description
+            let first_line = tool.description.lines().next().unwrap_or_default();
+            let summary = first_line
                 .split_terminator(". ")
                 .next()
-                .unwrap_or(&tool.description);
+                .unwrap_or(first_line);
             format!("{}: {}", tool.name, compact_history_message(summary, 70))
         })
         .collect::<Vec<_>>()
@@ -1599,10 +1641,14 @@ fn answer_load_tools(
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
+        definitions.retain(|tool| tool.name != LOAD_TOOLS);
+        // Keep room for `load_tools` itself within the provider's limit.
+        let mut room = MAX_OFFERED_TOOLS.saturating_sub(definitions.len() + 1);
         let mut loaded = Vec::new();
         deferred.retain(|tool| {
-            let wanted = requested.contains(&tool.name);
+            let wanted = room > 0 && requested.contains(&tool.name);
             if wanted {
+                room -= 1;
                 loaded.push(tool.clone());
             }
             !wanted
@@ -1611,7 +1657,6 @@ fn answer_load_tools(
             .iter()
             .map(|tool| tool.name.clone())
             .collect::<Vec<_>>();
-        definitions.retain(|tool| tool.name != LOAD_TOOLS);
         definitions.extend(loaded);
         if !deferred.is_empty() {
             definitions.push(load_tools_definition(deferred));
@@ -4345,6 +4390,81 @@ mod tests {
             "run_shell",
             &words("rename this function")
         ));
+    }
+
+    fn mcp_host(servers: &[(&str, usize)]) -> ToolHost {
+        let mut tools = tools(Arc::new(AtomicUsize::new(0)));
+        for (server, count) in servers {
+            for index in 0..*count {
+                tools
+                    .register(
+                        ToolDescriptor {
+                            name: format!("mcp__{server}__tool{index}"),
+                            description: format!("Tool {index}.\nMore detail."),
+                            input_schema: json!({"type":"object"}),
+                            risk: RiskClass::NetworkAccess,
+                            transport: ToolTransport::Native,
+                        },
+                        Arc::new(CountingTool(Arc::new(AtomicUsize::new(0)))),
+                    )
+                    .expect("tool registers");
+            }
+        }
+        tools
+    }
+
+    #[test]
+    fn mcp_tools_wait_behind_load_tools_unless_a_small_server_is_named() {
+        let tools = mcp_host(&[("gitlab", 20), ("linear", 135)]);
+        let offered = |request: &str| {
+            super::tool_definitions_for_turn(&tools, request)
+                .0
+                .into_iter()
+                .map(|tool| tool.name)
+                .collect::<Vec<_>>()
+        };
+
+        let unrelated = offered("fix the failing test");
+        assert!(!unrelated.iter().any(|name| name.starts_with("mcp__")));
+        assert!(unrelated.iter().any(|name| name == "load_tools"));
+
+        let named = offered("list my gitlab projects");
+        assert_eq!(
+            named
+                .iter()
+                .filter(|name| name.starts_with("mcp__gitlab__"))
+                .count(),
+            20
+        );
+        // Too large to offer whole, even when named.
+        let linear = offered("list my linear issues");
+        assert!(!linear.iter().any(|name| name.starts_with("mcp__linear__")));
+    }
+
+    #[test]
+    fn offered_and_loaded_tools_stay_within_the_provider_limit() {
+        let tools = mcp_host(&[("big", 300)]);
+        let (mut definitions, mut deferred) = super::tool_definitions_for_turn(&tools, "use big");
+        assert!(definitions.len() <= super::MAX_OFFERED_TOOLS);
+
+        let names = deferred
+            .iter()
+            .map(|tool| tool.name.clone())
+            .collect::<Vec<_>>();
+        let mut messages = Vec::new();
+        super::answer_load_tools(
+            vec![ToolCall {
+                id: "call_1".to_owned(),
+                name: "load_tools".to_owned(),
+                arguments: json!({"names": names}),
+            }],
+            &mut definitions,
+            &mut deferred,
+            &mut messages,
+        );
+        assert_eq!(definitions.len(), super::MAX_OFFERED_TOOLS);
+        assert!(definitions.iter().any(|tool| tool.name == "load_tools"));
+        assert_eq!(deferred.len(), 300 - 126);
     }
 
     #[test]
