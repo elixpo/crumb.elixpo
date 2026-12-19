@@ -4227,15 +4227,14 @@ fn execute_agent_sequence(
                         session_id.clone(),
                     ) {
                         Ok(id) => {
-                            writeln!(
-                                writer,
-                                "◆ Agent turn continues as background job {}",
-                                id.as_str()
-                            )?;
+                            let note =
+                                format!("◆ Agent turn continues as background job {}", id.as_str());
+                            record_turn_line(&note, renderer, writer, terminal)?;
                             return Ok(());
                         }
                         Err((error, returned_task)) => {
-                            writeln!(writer, "◇ Background promotion rejected · {error}")?;
+                            let note = format!("◇ Background promotion rejected · {error}");
+                            record_turn_line(&note, renderer, writer, terminal)?;
                             task = returned_task;
                         }
                     }
@@ -4274,11 +4273,8 @@ fn execute_agent_sequence(
         let Some(queued) = steering.pop() else {
             break;
         };
-        writeln!(
-            writer,
-            "◇ Running queued follow-up · {} remaining",
-            steering.len()
-        )?;
+        let note = format!("◇ Running queued follow-up · {} remaining", steering.len());
+        record_turn_line(&note, renderer, writer, terminal)?;
         request = queued;
     }
     *runtime = Some(active_runtime);
@@ -4314,6 +4310,20 @@ struct AgentTurnUi<'a> {
     compaction_notice: Option<compaction::CompactionNotice>,
 }
 
+impl AgentTurnUi<'_> {
+    /// Writes turn output that was not streamed: to the transcript in full
+    /// screen, so it never paints over the composer, and at the cursor inline.
+    fn write_block(&mut self, render: impl FnOnce(&mut dyn Write) -> Result<()>) -> Result<()> {
+        if !self.terminal.fullscreen {
+            return render(&mut *self.writer);
+        }
+        let mut buffer = Vec::new();
+        render(&mut buffer)?;
+        let text = String::from_utf8_lossy(&buffer).replace('\r', "");
+        record_turn_line(text.trim_end(), self.renderer, self.writer, self.terminal)
+    }
+}
+
 fn finish_agent_turn(
     result: &Result<crumb_harness_dsh::RunResult>,
     interruption: TurnInterruption,
@@ -4324,11 +4334,12 @@ fn finish_agent_turn(
     match interruption {
         TurnInterruption::Steered => {
             write_compaction_notice(ui)?;
-            writeln!(
-                ui.writer,
-                "{}",
-                terminal_agent_response(ui.renderer, "Steering to your latest instruction.")
-            )?;
+            let renderer = ui.renderer;
+            ui.write_block(|writer| {
+                let line =
+                    terminal_agent_response(renderer, "Steering to your latest instruction.");
+                Ok(writeln!(writer, "{line}")?)
+            })?;
             Ok(AgentSequenceStep::RunFollowUps)
         }
         TurnInterruption::Paused if result.is_err() => match wait_for_paused_turn(
@@ -4352,7 +4363,8 @@ fn finish_agent_turn(
                     writeln!(ui.writer)?;
                 }
             } else {
-                render_agent_result(result, ui.renderer, ui.writer)?;
+                let renderer = ui.renderer;
+                ui.write_block(|writer| render_agent_result(result, renderer, writer))?;
             }
             write_compaction_notice(ui)?;
             Ok(if result.is_ok() {
@@ -4366,7 +4378,7 @@ fn finish_agent_turn(
 
 fn write_compaction_notice(ui: &mut AgentTurnUi<'_>) -> Result<()> {
     if let Some(notice) = ui.compaction_notice.take() {
-        writeln!(ui.writer, "{}", notice.text())?;
+        record_turn_line(&notice.text(), ui.renderer, ui.writer, ui.terminal)?;
     }
     Ok(())
 }
@@ -4521,7 +4533,7 @@ fn observe_agent_turn(
         terminal.fullscreen,
     ));
     let mut render_state = HarnessRenderState::default();
-    let mut input = SteeringInput::new(renderer, steering_bytes, terminal.fullscreen);
+    let mut input = SteeringInput::new(renderer, steering_bytes, terminal);
     let (raw_mode, enhanced_keys) = enable_active_terminal_input(terminal.interactive)?;
     if terminal.interactive {
         input.redraw(writer)?;
@@ -4868,9 +4880,9 @@ fn abandon_cancelled_turn(
     input.clear_line(writer)?;
     task.cancel();
     task.detach_interrupt();
-    turn_line!(
+    input.note(
         writer,
-        "◇ Turn cancelled · it is still stopping in the background"
+        format_args!("◇ Turn cancelled · it is still stopping in the background"),
     )?;
     Ok(true)
 }
@@ -4996,14 +5008,7 @@ fn render_observed_activity(
             workspace,
         )?;
     } else {
-        render_harness_activity(
-            event,
-            activity,
-            render_state,
-            renderer,
-            writer,
-            terminal.fullscreen,
-        )?;
+        render_harness_activity(event, activity, render_state, renderer, writer, terminal)?;
     }
     restore_steering_input(input, activity, writer)?;
     // The guide owns the final terminal row. Paint it after every composer
@@ -5984,6 +5989,8 @@ struct SteeringInput {
     line: steering_line::SteeringLine,
     visible: bool,
     fullscreen: bool,
+    /// Where status lines go: the transcript in full screen.
+    terminal: AgentTerminal,
     interruption: TurnInterruption,
     /// When the user asked to cancel; a second Ctrl+C, or a turn that has
     /// not stopped after [`CANCEL_GRACE`], returns to the prompt.
@@ -5996,16 +6003,23 @@ struct SteeringInput {
 const CANCEL_GRACE: Duration = Duration::from_secs(5);
 
 impl SteeringInput {
-    fn new(renderer: Renderer, max_bytes: usize, fullscreen: bool) -> Self {
+    fn new(renderer: Renderer, max_bytes: usize, terminal: &AgentTerminal) -> Self {
         Self {
             renderer,
             line: steering_line::SteeringLine::new(max_bytes),
             visible: false,
-            fullscreen,
+            fullscreen: terminal.fullscreen,
+            terminal: terminal.clone(),
             interruption: TurnInterruption::None,
             cancel_requested: None,
             abandon: false,
         }
+    }
+
+    /// Adds a status line to the turn: to the transcript in full screen, so
+    /// it never lands on the composer, and at the cursor inline.
+    fn note(&self, writer: &mut dyn Write, line: std::fmt::Arguments<'_>) -> Result<()> {
+        record_turn_line(&line.to_string(), self.renderer, writer, &self.terminal)
     }
 
     /// Cancels the turn; asking again returns to the prompt at once.
@@ -6025,9 +6039,11 @@ impl SteeringInput {
         steering.clear();
         self.interruption = TurnInterruption::None;
         self.cancel_requested = Some(std::time::Instant::now());
-        turn_line!(
+        self.note(
             writer,
-            "◇ Cancelling active agent turn · Esc or Ctrl+C again returns to the prompt"
+            format_args!(
+                "◇ Cancelling active agent turn · Esc or Ctrl+C again returns to the prompt"
+            ),
         )?;
         Ok(SteeringInputAction::Continue)
     }
@@ -6097,13 +6113,15 @@ impl SteeringInput {
             // The map opens as a modal; `/agents N` still prints one entry.
             if input == "/agents" {
                 if !run_agent_map_dialog(task.agent_map(), self.renderer, self.fullscreen)? {
-                    turn_line!(writer, "◆ No helpers or background jobs yet")?;
+                    self.note(writer, format_args!("◆ No helpers or background jobs yet"))?;
                 }
             } else {
-                turn_line!(
+                self.note(
                     writer,
-                    "{}",
-                    agent_map_text(task.agent_map(), &input, self.renderer)
+                    format_args!(
+                        "{}",
+                        agent_map_text(task.agent_map(), &input, self.renderer)
+                    ),
                 )?;
             }
             writer.flush()?;
@@ -6122,7 +6140,7 @@ impl SteeringInput {
             self.render_transcript(&input, writer)?;
             self.line.clear();
             self.visible = false;
-            turn_line!(writer, "◇ Pausing active agent turn safely")?;
+            self.note(writer, format_args!("◇ Pausing active agent turn safely"))?;
             writer.flush()?;
             return Ok(SteeringInputAction::Continue);
         }
@@ -6139,31 +6157,23 @@ impl SteeringInput {
         self.clear_line(writer)?;
         match steering.submit(action, message) {
             Ok(()) => {
-                turn_line!(
-                    writer,
-                    "{}",
-                    self.renderer.transcript_input_at(
-                        &terminal_username(),
-                        message,
-                        Some(&Local::now().format("%H:%M").to_string()),
-                        size().map_or(80, |(columns, _)| columns),
-                    )
-                )?;
-                match action {
+                self.render_transcript(message, writer)?;
+                let status = match action {
                     SteeringAction::Steer => {
                         self.interruption = TurnInterruption::Steered;
                         task.cancel();
-                        turn_line!(writer, "◇ Steering active turn")?;
+                        "◇ Steering active turn".to_owned()
                     }
                     SteeringAction::Queue => {
-                        turn_line!(writer, "◇ Follow-up queued · {} waiting", steering.len())?;
+                        format!("◇ Follow-up queued · {} waiting", steering.len())
                     }
                     SteeringAction::Replace => {
-                        turn_line!(writer, "◇ Replaced follow-ups · {} waiting", steering.len())?;
+                        format!("◇ Replaced follow-ups · {} waiting", steering.len())
                     }
-                }
+                };
+                self.note(writer, format_args!("{status}"))?;
             }
-            Err(error) => turn_line!(writer, "◇ Follow-up rejected · {error}")?,
+            Err(error) => self.note(writer, format_args!("◇ Follow-up rejected · {error}"))?,
         }
         self.line.clear();
         self.visible = false;
@@ -6172,15 +6182,17 @@ impl SteeringInput {
     }
 
     fn render_transcript(&self, message: &str, writer: &mut dyn Write) -> Result<()> {
-        turn_line!(
+        self.note(
             writer,
-            "{}",
-            self.renderer.transcript_input_at(
-                &terminal_username(),
-                message,
-                Some(&Local::now().format("%H:%M").to_string()),
-                size().map_or(80, |(columns, _)| columns),
-            )
+            format_args!(
+                "{}",
+                self.renderer.transcript_input_at(
+                    &terminal_username(),
+                    message,
+                    Some(&Local::now().format("%H:%M").to_string()),
+                    size().map_or(80, |(columns, _)| columns),
+                )
+            ),
         )?;
         Ok(())
     }
@@ -6267,10 +6279,12 @@ impl SteeringInput {
     fn paste(&mut self, text: &str, writer: &mut dyn Write) -> Result<()> {
         if !self.line.insert_paste(text) {
             self.clear_line(writer)?;
-            turn_line!(
+            self.note(
                 writer,
-                "◇ Paste cut to the {} KB follow-up limit",
-                self.line.max_bytes() / 1024
+                format_args!(
+                    "◇ Paste cut to the {} KB follow-up limit",
+                    self.line.max_bytes() / 1024
+                ),
             )?;
         }
         self.redraw(writer)
@@ -6288,13 +6302,15 @@ fn wait_for_paused_turn(
     writer: &mut dyn Write,
     terminal: &AgentTerminal,
 ) -> Result<PausedTurnAction> {
-    turn_line!(
+    record_turn_line(
+        "◇ Turn paused · /resume continue · Enter steer · Ctrl+Enter queue · /cancel stop",
+        renderer,
         writer,
-        "◇ Turn paused · /resume continue · Enter steer · Ctrl+Enter queue · /cancel stop"
+        terminal,
     )?;
     writer.flush()?;
     refresh_active_footer(renderer, terminal.fullscreen)?;
-    let mut input = SteeringInput::new(renderer, steering_bytes, terminal.fullscreen);
+    let mut input = SteeringInput::new(renderer, steering_bytes, terminal);
     let raw_mode = terminal
         .interactive
         .then(RawModeGuard::enable)
@@ -6335,11 +6351,21 @@ fn wait_for_paused_turn(
     drop(enhanced_keys);
     drop(raw_mode);
     if action == PausedTurnAction::Resume {
-        turn_line!(writer, "◇ Resuming paused turn from the last safe point")?;
+        record_turn_line(
+            "◇ Resuming paused turn from the last safe point",
+            renderer,
+            writer,
+            terminal,
+        )?;
     } else if matches!(action, PausedTurnAction::Steer(_)) {
-        turn_line!(writer, "◇ Steering paused turn to the new instruction")?;
+        record_turn_line(
+            "◇ Steering paused turn to the new instruction",
+            renderer,
+            writer,
+            terminal,
+        )?;
     } else {
-        turn_line!(writer, "◇ Paused turn cancelled")?;
+        record_turn_line("◇ Paused turn cancelled", renderer, writer, terminal)?;
     }
     writer.flush()?;
     Ok(action)
@@ -6440,21 +6466,24 @@ impl SteeringInput {
                 Ok(Some(PausedTurnAction::Cancel))
             }
             PausedSubmission::Wait => {
-                turn_line!(writer, "◇ Turn is already paused")?;
+                self.note(writer, format_args!("◇ Turn is already paused"))?;
                 writer.flush()?;
                 Ok(None)
             }
             PausedSubmission::Background => {
-                turn_line!(
+                self.note(
                     writer,
-                    "◇ A paused turn cannot be backgrounded · /resume first"
+                    format_args!("◇ A paused turn cannot be backgrounded · /resume first"),
                 )?;
                 writer.flush()?;
                 Ok(None)
             }
             PausedSubmission::FollowUp(SteeringAction::Steer, message) => {
                 if message.trim().is_empty() {
-                    turn_line!(writer, "◇ Steering instruction cannot be empty")?;
+                    self.note(
+                        writer,
+                        format_args!("◇ Steering instruction cannot be empty"),
+                    )?;
                     writer.flush()?;
                     return Ok(None);
                 }
@@ -6463,12 +6492,20 @@ impl SteeringInput {
             PausedSubmission::FollowUp(action, message) => {
                 match steering.submit(action, &message) {
                     Ok(()) if action == SteeringAction::Replace => {
-                        turn_line!(writer, "◇ Replaced follow-ups · {} waiting", steering.len())?;
+                        self.note(
+                            writer,
+                            format_args!("◇ Replaced follow-ups · {} waiting", steering.len()),
+                        )?;
                     }
                     Ok(()) => {
-                        turn_line!(writer, "◇ Follow-up queued · {} waiting", steering.len())?;
+                        self.note(
+                            writer,
+                            format_args!("◇ Follow-up queued · {} waiting", steering.len()),
+                        )?;
                     }
-                    Err(error) => turn_line!(writer, "◇ Follow-up rejected · {error}")?,
+                    Err(error) => {
+                        self.note(writer, format_args!("◇ Follow-up rejected · {error}"))?
+                    }
                 }
                 writer.flush()?;
                 Ok(None)
@@ -6522,8 +6559,9 @@ fn render_harness_activity(
     state: &mut HarnessRenderState,
     renderer: Renderer,
     writer: &mut dyn Write,
-    fullscreen: bool,
+    terminal: &AgentTerminal,
 ) -> Result<()> {
+    let fullscreen = terminal.fullscreen;
     if render_response_activity(activity, indicator, state, renderer, writer, fullscreen)? {
         return Ok(());
     }
@@ -6574,18 +6612,18 @@ fn render_harness_activity(
         )?,
         HarnessActivity::ApprovalRequired { name } => {
             finish_activity_line(indicator, writer)?;
-            turn_line!(writer, "{}", renderer.agent_approval_required(name))?;
-            writer.flush()?;
+            record_turn_line(
+                &renderer.agent_approval_required(name),
+                renderer,
+                writer,
+                terminal,
+            )?;
         }
         HarnessActivity::Failed { .. } | HarnessActivity::Cancelled => {
             state.active_tool = None;
             finish_activity_line(indicator, writer)?;
-            turn_line!(
-                writer,
-                "{}",
-                renderer.agent_activity(&harness_activity_label(activity))
-            )?;
-            writer.flush()?;
+            let label = renderer.agent_activity(&harness_activity_label(activity));
+            record_turn_line(&label, renderer, writer, terminal)?;
         }
         HarnessActivity::Completed { .. } => {
             if !state.streamed_response {
