@@ -765,9 +765,8 @@ fn poll_device_token(
         )),
         Some("access_denied") => bail!("the sign-in was declined"),
         Some("expired_token") => bail!("the sign-in code expired; run the sign-in again"),
-        Some(_) => bail!("MCP token request was rejected"),
         None if status.is_success() => parse_token_response(&document).map(DevicePoll::Granted),
-        None => bail!("MCP token request was rejected"),
+        Some(_) | None => bail!("MCP token request was rejected"),
     }
 }
 
