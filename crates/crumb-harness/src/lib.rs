@@ -1557,7 +1557,7 @@ fn split_turn_tools(
     (offered, deferred)
 }
 
-/// Providers such as OpenAI reject requests with more than 128 tools; one
+/// `OpenAI`-compatible providers reject requests with more than 128 tools; one
 /// slot stays free for `load_tools`.
 const MAX_OFFERED_TOOLS: usize = 128;
 
