@@ -34,6 +34,7 @@ impl SteeringLine {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn as_str(&self) -> &str {
         &self.text
     }
@@ -220,12 +221,11 @@ impl SteeringLine {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let next = history.get(index + 1).cloned();
         drop(history);
-        match next {
-            Some(entry) => self.show_history_entry(Some(index + 1), entry),
-            None => {
-                let draft = std::mem::take(&mut self.draft);
-                self.show_history_entry(None, draft);
-            }
+        if let Some(entry) = next {
+            self.show_history_entry(Some(index + 1), entry);
+        } else {
+            let draft = std::mem::take(&mut self.draft);
+            self.show_history_entry(None, draft);
         }
     }
 
