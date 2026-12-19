@@ -4464,7 +4464,7 @@ mod tests {
         );
         assert_eq!(definitions.len(), super::MAX_OFFERED_TOOLS);
         assert!(definitions.iter().any(|tool| tool.name == "load_tools"));
-        assert!(!deferred.is_empty());
+        assert_eq!(deferred.len(), 300 - 126);
     }
 
     #[test]
