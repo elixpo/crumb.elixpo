@@ -1086,6 +1086,39 @@ impl Renderer {
         }
     }
 
+    /// Renders a finished tool on the turn rail. A failure is marked and
+    /// shown in red so it stands out from the grey of finished work.
+    #[must_use]
+    pub fn agent_tool_finished(&self, label: &str, success: bool) -> String {
+        if success {
+            return self.agent_activity(label);
+        }
+        if self.settings.output == OutputMode::ScreenReader {
+            return format!("Failed: {label}");
+        }
+        format!(
+            "  {}  {} {}",
+            self.paint("│", "35"),
+            self.paint("✗", "31;1"),
+            self.paint(label, "31")
+        )
+    }
+
+    /// Renders a turn notice, such as a queued follow-up or a pause, on the
+    /// same rail as the turn's tool activity.
+    #[must_use]
+    pub fn agent_notice(&self, message: &str) -> String {
+        if self.settings.output == OutputMode::ScreenReader {
+            return format!("Notice: {message}");
+        }
+        format!(
+            "  {}  {} {}",
+            self.paint("│", "35"),
+            self.paint("◇", "36;1"),
+            self.paint(message, "38;5;250")
+        )
+    }
+
     /// Renders one edited-file activity with semantic diff colors.
     #[must_use]
     pub fn agent_file_change(&self, path: &str, additions: u64, deletions: u64) -> String {
@@ -3083,6 +3116,52 @@ mod tests {
         let handoff = renderer.session_handoff(Duration::from_secs(1), None, 0);
         assert!(handoff.contains("╭───╮   ╭───╮"));
         assert!(handoff.contains("\x1b[38;2;128;128;128m"));
+    }
+
+    #[test]
+    fn turn_notices_and_failed_tools_sit_on_the_turn_rail() {
+        let plain = Renderer::new(UiSettings {
+            color: false,
+            output: OutputMode::Plain,
+            motion: MotionMode::Reduced,
+            branding: BrandingMode::Disabled,
+        });
+        let activity = plain.agent_activity("Ran command");
+        let rail = &activity[..activity.find('↳').expect("activity has a marker")];
+
+        assert_eq!(
+            plain.agent_notice("Follow-up queued"),
+            format!("{rail}◇ Follow-up queued")
+        );
+        assert_eq!(plain.agent_tool_finished("Ran command", true), activity);
+        assert_eq!(
+            plain.agent_tool_finished("Command failed", false),
+            format!("{rail}✗ Command failed")
+        );
+
+        let colored = Renderer::new(UiSettings {
+            color: true,
+            output: OutputMode::Plain,
+            motion: MotionMode::Reduced,
+            branding: BrandingMode::Disabled,
+        });
+        assert!(
+            colored
+                .agent_tool_finished("Command failed", false)
+                .contains("\x1b[31m")
+        );
+
+        let reader = Renderer::new(UiSettings {
+            color: false,
+            output: OutputMode::ScreenReader,
+            motion: MotionMode::Reduced,
+            branding: BrandingMode::Disabled,
+        });
+        assert_eq!(reader.agent_notice("Turn paused"), "Notice: Turn paused");
+        assert_eq!(
+            reader.agent_tool_finished("Edit failed", false),
+            "Failed: Edit failed"
+        );
     }
 
     #[test]
