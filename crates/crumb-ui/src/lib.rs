@@ -17,6 +17,10 @@ mod streaming;
 
 pub use streaming::{LiveUpdate, StreamingResponse};
 
+mod diff;
+
+pub use diff::{DiffRow, change_counts, unified_diff};
+
 const WORDMARK: &str = r"░█████╗░██████╗░██╗░░░██╗███╗░░░███╗██████╗░
 ██╔══██╗██╔══██╗██║░░░██║████╗░████║██╔══██╗
 ██║░░╚═╝██████╔╝██║░░░██║██╔████╔██║██████╦╝
@@ -1326,6 +1330,20 @@ impl Renderer {
         digest: &str,
         detail: Option<&str>,
     ) -> String {
+        self.agent_approval_prompt_with_preview(name, risk, digest, detail, None)
+    }
+
+    /// An approval prompt with a preview, such as a file edit's diff from
+    /// [`Renderer::diff_block`], between the action and the keys.
+    #[must_use]
+    pub fn agent_approval_prompt_with_preview(
+        &self,
+        name: &str,
+        risk: &str,
+        digest: &str,
+        detail: Option<&str>,
+        preview: Option<&str>,
+    ) -> String {
         let short_digest = digest.get(..12).unwrap_or(digest);
         if self.settings.output == OutputMode::ScreenReader {
             let mut prompt = format!(
@@ -1334,18 +1352,23 @@ impl Renderer {
             if let Some(detail) = detail {
                 let _ = write!(prompt, " Requested action: {detail}.");
             }
+            if let Some(preview) = preview {
+                let _ = write!(prompt, " Changes:\n{preview}");
+            }
             return prompt;
         }
         let detail_line = detail.map_or_else(String::new, |detail| {
             format!("\n     {}", self.paint(detail, "36;1"))
         });
+        let preview = preview.map_or_else(String::new, |preview| format!("\n{preview}"));
         format!(
-            "  {}  {}\n  {} {}{}\n     {}\n     {}\n     {}",
+            "  {}  {}\n  {} {}{}{}\n     {}\n     {}\n     {}",
             self.paint("[ CRUMB ]", "38;2;255;255;204;48;5;53;1"),
             self.paint("Allow this tool once?", "33;1"),
             self.paint("╰──▶", "33;1"),
             self.paint(name, "1"),
             detail_line,
+            preview,
             self.paint(&format!("risk {risk} · request {short_digest}"), "2"),
             self.paint("Enter/y once · n/Esc deny · PgUp/PgDn scroll", "2"),
             self.paint(

@@ -4406,6 +4406,9 @@ struct HarnessRenderState {
     /// When the live transcript was last painted, to cap repaints at one
     /// per [`LIVE_FRAME`].
     last_live_paint: Option<Instant>,
+    /// The diff of the edit whose tool output just arrived; its
+    /// `FileChanged` line shows it as a collapsible block.
+    pending_edit_diff: Option<Vec<String>>,
 }
 
 fn promote_agent_turn(
@@ -4929,17 +4932,24 @@ fn render_observed_activity(
     input.clear_line(writer)?;
     if terminal.fullscreen
         && let HarnessActivity::ToolOutput {
+            name,
             content: Some(content),
             ..
         } = event
     {
-        render_fullscreen_tool_output(
-            content,
-            activity,
-            renderer,
-            &terminal.transcript,
-            terminal.header_rows,
-        )?;
+        // An edit's diff waits for its `FileChanged` line; other output
+        // becomes a collapsible block now.
+        if let Some(body) = edit_diff_body(renderer, workspace, name, content) {
+            render_state.pending_edit_diff = Some(body);
+        } else {
+            render_fullscreen_tool_output(
+                content,
+                activity,
+                renderer,
+                &terminal.transcript,
+                terminal.header_rows,
+            )?;
+        }
     } else if terminal.fullscreen
         && let HarnessActivity::ToolFinished { name, success } = event
     {
@@ -4973,32 +4983,16 @@ fn render_observed_activity(
         output_tokens,
     } = event
     {
-        let activity_row = activity.as_ref().and_then(crumb_ui::ActivityIndicator::row);
-        if let Some(indicator) = activity.take() {
-            indicator.finish();
-        }
         *live_context_tokens =
             (*live_context_tokens).max(input_tokens.saturating_add(*output_tokens));
-        refresh_context_footer(
+        render_usage_activity(
+            *live_context_tokens,
+            activity,
+            render_state,
             renderer,
-            Platform::current(),
+            terminal,
             workspace,
-            FooterUsage::context_only(*live_context_tokens),
-            terminal.fullscreen,
-            &terminal.transcript,
-            terminal.header_rows,
         )?;
-        // Inline, the spinner shares the line an open response is using;
-        // fullscreen, streaming text already shows progress.
-        let streaming = render_state.response_open || !render_state.live_text.is_empty();
-        if !streaming {
-            *activity = Some(start_activity_at(
-                renderer,
-                "Thinking",
-                terminal.fullscreen,
-                activity_row,
-            ));
-        }
     } else {
         render_harness_activity(
             event,
@@ -5218,17 +5212,83 @@ fn render_fullscreen_file_change(
         indicator.finish();
     }
     record_file_change(render_state, path, additions, deletions);
-    let line = renderer.agent_file_change(path, additions, deletions);
     let mut state = transcript
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    state.append(&line);
+    if let Some(body) = render_state.pending_edit_diff.take() {
+        state.append_tool_output(
+            renderer.agent_file_change_toggle(false, path, additions, deletions),
+            renderer.agent_file_change_toggle(true, path, additions, deletions),
+            body,
+        );
+    } else {
+        state.append(&renderer.agent_file_change(path, additions, deletions));
+    }
     render_transcript_view(&state, renderer, header_rows)?;
     if state.scroll_offset == 0 {
         position_after_transcript(&state, header_rows)?;
         *indicator = Some(start_activity(renderer, "Thinking", true));
     }
     Ok(())
+}
+
+/// Refreshes the context footer after a usage report and brings the
+/// activity line back.
+fn render_usage_activity(
+    context_tokens: u64,
+    activity: &mut Option<crumb_ui::ActivityIndicator>,
+    render_state: &HarnessRenderState,
+    renderer: Renderer,
+    terminal: &AgentTerminal,
+    workspace: &Path,
+) -> Result<()> {
+    let activity_row = activity.as_ref().and_then(crumb_ui::ActivityIndicator::row);
+    if let Some(indicator) = activity.take() {
+        indicator.finish();
+    }
+    refresh_context_footer(
+        renderer,
+        Platform::current(),
+        workspace,
+        FooterUsage::context_only(context_tokens),
+        terminal.fullscreen,
+        &terminal.transcript,
+        terminal.header_rows,
+    )?;
+    // Inline, the spinner shares the line an open response is using;
+    // fullscreen, streaming text already shows progress.
+    let streaming = render_state.response_open || !render_state.live_text.is_empty();
+    if !streaming {
+        *activity = Some(start_activity_at(
+            renderer,
+            "Thinking",
+            terminal.fullscreen,
+            activity_row,
+        ));
+    }
+    Ok(())
+}
+
+/// Most diff rows kept in an edit's transcript block.
+const MAX_TRANSCRIPT_DIFF_ROWS: usize = 400;
+
+/// The diff of a finished `write_file` or `edit_file` call, from the review
+/// checkpoint its output names, as a transcript block body.
+fn edit_diff_body(
+    renderer: Renderer,
+    workspace: &Path,
+    tool: &str,
+    output: &str,
+) -> Option<Vec<String>> {
+    if !acp::diff::is_edit_tool(tool) {
+        return None;
+    }
+    let (before, after) = acp::diff::completed_texts(workspace, output)?;
+    let rows = crumb_ui::unified_diff(before.as_deref(), &after);
+    if rows.is_empty() {
+        return None;
+    }
+    Some(renderer.diff_transcript_body(&rows, MAX_TRANSCRIPT_DIFF_ROWS, transcript_width()))
 }
 
 fn restore_steering_input(
@@ -5443,7 +5503,7 @@ fn resolve_tool_approval(
     if let Some(assessment) = pending_shell_assessment(&pending) {
         write_shell_impact(writer, &assessment)?;
     }
-    let prompt = approval_prompt_for_request(renderer, &pending);
+    let prompt = approval_prompt_for_request(renderer, &pending, workspace);
     turn_line!(writer, "{prompt}")?;
     writer.flush()?;
     if !terminal.interactive {
@@ -5606,7 +5666,11 @@ fn one_shot_approval(risk: RiskClass) -> bool {
     risk == RiskClass::PeerCommunication || risk.always_asks()
 }
 
-fn approval_prompt_for_request(renderer: Renderer, pending: &PendingApproval) -> String {
+fn approval_prompt_for_request(
+    renderer: Renderer,
+    pending: &PendingApproval,
+    workspace: &Path,
+) -> String {
     let request = pending.request();
     if request.risk.always_asks() {
         let preview = (request.tool == crumb_tools::GITHUB_WRITE)
@@ -5626,12 +5690,77 @@ fn approval_prompt_for_request(renderer: Renderer, pending: &PendingApproval) ->
             trusted_peer_selector(pending.arguments()).as_deref(),
         );
     }
+    if let Some((detail, preview)) =
+        edit_approval_preview(renderer, workspace, &request.tool, pending.arguments())
+    {
+        return renderer.agent_approval_prompt_with_preview(
+            &request.tool,
+            approval_risk_label(request.risk),
+            &request.arguments_digest,
+            Some(&detail),
+            preview.as_deref(),
+        );
+    }
     renderer.agent_approval_prompt(
         &request.tool,
         approval_risk_label(request.risk),
         &request.arguments_digest,
         trusted_tool_detail(&request.tool, pending.arguments()).as_deref(),
     )
+}
+
+/// The path and diff of a `write_file` or `edit_file` call, computed by the
+/// runtime from its arguments and the file on disk, never from model text.
+/// The diff is left out when the file is binary, too large or sensitive.
+fn edit_approval_preview(
+    renderer: Renderer,
+    workspace: &Path,
+    tool: &str,
+    arguments: &serde_json::Value,
+) -> Option<(String, Option<String>)> {
+    if !acp::diff::is_edit_tool(tool) {
+        return None;
+    }
+    let preview = acp::diff::preview(workspace, tool, arguments)?;
+    let path = single_line(&preview.relative.display().to_string(), 256);
+    let Some((old_text, new_text)) = preview.texts else {
+        return Some((
+            format!("write {path} · no preview: binary, too large or sensitive"),
+            None,
+        ));
+    };
+    let rows = crumb_ui::unified_diff(old_text.as_deref(), &new_text);
+    if rows.is_empty() {
+        return Some((format!("write {path} · no changes"), None));
+    }
+    let (added, removed) = crumb_ui::change_counts(&rows);
+    let verb = if old_text.is_none() { "create" } else { "edit" };
+    let (columns, terminal_rows) = size().unwrap_or((80, 24));
+    // Half the screen at most, so the keys stay in view.
+    let max_rows = usize::from(terminal_rows / 2).clamp(6, 40);
+    let width = usize::from(columns.saturating_sub(6));
+    Some((
+        format!("{verb} {path} · +{added} -{removed}"),
+        Some(renderer.diff_block(&rows, max_rows, width)),
+    ))
+}
+
+/// `raw` on one line without control characters, cut to about `limit`
+/// bytes.
+fn single_line(raw: &str, limit: usize) -> String {
+    let mut line = String::with_capacity(raw.len().min(limit));
+    for character in raw.chars() {
+        if line.len() >= limit {
+            line.push('…');
+            break;
+        }
+        if character == '\n' || character == '\r' || character == '\t' {
+            line.push(' ');
+        } else if !character.is_control() {
+            line.push(character);
+        }
+    }
+    line
 }
 
 fn persist_permission_mode(workspace: &Path, mode: ApprovalMode) -> Result<()> {
@@ -5686,18 +5815,7 @@ fn trusted_tool_detail(name: &str, arguments: &serde_json::Value) -> Option<Stri
     if raw.is_empty() {
         return None;
     }
-    let mut detail = String::with_capacity(raw.len().min(512));
-    for character in raw.chars() {
-        if detail.len() >= 512 {
-            detail.push('…');
-            break;
-        }
-        if character == '\n' || character == '\r' || character == '\t' {
-            detail.push(' ');
-        } else if !character.is_control() {
-            detail.push(character);
-        }
-    }
+    let detail = single_line(raw, 512);
     Some(match name {
         "run_shell" => format!("$ {detail}"),
         "run_shell_outside_sandbox" => format!("outside the sandbox: $ {detail}"),
@@ -15916,25 +16034,26 @@ mod tests {
         completion_footer_frame, completion_menu_composer_frame, completion_overlay_rows,
         composer_anchor_row, composer_anchor_sequence, composer_placeholder_for,
         composer_visual_rows, configure_permissions, configure_plugin, crumb_keybindings,
-        effort_display_name, effort_wire_name, ensure_single_release_skill_install,
-        exact_skill_manifest_url, exact_skill_run_config, failed_command_recovery,
-        finished_tool_activity, fixed_footer_frame, follow_up_composer_row,
-        follow_up_cursor_sequence, format_peer_discarded_file, format_peer_imported_file,
-        format_peer_inbox, format_peer_inspection, format_peer_quarantined_file, format_peer_task,
-        handle_skill_command, initial_agent_activity, install_marketplace_package,
-        load_exact_skill_manifest, marketplace_update_blocker, normalize_bundled_skill_install,
-        openrouter_preset, parse_acp_command, parse_cli_skill_run, parse_credential_reference,
-        parse_exec_request, parse_interactive_skill_run, parse_paused_submission,
-        parse_provider_header, parse_resume_session_argument, read_agent_config,
-        read_bounded_response, register_local_skill, render_skill_discovery_search,
-        resolve_memory_keep, sandbox_status, sanitize_completion_menu_body,
-        sanitize_transcript_output, select_discovery_skill, select_text_model, selecting_text,
-        set_skill_enabled, shell_blast_radius, shell_tool_config, should_auto_enable_rtk,
-        show_graph, show_instance, show_marketplace, show_memory, show_profile_with_stores,
-        status_tone_for_output, stream_event, suggestion_width, transcript_activity_row,
-        unregister_local_skill, validate_marketplace_path, validate_marketplace_response,
-        visible_tool_activity, workspace_read_host, write_block_with_line_break,
-        write_bounded_response_delta_for_width, write_stream_event,
+        edit_approval_preview, edit_diff_body, effort_display_name, effort_wire_name,
+        ensure_single_release_skill_install, exact_skill_manifest_url, exact_skill_run_config,
+        failed_command_recovery, finished_tool_activity, fixed_footer_frame,
+        follow_up_composer_row, follow_up_cursor_sequence, format_peer_discarded_file,
+        format_peer_imported_file, format_peer_inbox, format_peer_inspection,
+        format_peer_quarantined_file, format_peer_task, handle_skill_command,
+        initial_agent_activity, install_marketplace_package, load_exact_skill_manifest,
+        marketplace_update_blocker, normalize_bundled_skill_install, openrouter_preset,
+        parse_acp_command, parse_cli_skill_run, parse_credential_reference, parse_exec_request,
+        parse_interactive_skill_run, parse_paused_submission, parse_provider_header,
+        parse_resume_session_argument, read_agent_config, read_bounded_response,
+        register_local_skill, render_skill_discovery_search, resolve_memory_keep, sandbox_status,
+        sanitize_completion_menu_body, sanitize_transcript_output, select_discovery_skill,
+        select_text_model, selecting_text, set_skill_enabled, shell_blast_radius,
+        shell_tool_config, should_auto_enable_rtk, show_graph, show_instance, show_marketplace,
+        show_memory, show_profile_with_stores, status_tone_for_output, stream_event,
+        suggestion_width, transcript_activity_row, unregister_local_skill,
+        validate_marketplace_path, validate_marketplace_response, visible_tool_activity,
+        workspace_read_host, write_block_with_line_break, write_bounded_response_delta_for_width,
+        write_stream_event,
     };
     use super::{
         POLLINATIONS_CONNECTORS_ID, POLLINATIONS_CONNECTORS_SETUP, POLLINATIONS_CONNECTORS_URL,
@@ -17261,6 +17380,52 @@ mod tests {
                 .display()
                 .to_string()
         );
+    }
+
+    #[test]
+    fn edit_approvals_show_the_path_and_a_diff() {
+        let dir = tempfile::tempdir().expect("temporary workspace");
+        std::fs::write(dir.path().join("lib.rs"), "a\nb\nc\n").expect("fixture file");
+        let renderer = Renderer::new(UiSettings::from_environment(false));
+        let edit = serde_json::json!({"path": "lib.rs", "old_text": "b\n", "new_text": "B\n"});
+        let (detail, preview) =
+            edit_approval_preview(renderer, dir.path(), "edit_file", &edit).expect("edit preview");
+        assert_eq!(detail, "edit lib.rs · +1 -1");
+        let preview = preview.expect("a diff");
+        assert!(preview.contains("-b"));
+        assert!(preview.contains("+B"));
+        let create = serde_json::json!({"path": "new.txt", "content": "x\n"});
+        let (detail, _) = edit_approval_preview(renderer, dir.path(), "write_file", &create)
+            .expect("write preview");
+        assert_eq!(detail, "create new.txt · +1 -0");
+        let secret = serde_json::json!({"path": ".env", "content": "TOKEN=1"});
+        let (detail, preview) = edit_approval_preview(renderer, dir.path(), "write_file", &secret)
+            .expect("secret preview");
+        assert!(detail.contains("no preview"));
+        assert!(preview.is_none());
+        let shell = serde_json::json!({});
+        assert!(edit_approval_preview(renderer, dir.path(), "run_shell", &shell).is_none());
+    }
+
+    #[test]
+    fn finished_edits_expand_to_their_diff() {
+        let dir = tempfile::tempdir().expect("temporary workspace");
+        std::fs::write(dir.path().join("notes.txt"), "after\n").expect("fixture file");
+        let store = crumb_tools::CheckpointStore::new(dir.path(), 1024 * 1024).expect("store");
+        let checkpoint = store
+            .record_edit(
+                std::path::Path::new("notes.txt"),
+                Some(b"before\n"),
+                b"after\n",
+            )
+            .expect("checkpoint");
+        let output = format!("edited notes.txt (+1 -1)\ncheckpoint: {}", checkpoint.id);
+        let renderer = Renderer::new(UiSettings::from_environment(false));
+        let body = edit_diff_body(renderer, dir.path(), "edit_file", &output).expect("diff body");
+        assert!(body.iter().any(|line| line.contains("-before")));
+        assert!(body.iter().any(|line| line.contains("+after")));
+        assert!(edit_diff_body(renderer, dir.path(), "run_shell", &output).is_none());
+        assert!(edit_diff_body(renderer, dir.path(), "edit_file", "no checkpoint").is_none());
     }
 
     #[test]
