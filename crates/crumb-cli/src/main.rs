@@ -2072,6 +2072,25 @@ enum TranscriptScroll {
 const TOGGLE_LATEST_TOOL_OUTPUT: &str = "crumb:toggle-latest-tool-output";
 /// Host command that repaints the transcript, sent on resize.
 const REDRAW_TRANSCRIPT: &str = "crumb:transcript-redraw";
+/// Host command for F9, which switches text selection on and off.
+const TOGGLE_SELECTION: &str = "crumb:toggle-selection";
+
+/// Selection mode: mouse capture is off, so the terminal itself selects and
+/// copies text. The wheel and clicks reach Crumb again when it is switched off.
+static SELECTING_TEXT: AtomicBool = AtomicBool::new(false);
+
+fn selecting_text() -> bool {
+    SELECTING_TEXT.load(Ordering::Relaxed)
+}
+
+/// Switches selection mode and, with it, mouse capture.
+fn toggle_selection_mode() -> io::Result<()> {
+    if SELECTING_TEXT.fetch_xor(true, Ordering::Relaxed) {
+        crossterm::execute!(io::stdout(), EnableMouseCapture)
+    } else {
+        crossterm::execute!(io::stdout(), DisableMouseCapture)
+    }
+}
 
 impl TranscriptScroll {
     fn from_host_command(command: &str) -> Option<Self> {
@@ -2095,6 +2114,8 @@ enum TranscriptAction {
     ToggleLatestToolOutput,
     /// Repaint, for example after a resize.
     Redraw,
+    /// F9: let the terminal select text, or give the mouse back to Crumb.
+    ToggleSelection,
 }
 
 #[derive(Default)]
@@ -2159,6 +2180,7 @@ impl FullscreenTranscript {
             TranscriptAction::ToggleToolOutput(row) => self.toggle_tool_output(row),
             TranscriptAction::ToggleLatestToolOutput => self.toggle_latest_tool_output(),
             TranscriptAction::Redraw => self.redraw(),
+            TranscriptAction::ToggleSelection => self.toggle_selection(),
         }
     }
 
@@ -2261,6 +2283,18 @@ impl FullscreenTranscript {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         render_transcript_view(&state, self.renderer, self.header_rows)
+    }
+
+    fn toggle_selection(&mut self) -> io::Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        toggle_selection_mode()?;
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        render_transcript_footer(&state, self.renderer, self.header_rows)
     }
 
     fn refresh_context_header(
@@ -2792,6 +2826,9 @@ fn read_repl_submission(
         }
         Signal::HostCommand(command) if command == REDRAW_TRANSCRIPT => {
             ReplSubmission::Transcript(TranscriptAction::Redraw)
+        }
+        Signal::HostCommand(command) if command == TOGGLE_SELECTION => {
+            ReplSubmission::Transcript(TranscriptAction::ToggleSelection)
         }
         Signal::HostCommand(command) if command == permission_mode::CYCLE_HOST_COMMAND => {
             permission_mode::cycle();
@@ -5207,6 +5244,11 @@ fn active_transcript_action(event: &TerminalEvent) -> Option<TranscriptAction> {
         {
             Some(TranscriptAction::ToggleLatestToolOutput)
         }
+        TerminalEvent::Key(key)
+            if key.kind == KeyEventKind::Press && key.code == TerminalKeyCode::F(9) =>
+        {
+            Some(TranscriptAction::ToggleSelection)
+        }
         _ => None,
     }
 }
@@ -5238,6 +5280,10 @@ fn apply_active_transcript_action(
         }
         TranscriptAction::ToggleLatestToolOutput => state.toggle_latest_tool_output(),
         TranscriptAction::Redraw => true,
+        TranscriptAction::ToggleSelection => {
+            toggle_selection_mode()?;
+            false
+        }
     };
     if changed {
         render_transcript_view(&state, input.renderer, terminal.header_rows)?;
@@ -5284,11 +5330,12 @@ fn refresh_active_footer(renderer: Renderer, fullscreen: bool) -> io::Result<()>
         return Ok(());
     }
     let (columns, rows) = size()?;
-    let frame = fixed_footer_frame(
-        rows,
-        &renderer
-            .composer_active_hotkeys_with_agents(columns, ACTIVE_AGENTS.load(Ordering::Relaxed)),
-    );
+    let guide = if selecting_text() {
+        renderer.selection_mode_hint(columns)
+    } else {
+        renderer.composer_active_hotkeys_with_agents(columns, ACTIVE_AGENTS.load(Ordering::Relaxed))
+    };
+    let frame = fixed_footer_frame(rows, &guide);
     let _frame = crumb_ui::lock_terminal_output();
     let mut terminal = io::stderr();
     terminal.write_all(frame.as_bytes())?;
@@ -5682,7 +5729,7 @@ impl SteeringInput {
         self.cancel_requested = Some(std::time::Instant::now());
         turn_line!(
             writer,
-            "◇ Cancelling active agent turn · Ctrl+C again returns to the prompt"
+            "◇ Cancelling active agent turn · Esc or Ctrl+C again returns to the prompt"
         )?;
         Ok(SteeringInputAction::Continue)
     }
@@ -5714,6 +5761,11 @@ impl SteeringInput {
             TerminalKeyCode::Backspace => {
                 self.buffer.pop();
                 self.redraw(writer)?;
+            }
+            // Esc clears a follow-up being typed; with nothing typed it
+            // interrupts the turn, like Ctrl+C.
+            TerminalKeyCode::Esc if self.buffer.is_empty() => {
+                return self.request_cancel(task, steering, writer);
             }
             TerminalKeyCode::Esc => {
                 self.buffer.clear();
@@ -6793,6 +6845,10 @@ fn show_slash_help(writer: &mut dyn Write) -> Result<()> {
     writeln!(
         writer,
         "  PgUp/PgDn scroll · Ctrl+Home/Ctrl+End oldest/latest · Ctrl+O tool output"
+    )?;
+    writeln!(
+        writer,
+        "  F9 select and copy text · Esc or Ctrl+C stops a running request"
     )?;
     for (title, roots) in [
         (
@@ -13651,7 +13707,9 @@ fn idle_composer_footer_frame(
     let _ = write!(
         frame,
         "\x1b[{terminal_rows};1H\x1b[2K{}",
-        if has_artifacts {
+        if selecting_text() {
+            renderer.selection_mode_hint(columns)
+        } else if has_artifacts {
             renderer.composer_artifact_hotkeys(columns)
         } else {
             renderer.composer_hotkeys(columns)
@@ -13977,6 +14035,7 @@ fn crumb_keybindings() -> reedline::Keybindings {
             KeyCode::Char('o'),
             TOGGLE_LATEST_TOOL_OUTPUT,
         ),
+        (KeyModifiers::NONE, KeyCode::F(9), TOGGLE_SELECTION),
     ] {
         keybindings.add_binding(
             modifiers,
@@ -15562,6 +15621,8 @@ struct MouseCapturePause {
 
 impl MouseCapturePause {
     fn new(active: bool) -> io::Result<Self> {
+        // In selection mode capture is already off and must stay off.
+        let active = active && !selecting_text();
         if active {
             crossterm::execute!(io::stdout(), DisableMouseCapture)?;
         }
@@ -15671,32 +15732,33 @@ mod tests {
         AcpCommand, ArtifactModalAction, ArtifactModalBounds, COMPOSER_PLACEHOLDER, CaptureOutcome,
         ComposerDock, CrumbEditMode, CrumbHighlighter, CrumbPrompt, DiscoverySource, ExecOutput,
         ExecRequest, ExitGesture, MarketplaceContent, PausedSubmission, PendingComposerArtifacts,
-        Renderer, SessionCommandContext, SteeringAction, TerminalModeTracker, TranscriptCapture,
-        TranscriptLine, TranscriptScroll, TranscriptState, UiSettings, active_scroll_direction,
-        agent_config_location, aligned_composer_prompt, apply_builtin_model_packs,
-        apply_exec_overrides, artifact_modal_action, builtin_agent_config, bundled_catalog,
-        compact_folder, completion_footer_frame, completion_menu_composer_frame,
-        completion_overlay_rows, composer_anchor_row, composer_anchor_sequence,
-        composer_placeholder_for, composer_visual_rows, configure_permissions, configure_plugin,
-        crumb_keybindings, effort_display_name, effort_wire_name,
-        ensure_single_release_skill_install, exact_skill_manifest_url, exact_skill_run_config,
-        failed_command_recovery, finished_tool_activity, fixed_footer_frame,
-        follow_up_composer_row, follow_up_cursor_sequence, format_peer_discarded_file,
-        format_peer_imported_file, format_peer_inbox, format_peer_inspection,
-        format_peer_quarantined_file, format_peer_task, handle_skill_command,
-        initial_agent_activity, install_marketplace_package, load_exact_skill_manifest,
-        marketplace_update_blocker, normalize_bundled_skill_install, openrouter_preset,
-        parse_acp_command, parse_cli_skill_run, parse_credential_reference, parse_exec_request,
-        parse_interactive_skill_run, parse_paused_submission, parse_provider_header,
-        parse_resume_session_argument, read_agent_config, read_bounded_response,
-        register_local_skill, render_skill_discovery_search, resolve_memory_keep,
-        sanitize_completion_menu_body, sanitize_transcript_output, select_discovery_skill,
-        select_text_model, set_skill_enabled, shell_blast_radius, shell_tool_config,
-        should_auto_enable_rtk, show_graph, show_instance, show_marketplace, show_memory,
-        show_profile_with_stores, status_tone_for_output, stream_event, suggestion_width,
-        transcript_activity_row, unregister_local_skill, validate_marketplace_path,
-        validate_marketplace_response, visible_tool_activity, workspace_read_host,
-        write_block_with_line_break, write_bounded_response_delta_for_width, write_stream_event,
+        Renderer, SessionCommandContext, SteeringAction, TerminalModeTracker, TranscriptAction,
+        TranscriptCapture, TranscriptLine, TranscriptScroll, TranscriptState, UiSettings,
+        active_scroll_direction, active_transcript_action, agent_config_location,
+        aligned_composer_prompt, apply_builtin_model_packs, apply_exec_overrides,
+        artifact_modal_action, builtin_agent_config, bundled_catalog, compact_folder,
+        completion_footer_frame, completion_menu_composer_frame, completion_overlay_rows,
+        composer_anchor_row, composer_anchor_sequence, composer_placeholder_for,
+        composer_visual_rows, configure_permissions, configure_plugin, crumb_keybindings,
+        effort_display_name, effort_wire_name, ensure_single_release_skill_install,
+        exact_skill_manifest_url, exact_skill_run_config, failed_command_recovery,
+        finished_tool_activity, fixed_footer_frame, follow_up_composer_row,
+        follow_up_cursor_sequence, format_peer_discarded_file, format_peer_imported_file,
+        format_peer_inbox, format_peer_inspection, format_peer_quarantined_file, format_peer_task,
+        handle_skill_command, initial_agent_activity, install_marketplace_package,
+        load_exact_skill_manifest, marketplace_update_blocker, normalize_bundled_skill_install,
+        openrouter_preset, parse_acp_command, parse_cli_skill_run, parse_credential_reference,
+        parse_exec_request, parse_interactive_skill_run, parse_paused_submission,
+        parse_provider_header, parse_resume_session_argument, read_agent_config,
+        read_bounded_response, register_local_skill, render_skill_discovery_search,
+        resolve_memory_keep, sanitize_completion_menu_body, sanitize_transcript_output,
+        select_discovery_skill, select_text_model, selecting_text, set_skill_enabled,
+        shell_blast_radius, shell_tool_config, should_auto_enable_rtk, show_graph, show_instance,
+        show_marketplace, show_memory, show_profile_with_stores, status_tone_for_output,
+        stream_event, suggestion_width, transcript_activity_row, unregister_local_skill,
+        validate_marketplace_path, validate_marketplace_response, visible_tool_activity,
+        workspace_read_host, write_block_with_line_break, write_bounded_response_delta_for_width,
+        write_stream_event,
     };
     use super::{
         POLLINATIONS_CONNECTORS_ID, POLLINATIONS_CONNECTORS_SETUP, POLLINATIONS_CONNECTORS_URL,
@@ -17138,6 +17200,16 @@ mod tests {
         // Plain End stays with the input line.
         let end = TerminalEvent::Key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
         assert!(active_scroll_direction(&end).is_none());
+    }
+
+    #[test]
+    fn f9_toggles_text_selection_during_a_turn() {
+        let f9 = TerminalEvent::Key(KeyEvent::new(KeyCode::F(9), KeyModifiers::NONE));
+        assert!(matches!(
+            active_transcript_action(&f9),
+            Some(TranscriptAction::ToggleSelection)
+        ));
+        assert!(!selecting_text());
     }
 
     #[test]

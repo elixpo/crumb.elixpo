@@ -518,10 +518,23 @@ impl Renderer {
         } else if terminal_width < 80 {
             "Enter send · Tab complete · PgUp/PgDn · / commands"
         } else {
-            "Enter send · Shift+Enter newline · Ctrl+Enter queue · PgUp/PgDn · Tab · @ · / · ?"
+            "Enter send · Shift+Enter newline · Ctrl+Enter queue · PgUp/PgDn · F9 select · / · ?"
         };
         let guide = fit_terminal_text(guide, usize::from(terminal_width.saturating_sub(2)));
         self.paint(&format!("  {guide}"), "2")
+    }
+
+    /// Replaces the keyboard guide while the terminal, not Crumb, owns the
+    /// mouse so text can be selected and copied.
+    #[must_use]
+    pub fn selection_mode_hint(&self, terminal_width: u16) -> String {
+        let guide = if terminal_width < 52 {
+            "Selecting text · F9 back"
+        } else {
+            "Selecting text · drag to select, copy with your terminal · F9 back to scrolling"
+        };
+        let guide = fit_terminal_text(guide, usize::from(terminal_width.saturating_sub(2)));
+        format!("  {}", self.paint(&guide, "33"))
     }
 
     /// Renders the persistent keyboard guide when the composer owns artifacts.
@@ -3543,6 +3556,23 @@ mod tests {
             renderer.peer_approval_prompt("share_peer_file", "fedcba9876543210", Some("Oreo")),
             "Peer communication approval required for share_peer_file, request fedcba987654. Enter or y allows this exchange once; n or escape denies. Selected peer: Oreo."
         );
+    }
+
+    #[test]
+    fn selection_mode_hint_names_the_way_back() {
+        let renderer = Renderer::new(UiSettings {
+            color: false,
+            output: OutputMode::Plain,
+            motion: MotionMode::Reduced,
+            branding: BrandingMode::Disabled,
+        });
+        assert!(
+            renderer
+                .selection_mode_hint(100)
+                .contains("F9 back to scrolling")
+        );
+        assert!(renderer.selection_mode_hint(40).contains("F9 back"));
+        assert!(renderer.composer_hotkeys(100).contains("F9 select"));
     }
 
     #[test]
