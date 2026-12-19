@@ -93,7 +93,7 @@ pub(crate) fn parse(arguments: &[std::ffi::OsString]) -> Result<Option<McpComman
         ["remove", id] => McpCommand::Remove((*id).to_owned()),
         ["add", id, rest @ ..] => {
             let (url, options) = match rest {
-                [url, options @ ..] if !url.starts_with("--") => (Some(*url), options),
+                [url, options @ ..] if url.contains("://") => (Some(*url), options),
                 options => (None, options),
             };
             let url = match url {
@@ -339,6 +339,8 @@ mod tests {
         );
         for invalid in [
             "mcp add unknown-service",
+            "mcp add linear -x",
+            "mcp add linear org:read",
             "mcp add linear https://x.test --scope",
             "mcp add linear https://x.test --token abc",
             "mcp login",

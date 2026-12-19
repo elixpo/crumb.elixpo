@@ -17,7 +17,8 @@ release, behavior and interfaces may change without compatibility guarantees.
   the server advertises it.
 - Without a keyring (headless Linux, builds without one) sign-ins are kept
   in owner-only files under `~/.crumb/mcp-oauth` instead of failing after
-  the browser step.
+  the browser step. On Unix a sign-in file that others can read is refused,
+  and `crumb mcp login` asks you to sign in again.
 
 ## 1.8.0 - 2026-12-16
 

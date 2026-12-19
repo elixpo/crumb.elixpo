@@ -158,9 +158,11 @@ impl OAuthTokenStore for KeyringTokenStore {
 }
 
 /// Sign-ins in owner-only files, one per server, for systems without a
-/// credential store (headless Linux, the Debian build). Files are created
-/// with mode 0600 in a 0700 directory, like an SSH key, and a file others
-/// can read is refused rather than used.
+/// credential store (headless Linux, the Debian build). On Unix, files are
+/// created with mode 0600 in a 0700 directory, like an SSH key, and a file
+/// others can read or write is refused rather than used. Elsewhere the files
+/// rely on the home directory's own access control; Windows and macOS
+/// normally have a keyring, so this fallback is rarely reached there.
 #[derive(Clone, Debug)]
 pub struct FileTokenStore {
     directory: PathBuf,
@@ -215,10 +217,25 @@ impl OAuthTokenStore for FileTokenStore {
             directory.mode(0o700);
         }
         directory.create(&self.directory).map_err(unavailable)?;
+        // DirBuilder's mode only applies to a directory it creates; an
+        // existing one is narrowed too.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&self.directory, fs::Permissions::from_mode(0o700))
+                .map_err(unavailable)?;
+        }
         let path = self.path(&grant.resource);
         let partial = path.with_extension("json.partial");
+        // A leftover partial file could carry wider permissions; the mode
+        // below only applies to a file this call creates.
+        if let Err(error) = fs::remove_file(&partial)
+            && error.kind() != ErrorKind::NotFound
+        {
+            return Err(unavailable(error));
+        }
         let mut options = fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
+        options.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -1289,6 +1306,21 @@ mod tests {
         let parsed = parse_protected_resource(&origin, &server, "https://mcp.example.com/mcp")
             .expect("an origin-wide resource covers its paths");
         assert_eq!(parsed.resource_indicator, "https://mcp.example.com");
+
+        // Vercel advertises its root with a trailing slash; it is sent as
+        // spelled while sign-ins stay keyed by the canonical URL.
+        let vercel = Url::parse("https://mcp.vercel.com").expect("url");
+        let slash = json!({
+            "resource": "https://mcp.vercel.com/",
+            "authorization_servers": ["https://vercel.com"]
+        });
+        let parsed = parse_protected_resource(
+            &slash,
+            &vercel,
+            &canonical_resource("https://mcp.vercel.com").expect("canonical"),
+        )
+        .expect("a trailing slash is the same server");
+        assert_eq!(parsed.resource_indicator, "https://mcp.vercel.com/");
     }
 
     #[test]
