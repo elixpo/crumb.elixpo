@@ -40,19 +40,18 @@ pub(crate) fn record_connections(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     for server in servers.iter().filter(|server| server.enabled) {
-        let connection = match diagnostics
+        let failure = diagnostics
             .iter()
-            .find(|diagnostic| diagnostic.server_id == server.id)
-        {
-            Some(diagnostic) => Connection::Failed(diagnostic.message.clone()),
-            None => {
-                let prefix = format!("mcp__{}__", server.id);
-                Connection::Connected {
-                    tools: host
-                        .tools()
-                        .filter(|tool| tool.name.starts_with(&prefix))
-                        .count(),
-                }
+            .find(|diagnostic| diagnostic.server_id == server.id);
+        let connection = if let Some(diagnostic) = failure {
+            Connection::Failed(diagnostic.message.clone())
+        } else {
+            let prefix = format!("mcp__{}__", server.id);
+            Connection::Connected {
+                tools: host
+                    .tools()
+                    .filter(|tool| tool.name.starts_with(&prefix))
+                    .count(),
             }
         };
         connections.insert(server.id.clone(), connection);
