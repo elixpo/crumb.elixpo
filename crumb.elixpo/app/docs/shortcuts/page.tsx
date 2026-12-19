@@ -24,6 +24,7 @@ export default function ShortcutsPage() {
       [<span key="9"><K>PgUp</K> / <K>PgDn</K></span>, 'Scroll the conversation half a screen. The mouse wheel scrolls too.'],
       [<span key="11"><K>Ctrl + Home</K> / <K>Ctrl + End</K></span>, 'Jump to the oldest or the latest output.'],
       [<K key="12">Ctrl + O</K>, 'Expand or collapse the latest tool output. Click a tool output row to toggle that one.'],
+      [<K key="13">F9</K>, "Select text: the terminal takes the mouse so you can select and copy. Press F9 again to scroll with the wheel."],
       [<K key="10">Ctrl + C</K>, 'Clear what you typed.'],
     ]} />
 
@@ -32,9 +33,9 @@ export default function ShortcutsPage() {
     <OptionTable head={['Keys', 'Action']} rows={[
       [<K key="1">Enter</K>, 'Steer: send the follow-up now, and the agent takes it into account.'],
       [<K key="2">Ctrl + Enter</K>, 'Queue: send the follow-up after the current request finishes.'],
-      [<span key="3"><K>Esc</K> or <K>Ctrl + U</K></span>, 'Clear the follow-up.'],
-      [<K key="4">Ctrl + C</K>, 'Cancel the request, its tools and any command running underneath. Press it again to get the prompt back at once.'],
-      [<span key="6"><K>PgUp</K> / <K>PgDn</K> / <K>Ctrl + O</K></span>, 'Scroll the conversation and expand tool output, as while typing.'],
+      [<K key="3">Ctrl + U</K>, 'Clear the follow-up.'],
+      [<span key="4"><K>Esc</K> or <K>Ctrl + C</K></span>, 'Cancel the request, its tools and any command running underneath. Press it again to get the prompt back at once. With a follow-up typed, Esc clears it first.'],
+      [<span key="6"><K>PgUp</K> / <K>PgDn</K> / <K>Ctrl + O</K> / <K>F9</K></span>, 'Scroll the conversation, expand tool output and select text, as while typing.'],
       [<K key="5">Ctrl + B</K>, 'Detach a request to another Crumb instance into the background.'],
     ]} />
 

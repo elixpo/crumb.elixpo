@@ -419,6 +419,12 @@ mod tests {
             ))
         );
         assert_eq!(
+            normal.find_binding(KeyModifiers::NONE, KeyCode::F(9)),
+            Some(ReedlineEvent::ExecuteHostCommand(
+                crate::TOGGLE_SELECTION.to_owned()
+            ))
+        );
+        assert_eq!(
             normal.find_binding(KeyModifiers::NONE, KeyCode::Char('/')),
             None
         );
