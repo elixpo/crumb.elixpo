@@ -585,6 +585,13 @@ impl Renderer {
         )
     }
 
+    /// Whether output is for a screen reader, which gets plain lists
+    /// instead of drawn panels.
+    #[must_use]
+    pub fn is_screen_reader(&self) -> bool {
+        self.settings.output == OutputMode::ScreenReader
+    }
+
     /// Renders the persistent state row immediately below the composer.
     #[must_use]
     pub fn composer_idle_status(&self) -> String {

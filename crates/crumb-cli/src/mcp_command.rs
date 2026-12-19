@@ -13,7 +13,7 @@ use crumb_agent::{McpOAuth, McpServer, McpTransport};
 use crumb_mcp::oauth::{self, CLIENT_METADATA_URL, LoginRequest};
 use crumb_mcp::{DefaultTokenStore, KeyringTokenStore, OAuthTokenStore};
 
-pub(crate) const USAGE: &str = "usage: crumb mcp serve|list|add <id> [<url>] [--scope <scope>]...|login <id>|logout <id>|remove <id>";
+pub(crate) const USAGE: &str = "usage: crumb mcp serve|list|add <id> [<url>] [--scope <scope>]...|login <id>|logout <id>|enable <id>|disable <id>|remove <id>";
 
 /// Remote MCP servers whose sign-in discovery Crumb has checked: each
 /// publishes OAuth metadata with PKCE and accepts dynamic registration.
@@ -38,7 +38,7 @@ fn known_server(id: &str) -> Option<&'static str> {
         .map(|(_, url)| *url)
 }
 
-fn known_names() -> String {
+pub(crate) fn known_names() -> String {
     KNOWN_SERVERS
         .iter()
         .map(|(id, _)| *id)
@@ -70,6 +70,8 @@ pub(crate) enum McpCommand {
     },
     Login(String),
     Logout(String),
+    Enable(String),
+    Disable(String),
     Remove(String),
 }
 
@@ -90,6 +92,8 @@ pub(crate) fn parse(arguments: &[std::ffi::OsString]) -> Result<Option<McpComman
         ["list"] => McpCommand::List,
         ["login", id] => McpCommand::Login((*id).to_owned()),
         ["logout", id] => McpCommand::Logout((*id).to_owned()),
+        ["enable", id] => McpCommand::Enable((*id).to_owned()),
+        ["disable", id] => McpCommand::Disable((*id).to_owned()),
         ["remove", id] => McpCommand::Remove((*id).to_owned()),
         ["add", id, rest @ ..] => {
             let (url, options) = match rest {
@@ -134,6 +138,8 @@ pub(crate) fn run(command: McpCommand, cwd: &Path, writer: &mut dyn Write) -> Re
         McpCommand::Add { id, url, scopes } => add(cwd, &id, url, scopes, writer),
         McpCommand::Login(id) => login(cwd, &id, store, writer),
         McpCommand::Logout(id) => logout(cwd, &id, store, writer),
+        McpCommand::Enable(id) => set_enabled(cwd, &id, true, writer),
+        McpCommand::Disable(id) => set_enabled(cwd, &id, false, writer),
         McpCommand::Remove(id) => remove(cwd, &id, store, writer),
     }
 }
@@ -170,32 +176,20 @@ fn list(cwd: &Path, store: &dyn OAuthTokenStore, writer: &mut dyn Write) -> Resu
         )?;
         return Ok(());
     }
-    for server in &servers {
+    for (server, status) in servers
+        .iter()
+        .zip(crate::mcp_panel::status_lines(&servers, store))
+    {
         let target = match server.transport {
             McpTransport::Stdio => server.command.display().to_string(),
             McpTransport::StreamableHttp => server.url.clone().unwrap_or_default(),
         };
-        let auth = if server.oauth.is_some() {
-            match server
-                .url
-                .as_deref()
-                .map(|url| oauth::canonical_resource(url).and_then(|key| store.load(&key)))
-            {
-                Some(Ok(Some(_))) => "signed in",
-                Some(Ok(None)) => "not signed in",
-                _ => "sign-in unavailable",
-            }
-        } else if server.credential.is_some() {
-            "credential"
+        let auth = if server.credential.is_some() {
+            " · credential"
         } else {
-            "no auth"
+            ""
         };
-        let state = if server.enabled {
-            "enabled"
-        } else {
-            "disabled"
-        };
-        writeln!(writer, "{}  {target}  {state} · {auth}", server.id)?;
+        writeln!(writer, "{status}  {target}{auth}")?;
     }
     Ok(())
 }
@@ -279,6 +273,26 @@ fn logout(cwd: &Path, id: &str, store: &dyn OAuthTokenStore, writer: &mut dyn Wr
     Ok(())
 }
 
+fn set_enabled(cwd: &Path, id: &str, enabled: bool, writer: &mut dyn Write) -> Result<()> {
+    find_server(cwd, id)?;
+    crate::update_agent_config(cwd, |config| {
+        for server in config
+            .mcp_servers
+            .iter_mut()
+            .filter(|server| server.id == id)
+        {
+            server.enabled = enabled;
+        }
+        Ok(())
+    })?;
+    writeln!(
+        writer,
+        "{} MCP server `{id}`; this applies from the next request.",
+        if enabled { "Enabled" } else { "Disabled" }
+    )?;
+    Ok(())
+}
+
 fn remove(cwd: &Path, id: &str, store: &dyn OAuthTokenStore, writer: &mut dyn Write) -> Result<()> {
     let server = find_server(cwd, id)?;
     crate::update_agent_config(cwd, |config| {
@@ -316,6 +330,14 @@ mod tests {
         assert_eq!(
             parse(&words("mcp login linear")).expect("parses"),
             Some(McpCommand::Login("linear".to_owned()))
+        );
+        assert_eq!(
+            parse(&words("mcp disable linear")).expect("parses"),
+            Some(McpCommand::Disable("linear".to_owned()))
+        );
+        assert_eq!(
+            parse(&words("mcp enable linear")).expect("parses"),
+            Some(McpCommand::Enable("linear".to_owned()))
         );
         assert_eq!(
             parse(&words(

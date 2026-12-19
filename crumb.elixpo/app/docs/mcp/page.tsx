@@ -38,6 +38,11 @@ export default function McpPage() {
       [<code key="6">enabled</code>, <>Whether the server starts. Turn it on with <code>/plugins enable</code>.</>, <code key="f">false</code>],
     ]} />
 
+    <h2 id="panel">Manage servers inside Crumb</h2>
+    <p><code>/mcp</code> opens a panel with every server in the project and its status: connected (with how many tools it offers), needs sign-in, failed (with the error), disabled, or connecting on the next request. Pick a server with the arrow keys or the mouse and press <kbd>Enter</kbd> for its actions, or use <kbd>l</kbd> sign in, <kbd>o</kbd> sign out, <kbd>e</kbd> enable or disable, and <kbd>x</kbd> remove. Signing in opens your browser. Servers connect at the start of each request, so a change applies from the next one without restarting Crumb. The panel never shows tokens; with a screen reader, or when output is not a terminal, <code>/mcp</code> prints the same list as text.</p>
+    <Code>{'/mcp\n/mcp add linear\n/mcp login linear\n/mcp list'}</Code>
+    <p>The same commands work outside the terminal as <code>crumb mcp add|login|logout|enable|disable|remove|list</code>.</p>
+
     <h2 id="enable">Turn it on and grant tools</h2>
     <Code>{'/plugins enable files\n/plugins allow mcp__files__read_file\n/plugins deny mcp__files__write_file'}</Code>
     <p>Adding a server turns nothing on by itself. Under <code>sensitive-only</code> and <code>always-ask</code>, MCP tools ask for approval unless you grant them; local servers count as running a program, HTTP servers as network access. See <Link href="/docs/permissions">Approvals</Link>.</p>

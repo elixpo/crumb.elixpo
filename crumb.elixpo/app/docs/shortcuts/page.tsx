@@ -54,6 +54,7 @@ export default function ShortcutsPage() {
       [<span key="1"><K>↑</K> / <K>↓</K></span>, 'Move.'],
       [<K key="2">Enter</K>, 'Open or resume the selected item.'],
       [<span key="3"><K>r</K> / <K>a</K></span>, 'In the session picker: rename, or archive and restore.'],
+      [<span key="5"><K>l</K> / <K>o</K> / <K>e</K> / <K>x</K></span>, <>In the <code>/mcp</code> panel: sign in, sign out, enable or disable, and remove the selected server.</>],
       [<K key="4">Esc</K>, 'Close.'],
     ]} />
 
