@@ -15,6 +15,7 @@ reason to standard error and exits with a non-zero status.
 | [`crumb skill`](#crumb-skill) | List, search, install and run skills |
 | [`crumb auth`](#crumb-auth) | Sign in, check or sign out |
 | [`crumb acp`](#crumb-acp) | Serve editors over the Agent Client Protocol |
+| [`crumb mcp`](#crumb-mcp) | List, add, sign in to, sign out of and remove external MCP servers |
 | [`crumb mcp serve`](#crumb-mcp-serve) | Serve Crumb's tools over MCP |
 | [`crumb review export`](#crumb-review-export) | Export edit checkpoints as JSON |
 | [`crumb completions`](#crumb-completions) | Print a shell completion script |
@@ -115,6 +116,48 @@ crumb acp [--approvals always-ask|sensitive-only|full-access]
 ```
 
 See [In your editor](../../README.md#in-your-editor-agent-client-protocol).
+
+## `crumb mcp`
+
+Manages the external MCP servers the agent can use. These commands change the
+current project's `.crumb/agent.json` and the saved sign-ins; they do not call a
+model.
+
+```bash
+crumb mcp list
+crumb mcp add <id> [<url>] [--scope <scope>]...
+crumb mcp login <id>
+crumb mcp logout <id>
+crumb mcp remove <id>
+```
+
+- `list` prints one line per server with its id, address, whether it is enabled
+  and its sign-in state (`signed in`, `not signed in`, `credential` or
+  `no auth`). With no servers it says how to add one.
+- `add` records a server that signs in with OAuth and prints the next step. These
+  ids need no URL: `atlassian`, `context7`, `gitlab`, `huggingface`, `linear`,
+  `neon`, `notion`, `sentry`, `supabase` and `vercel`. Any other server needs its
+  URL. `--scope` can be repeated to ask for specific scopes. Adding an id that
+  already exists fails.
+- `login` opens your browser to sign in and waits up to five minutes for you to
+  come back.
+- `logout` deletes the saved sign-in for the server. The server stays listed.
+- `remove` deletes the server from the project and its saved sign-in.
+
+```bash
+crumb mcp add linear
+crumb mcp login linear
+crumb mcp add docs https://mcp.example.com/mcp --scope read
+crumb mcp list
+```
+
+The server entry goes into `.crumb/agent.json`, which only records that the
+server signs in. Tokens are not stored in the project folder: they go to the
+operating system keyring, or to owner-only files under `~/.crumb/mcp-oauth`
+where there is no keyring. Never paste a token into a command or an issue.
+
+See [MCP connectors](../development/mcp-connectors.md) for how sign-in works for
+each server.
 
 ## `crumb mcp serve`
 
