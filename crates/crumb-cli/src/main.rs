@@ -1538,7 +1538,7 @@ fn run_managed_repl(resume_session: Option<&str>) -> Result<ReplOutcome> {
             dispatch_repl_event(event, &mut context)?
         };
         writer.flush()?;
-        transcript.record_output(&writer.into_capture())?;
+        transcript.record_output(&writer.into_capture(), submitted_input.as_deref())?;
         transcript.refresh_context_header(platform, &cwd, agent_runtime.as_ref())?;
         match outcome {
             Some(ReplOutcome::Exit) => {
@@ -2238,13 +2238,21 @@ impl FullscreenTranscript {
         Ok(())
     }
 
-    fn record_output(&mut self, output: &[u8]) -> io::Result<()> {
+    /// Adds what a submitted line printed to the transcript. Slash-command
+    /// output is styled by its shape; shell output is kept exactly as is.
+    fn record_output(&mut self, output: &[u8], input: Option<&str>) -> io::Result<()> {
         if self.enabled && !output.is_empty() {
+            let output = String::from_utf8_lossy(output);
+            let output = if input.is_some_and(|input| input.trim_start().starts_with('/')) {
+                self.renderer.command_output(&output.replace("\r\n", "\n"))
+            } else {
+                output.into_owned()
+            };
             let mut state = self
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.append(&String::from_utf8_lossy(output));
+            state.append(&output);
             render_transcript_view(&state, self.renderer, self.header_rows)?;
         }
         Ok(())
