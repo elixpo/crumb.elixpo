@@ -1390,25 +1390,92 @@ impl Renderer {
             }
             return prompt;
         }
-        let detail_line = detail.map_or_else(String::new, |detail| {
-            format!("\n     {}", self.paint(detail, "36;1"))
-        });
-        let preview = preview.map_or_else(String::new, |preview| format!("\n{preview}"));
+        let mut prompt = self.approval_header("Allow", name, &format!("{risk} · {short_digest}"));
+        if let Some(detail) = detail {
+            prompt.push_str(&self.approval_detail(detail));
+        }
+        if let Some(preview) = preview {
+            let _ = write!(prompt, "\n{preview}");
+        }
+        prompt.push_str(&self.approval_keys(APPROVAL_KEYS_SAVING));
+        prompt
+    }
+
+    /// The first row of an approval prompt: the question, the tool and what
+    /// identifies the request, on a yellow rail that sets it apart from the
+    /// turn's activity.
+    fn approval_header(&self, question: &str, name: &str, meta: &str) -> String {
         format!(
-            "  {}  {}\n  {} {}{}{}\n     {}\n     {}\n     {}",
-            self.paint("[ CRUMB ]", "38;2;255;255;204;48;5;53;1"),
-            self.paint("Allow this tool once?", "33;1"),
-            self.paint("╰──▶", "33;1"),
-            self.paint(name, "1"),
-            detail_line,
-            preview,
-            self.paint(&format!("risk {risk} · request {short_digest}"), "2"),
-            self.paint("Enter/y once · n/Esc deny · PgUp/PgDn scroll", "2"),
-            self.paint(
-                "saved for this project: a always allow this tool · s ask only when sensitive · f full access",
-                "2",
-            )
+            "  {}  {} {} {}",
+            self.paint("│", "33"),
+            self.paint("?", "33;1"),
+            self.paint(&format!("{question} {name}"), "1"),
+            self.paint(&format!("· {meta}"), "2")
         )
+    }
+
+    fn approval_detail(&self, detail: &str) -> String {
+        format!(
+            "\n  {}    {}",
+            self.paint("│", "33"),
+            self.paint(detail, "36;1")
+        )
+    }
+
+    fn approval_keys(&self, keys: &str) -> String {
+        format!("\n  {}    {}", self.paint("│", "33"), self.paint(keys, "2"))
+    }
+
+    /// The fixed bottom row while an approval waits: every choice and its
+    /// key, cut down to fit `terminal_width`. `saving` offers the choices
+    /// that are saved for the project.
+    #[must_use]
+    pub fn approval_choice_bar(&self, terminal_width: u16, saving: bool) -> String {
+        let tiers: &[&[(&str, &str)]] = if saving {
+            &[
+                &[
+                    ("Enter/y", "once"),
+                    ("a", "always this tool"),
+                    ("s", "ask only when sensitive"),
+                    ("f", "full access"),
+                    ("n/Esc", "deny"),
+                    ("PgUp/PgDn", "scroll"),
+                ],
+                &[
+                    ("y", "once"),
+                    ("a", "always"),
+                    ("s", "sensitive only"),
+                    ("f", "full access"),
+                    ("n", "deny"),
+                ],
+                &[("y", "once"), ("n", "deny"), ("a/s/f", "save")],
+            ]
+        } else {
+            &[
+                &[
+                    ("Enter/y", "allow once"),
+                    ("n/Esc", "deny"),
+                    ("PgUp/PgDn", "scroll"),
+                ],
+                &[("y", "allow"), ("n", "deny")],
+            ]
+        };
+        let available = usize::from(terminal_width.saturating_sub(2));
+        let Some(tier) = tiers
+            .iter()
+            .find(|tier| approval_choices_text(tier).chars().count() <= available)
+        else {
+            let last = tiers.last().copied().unwrap_or_default();
+            let text = fit_terminal_text(&approval_choices_text(last), available);
+            return format!("  {}", self.paint(&text, "33"));
+        };
+        let separator = self.paint(FOOTER_SEPARATOR, "2");
+        let choices = tier
+            .iter()
+            .map(|(key, label)| format!("{} {}", self.paint(key, "33;1"), self.paint(label, "2")))
+            .collect::<Vec<_>>()
+            .join(&separator);
+        format!("  {choices}")
     }
 
     /// Renders a one-shot approval for an action other people will see. The
@@ -1422,22 +1489,15 @@ impl Renderer {
                 "Approval required for {name}, which posts publicly as you, request {short_digest}. {preview}. Enter or y allows this once; n or escape denies."
             );
         }
-        let mut prompt = format!(
-            "  {}  {}\n  {} {}",
-            self.paint("[ CRUMB ]", "38;2;255;255;204;48;5;53;1"),
-            self.paint("Post this as you?", "33;1"),
-            self.paint("╰──▶", "33;1"),
-            self.paint(name, "1"),
+        let mut prompt = self.approval_header(
+            "Post as you ·",
+            name,
+            &format!("always asks · {short_digest}"),
         );
         for line in preview.lines() {
-            let _ = write!(prompt, "\n     {}", self.paint(line, "36;1"));
+            prompt.push_str(&self.approval_detail(line));
         }
-        let _ = write!(
-            prompt,
-            "\n     {}\n     {}",
-            self.paint(&format!("always asks · request {short_digest}"), "2"),
-            self.paint("Enter/y once · n/Esc deny", "2"),
-        );
+        prompt.push_str(&self.approval_keys(APPROVAL_KEYS_ONCE));
         prompt
     }
 
@@ -1455,22 +1515,16 @@ impl Renderer {
             }
             return prompt;
         }
-        let peer_line = peer.map_or_else(String::new, |peer| {
-            format!("\n     {}", self.paint(&format!("peer {peer}"), "36;1"))
-        });
-        format!(
-            "  {}  {}\n  {} {}{}\n     {}\n     {}",
-            self.paint("[ CRUMB ]", "38;2;255;255;204;48;5;53;1"),
-            self.paint("Allow this peer exchange once?", "33;1"),
-            self.paint("╰──▶", "33;1"),
-            self.paint(name, "1"),
-            peer_line,
-            self.paint(
-                &format!("risk peer communication · request {short_digest}"),
-                "2"
-            ),
-            self.paint("Enter/y once · n/Esc deny", "2"),
-        )
+        let mut prompt = self.approval_header(
+            "Allow",
+            name,
+            &format!("peer communication · {short_digest}"),
+        );
+        if let Some(peer) = peer {
+            prompt.push_str(&self.approval_detail(&format!("peer {peer}")));
+        }
+        prompt.push_str(&self.approval_keys(APPROVAL_KEYS_ONCE));
+        prompt
     }
 
     /// Starts a single-line terminal activity animation.
@@ -1664,6 +1718,22 @@ fn compact_tokens(tokens: u64) -> String {
 }
 
 const FOOTER_SEPARATOR: &str = " · ";
+
+/// The keys an approval prompt lists when its answer can be saved.
+const APPROVAL_KEYS_SAVING: &str =
+    "Enter/y once · a always this tool · s ask only when sensitive · f full access · n/Esc deny";
+
+/// The keys a one-shot approval prompt lists.
+const APPROVAL_KEYS_ONCE: &str = "Enter/y once · n/Esc deny";
+
+/// Approval choices as plain text, used to measure a choice-bar tier.
+fn approval_choices_text(choices: &[(&str, &str)]) -> String {
+    choices
+        .iter()
+        .map(|(key, label)| format!("{key} {label}"))
+        .collect::<Vec<_>>()
+        .join(FOOTER_SEPARATOR)
+}
 
 /// A clickable item in the fullscreen footer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -3165,6 +3235,39 @@ mod tests {
     }
 
     #[test]
+    fn approval_choice_bar_fits_the_terminal() {
+        let renderer = Renderer::new(UiSettings {
+            color: false,
+            output: OutputMode::Plain,
+            motion: MotionMode::Reduced,
+            branding: BrandingMode::Disabled,
+        });
+
+        assert_eq!(
+            renderer.approval_choice_bar(140, true),
+            "  Enter/y once · a always this tool · s ask only when sensitive · f full access · n/Esc deny · PgUp/PgDn scroll"
+        );
+        assert_eq!(
+            renderer.approval_choice_bar(80, true),
+            "  y once · a always · s sensitive only · f full access · n deny"
+        );
+        assert_eq!(
+            renderer.approval_choice_bar(40, true),
+            "  y once · n deny · a/s/f save"
+        );
+        assert_eq!(
+            renderer.approval_choice_bar(80, false),
+            "  Enter/y allow once · n/Esc deny · PgUp/PgDn scroll"
+        );
+        for width in [12, 20, 30, 50, 70, 100] {
+            for saving in [true, false] {
+                let bar = renderer.approval_choice_bar(width, saving);
+                assert!(bar.chars().count() <= usize::from(width), "{width}: {bar}");
+            }
+        }
+    }
+
+    #[test]
     fn active_footer_keeps_steering_controls_visible() {
         let renderer = Renderer::new(UiSettings {
             color: false,
@@ -3529,7 +3632,7 @@ mod tests {
                 "0123456789abcdef",
                 None
             ),
-            "  [ CRUMB ]  Allow this tool once?\n  ╰──▶ write_file\n     risk workspace write · request 0123456789ab\n     Enter/y once · n/Esc deny · PgUp/PgDn scroll\n     saved for this project: a always allow this tool · s ask only when sensitive · f full access"
+            "  │  ? Allow write_file · workspace write · 0123456789ab\n  │    Enter/y once · a always this tool · s ask only when sensitive · f full access · n/Esc deny"
         );
         assert_eq!(
             renderer.agent_approval_prompt(
@@ -3538,7 +3641,7 @@ mod tests {
                 "0123456789abcdef",
                 Some("$ cargo test --workspace")
             ),
-            "  [ CRUMB ]  Allow this tool once?\n  ╰──▶ run_shell\n     $ cargo test --workspace\n     risk process execution · request 0123456789ab\n     Enter/y once · n/Esc deny · PgUp/PgDn scroll\n     saved for this project: a always allow this tool · s ask only when sensitive · f full access"
+            "  │  ? Allow run_shell · process execution · 0123456789ab\n  │    $ cargo test --workspace\n  │    Enter/y once · a always this tool · s ask only when sensitive · f full access · n/Esc deny"
         );
         assert_eq!(
             renderer.agent_tool_result("spawn_agents", true),
@@ -3550,7 +3653,7 @@ mod tests {
         );
         assert_eq!(
             renderer.peer_approval_prompt("send_peer_message", "0123456789abcdef", Some("Miso")),
-            "  [ CRUMB ]  Allow this peer exchange once?\n  ╰──▶ send_peer_message\n     peer Miso\n     risk peer communication · request 0123456789ab\n     Enter/y once · n/Esc deny"
+            "  │  ? Allow send_peer_message · peer communication · 0123456789ab\n  │    peer Miso\n  │    Enter/y once · n/Esc deny"
         );
         assert_eq!(
             renderer.outward_approval_prompt(
@@ -3558,7 +3661,7 @@ mod tests {
                 "0123456789abcdef",
                 "GitHub comment as you\nrepo   o/r\nbody:\n  │ Thanks"
             ),
-            "  [ CRUMB ]  Post this as you?\n  ╰──▶ github_write\n     GitHub comment as you\n     repo   o/r\n     body:\n       │ Thanks\n     always asks · request 0123456789ab\n     Enter/y once · n/Esc deny"
+            "  │  ? Post as you · github_write · always asks · 0123456789ab\n  │    GitHub comment as you\n  │    repo   o/r\n  │    body:\n  │      │ Thanks\n  │    Enter/y once · n/Esc deny"
         );
     }
 

@@ -6,7 +6,7 @@ use std::fs::OpenOptions;
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -5547,16 +5547,60 @@ fn refresh_active_footer(renderer: Renderer, fullscreen: bool) -> io::Result<()>
         return Ok(());
     }
     let (columns, rows) = size()?;
-    let guide = if selecting_text() {
-        renderer.selection_mode_hint(columns)
-    } else {
-        renderer.composer_active_hotkeys_with_agents(columns, ACTIVE_AGENTS.load(Ordering::Relaxed))
-    };
-    let frame = fixed_footer_frame(rows, &guide);
+    let frame = fixed_footer_frame(rows, &bottom_row_hint(renderer, columns, false));
     let _frame = crumb_ui::lock_terminal_output();
     let mut terminal = io::stderr();
     terminal.write_all(frame.as_bytes())?;
     terminal.flush()
+}
+
+/// What the bottom row offers right now. Every redraw goes through here, so
+/// a transcript update during a turn or an approval keeps the right keys.
+fn bottom_row_hint(renderer: Renderer, columns: u16, has_artifacts: bool) -> String {
+    if selecting_text() {
+        return renderer.selection_mode_hint(columns);
+    }
+    match APPROVAL_WAITING.load(Ordering::Relaxed) {
+        APPROVAL_ONE_SHOT => return renderer.approval_choice_bar(columns, false),
+        APPROVAL_SAVING => return renderer.approval_choice_bar(columns, true),
+        _ => {}
+    }
+    let agents = ACTIVE_AGENTS.load(Ordering::Relaxed);
+    if agents > 0 {
+        renderer.composer_active_hotkeys_with_agents(columns, agents)
+    } else if has_artifacts {
+        renderer.composer_artifact_hotkeys(columns)
+    } else {
+        renderer.composer_hotkeys(columns)
+    }
+}
+
+/// Which approval, if any, is waiting for a key; the bottom row shows its
+/// choices instead of the turn's keys.
+static APPROVAL_WAITING: AtomicU8 = AtomicU8::new(APPROVAL_NONE);
+const APPROVAL_NONE: u8 = 0;
+const APPROVAL_ONE_SHOT: u8 = 1;
+const APPROVAL_SAVING: u8 = 2;
+
+/// Shows an approval's choices in the bottom row until dropped.
+struct ApprovalChoiceBar;
+
+impl ApprovalChoiceBar {
+    fn show(saving: bool) -> Self {
+        let kind = if saving {
+            APPROVAL_SAVING
+        } else {
+            APPROVAL_ONE_SHOT
+        };
+        APPROVAL_WAITING.store(kind, Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for ApprovalChoiceBar {
+    fn drop(&mut self) {
+        APPROVAL_WAITING.store(APPROVAL_NONE, Ordering::Relaxed);
+    }
 }
 
 fn fixed_footer_frame(row: u16, content: &str) -> String {
@@ -5594,6 +5638,8 @@ fn resolve_tool_approval(
         )?;
         return Ok(());
     }
+    let choices = ApprovalChoiceBar::show(!one_shot_approval(pending.request().risk));
+    refresh_active_footer(renderer, terminal.fullscreen)?;
     let mut pending = Some(pending);
     while let Some(waiting) = pending.take() {
         let event = read_terminal_event()?;
@@ -5628,6 +5674,8 @@ fn resolve_tool_approval(
         let outcome = record_approval_answer(answer, waiting, workspace)?;
         record_turn_notice(&outcome, renderer, writer, terminal)?;
     }
+    drop(choices);
+    refresh_active_footer(renderer, terminal.fullscreen)?;
     Ok(())
 }
 
@@ -14114,13 +14162,7 @@ fn idle_composer_footer_frame(
     let _ = write!(
         frame,
         "\x1b[{terminal_rows};1H\x1b[2K{}",
-        if selecting_text() {
-            renderer.selection_mode_hint(columns)
-        } else if has_artifacts {
-            renderer.composer_artifact_hotkeys(columns)
-        } else {
-            renderer.composer_hotkeys(columns)
-        }
+        bottom_row_hint(renderer, columns, has_artifacts)
     );
     frame.push_str("\x1b[?7h");
     frame
