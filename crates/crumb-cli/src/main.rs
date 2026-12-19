@@ -1275,7 +1275,7 @@ fn register_external_mcp_servers(
             max_response_bytes: max_bytes,
             max_tools: 128,
         },
-        &(Arc::new(crumb_mcp::KeyringTokenStore) as Arc<dyn crumb_mcp::OAuthTokenStore>),
+        &mcp_command::token_store(),
         provider_projection::resolve_credential_secret,
     ));
     Ok(diagnostics)
