@@ -1318,7 +1318,7 @@ impl Renderer {
         let short_digest = digest.get(..12).unwrap_or(digest);
         if self.settings.output == OutputMode::ScreenReader {
             let mut prompt = format!(
-                "Approval required for {name}, risk {risk}, request {short_digest}. Enter or y allows once; a always allows this tool; s selects sensitive-only mode; f selects full access; n or escape denies."
+                "Approval required for {name}, risk {risk}, request {short_digest}. Enter or y allows once; n or escape denies. Saved for this project: a always allows this tool; s asks only for sensitive actions; f gives full access."
             );
             if let Some(detail) = detail {
                 let _ = write!(prompt, " Requested action: {detail}.");
@@ -1329,15 +1329,16 @@ impl Renderer {
             format!("\n     {}", self.paint(detail, "36;1"))
         });
         format!(
-            "  {}  {}\n  {} {}{}\n     {}\n     {}",
+            "  {}  {}\n  {} {}{}\n     {}\n     {}\n     {}",
             self.paint("[ CRUMB ]", "38;2;255;255;204;48;5;53;1"),
             self.paint("Allow this tool once?", "33;1"),
             self.paint("╰──▶", "33;1"),
             self.paint(name, "1"),
             detail_line,
             self.paint(&format!("risk {risk} · request {short_digest}"), "2"),
+            self.paint("Enter/y once · n/Esc deny · PgUp/PgDn scroll", "2"),
             self.paint(
-                "Enter/y once · a always allow tool · s sensitive · f full access · n/Esc deny",
+                "saved for this project: a always allow this tool · s ask only when sensitive · f full access",
                 "2",
             )
         )
@@ -3391,7 +3392,7 @@ mod tests {
                 "0123456789abcdef",
                 None
             ),
-            "  [ CRUMB ]  Allow this tool once?\n  ╰──▶ write_file\n     risk workspace write · request 0123456789ab\n     Enter/y once · a always allow tool · s sensitive · f full access · n/Esc deny"
+            "  [ CRUMB ]  Allow this tool once?\n  ╰──▶ write_file\n     risk workspace write · request 0123456789ab\n     Enter/y once · n/Esc deny · PgUp/PgDn scroll\n     saved for this project: a always allow this tool · s ask only when sensitive · f full access"
         );
         assert_eq!(
             renderer.agent_approval_prompt(
@@ -3400,7 +3401,7 @@ mod tests {
                 "0123456789abcdef",
                 Some("$ cargo test --workspace")
             ),
-            "  [ CRUMB ]  Allow this tool once?\n  ╰──▶ run_shell\n     $ cargo test --workspace\n     risk process execution · request 0123456789ab\n     Enter/y once · a always allow tool · s sensitive · f full access · n/Esc deny"
+            "  [ CRUMB ]  Allow this tool once?\n  ╰──▶ run_shell\n     $ cargo test --workspace\n     risk process execution · request 0123456789ab\n     Enter/y once · n/Esc deny · PgUp/PgDn scroll\n     saved for this project: a always allow this tool · s ask only when sensitive · f full access"
         );
         assert_eq!(
             renderer.agent_tool_result("spawn_agents", true),
@@ -3550,7 +3551,7 @@ mod tests {
                 "0123456789abcdef",
                 None
             ),
-            "Approval required for write_file, risk workspace write, request 0123456789ab. Enter or y allows once; a always allows this tool; s selects sensitive-only mode; f selects full access; n or escape denies."
+            "Approval required for write_file, risk workspace write, request 0123456789ab. Enter or y allows once; n or escape denies. Saved for this project: a always allows this tool; s asks only for sensitive actions; f gives full access."
         );
         assert_eq!(
             renderer.peer_approval_prompt("share_peer_file", "fedcba9876543210", Some("Oreo")),
