@@ -4297,13 +4297,8 @@ fn observe_agent_turn(
         input.redraw(writer)?;
     }
     while !task.is_finished() {
-        if input.cancel_overdue() {
-            input.abandon = true;
-        }
-        if input.abandon {
-            abandon_agent_turn(&task, &mut input, &mut activity, writer)?;
-            drop(enhanced_keys);
-            drop(raw_mode);
+        if abandon_cancelled_turn(&task, &mut input, &mut activity, writer)? {
+            drop((enhanced_keys, raw_mode));
             return Ok(TurnObservation::Abandoned);
         }
         handle_pending_prompts(
@@ -4337,15 +4332,8 @@ fn observe_agent_turn(
                 terminal,
             )?
         {
-            if input.abandon {
-                abandon_agent_turn(&task, &mut input, &mut activity, writer)?;
-                drop(enhanced_keys);
-                drop(raw_mode);
-                return Ok(TurnObservation::Abandoned);
-            }
             input.clear_line(writer)?;
-            drop(enhanced_keys);
-            drop(raw_mode);
+            drop((enhanced_keys, raw_mode));
             task.detach_interrupt();
             return Ok(TurnObservation::Backgrounded(task));
         }
@@ -4376,8 +4364,7 @@ fn observe_agent_turn(
     }
     let interruption = input.interruption;
     input.clear_line(writer)?;
-    drop(enhanced_keys);
-    drop(raw_mode);
+    drop((enhanced_keys, raw_mode));
     if let Some(indicator) = activity.take() {
         indicator.complete();
     }
@@ -4640,14 +4627,18 @@ fn render_pending_activity(
 
 /// Handles every pending terminal event; wheel notches arrive in bursts.
 /// Returns whether the user moved the turn to the background.
-/// Leaves a cancelled turn that has not stopped: its worker keeps running
-/// until it notices the cancellation, and the user gets the prompt back.
-fn abandon_agent_turn(
+/// Leaves a cancelled turn that has not stopped, after a second Ctrl+C or
+/// [`CANCEL_GRACE`]: its worker keeps running until it notices the
+/// cancellation, and the user gets the prompt back. Returns whether it left.
+fn abandon_cancelled_turn(
     task: &agent_runtime::AgentTurnTask,
     input: &mut SteeringInput,
     activity: &mut Option<crumb_ui::ActivityIndicator>,
     writer: &mut dyn Write,
-) -> Result<()> {
+) -> Result<bool> {
+    if !input.abandon && !input.cancel_overdue() {
+        return Ok(false);
+    }
     if let Some(indicator) = activity.take() {
         indicator.finish();
     }
@@ -4658,7 +4649,7 @@ fn abandon_agent_turn(
         writer,
         "◇ Turn cancelled · it is still stopping in the background"
     )?;
-    Ok(())
+    Ok(true)
 }
 
 fn handle_pending_terminal_events(
@@ -5529,7 +5520,7 @@ impl SteeringInput {
         self.clear_line(writer)?;
         if self.cancel_requested.is_some() {
             self.abandon = true;
-            return Ok(SteeringInputAction::Background);
+            return Ok(SteeringInputAction::Continue);
         }
         task.cancel();
         steering.clear();
