@@ -43,7 +43,7 @@ is filled in after a live sign-in and tool call.
 | atlassian | `https://mcp.atlassian.com/v1/mcp` | dynamic (2025-03-26 style, no resource metadata) | |
 | cloudflare | `https://bindings.mcp.cloudflare.com/mcp` | dynamic, public (checked 2026-12-20) | |
 | context7 | `https://mcp.context7.com/mcp` | dynamic, public; sign-in optional | |
-| github | `https://api.githubcopilot.com/mcp/` | device flow, Crumb's GitHub OAuth app | |
+| github | `https://api.githubcopilot.com/mcp/` | device flow, Crumb's GitHub OAuth app | 2026-12-20 (sign-in) |
 | gitlab | `https://gitlab.com/api/v4/mcp` | dynamic, confidential only | |
 | huggingface | `https://huggingface.co/mcp` | dynamic, confidential only; sign-in optional | |
 | linear | `https://mcp.linear.app/mcp` | dynamic, public | |
