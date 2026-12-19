@@ -6607,7 +6607,7 @@ impl SteeringInput {
                         )?;
                     }
                     Err(error) => {
-                        self.note(writer, format_args!("Follow-up rejected · {error}"))?
+                        self.note(writer, format_args!("Follow-up rejected · {error}"))?;
                     }
                 }
                 writer.flush()?;
