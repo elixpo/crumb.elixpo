@@ -182,7 +182,7 @@ fn main() -> Result<()> {
 /// requested program.
 fn sandbox_exec(arguments: Vec<std::ffi::OsString>) -> Result<()> {
     let exec = crumb_tools::parse_sandbox_exec(arguments).map_err(anyhow::Error::msg)?;
-    crumb_tools::restrict_current_thread(&exec.writable)
+    crumb_tools::restrict_current_thread(&exec.writable, &exec.hidden)
         .map_err(|error| anyhow::anyhow!("could not apply the agent command sandbox: {error}"))?;
     let mut command = std::process::Command::new(&exec.program);
     command.args(&exec.arguments);
@@ -8720,11 +8720,31 @@ fn show_permissions(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
         "  MCP        {}",
         joined_or_none(&config.permissions.allow_mcp_tools)
     )?;
+    writeln!(writer, "  sandbox    {}", sandbox_status(&config))?;
+    writeln!(
+        writer,
+        "  secrets    token variables (*_TOKEN, *_API_KEY, …) are never passed to agent commands"
+    )?;
     writeln!(
         writer,
         "  Grants are user-owned; models cannot add or widen them."
     )?;
     Ok(())
+}
+
+/// Whether agent commands run confined, for `/permissions`.
+fn sandbox_status(config: &AgentConfig) -> &'static str {
+    if cfg!(not(target_os = "linux")) {
+        "not available on this platform; agent commands run unconfined"
+    } else if config.permissions.mode == ApprovalMode::FullAccess {
+        "off in full access; agent commands can read and write what you can"
+    } else if !config.permissions.sandbox {
+        "off (permissions.sandbox = false); agent commands run unconfined"
+    } else if !crumb_tools::sandbox_available() {
+        "not enforced: this kernel has no Landlock; agent commands run unconfined"
+    } else {
+        "on · writes stay in the workspace, temp and toolchain caches; credential folders (~/.ssh, ~/.gnupg, ~/.config/gh, …) cannot be read"
+    }
 }
 
 const fn approval_mode_name(mode: ApprovalMode) -> &'static str {
@@ -15751,14 +15771,14 @@ mod tests {
         parse_exec_request, parse_interactive_skill_run, parse_paused_submission,
         parse_provider_header, parse_resume_session_argument, read_agent_config,
         read_bounded_response, register_local_skill, render_skill_discovery_search,
-        resolve_memory_keep, sanitize_completion_menu_body, sanitize_transcript_output,
-        select_discovery_skill, select_text_model, selecting_text, set_skill_enabled,
-        shell_blast_radius, shell_tool_config, should_auto_enable_rtk, show_graph, show_instance,
-        show_marketplace, show_memory, show_profile_with_stores, status_tone_for_output,
-        stream_event, suggestion_width, transcript_activity_row, unregister_local_skill,
-        validate_marketplace_path, validate_marketplace_response, visible_tool_activity,
-        workspace_read_host, write_block_with_line_break, write_bounded_response_delta_for_width,
-        write_stream_event,
+        resolve_memory_keep, sandbox_status, sanitize_completion_menu_body,
+        sanitize_transcript_output, select_discovery_skill, select_text_model, selecting_text,
+        set_skill_enabled, shell_blast_radius, shell_tool_config, should_auto_enable_rtk,
+        show_graph, show_instance, show_marketplace, show_memory, show_profile_with_stores,
+        status_tone_for_output, stream_event, suggestion_width, transcript_activity_row,
+        unregister_local_skill, validate_marketplace_path, validate_marketplace_response,
+        visible_tool_activity, workspace_read_host, write_block_with_line_break,
+        write_bounded_response_delta_for_width, write_stream_event,
     };
     use super::{
         POLLINATIONS_CONNECTORS_ID, POLLINATIONS_CONNECTORS_SETUP, POLLINATIONS_CONNECTORS_URL,
@@ -18271,6 +18291,30 @@ mod tests {
 
         config.permissions.mode = ApprovalMode::FullAccess;
         assert!(shell_tool_config(&config, 1024).inherit_environment);
+    }
+
+    #[test]
+    fn permissions_say_whether_the_sandbox_is_enforced() {
+        let mut config = AgentConfig::default();
+        let expected = |linux: &str| {
+            if cfg!(target_os = "linux") {
+                linux.to_owned()
+            } else {
+                "not available".to_owned()
+            }
+        };
+        let status = sandbox_status(&config);
+        if cfg!(target_os = "linux") {
+            assert_eq!(
+                status.starts_with("on · "),
+                crumb_tools::sandbox_available(),
+                "{status}"
+            );
+        }
+        config.permissions.sandbox = false;
+        assert!(sandbox_status(&config).starts_with(&expected("off (permissions.sandbox")));
+        config.permissions.mode = ApprovalMode::FullAccess;
+        assert!(sandbox_status(&config).starts_with(&expected("off in full access")));
     }
 
     #[test]
