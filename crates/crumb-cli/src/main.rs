@@ -15,10 +15,11 @@ use anyhow::{Context, Result, anyhow, bail};
 use chrono::Local;
 use crossterm::cursor::{MoveTo, Show, position as cursor_position};
 use crossterm::event::{
-    DisableMouseCapture, EnableMouseCapture, Event as TerminalEvent, KeyCode as TerminalKeyCode,
-    KeyEventKind, KeyModifiers as TerminalModifiers, KeyboardEnhancementFlags, MouseButton,
-    MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
-    poll as poll_terminal_event, read as read_terminal_event,
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event as TerminalEvent, KeyCode as TerminalKeyCode, KeyEventKind,
+    KeyModifiers as TerminalModifiers, KeyboardEnhancementFlags, MouseButton, MouseEventKind,
+    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags, poll as poll_terminal_event,
+    read as read_terminal_event,
 };
 use crossterm::terminal::{
     Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
@@ -126,6 +127,7 @@ mod sessions_view;
 mod shell_command;
 mod shell_completion;
 mod status_line;
+mod steering_line;
 mod terminal_setup;
 mod vim_mode;
 
@@ -5184,6 +5186,13 @@ fn handle_active_terminal_event(
                     == SteeringInputAction::Background,
             )
         }
+        TerminalEvent::Paste(text) => {
+            if let Some(indicator) = activity.take() {
+                indicator.finish();
+            }
+            input.paste(text, writer)?;
+            Ok(false)
+        }
         TerminalEvent::Resize(_, _) => {
             if terminal.fullscreen {
                 // Lines wrap at draw time, so a resize reflows the transcript.
@@ -5265,6 +5274,14 @@ fn apply_active_transcript_action(
     if let Some(active) = activity.take() {
         active.finish();
     }
+    let action = match action {
+        TranscriptAction::ToggleToolOutput(row)
+            if row == new_content_marker_row(terminal.header_rows, size()?.1) =>
+        {
+            TranscriptAction::Scroll(TranscriptScroll::Bottom)
+        }
+        action => action,
+    };
     let mut state = terminal
         .transcript
         .lock()
@@ -5681,8 +5698,7 @@ enum PausedSubmission {
 
 struct SteeringInput {
     renderer: Renderer,
-    buffer: String,
-    max_bytes: usize,
+    line: steering_line::SteeringLine,
     visible: bool,
     fullscreen: bool,
     interruption: TurnInterruption,
@@ -5697,11 +5713,10 @@ struct SteeringInput {
 const CANCEL_GRACE: Duration = Duration::from_secs(5);
 
 impl SteeringInput {
-    const fn new(renderer: Renderer, max_bytes: usize, fullscreen: bool) -> Self {
+    fn new(renderer: Renderer, max_bytes: usize, fullscreen: bool) -> Self {
         Self {
             renderer,
-            buffer: String::new(),
-            max_bytes,
+            line: steering_line::SteeringLine::new(max_bytes),
             visible: false,
             fullscreen,
             interruption: TurnInterruption::None,
@@ -5717,7 +5732,7 @@ impl SteeringInput {
         steering: &mut SteeringQueue,
         writer: &mut dyn Write,
     ) -> Result<SteeringInputAction> {
-        self.buffer.clear();
+        self.line.clear();
         self.clear_line(writer)?;
         if self.cancel_requested.is_some() {
             self.abandon = true;
@@ -5751,38 +5766,28 @@ impl SteeringInput {
         if code == TerminalKeyCode::Char('c') && modifiers.contains(TerminalModifiers::CONTROL) {
             return self.request_cancel(task, steering, writer);
         }
+        let newline = modifiers.intersects(TerminalModifiers::SHIFT | TerminalModifiers::ALT);
         match code {
             TerminalKeyCode::Enter if modifiers.contains(TerminalModifiers::CONTROL) => {
                 return self.submit(SteeringAction::Queue, steering, task, writer);
             }
-            TerminalKeyCode::Enter => {
+            TerminalKeyCode::Enter if !newline => {
                 return self.submit(SteeringAction::Steer, steering, task, writer);
-            }
-            TerminalKeyCode::Backspace => {
-                self.buffer.pop();
-                self.redraw(writer)?;
             }
             // Esc clears a follow-up being typed; with nothing typed it
             // interrupts the turn, like Ctrl+C.
-            TerminalKeyCode::Esc if self.buffer.is_empty() => {
+            TerminalKeyCode::Esc if self.line.is_empty() => {
                 return self.request_cancel(task, steering, writer);
             }
             TerminalKeyCode::Esc => {
-                self.buffer.clear();
+                self.line.clear();
                 self.clear_line(writer)?;
             }
-            TerminalKeyCode::Char('u') if modifiers.contains(TerminalModifiers::CONTROL) => {
-                self.buffer.clear();
-                self.clear_line(writer)?;
+            _ => {
+                if self.line.edit(code, modifiers) {
+                    self.redraw(writer)?;
+                }
             }
-            TerminalKeyCode::Char(character)
-                if !modifiers.intersects(TerminalModifiers::CONTROL | TerminalModifiers::ALT)
-                    && self.buffer.len().saturating_add(character.len_utf8()) <= self.max_bytes =>
-            {
-                self.buffer.push(character);
-                self.redraw(writer)?;
-            }
-            _ => {}
         }
         Ok(SteeringInputAction::Continue)
     }
@@ -5794,9 +5799,9 @@ impl SteeringInput {
         task: &agent_runtime::AgentTurnTask,
         writer: &mut dyn Write,
     ) -> Result<SteeringInputAction> {
-        let input = self.buffer.trim().to_owned();
+        let input = self.line.take().trim().to_owned();
         if input.is_empty() {
-            self.buffer.clear();
+            self.line.clear();
             self.clear_line(writer)?;
             return Ok(SteeringInputAction::Continue);
         }
@@ -5804,7 +5809,7 @@ impl SteeringInput {
             return self.request_cancel(task, steering, writer);
         }
         if input == "/agents" || input.starts_with("/agents ") {
-            self.buffer.clear();
+            self.line.clear();
             self.clear_line(writer)?;
             // The map opens as a modal; `/agents N` still prints one entry.
             if input == "/agents" {
@@ -5823,7 +5828,7 @@ impl SteeringInput {
             return Ok(SteeringInputAction::Continue);
         }
         if input == "/background" {
-            self.buffer.clear();
+            self.line.clear();
             self.clear_line(writer)?;
             return Ok(SteeringInputAction::Background);
         }
@@ -5832,7 +5837,7 @@ impl SteeringInput {
             self.interruption = TurnInterruption::Paused;
             self.clear_line(writer)?;
             self.render_transcript(&input, writer)?;
-            self.buffer.clear();
+            self.line.clear();
             self.visible = false;
             turn_line!(writer, "◇ Pausing active agent turn safely")?;
             writer.flush()?;
@@ -5877,7 +5882,7 @@ impl SteeringInput {
             }
             Err(error) => turn_line!(writer, "◇ Follow-up rejected · {error}")?,
         }
-        self.buffer.clear();
+        self.line.clear();
         self.visible = false;
         writer.flush()?;
         Ok(SteeringInputAction::Continue)
@@ -5921,11 +5926,11 @@ impl SteeringInput {
     }
 
     fn redraw(&mut self, writer: &mut dyn Write) -> Result<()> {
-        if self.buffer.is_empty() {
+        if self.line.is_empty() {
             self.clear_line(writer)?;
             return self.focus_placeholder();
         }
-        self.redraw_composer(&self.buffer, writer)?;
+        self.redraw_composer(writer)?;
         self.visible = true;
         Ok(())
     }
@@ -5941,11 +5946,16 @@ impl SteeringInput {
         Ok(())
     }
 
-    fn redraw_composer(&self, input: &str, writer: &mut dyn Write) -> Result<()> {
+    fn redraw_composer(&self, writer: &mut dyn Write) -> Result<()> {
         let (columns, rows) = size()?;
         let column = follow_up_input_column();
         let available_width = columns.saturating_sub(column + 3);
-        let rendered = self.renderer.composer_follow_up(input, available_width);
+        // One column stays free for the cursor at the end of the text.
+        let (shown, cursor) = self
+            .line
+            .view(usize::from(available_width.saturating_sub(1)));
+        let cursor = u16::try_from(cursor).unwrap_or(u16::MAX);
+        let rendered = self.renderer.composer_follow_up(&shown, available_width);
         if self.fullscreen {
             let input_row = follow_up_input_row(rows);
             let mut frame = Vec::new();
@@ -5956,18 +5966,35 @@ impl SteeringInput {
             write!(frame, "{}", " ".repeat(usize::from(available_width)))?;
             crossterm::execute!(frame, MoveTo(column, input_row))?;
             write!(frame, "{rendered}")?;
+            crossterm::execute!(frame, MoveTo(column.saturating_add(cursor), input_row))?;
             let mut terminal = io::stderr();
             terminal.write_all(&frame)?;
             terminal.flush()?;
         } else {
-            write!(writer, "\r\x1b[2K{rendered}")?;
+            write!(writer, "\r\x1b[2K{rendered}\r")?;
+            if cursor > 0 {
+                write!(writer, "\x1b[{cursor}C")?;
+            }
             writer.flush()?;
         }
         Ok(())
     }
 
+    /// Inserts pasted text at the cursor; new lines stay in the follow-up.
+    fn paste(&mut self, text: &str, writer: &mut dyn Write) -> Result<()> {
+        if !self.line.insert_paste(text) {
+            self.clear_line(writer)?;
+            turn_line!(
+                writer,
+                "◇ Paste cut to the {} KB follow-up limit",
+                self.line.max_bytes() / 1024
+            )?;
+        }
+        self.redraw(writer)
+    }
+
     fn is_editing(&self) -> bool {
-        !self.buffer.is_empty()
+        !self.line.is_empty()
     }
 }
 
@@ -6005,6 +6032,10 @@ fn wait_for_paused_turn(
             input.clear_line(writer)?;
             input.redraw(writer)?;
             refresh_active_footer(renderer, terminal.fullscreen)?;
+            continue;
+        }
+        if let TerminalEvent::Paste(text) = &event {
+            input.paste(text, writer)?;
             continue;
         }
         let TerminalEvent::Key(key) = event else {
@@ -6075,12 +6106,13 @@ impl SteeringInput {
     ) -> Result<Option<PausedTurnAction>> {
         if code == TerminalKeyCode::Char('c') && modifiers.contains(TerminalModifiers::CONTROL) {
             steering.clear();
-            self.buffer.clear();
+            self.line.clear();
             self.clear_line(writer)?;
             return Ok(Some(PausedTurnAction::Cancel));
         }
+        let newline = modifiers.intersects(TerminalModifiers::SHIFT | TerminalModifiers::ALT);
         match code {
-            TerminalKeyCode::Enter => {
+            TerminalKeyCode::Enter if !newline => {
                 let requested_action = if modifiers.contains(TerminalModifiers::CONTROL) {
                     SteeringAction::Queue
                 } else {
@@ -6088,30 +6120,17 @@ impl SteeringInput {
                 };
                 self.submit_while_paused(requested_action, steering, writer)
             }
-            TerminalKeyCode::Backspace => {
-                self.buffer.pop();
-                self.redraw(writer)?;
-                Ok(None)
-            }
             TerminalKeyCode::Esc => {
-                self.buffer.clear();
+                self.line.clear();
                 self.clear_line(writer)?;
                 Ok(None)
             }
-            TerminalKeyCode::Char('u') if modifiers.contains(TerminalModifiers::CONTROL) => {
-                self.buffer.clear();
-                self.clear_line(writer)?;
+            _ => {
+                if self.line.edit(code, modifiers) {
+                    self.redraw(writer)?;
+                }
                 Ok(None)
             }
-            TerminalKeyCode::Char(character)
-                if !modifiers.intersects(TerminalModifiers::CONTROL | TerminalModifiers::ALT)
-                    && self.buffer.len().saturating_add(character.len_utf8()) <= self.max_bytes =>
-            {
-                self.buffer.push(character);
-                self.redraw(writer)?;
-                Ok(None)
-            }
-            _ => Ok(None),
         }
     }
 
@@ -6121,7 +6140,7 @@ impl SteeringInput {
         steering: &mut SteeringQueue,
         writer: &mut dyn Write,
     ) -> Result<Option<PausedTurnAction>> {
-        let input = self.buffer.trim().to_owned();
+        let input = self.line.take().trim().to_owned();
         if input.is_empty() {
             self.clear_line(writer)?;
             return Ok(None);
@@ -6129,7 +6148,7 @@ impl SteeringInput {
         let submission = parse_paused_submission(&input, requested_action);
         self.clear_line(writer)?;
         self.render_transcript(&input, writer)?;
-        self.buffer.clear();
+        self.line.clear();
         self.visible = false;
         match submission {
             PausedSubmission::Resume => Ok(Some(PausedTurnAction::Resume)),
@@ -13941,6 +13960,9 @@ fn create_line_editor(
     let editor = Reedline::create()
         // Lets supporting terminals report Shift+Enter apart from Enter.
         .use_kitty_keyboard_enhancement(true)
+        // A paste arrives as one event, so its new lines do not submit it;
+        // Windows consoles have no bracketed paste to turn on.
+        .use_bracketed_paste(cfg!(not(windows)))
         .with_history(Box::new(interactive_history))
         .with_highlighter(Box::new(CrumbHighlighter))
         .with_hinter(Box::new(CrumbHinter::new(
@@ -14170,6 +14192,13 @@ impl CrumbEditMode {
         }
     }
 
+    fn is_new_content_marker_row(&self, row: u16) -> bool {
+        self.dock.as_ref().is_some_and(|dock| {
+            let rows = size().map_or(24, |(_, rows)| rows);
+            row == new_content_marker_row(dock.header_rows, rows)
+        })
+    }
+
     fn is_transcript_row(&self, row: u16) -> bool {
         self.dock
             .as_ref()
@@ -14238,6 +14267,12 @@ impl EditMode for CrumbEditMode {
                     && self.artifact_hit(mouse.row, mouse.column).is_some() =>
             {
                 self.handle_artifact_hit(mouse.row, mouse.column)
+            }
+            TerminalEvent::Mouse(mouse)
+                if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                    && self.is_new_content_marker_row(mouse.row) =>
+            {
+                ReedlineEvent::ExecuteHostCommand("crumb:transcript-bottom".to_owned())
             }
             TerminalEvent::Mouse(mouse)
                 if mouse.kind == MouseEventKind::Down(MouseButton::Left)
@@ -15151,6 +15186,13 @@ const fn composer_status_row(composer_row: u16) -> u16 {
     composer_row.saturating_add(FULLSCREEN_COMPOSER_ROWS.saturating_sub(3))
 }
 
+/// The row that shows "↓ N new below" while the transcript is scrolled up;
+/// clicking it returns to the latest output.
+fn new_content_marker_row(header_rows: u16, rows: u16) -> u16 {
+    let (_, _, composer_row, _) = fullscreen_rows_for_height(header_rows, rows);
+    composer_status_row(composer_row)
+}
+
 const fn composer_context_row(composer_row: u16) -> u16 {
     composer_row.saturating_add(FULLSCREEN_COMPOSER_ROWS.saturating_sub(2))
 }
@@ -15679,6 +15721,8 @@ impl RawModeGuard {
 }
 
 impl KeyboardEnhancementGuard {
+    /// Also turns on bracketed paste, so text pasted during a turn arrives
+    /// whole instead of as keys whose new lines would send it early.
     fn enable() -> io::Result<Self> {
         crossterm::execute!(
             io::stdout(),
@@ -15687,12 +15731,18 @@ impl KeyboardEnhancementGuard {
                     | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
             )
         )?;
+        if cfg!(not(windows)) {
+            let _ = crossterm::execute!(io::stdout(), EnableBracketedPaste);
+        }
         Ok(Self)
     }
 }
 
 impl Drop for KeyboardEnhancementGuard {
     fn drop(&mut self) {
+        if cfg!(not(windows)) {
+            let _ = crossterm::execute!(io::stdout(), DisableBracketedPaste);
+        }
         let _ = crossterm::execute!(io::stdout(), PopKeyboardEnhancementFlags);
     }
 }
@@ -15746,19 +15796,19 @@ mod tests {
         follow_up_cursor_sequence, format_peer_discarded_file, format_peer_imported_file,
         format_peer_inbox, format_peer_inspection, format_peer_quarantined_file, format_peer_task,
         handle_skill_command, initial_agent_activity, install_marketplace_package,
-        load_exact_skill_manifest, marketplace_update_blocker, normalize_bundled_skill_install,
-        openrouter_preset, parse_acp_command, parse_cli_skill_run, parse_credential_reference,
-        parse_exec_request, parse_interactive_skill_run, parse_paused_submission,
-        parse_provider_header, parse_resume_session_argument, read_agent_config,
-        read_bounded_response, register_local_skill, render_skill_discovery_search,
-        resolve_memory_keep, sanitize_completion_menu_body, sanitize_transcript_output,
-        select_discovery_skill, select_text_model, selecting_text, set_skill_enabled,
-        shell_blast_radius, shell_tool_config, should_auto_enable_rtk, show_graph, show_instance,
-        show_marketplace, show_memory, show_profile_with_stores, status_tone_for_output,
-        stream_event, suggestion_width, transcript_activity_row, unregister_local_skill,
-        validate_marketplace_path, validate_marketplace_response, visible_tool_activity,
-        workspace_read_host, write_block_with_line_break, write_bounded_response_delta_for_width,
-        write_stream_event,
+        load_exact_skill_manifest, marketplace_update_blocker, new_content_marker_row,
+        normalize_bundled_skill_install, openrouter_preset, parse_acp_command, parse_cli_skill_run,
+        parse_credential_reference, parse_exec_request, parse_interactive_skill_run,
+        parse_paused_submission, parse_provider_header, parse_resume_session_argument,
+        read_agent_config, read_bounded_response, register_local_skill,
+        render_skill_discovery_search, resolve_memory_keep, sanitize_completion_menu_body,
+        sanitize_transcript_output, select_discovery_skill, select_text_model, selecting_text,
+        set_skill_enabled, shell_blast_radius, shell_tool_config, should_auto_enable_rtk,
+        show_graph, show_instance, show_marketplace, show_memory, show_profile_with_stores,
+        status_tone_for_output, stream_event, suggestion_width, transcript_activity_row,
+        unregister_local_skill, validate_marketplace_path, validate_marketplace_response,
+        visible_tool_activity, workspace_read_host, write_block_with_line_break,
+        write_bounded_response_delta_for_width, write_stream_event,
     };
     use super::{
         POLLINATIONS_CONNECTORS_ID, POLLINATIONS_CONNECTORS_SETUP, POLLINATIONS_CONNECTORS_URL,
@@ -17073,6 +17123,27 @@ mod tests {
         assert_eq!(
             reedline::EditMode::parse_event(&mut mode, raw),
             reedline::ReedlineEvent::ExecuteHostCommand("crumb:toggle-tool-output:12".to_owned())
+        );
+    }
+
+    #[test]
+    fn clicking_the_new_below_marker_returns_to_the_latest_output() {
+        assert_eq!(new_content_marker_row(0, 24), 21);
+        let renderer = Renderer::new(UiSettings::from_environment(false));
+        let transcript = Arc::new(Mutex::new(TranscriptState::default()));
+        let (artifacts, dock) = super::composer_artifact_state(true, renderer, transcript, 0);
+        let mut mode = CrumbEditMode::new(reedline::default_emacs_keybindings(), dock, artifacts);
+        let rows = crossterm::terminal::size().map_or(24, |(_, rows)| rows);
+        let raw = reedline::ReedlineRawEvent::try_from(TerminalEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 70,
+            row: new_content_marker_row(0, rows),
+            modifiers: KeyModifiers::NONE,
+        }))
+        .expect("mouse event is accepted");
+        assert_eq!(
+            reedline::EditMode::parse_event(&mut mode, raw),
+            reedline::ReedlineEvent::ExecuteHostCommand("crumb:transcript-bottom".to_owned())
         );
     }
 
