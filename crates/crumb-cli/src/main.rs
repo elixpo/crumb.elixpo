@@ -112,6 +112,7 @@ mod device_auth;
 mod hooks;
 mod init_command;
 mod mcp_command;
+mod mcp_panel;
 mod next_reply;
 mod next_reply_model;
 mod notify;
@@ -1278,6 +1279,7 @@ fn register_external_mcp_servers(
         &mcp_command::token_store(),
         provider_projection::resolve_credential_secret,
     ));
+    mcp_panel::record_connections(&config.mcp_servers, host, &diagnostics);
     Ok(diagnostics)
 }
 
@@ -1669,6 +1671,12 @@ fn handle_repl_event(
         }
         InputEvent::BuiltIn(BuiltInCommand::Reserved(command)) if command == "/rewind" => {
             rewind::handle_rewind_command(context)?;
+            Ok(None)
+        }
+        InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
+            if command == "/mcp" || command.starts_with("/mcp ") =>
+        {
+            mcp_panel::handle_command(&command, context)?;
             Ok(None)
         }
         InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
@@ -6903,7 +6911,7 @@ fn show_slash_help(writer: &mut dyn Write) -> Result<()> {
         ),
         (
             "ACCOUNT & SYSTEM",
-            &["/auth", "/connectors", "/config", "/doctor"][..],
+            &["/auth", "/connectors", "/mcp", "/config", "/doctor"][..],
         ),
     ] {
         writeln!(writer, "\n  {title}")?;
