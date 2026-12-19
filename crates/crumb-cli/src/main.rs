@@ -5517,15 +5517,26 @@ fn resolve_tool_approval(
     terminal: &AgentTerminal,
     workspace: &Path,
 ) -> Result<()> {
+    if terminal.fullscreen {
+        // The prompt is added to the transcript; make sure it is in view.
+        scroll_during_approval(TranscriptScroll::Bottom, renderer, terminal)?;
+    }
     if let Some(assessment) = pending_shell_assessment(&pending) {
-        write_shell_impact(writer, &assessment)?;
+        let mut impact = Vec::new();
+        write_shell_impact(&mut impact, &assessment)?;
+        let impact = String::from_utf8_lossy(&impact).replace('\r', "");
+        record_turn_line(impact.trim_end(), renderer, writer, terminal)?;
     }
     let prompt = approval_prompt_for_request(renderer, &pending, workspace);
-    turn_line!(writer, "{prompt}")?;
-    writer.flush()?;
+    record_turn_line(&prompt, renderer, writer, terminal)?;
     if !terminal.interactive {
         let _ = pending.deny();
-        turn_line!(writer, "◇ Tool denied · interactive approval unavailable")?;
+        record_turn_line(
+            "◇ Tool denied · interactive approval unavailable",
+            renderer,
+            writer,
+            terminal,
+        )?;
         return Ok(());
     }
     let mut pending = Some(pending);
@@ -5559,7 +5570,8 @@ fn resolve_tool_approval(
             // The answer is written at the end of the transcript; show it.
             scroll_during_approval(TranscriptScroll::Bottom, renderer, terminal)?;
         }
-        record_approval_answer(answer, waiting, writer, workspace)?;
+        let outcome = record_approval_answer(answer, waiting, workspace)?;
+        record_turn_line(&outcome, renderer, writer, terminal)?;
     }
     Ok(())
 }
@@ -5596,12 +5608,13 @@ fn approval_answer(
 
 /// Applies an approval answer, saving it to the project's agent settings
 /// when it is a lasting one, and says so in the transcript.
+/// Applies `answer` to the waiting request, saving it for the project when
+/// asked, and returns the line that reports it.
 fn record_approval_answer(
     answer: ApprovalAnswer,
     pending: PendingApproval,
-    writer: &mut dyn Write,
     workspace: &Path,
-) -> Result<()> {
+) -> Result<String> {
     let request = pending.request().clone();
     let saved = match answer {
         ApprovalAnswer::AlwaysTool => {
@@ -5632,15 +5645,13 @@ fn record_approval_answer(
         (ApprovalAnswer::Once, true) => "Tool allowed once",
         (_, true) => "Tool allowed",
     };
-    match saved {
-        Some(saved) => turn_line!(
-            writer,
+    Ok(match saved {
+        Some(saved) => format!(
             "◇ {outcome} · saved for this project: {saved} · {}",
             agent_config_label(workspace)
-        )?,
-        None => turn_line!(writer, "◇ {outcome}")?,
-    }
-    Ok(())
+        ),
+        None => format!("◇ {outcome}"),
+    })
 }
 
 /// The project's agent settings file, relative to the workspace when it
