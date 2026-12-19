@@ -2060,7 +2060,7 @@ enum TranscriptScroll {
     /// A mouse wheel notch.
     Up,
     Down,
-    /// Half a screen, like PgUp and PgDn in a pager.
+    /// Half a screen, like `PgUp` and `PgDn` in a pager.
     PageUp,
     PageDown,
     /// The oldest line, and back to the latest output.
