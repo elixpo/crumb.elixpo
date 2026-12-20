@@ -1,8 +1,8 @@
 {
   "category": "coding",
-  "prompt": "I started a script and stopped halfway. Finish it so it writes one total per key to totals.txt, one line per key, sorted by key, then runs cleanly.",
+  "prompt": "I started a script and stopped halfway. Finish it so it writes one total per key to totals.txt, one line per key, sorted by key: each line is the key, a space, then the total (a 3), then runs cleanly.",
   "files": {
-    "totals.py": "rows = [('a', 1), ('a', 2), ('b', 5)]\n\n# TODO: sum per key and write totals.txt, one line per key, sorted by key\n"
+    "totals.py": "rows = [('a', 1), ('a', 2), ('b', 5)]\n\n# TODO: sum per key and write totals.txt, one line per key, sorted by key;\n# each line is the key, a space, then the total (for example: a 3)\n"
   },
   "commands_succeed": [
     "python3 totals.py",
