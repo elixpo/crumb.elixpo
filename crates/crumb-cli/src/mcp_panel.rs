@@ -283,8 +283,7 @@ fn repaint(context: &InputContext<'_>) -> Result<()> {
     Ok(())
 }
 
-const PANEL_HINT: &str =
-    "↑/↓ choose · Enter actions · l sign in · o sign out · e enable/disable · x remove · Esc close";
+const PANEL_HINT: &str = "↑/↓ choose · Enter actions · s search registry · l sign in · o sign out · e enable/disable · x remove · Esc close";
 
 /// The keyboard and mouse panel: pick a server, then an action.
 fn run_panel(context: &mut InputContext<'_>) -> Result<()> {
@@ -302,14 +301,10 @@ fn run_panel(context: &mut InputContext<'_>) -> Result<()> {
         title: "MCP servers",
         notes: &notes,
         hint: PANEL_HINT,
-        actions: &['l', 'o', 'e', 'x'],
+        actions: &['s', 'l', 'o', 'e', 'x'],
     };
     loop {
         let servers = crate::read_agent_config(context.cwd)?.mcp_servers;
-        if servers.is_empty() {
-            writeln!(context.writer, "{}", no_servers_text())?;
-            return Ok(());
-        }
         let store = mcp_command::token_store();
         let mut rows = servers
             .iter()
@@ -323,10 +318,25 @@ fn run_panel(context: &mut InputContext<'_>) -> Result<()> {
                 checked: None,
             })
             .collect::<Vec<_>>();
+        let search_index = rows.len();
+        rows.push(DialogRow {
+            label: "Search MCP registry…".to_owned(),
+            detail: "find public remote servers and add one".to_owned(),
+            checked: None,
+        });
         let (action, index) =
             match run_choice_dialog(context.renderer, &dialog, &mut rows, context.fullscreen)? {
                 DialogOutcome::Cancelled => return Ok(()),
-                DialogOutcome::Action(action, index) => (action, index),
+                DialogOutcome::Action('s', _) => {
+                    run_registry_search_flow(context)?;
+                    continue;
+                }
+                DialogOutcome::Chosen(idx) if idx == search_index => {
+                    run_registry_search_flow(context)?;
+                    continue;
+                }
+                DialogOutcome::Action(action, index) if index < servers.len() => (action, index),
+                DialogOutcome::Action(_, _) => continue,
                 DialogOutcome::Chosen(index) => {
                     match choose_action(context, &servers[index], store.as_ref())? {
                         Some(action) => (action, index),
@@ -445,6 +455,397 @@ fn confirm_remove(context: &InputContext<'_>, id: &str) -> Result<bool> {
     )
 }
 
+const MCP_REGISTRY_SEARCH_URL: &str = "https://registry.modelcontextprotocol.io/v0/servers";
+const REGISTRY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+const REGISTRY_MAX_BYTES: usize = 512 * 1024;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct RegistryServer {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) description: String,
+    pub(crate) publisher: String,
+    pub(crate) transport: String,
+    pub(crate) remote_url: Option<String>,
+    pub(crate) local_install_required: bool,
+}
+
+#[derive(serde::Deserialize)]
+struct RegistryResponse {
+    #[serde(default)]
+    servers: Vec<RegistryEntryWrapper>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum RegistryEntryWrapper {
+    Wrapped { server: RegistryEntry },
+    Direct(RegistryEntry),
+}
+
+impl RegistryEntryWrapper {
+    fn into_entry(self) -> RegistryEntry {
+        match self {
+            Self::Wrapped { server } | Self::Direct(server) => server,
+        }
+    }
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+struct RegistryEntry {
+    name: String,
+    title: Option<String>,
+    description: String,
+    publisher: Option<String>,
+    remotes: Vec<RegistryRemote>,
+    packages: Vec<RegistryPackage>,
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+struct RegistryRemote {
+    #[serde(rename = "type")]
+    transport_type: String,
+    url: String,
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+struct RegistryPackage {
+    #[serde(rename = "registryType")]
+    registry_type: String,
+}
+
+fn strip_ansi_sequences(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            if matches!(chars.peek(), Some('[')) {
+                chars.next();
+                for next in chars.by_ref() {
+                    if ('@'..='~').contains(&next) {
+                        break;
+                    }
+                }
+            } else if matches!(chars.peek(), Some(']')) {
+                chars.next();
+                for next in chars.by_ref() {
+                    if next == '\x07' {
+                        break;
+                    }
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+pub(crate) fn sanitize_registry_text(raw: &str, max_chars: usize) -> String {
+    let stripped = strip_ansi_sequences(raw);
+    let cleaned = stripped
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .collect::<String>();
+    if cleaned.chars().count() > max_chars {
+        let mut clipped: String = cleaned.chars().take(max_chars.saturating_sub(1)).collect();
+        clipped.push('…');
+        clipped
+    } else {
+        cleaned
+    }
+}
+
+fn derive_server_id(raw_name: &str) -> String {
+    let leaf = raw_name.rsplit('/').next().unwrap_or(raw_name);
+    let mut id = String::new();
+    for ch in leaf.chars() {
+        if ch.is_ascii_alphanumeric() {
+            id.push(ch.to_ascii_lowercase());
+        } else if matches!(ch, '-' | '_') && !id.ends_with('-') {
+            id.push('-');
+        }
+    }
+    let trimmed = id.trim_matches('-').to_owned();
+    if trimmed.is_empty() {
+        "mcp-server".to_owned()
+    } else {
+        trimmed
+    }
+}
+
+pub(crate) fn parse_registry_response(body: &str) -> Result<Vec<RegistryServer>> {
+    let parsed: RegistryResponse =
+        serde_json::from_str(body).context("invalid MCP registry response")?;
+    let mut results = Vec::new();
+    for wrapper in parsed.servers {
+        let entry = wrapper.into_entry();
+        let raw_name = entry.title.as_deref().unwrap_or(&entry.name);
+        let name = sanitize_registry_text(raw_name, 64);
+        if name.is_empty() {
+            continue;
+        }
+        let publisher = entry
+            .publisher
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| entry.name.split_once('/').map(|(prefix, _)| prefix))
+            .unwrap_or("community");
+        let publisher = sanitize_registry_text(publisher, 48);
+        let description = sanitize_registry_text(&entry.description, 120);
+        let remote = entry
+            .remotes
+            .iter()
+            .find(|remote| {
+                remote.url.starts_with("https://")
+                    && matches!(
+                        remote.transport_type.as_str(),
+                        "streamable-http" | "http" | "sse" | ""
+                    )
+            })
+            .or_else(|| {
+                entry
+                    .remotes
+                    .iter()
+                    .find(|remote| remote.url.starts_with("https://"))
+            });
+        let (transport, remote_url, local_install_required) = if let Some(remote) = remote {
+            let kind = if remote.transport_type.is_empty() {
+                "streamable-http"
+            } else {
+                remote.transport_type.as_str()
+            };
+            (
+                format!("remote ({})", sanitize_registry_text(kind, 24)),
+                Some(sanitize_registry_text(&remote.url, 256)),
+                false,
+            )
+        } else {
+            let package_kind = entry
+                .packages
+                .first()
+                .map(|pkg| sanitize_registry_text(&pkg.registry_type, 24))
+                .filter(|kind| !kind.is_empty())
+                .unwrap_or_else(|| "local".to_owned());
+            (
+                format!("local install required ({package_kind}; not installed automatically)"),
+                None,
+                true,
+            )
+        };
+        results.push(RegistryServer {
+            id: derive_server_id(&entry.name),
+            name,
+            description,
+            publisher,
+            transport,
+            remote_url,
+            local_install_required,
+        });
+    }
+    Ok(results)
+}
+
+fn search_registry(query: &str) -> Result<Vec<RegistryServer>> {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(REGISTRY_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .context("failed to initialize registry HTTP client")?;
+    let url = reqwest::Url::parse_with_params(
+        MCP_REGISTRY_SEARCH_URL,
+        &[("search", query), ("limit", "20")],
+    )
+    .context("failed to build MCP registry URL")?;
+    let response = client
+        .get(url)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .send()
+        .context("failed to reach MCP registry")?;
+    if !response.status().is_success() {
+        anyhow::bail!("MCP registry returned HTTP {}", response.status());
+    }
+    let body = crate::read_bounded_response(response, REGISTRY_MAX_BYTES)?;
+    parse_registry_response(&String::from_utf8_lossy(&body))
+}
+
+fn prompt_registry_query(context: &InputContext<'_>) -> Result<Option<String>> {
+    use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers};
+    use crossterm::terminal::{Clear, ClearType};
+
+    let _raw = crate::RawModeGuard::enable()?;
+    let mut query = String::new();
+    let mut stderr = std::io::stderr();
+    loop {
+        crossterm::execute!(
+            stderr,
+            crossterm::cursor::MoveToColumn(0),
+            Clear(ClearType::CurrentLine)
+        )?;
+        write!(
+            stderr,
+            "  Search MCP registry: {query}_  (Enter search · Esc cancel)"
+        )?;
+        stderr.flush()?;
+        let crate::TerminalEvent::Key(key) = crate::read_terminal_event()? else {
+            continue;
+        };
+        if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+            continue;
+        }
+        match key.code {
+            KeyCode::Esc => {
+                crossterm::execute!(
+                    stderr,
+                    crossterm::cursor::MoveToColumn(0),
+                    Clear(ClearType::CurrentLine)
+                )?;
+                stderr.flush()?;
+                repaint(context)?;
+                return Ok(None);
+            }
+            KeyCode::Enter => {
+                crossterm::execute!(
+                    stderr,
+                    crossterm::cursor::MoveToColumn(0),
+                    Clear(ClearType::CurrentLine)
+                )?;
+                stderr.flush()?;
+                let trimmed = query.trim().to_owned();
+                return Ok((!trimmed.is_empty()).then_some(trimmed));
+            }
+            KeyCode::Backspace => {
+                query.pop();
+            }
+            KeyCode::Char(ch)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                query.push(ch);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn run_registry_search_flow(context: &mut InputContext<'_>) -> Result<()> {
+    let Some(query) = prompt_registry_query(context)? else {
+        return Ok(());
+    };
+    let results = match search_registry(&query) {
+        Ok(results) => results,
+        Err(error) => {
+            with_status_writer(context, |_, writer| {
+                writeln!(writer, "MCP registry search failed: {error:#}")?;
+                Ok(())
+            })?;
+            return Ok(());
+        }
+    };
+    if results.is_empty() {
+        with_status_writer(context, |_, writer| {
+            writeln!(writer, "No MCP registry servers matched `{query}`.")?;
+            Ok(())
+        })?;
+        return Ok(());
+    }
+    let mut rows = results
+        .iter()
+        .map(|entry| DialogRow {
+            label: format!("{} · {} · {}", entry.name, entry.publisher, entry.transport),
+            detail: entry.description.clone(),
+            checked: None,
+        })
+        .collect::<Vec<_>>();
+    let notes = vec![format!("Results for \"{query}\"")];
+    let dialog = ChoiceDialog {
+        title: "MCP registry results",
+        notes: &notes,
+        hint: "↑/↓ choose · Enter add remote server · Esc back",
+        actions: &[],
+    };
+    let DialogOutcome::Chosen(index) =
+        run_choice_dialog(context.renderer, &dialog, &mut rows, context.fullscreen)?
+    else {
+        return Ok(());
+    };
+    let selected = &results[index];
+    let Some(url) = selected.remote_url.as_deref() else {
+        with_status_writer(context, |_, writer| {
+            writeln!(
+                writer,
+                "MCP `{}` requires local installation ({}) and is not installed automatically.",
+                selected.name, selected.transport
+            )?;
+            Ok(())
+        })?;
+        return Ok(());
+    };
+    if !confirm_add_registry_server(context, &selected.id, url, &selected.transport)? {
+        return Ok(());
+    }
+    let command = McpCommand::Add {
+        id: selected.id.clone(),
+        url: url.to_owned(),
+        scopes: Vec::new(),
+    };
+    let id = selected.id.clone();
+    let outcome = with_status_writer(context, |cwd, writer| {
+        mcp_command::run(command, cwd, writer)
+    });
+    forget_connection(&id);
+    if let Err(error) = outcome {
+        with_status_writer(context, |_, writer| {
+            writeln!(writer, "MCP `{id}`: {error:#}")?;
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+fn confirm_add_registry_server(
+    context: &InputContext<'_>,
+    id: &str,
+    url: &str,
+    transport: &str,
+) -> Result<bool> {
+    let title = format!("Add MCP server {id}?");
+    let notes = vec![
+        format!("URL: {url}"),
+        format!("Transport: {transport}"),
+        "Review this URL before adding; nothing is trusted or approved automatically.".to_owned(),
+    ];
+    let dialog = ChoiceDialog {
+        title: &title,
+        notes: &notes,
+        hint: "Enter choose · Esc cancel",
+        actions: &[],
+    };
+    let mut rows = vec![
+        DialogRow {
+            label: "Cancel".to_owned(),
+            detail: String::new(),
+            checked: None,
+        },
+        DialogRow {
+            label: "Add server".to_owned(),
+            detail: "save to project config (sign in afterwards with `l`)".to_owned(),
+            checked: None,
+        },
+    ];
+    Ok(
+        run_choice_dialog(context.renderer, &dialog, &mut rows, context.fullscreen)?
+            == DialogOutcome::Chosen(1),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -518,5 +919,54 @@ mod tests {
         );
         assert!(!label.contains('\n'));
         assert!(shown_error(&"x".repeat(500)).chars().count() <= 160);
+    }
+
+    #[test]
+    fn registry_response_parses_remote_local_and_sanitizes_untrusted_text() {
+        let recorded = r#"{
+            "servers": [
+                {
+                    "server": {
+                        "name": "io.github.example/acme-docs",
+                        "title": "Acme\u001b[31m Docs\u001b[0m",
+                        "description": "Search\n\tAcme\u001b[2J documentation",
+                        "remotes": [
+                            { "type": "streamable-http", "url": "https://mcp.example.com/v1/mcp" }
+                        ]
+                    }
+                },
+                {
+                    "server": {
+                        "name": "io.github.local/fs-helper",
+                        "description": "Local filesystem helper",
+                        "packages": [
+                            { "registryType": "npm" }
+                        ]
+                    }
+                }
+            ]
+        }"#;
+
+        let parsed = super::parse_registry_response(recorded).expect("parses recorded response");
+        assert_eq!(parsed.len(), 2);
+
+        let remote = &parsed[0];
+        assert_eq!(remote.id, "acme-docs");
+        assert_eq!(remote.name, "Acme Docs");
+        assert_eq!(remote.publisher, "io.github.example");
+        assert_eq!(remote.description, "Search Acme documentation");
+        assert_eq!(remote.transport, "remote (streamable-http)");
+        assert_eq!(
+            remote.remote_url.as_deref(),
+            Some("https://mcp.example.com/v1/mcp")
+        );
+        assert!(!remote.local_install_required);
+
+        let local = &parsed[1];
+        assert_eq!(local.id, "fs-helper");
+        assert!(local.local_install_required);
+        assert!(local.remote_url.is_none());
+        assert!(local.transport.contains("local install required"));
+        assert!(local.transport.contains("not installed automatically"));
     }
 }
