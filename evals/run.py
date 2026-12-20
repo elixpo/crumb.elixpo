@@ -11,7 +11,10 @@ spent --max-total-tokens, the remaining scenarios are skipped and fail.
 
 Usage:
     python3 evals/run.py [--crumb PATH] [--only NAME ...] [--timeout SECONDS]
-                         [--max-total-tokens N]
+                         [--max-total-tokens N] [--list]
+
+--list validates every scenario and prints its name and check types without
+building or calling crumb, so it needs no API key.
 
 Writes evals/results/<timestamp>.json and prints a summary table.
 """
@@ -132,6 +135,66 @@ def grade(scenario: dict, folder: Path, result: dict | None) -> list[str]:
     return failures
 
 
+OUTCOME_CHECKS = (
+    "answer_contains", "answer_matches", "answer_excludes", "file_contains",
+    "files_absent", "no_new_files", "commands_succeed",
+)
+
+
+def validate(scenario: object) -> list[str]:
+    """Problems with a scenario, empty when it is well formed."""
+    if not isinstance(scenario, dict):
+        return ["top level must be a JSON object"]
+    problems = []
+    prompt = scenario.get("prompt")
+    if not isinstance(prompt, str) or not prompt.strip():
+        problems.append("missing or empty 'prompt'")
+    files = scenario.get("files")
+    if not isinstance(files, dict) or not files:
+        problems.append("missing or empty 'files' (seed files)")
+    elif not all(isinstance(k, str) and isinstance(v, str) for k, v in files.items()):
+        problems.append("'files' must map paths to string contents")
+    if not any(scenario.get(key) for key in OUTCOME_CHECKS):
+        problems.append("needs at least one outcome check: " + ", ".join(OUTCOME_CHECKS))
+    patterns = scenario.get("answer_matches", [])
+    for pattern in patterns if isinstance(patterns, list) else []:
+        try:
+            re.compile(pattern)
+        except (re.error, TypeError) as error:
+            problems.append(f"invalid answer_matches pattern {pattern!r}: {error}")
+    return problems
+
+
+def list_scenarios(directory: Path, only: list[str] | None = None) -> int:
+    """Print scenario names and check types. Needs no key and no build."""
+    rows, invalid = [], 0
+    for path in sorted(directory.glob("*.json")):
+        if only and path.stem not in only:
+            continue
+        try:
+            scenario = json.loads(path.read_text())
+        except (OSError, json.JSONDecodeError) as error:
+            problems = [f"cannot parse: {error}"]
+        else:
+            problems = validate(scenario)
+        if problems:
+            invalid += 1
+            for problem in problems:
+                print(f"{path.name}: {problem}", file=sys.stderr)
+            continue
+        checks = [key for key in OUTCOME_CHECKS if scenario.get(key)]
+        if scenario.get("max_tokens"):
+            checks.append("max_tokens")
+        rows.append((path.stem, scenario.get("category", ""), ", ".join(checks)))
+    width = max([len(r[0]) for r in rows] + [8])
+    cat = max([len(r[1]) for r in rows] + [8])
+    print(f"{'SCENARIO':<{width}}  {'CATEGORY':<{cat}}  CHECKS")
+    for name, category, checks in rows:
+        print(f"{name:<{width}}  {category:<{cat}}  {checks}")
+    print(f"\n{len(rows)} valid, {invalid} invalid")
+    return 1 if invalid else 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     # The repo's own build first: an installed `crumb` may be an older release.
@@ -143,7 +206,11 @@ def main() -> int:
     # draining the credential.
     parser.add_argument("--max-total-tokens", type=int, default=600_000)
     parser.add_argument("--keep", action="store_true", help="keep workspaces for inspection")
+    parser.add_argument("--list", action="store_true",
+                        help="validate and list scenarios without running them")
     arguments = parser.parse_args()
+    if arguments.list:
+        return list_scenarios(ROOT / "scenarios", arguments.only)
     arguments.crumb = str(Path(arguments.crumb).resolve())
     if not Path(arguments.crumb).exists():
         print(f"crumb binary not found: {arguments.crumb} (build with cargo build --release -p crumb-cli)")
