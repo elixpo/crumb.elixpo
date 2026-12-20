@@ -356,6 +356,10 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         description: "list local agent jobs",
     },
     SlashCommand {
+        usage: "/tasks",
+        description: "show the agent's current task list",
+    },
+    SlashCommand {
         usage: "/jobs inspect ",
         description: "inspect redacted job metadata",
     },

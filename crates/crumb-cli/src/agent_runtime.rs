@@ -397,6 +397,7 @@ pub struct AgentTurnTask {
     cancellation: CancellationToken,
     worker: JoinHandle<TurnThreadResult>,
     map: Arc<AgentMapSource>,
+    tasks_file: Option<PathBuf>,
 }
 
 /// Background, explicitly accepted inbound A2A turn.
@@ -463,6 +464,15 @@ impl AgentTurnTask {
     #[must_use]
     pub fn agent_map(&self) -> &AgentMapSource {
         &self.map
+    }
+
+    /// Latest task list snapshot persisted for this turn's session.
+    #[must_use]
+    pub fn task_snapshot(&self) -> Vec<crumb_agent::Task> {
+        self.tasks_file
+            .as_deref()
+            .map(|file| crumb_agent::TaskBoard::persisted(file).tasks())
+            .unwrap_or_default()
     }
 
     /// Waits for one redacted activity state without blocking indefinitely.
@@ -1763,6 +1773,15 @@ impl AgentRuntime {
         )
     }
 
+    /// Latest task list snapshot for the active session, if any.
+    #[must_use]
+    pub fn task_snapshot(&self) -> Vec<crumb_agent::Task> {
+        self.session
+            .as_ref()
+            .map(|session| session_task_board(session.workspace(), session.id().as_str()).tasks())
+            .unwrap_or_default()
+    }
+
     /// The agent map's live state; `main` describes the main agent.
     #[must_use]
     pub fn agent_map(&self, main: String) -> AgentMapSource {
@@ -1790,6 +1809,11 @@ impl AgentRuntime {
             bail!("agent activity channel capacity must be positive");
         }
         let request = self.attach_review_notes(request);
+        let tasks_file = self.session.as_ref().map(|session| {
+            session_root(session.workspace())
+                .join(session.id().as_str())
+                .join("tasks.json")
+        });
         let map = self.agent_map(crate::agent_map_main_label(
             &workspace,
             &config,
@@ -1830,6 +1854,7 @@ impl AgentRuntime {
             cancellation,
             worker,
             map: Arc::new(map),
+            tasks_file,
         })
     }
 

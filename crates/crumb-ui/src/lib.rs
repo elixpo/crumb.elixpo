@@ -600,6 +600,12 @@ impl Renderer {
         self.settings.output == OutputMode::ScreenReader
     }
 
+    /// Whether output is plain text or screen-reader mode (no drawn panels).
+    #[must_use]
+    pub fn is_plain_or_screen_reader(&self) -> bool {
+        self.settings.output != OutputMode::Rich
+    }
+
     /// Renders the persistent state row immediately below the composer.
     #[must_use]
     pub fn composer_idle_status(&self) -> String {
