@@ -38,7 +38,7 @@ export default function ShortcutsPage() {
       [<span key="8"><K>←</K> / <K>→</K> / <K>Ctrl + W</K> / <K>↑</K></span>, 'Move and edit in the follow-up as at the prompt; Up brings back an earlier follow-up.'],
       [<span key="4"><K>Esc</K> or <K>Ctrl + C</K></span>, 'Cancel the request, its tools and any command running underneath. Press it again to get the prompt back at once. With a follow-up typed, Esc clears it first.'],
       [<span key="6"><K>PgUp</K> / <K>PgDn</K> / <K>Ctrl + O</K> / <K>F9</K></span>, 'Scroll the conversation, expand tool output and select text, as while typing.'],
-      [<K key="5">Ctrl + B</K>, 'Detach a request to another Crumb instance into the background.'],
+      [<K key="5">Ctrl + B</K>, 'Move your running turn (or detach a peer turn) into the background and return to the prompt.'],
     ]} />
 
     <h2 id="approvals">Approval prompts</h2>

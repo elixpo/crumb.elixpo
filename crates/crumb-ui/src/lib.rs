@@ -571,11 +571,11 @@ impl Renderer {
         agents: usize,
     ) -> String {
         let guide = if terminal_width < 52 {
-            "↵ steer · ^↵ queue · Esc stop"
+            "↵ steer · ^B bg · Esc stop"
         } else if terminal_width < 80 {
-            "Enter steer · PgUp/PgDn scroll · Esc stop"
+            "Enter steer · Ctrl+B bg · PgUp/PgDn scroll · Esc stop"
         } else {
-            "Type a follow-up · Enter steer · Ctrl+Enter queue · PgUp/PgDn scroll · /pause · Esc stop"
+            "Type a follow-up · Enter steer · Ctrl+Enter queue · Ctrl+B background · PgUp/PgDn scroll · /pause · Esc stop"
         };
         let available = usize::from(terminal_width.saturating_sub(2));
         if agents == 0 {
@@ -3414,11 +3414,13 @@ mod tests {
         let wide = renderer.composer_active_hotkeys(120);
         assert!(wide.contains("Enter steer"));
         assert!(wide.contains("Ctrl+Enter queue"));
+        assert!(wide.contains("Ctrl+B background"));
         assert!(wide.contains("PgUp/PgDn scroll"));
         assert!(wide.contains("/pause"));
         assert!(wide.contains("Esc stop"));
         let narrow = renderer.composer_active_hotkeys(60);
         assert!(narrow.contains("Enter steer"));
+        assert!(narrow.contains("Ctrl+B bg"));
         assert!(narrow.contains("Esc stop"));
 
         let team = renderer.composer_active_hotkeys_with_agents(120, 4);

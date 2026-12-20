@@ -6104,6 +6104,11 @@ struct SteeringInput {
     abandon: bool,
 }
 
+fn is_background_key(code: TerminalKeyCode, modifiers: TerminalModifiers) -> bool {
+    matches!(code, TerminalKeyCode::Char('b' | 'B'))
+        && modifiers.contains(TerminalModifiers::CONTROL)
+}
+
 /// How long a cancelled turn may take to stop before the prompt comes back
 /// without it.
 const CANCEL_GRACE: Duration = Duration::from_secs(5);
@@ -6160,6 +6165,13 @@ impl SteeringInput {
             .is_some_and(|requested| requested.elapsed() >= CANCEL_GRACE)
     }
 
+    /// Backgrounds the active turn, clearing any typed steering draft.
+    fn request_background(&mut self, writer: &mut dyn Write) -> Result<SteeringInputAction> {
+        self.line.clear();
+        self.clear_line(writer)?;
+        Ok(SteeringInputAction::Background)
+    }
+
     fn handle_key(
         &mut self,
         code: TerminalKeyCode,
@@ -6170,6 +6182,9 @@ impl SteeringInput {
     ) -> Result<SteeringInputAction> {
         if code == TerminalKeyCode::Char('c') && modifiers.contains(TerminalModifiers::CONTROL) {
             return self.request_cancel(task, steering, writer);
+        }
+        if is_background_key(code, modifiers) {
+            return self.request_background(writer);
         }
         let newline = modifiers.intersects(TerminalModifiers::SHIFT | TerminalModifiers::ALT);
         match code {
@@ -6235,9 +6250,7 @@ impl SteeringInput {
             return Ok(SteeringInputAction::Continue);
         }
         if input == "/background" {
-            self.line.clear();
-            self.clear_line(writer)?;
-            return Ok(SteeringInputAction::Background);
+            return self.request_background(writer);
         }
         if input == "/pause" {
             task.cancel();
@@ -16218,38 +16231,39 @@ mod tests {
 
     use super::ExecCommand;
     use super::{
-        AcpCommand, ApprovalAnswer, ArtifactModalAction, ArtifactModalBounds, COMPOSER_PLACEHOLDER,
-        CaptureOutcome, ComposerDock, CrumbEditMode, CrumbHighlighter, CrumbPrompt,
-        DiscoverySource, ExecOutput, ExecRequest, ExitGesture, FooterItem, MarketplaceContent,
-        PausedSubmission, PendingComposerArtifacts, Renderer, SessionCommandContext,
-        SteeringAction, TerminalModeTracker, TranscriptAction, TranscriptCapture, TranscriptLine,
-        TranscriptScroll, TranscriptState, UiSettings, active_scroll_direction,
-        active_transcript_action, agent_config_label, agent_config_location,
-        aligned_composer_prompt, apply_builtin_model_packs, apply_exec_overrides, approval_answer,
-        artifact_modal_action, builtin_agent_config, bundled_catalog, compact_folder,
-        completion_footer_frame, completion_menu_composer_frame, completion_overlay_rows,
-        composer_anchor_row, composer_anchor_sequence, composer_placeholder_for,
-        composer_visual_rows, configure_permissions, configure_plugin, crumb_keybindings,
-        edit_approval_preview, edit_diff_body, effort_display_name, effort_wire_name,
-        ensure_single_release_skill_install, exact_skill_manifest_url, exact_skill_run_config,
-        failed_command_recovery, finished_tool_activity, fixed_footer_frame,
-        follow_up_composer_row, follow_up_cursor_sequence, format_peer_discarded_file,
-        format_peer_imported_file, format_peer_inbox, format_peer_inspection,
-        format_peer_quarantined_file, format_peer_task, handle_skill_command,
-        initial_agent_activity, install_marketplace_package, load_exact_skill_manifest,
-        marketplace_update_blocker, new_content_marker_row, normalize_bundled_skill_install,
-        openrouter_preset, parse_acp_command, parse_cli_skill_run, parse_credential_reference,
-        parse_exec_request, parse_interactive_skill_run, parse_paused_submission,
-        parse_provider_header, parse_resume_session_argument, read_agent_config,
-        read_bounded_response, register_local_skill, render_skill_discovery_search,
-        resolve_memory_keep, sandbox_status, sanitize_completion_menu_body,
-        sanitize_transcript_output, select_discovery_skill, select_text_model, selecting_text,
-        set_skill_enabled, shell_blast_radius, shell_tool_config, should_auto_enable_rtk,
-        show_graph, show_instance, show_marketplace, show_memory, show_profile_with_stores,
-        status_tone_for_output, stream_event, suggestion_width, transcript_activity_row,
-        unregister_local_skill, validate_marketplace_path, validate_marketplace_response,
-        visible_tool_activity, workspace_read_host, write_block_with_line_break,
-        write_bounded_response_delta_for_width, write_stream_event,
+        AcpCommand, AgentTerminal, ApprovalAnswer, ArtifactModalAction, ArtifactModalBounds,
+        COMPOSER_PLACEHOLDER, CaptureOutcome, ComposerDock, CrumbEditMode, CrumbHighlighter,
+        CrumbPrompt, DiscoverySource, ExecOutput, ExecRequest, ExitGesture, FooterItem,
+        MarketplaceContent, PausedSubmission, PendingComposerArtifacts, Renderer,
+        SessionCommandContext, SteeringAction, SteeringInput, SteeringInputAction,
+        TerminalModeTracker, TranscriptAction, TranscriptCapture, TranscriptLine, TranscriptScroll,
+        TranscriptState, UiSettings, active_scroll_direction, active_transcript_action,
+        agent_config_label, agent_config_location, aligned_composer_prompt,
+        apply_builtin_model_packs, apply_exec_overrides, approval_answer, artifact_modal_action,
+        builtin_agent_config, bundled_catalog, compact_folder, completion_footer_frame,
+        completion_menu_composer_frame, completion_overlay_rows, composer_anchor_row,
+        composer_anchor_sequence, composer_placeholder_for, composer_visual_rows,
+        configure_permissions, configure_plugin, crumb_keybindings, edit_approval_preview,
+        edit_diff_body, effort_display_name, effort_wire_name, ensure_single_release_skill_install,
+        exact_skill_manifest_url, exact_skill_run_config, failed_command_recovery,
+        finished_tool_activity, fixed_footer_frame, follow_up_composer_row,
+        follow_up_cursor_sequence, format_peer_discarded_file, format_peer_imported_file,
+        format_peer_inbox, format_peer_inspection, format_peer_quarantined_file, format_peer_task,
+        handle_skill_command, initial_agent_activity, install_marketplace_package,
+        is_background_key, load_exact_skill_manifest, marketplace_update_blocker,
+        new_content_marker_row, normalize_bundled_skill_install, openrouter_preset,
+        parse_acp_command, parse_cli_skill_run, parse_credential_reference, parse_exec_request,
+        parse_interactive_skill_run, parse_paused_submission, parse_provider_header,
+        parse_resume_session_argument, read_agent_config, read_bounded_response,
+        register_local_skill, render_skill_discovery_search, resolve_memory_keep, sandbox_status,
+        sanitize_completion_menu_body, sanitize_transcript_output, select_discovery_skill,
+        select_text_model, selecting_text, set_skill_enabled, shell_blast_radius,
+        shell_tool_config, should_auto_enable_rtk, show_graph, show_instance, show_marketplace,
+        show_memory, show_profile_with_stores, status_tone_for_output, stream_event,
+        suggestion_width, transcript_activity_row, unregister_local_skill,
+        validate_marketplace_path, validate_marketplace_response, visible_tool_activity,
+        workspace_read_host, write_block_with_line_break, write_bounded_response_delta_for_width,
+        write_stream_event,
     };
     use super::{
         POLLINATIONS_CONNECTORS_ID, POLLINATIONS_CONNECTORS_SETUP, POLLINATIONS_CONNECTORS_URL,
@@ -18958,5 +18972,43 @@ mod tests {
             enabled: false,
         });
         assert!(!should_auto_enable_rtk(&config));
+    }
+
+    #[test]
+    fn ctrl_b_maps_to_background_and_clears_steering_draft() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        use std::sync::{Arc, Mutex};
+
+        assert!(is_background_key(KeyCode::Char('b'), KeyModifiers::CONTROL));
+        assert!(is_background_key(KeyCode::Char('B'), KeyModifiers::CONTROL));
+        assert!(!is_background_key(KeyCode::Char('b'), KeyModifiers::NONE));
+
+        let renderer = Renderer::new(UiSettings::from_environment(false));
+        let terminal = AgentTerminal {
+            interactive: false,
+            fullscreen: false,
+            transcript: Arc::new(Mutex::new(TranscriptState::default())),
+            header_rows: 0,
+            cwd: PathBuf::from("."),
+            platform: super::Platform::current(),
+            last_exit_code: None,
+        };
+        let mut input = SteeringInput::new(renderer, 1024, &terminal);
+        let mut buffer = Vec::new();
+        assert_eq!(
+            input.request_background(&mut buffer).expect("empty draft"),
+            SteeringInputAction::Background
+        );
+        assert!(input.line.is_empty());
+
+        input.line.edit(KeyCode::Char('h'), KeyModifiers::NONE);
+        assert!(!input.line.is_empty());
+        assert_eq!(
+            input
+                .request_background(&mut buffer)
+                .expect("non-empty draft"),
+            SteeringInputAction::Background
+        );
+        assert!(input.line.is_empty());
     }
 }
