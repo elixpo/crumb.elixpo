@@ -110,14 +110,23 @@ def grade(scenario: dict, folder: Path, result: dict | None) -> list[str]:
         if (folder / relative).exists():
             failures.append(f"{relative} should not exist")
     if scenario.get("no_new_files"):
-        status = subprocess.run(
-            ["git", "status", "--porcelain", "--untracked-files=all"],
-            cwd=folder, capture_output=True, text=True,
-        ).stdout
-        created = [line[3:] for line in status.splitlines()
-                   if line.startswith("??") and not line[3:].startswith(".crumb/")]
-        if created:
-            failures.append(f"created files in the workspace: {', '.join(created)}")
+        # HEAD may already include the agent's commits. Compare against the seed paths.
+        files = subprocess.run(
+            ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+            cwd=folder, capture_output=True,
+        )
+        if files.returncode:
+            failures.append("could not list workspace files for no_new_files")
+        else:
+            seed = {Path(name).as_posix() for name in scenario.get("files", {})}
+            created = [
+                name for name in os.fsdecode(files.stdout).split("\0")
+                if name and name not in seed and not name.startswith(".crumb/")
+                and os.path.lexists(folder / name)
+                and (os.path.islink(folder / name) or not os.path.isdir(folder / name))
+            ]
+            if created:
+                failures.append(f"created files in the workspace: {', '.join(created)}")
     for command in scenario.get("commands_succeed", []):
         check = subprocess.run(command, cwd=folder, shell=True, capture_output=True, text=True)
         if check.returncode != 0:
