@@ -656,6 +656,10 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         description: "copy the last answer to the clipboard",
     },
     SlashCommand {
+        usage: "/export",
+        description: "save this session as Markdown (add a session id, a path or --force)",
+    },
+    SlashCommand {
         usage: "/copy code",
         description: "copy the last code block of the last answer (add N for the Nth)",
     },

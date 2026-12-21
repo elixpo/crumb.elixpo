@@ -112,6 +112,7 @@ mod copy_command;
 mod custom_agents;
 mod custom_commands;
 mod device_auth;
+mod export_command;
 mod hooks;
 mod init_command;
 mod mcp_command;
@@ -1651,6 +1652,7 @@ fn is_standalone_command(command: &str) -> bool {
         || command == "/vim"
         || command.starts_with("/vim ")
         || copy_command::parse(command).is_some()
+        || export_command::parse(command).is_some()
 }
 
 fn run_standalone_command(command: &str, context: &mut InputContext<'_>) -> Result<()> {
@@ -1658,6 +1660,8 @@ fn run_standalone_command(command: &str, context: &mut InputContext<'_>) -> Resu
         terminal_setup::run(context.writer)
     } else if command == "/vim" || command.starts_with("/vim ") {
         vim_mode::run_command(command, context.writer)
+    } else if export_command::parse(command).is_some() {
+        export_command::run(command, context)
     } else {
         copy_command::run(command, context)
     }
@@ -7354,6 +7358,7 @@ fn show_slash_help(writer: &mut dyn Write) -> Result<()> {
                 "/cancel",
                 "/cost",
                 "/copy",
+                "/export",
             ][..],
         ),
         (
