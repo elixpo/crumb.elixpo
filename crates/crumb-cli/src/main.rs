@@ -133,6 +133,7 @@ mod shell_completion;
 mod status_line;
 mod steering_line;
 mod terminal_setup;
+mod usage_cost;
 mod vim_mode;
 
 use agent_runtime::{
@@ -8922,6 +8923,18 @@ fn show_provider_usage(
         "  cache     {} hit · {} uncached input",
         compact_token_count(cached),
         compact_token_count(uncached)
+    )?;
+    let pricing = config
+        .providers
+        .get(provider)
+        .map(|provider| &provider.pricing);
+    writeln!(
+        writer,
+        "{}",
+        usage_cost::line(
+            pricing.and_then(|pricing| usage_cost::split(pricing, input, cached, output)),
+            provider
+        )
     )?;
     writeln!(
         writer,
