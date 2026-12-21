@@ -67,6 +67,24 @@
         "command": "crumb.showLog",
         "title": "Show Log",
         "category": "Crumb"
+      },
+      {
+        "command": "crumb.addSelection",
+        "title": "Add Selection to Crumb",
+        "category": "Crumb"
+      },
+      {
+        "command": "crumb.addFile",
+        "title": "Add File to Crumb",
+        "category": "Crumb"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "crumb.addSelection",
+        "key": "ctrl+alt+k",
+        "mac": "cmd+alt+k",
+        "when": "editorTextFocus && editorHasSelection"
       }
     ],
     "menus": {
@@ -75,6 +93,38 @@
           "command": "crumb.newSession",
           "when": "view == crumb.chat",
           "group": "navigation"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "crumb.addSelection",
+          "when": "editorHasSelection"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "crumb.addSelection",
+          "when": "editorHasSelection",
+          "group": "crumb@1"
+        },
+        {
+          "command": "crumb.addFile",
+          "when": "resourceScheme == file",
+          "group": "crumb@2"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "crumb.addFile",
+          "when": "!explorerResourceIsFolder",
+          "group": "crumb@1"
+        }
+      ],
+      "editor/title/context": [
+        {
+          "command": "crumb.addFile",
+          "when": "resourceScheme == file",
+          "group": "crumb@1"
         }
       ]
     },

@@ -26,6 +26,28 @@ send it and Shift+Enter for a new line.
 - Crumb asks before it edits files or runs commands. For now the question
   opens as a dialog; approval cards in the chat come next.
 - **Crumb: Show Log** shows what `crumb acp` wrote to stderr.
+- File references in replies and tool output, such as `src/main.rs`,
+  `src/main.rs:42` or `src/main.rs:42:7`, are links. Click one to open the
+  file at that line. Relative paths are looked up in the workspace; paths
+  that do not exist do nothing. Code blocks are left as they are.
+
+## Attach context
+
+Attached items show as chips above the message box and go with your next
+message. Click × on a chip to drop it.
+
+- **Add Selection to Crumb** (Ctrl+Alt+K, Cmd+Alt+K on macOS, or the editor
+  context menu) attaches the selected text with its file and line range.
+- **Add File to Crumb** in the explorer, editor tab and editor context menus
+  attaches a whole file.
+- Type `@` at the start of a word in the message box to pick `@selection` or
+  a workspace file. The list skips `files.exclude` and `search.exclude`
+  matches and shows at most 5,000 files.
+
+Selections and text files up to 200 KB are sent with their contents, read
+when you send, so unsaved changes are included. Larger or binary files are
+sent as a link, and Crumb reads them with its own tools if it needs to.
+Crumb does not attach `.env*`, `*.pem`, `*.key` or `id_*` files.
 
 ## Settings
 

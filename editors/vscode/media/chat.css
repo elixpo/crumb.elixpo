@@ -177,3 +177,52 @@ button:disabled {
   color: var(--vscode-button-secondaryForeground);
   background: var(--vscode-button-secondaryBackground);
 }
+
+/* Attached context and file links */
+
+.chips,
+.message.user .attached {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.message.user .attached {
+  margin-top: 4px;
+  white-space: normal;
+}
+
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  max-width: 100%;
+  padding: 1px 6px;
+  border-radius: 10px;
+  font-size: 0.9em;
+  overflow-wrap: anywhere;
+  color: var(--vscode-badge-foreground);
+  background: var(--vscode-badge-background);
+}
+
+.chip-remove {
+  padding: 0 2px;
+  line-height: 1;
+  color: inherit;
+  background: transparent;
+}
+
+.chip-remove:hover {
+  background: transparent;
+  opacity: 0.7;
+}
+
+a.file-link {
+  color: var(--vscode-textLink-foreground);
+  text-decoration: none;
+  cursor: pointer;
+}
+
+a.file-link:hover {
+  text-decoration: underline;
+}

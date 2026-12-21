@@ -10,23 +10,31 @@ import {
   TextContent,
   ToolCallContent,
 } from "./acpClient";
+import { ContextChip, ContextItem, ContextStore, contextBlocks, pickContext } from "./context";
+import { linkTarget, openLink } from "./links";
 
 /** Messages the extension posts to the webview. */
 type ToWebview =
-  | { type: "user"; text: string }
+  | { type: "user"; text: string; attachments?: string[] }
   | { type: "chunk"; kind: "message" | "thought"; text: string }
   | { type: "tool"; id: string; title?: string; kind?: string; status?: string; output?: string; files?: string[] }
   | { type: "turnEnd"; stopReason: string }
   | { type: "notice"; level: "info" | "error"; text: string }
   | { type: "busy"; busy: boolean }
-  | { type: "reset" };
+  | { type: "reset" }
+  | { type: "context"; items: ContextChip[] }
+  | { type: "contextPicked"; picked: boolean }
+  | { type: "focusInput" };
 
 /** Messages the webview posts to the extension. */
 type FromWebview =
   | { type: "ready" }
   | { type: "prompt"; text: string }
   | { type: "cancel" }
-  | { type: "newSession" };
+  | { type: "newSession" }
+  | { type: "pickContext" }
+  | { type: "removeContext"; id: string }
+  | { type: "openFile"; path?: unknown; line?: unknown; col?: unknown; endLine?: unknown };
 
 /** Tool output kept for the view; the agent's own context is not limited. */
 const MAX_TOOL_OUTPUT = 20_000;
@@ -43,11 +51,21 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   private starting?: Promise<AgentConnection>;
   private sessionId?: string;
   private busy = false;
+  /** Selections and files attached to the next prompt. */
+  readonly attachments = new ContextStore();
 
   constructor(
     private readonly context: vscode.ExtensionContext,
     private readonly log: vscode.OutputChannel,
-  ) {}
+  ) {
+    this.attachments.onDidChange(() => this.post({ type: "context", items: this.attachments.chips() }));
+  }
+
+  /** Shows the view and puts the cursor in the message box. */
+  async reveal(): Promise<void> {
+    await vscode.commands.executeCommand(`${ChatViewProvider.viewType}.focus`);
+    this.post({ type: "focusInput" });
+  }
 
   resolveWebviewView(view: vscode.WebviewView): void {
     this.view = view;
@@ -92,6 +110,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   }
 
   dispose(): void {
+    this.attachments.dispose();
     this.connection?.dispose();
     this.connection = undefined;
   }
@@ -104,6 +123,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
           void this.view?.webview.postMessage(queued);
         }
         this.post({ type: "busy", busy: this.busy });
+        this.post({ type: "context", items: this.attachments.chips() });
         break;
       case "prompt":
         void this.prompt(message.text);
@@ -114,6 +134,19 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       case "newSession":
         this.newSession();
         break;
+      case "pickContext":
+        void this.pickContext();
+        break;
+      case "removeContext":
+        this.attachments.remove(String(message.id));
+        break;
+      case "openFile": {
+        const target = linkTarget(message);
+        if (target) {
+          openLink(target, workspaceFolder()).catch((error: unknown) => this.log.appendLine(describe(error)));
+        }
+        break;
+      }
     }
   }
 
@@ -130,21 +163,39 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     this.post({ type: "busy", busy });
   }
 
+  private async pickContext(): Promise<void> {
+    const item = await pickContext();
+    if (typeof item === "string") {
+      void vscode.window.showWarningMessage(item);
+    } else if (item) {
+      this.attachments.add(item);
+    }
+    this.post({ type: "contextPicked", picked: typeof item === "object" });
+    await this.reveal();
+  }
+
   private async prompt(raw: string): Promise<void> {
     const text = raw.trim();
-    if (!text || this.busy) {
+    if (this.busy || (!text && this.attachments.isEmpty)) {
       return;
     }
     this.setBusy(true);
-    this.post({ type: "user", text });
+    const items: ContextItem[] = this.attachments.take();
+    this.post({ type: "user", text, attachments: items.length ? items.map((item) => item.label) : undefined });
+    let sent = false;
     try {
+      const blocks = [...(text ? [{ type: "text" as const, text }] : []), ...(await contextBlocks(items))];
       const agent = await this.agent();
       if (!this.sessionId) {
         this.sessionId = await agent.newSession(workspaceFolder());
       }
-      const stopReason = await agent.prompt(this.sessionId, text);
+      sent = true;
+      const stopReason = await agent.prompt(this.sessionId, blocks);
       this.post({ type: "turnEnd", stopReason });
     } catch (error) {
+      if (!sent) {
+        this.attachments.restore(items);
+      }
       this.post({ type: "notice", level: "error", text: withHint(describe(error)) });
     } finally {
       this.setBusy(false);
@@ -243,6 +294,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   private html(webview: vscode.Webview, media: vscode.Uri): string {
     const nonce = makeNonce();
     const script = webview.asWebviewUri(vscode.Uri.joinPath(media, "chat.js"));
+    const links = webview.asWebviewUri(vscode.Uri.joinPath(media, "links.js"));
     const style = webview.asWebviewUri(vscode.Uri.joinPath(media, "chat.css"));
     const csp = [
       "default-src 'none'",
@@ -262,12 +314,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
 <body>
 <main id="log" aria-live="polite"></main>
 <form id="composer">
-<textarea id="input" rows="3" placeholder="Ask Crumb… (Enter to send, Shift+Enter for a new line)" aria-label="Message"></textarea>
+<textarea id="input" rows="3" placeholder="Ask Crumb… (@ to attach, Enter to send, Shift+Enter for a new line)" aria-label="Message"></textarea>
 <div class="actions">
 <button type="button" id="stop" hidden>Stop</button>
 <button type="submit" id="send">Send</button>
 </div>
 </form>
+<script nonce="${nonce}" src="${links}"></script>
 <script nonce="${nonce}" src="${script}"></script>
 </body>
 </html>`;

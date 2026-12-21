@@ -9,6 +9,15 @@
   const input = document.getElementById("input");
   const send = document.getElementById("send");
   const stop = document.getElementById("stop");
+  const links = window.crumbLinks;
+
+  /** Attached context, shown as chips above the message box. */
+  const chips = element("div", "chips");
+  chips.hidden = true;
+  form.insertBefore(chips, input);
+  let chipCount = 0;
+  /** Where the `@` that opened the picker was typed. */
+  let atPosition = -1;
 
   /** The block the next chunk of each kind is added to. */
   let current = null;
@@ -47,10 +56,35 @@
     log.appendChild(node);
   }
 
-  function addUser(text) {
+  function addUser(text, attachments) {
     current = null;
     log.querySelector(".welcome")?.remove();
-    append(element("div", "message user", text));
+    const node = element("div", "message user", text);
+    if (attachments && attachments.length) {
+      const list = element("div", "attached");
+      for (const label of attachments) {
+        list.appendChild(element("span", "chip", label));
+      }
+      node.appendChild(list);
+    }
+    append(node);
+  }
+
+  function setChips(items) {
+    chipCount = items.length;
+    chips.hidden = !items.length;
+    chips.replaceChildren(
+      ...items.map((item) => {
+        const chip = element("span", "chip " + item.kind, item.label);
+        chip.title = item.detail;
+        const remove = element("button", "chip-remove", "×");
+        remove.type = "button";
+        remove.dataset.remove = item.id;
+        remove.setAttribute("aria-label", "Remove " + item.label);
+        chip.appendChild(remove);
+        return chip;
+      }),
+    );
   }
 
   function addChunk(kind, text) {
@@ -82,7 +116,7 @@
       renderQueued = false;
       const follow = atBottom();
       for (const block of dirty) {
-        block.body.innerHTML = renderMarkdown(block.text);
+        block.body.innerHTML = links.linkify(renderMarkdown(block.text));
       }
       dirty.clear();
       if (follow) {
@@ -122,10 +156,19 @@
       tool.details.dataset.status = update.status;
     }
     if (update.files) {
-      tool.files.replaceChildren(...update.files.map((file) => element("li", "", file)));
+      tool.files.replaceChildren(
+        ...update.files.map((file) => {
+          const item = element("li");
+          const link = element("a", "file-link", file);
+          link.href = "#";
+          link.dataset.path = file;
+          item.appendChild(link);
+          return item;
+        }),
+      );
     }
     if (update.output !== undefined) {
-      tool.output.textContent = update.output;
+      tool.output.innerHTML = links.linkify(escapeHtml(update.output));
     }
   }
 
@@ -273,7 +316,7 @@
 
   function submit() {
     const text = input.value;
-    if (busy || !text.trim()) {
+    if (busy || (!text.trim() && !chipCount)) {
       return;
     }
     input.value = "";
@@ -295,11 +338,61 @@
   });
   stop.addEventListener("click", () => vscode.postMessage({ type: "cancel" }));
 
+  // Typing `@` at the start of a word opens the extension's picker.
+  input.addEventListener("input", (event) => {
+    if (event.inputType !== "insertText" || event.data !== "@") {
+      return;
+    }
+    const at = input.selectionStart - 1;
+    if (at === 0 || /\s/.test(input.value[at - 1])) {
+      atPosition = at;
+      vscode.postMessage({ type: "pickContext" });
+    }
+  });
+  chips.addEventListener("click", (event) => {
+    const button = event.target.closest("button[data-remove]");
+    if (button) {
+      vscode.postMessage({ type: "removeContext", id: button.dataset.remove });
+    }
+  });
+  log.addEventListener("click", (event) => {
+    const link = event.target.closest("a.file-link");
+    if (!link) {
+      return;
+    }
+    event.preventDefault();
+    vscode.postMessage({
+      type: "openFile",
+      path: link.dataset.path,
+      line: link.dataset.line,
+      col: link.dataset.col,
+      endLine: link.dataset.endLine,
+    });
+  });
+
+  /** Drops the `@` that opened the picker once something was attached. */
+  function contextPicked(picked) {
+    if (picked && atPosition >= 0 && input.value[atPosition] === "@") {
+      input.value = input.value.slice(0, atPosition) + input.value.slice(atPosition + 1);
+      input.setSelectionRange(atPosition, atPosition);
+    }
+    atPosition = -1;
+  }
+
   window.addEventListener("message", (event) => {
     const message = event.data;
     switch (message.type) {
       case "user":
-        addUser(message.text);
+        addUser(message.text, message.attachments);
+        break;
+      case "context":
+        setChips(message.items);
+        break;
+      case "contextPicked":
+        contextPicked(message.picked);
+        break;
+      case "focusInput":
+        input.focus();
         break;
       case "chunk":
         addChunk(message.kind, message.text);
