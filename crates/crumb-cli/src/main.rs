@@ -6164,7 +6164,7 @@ impl SteeringInput {
                 let position = index + 1;
                 match steering.replace_at(index, input) {
                     Ok(()) => {
-                        self.note(writer, format_args!("Queued message {position} updated"))?
+                        self.note(writer, format_args!("Queued message {position} updated"))?;
                     }
                     Err(error) => self.note(writer, format_args!("Edit rejected · {error}"))?,
                 }
