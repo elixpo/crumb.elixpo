@@ -7,6 +7,7 @@ mod wire;
 
 pub use decisions::{JevDecisionConfig, register_jev_decision_tool};
 pub use search::{PollinationsSearchConfig, register_web_search_tool};
+pub use wire::{PromptCacheLifetime, prompt_cache_lifetime};
 
 use std::collections::VecDeque;
 use std::fmt;

@@ -103,6 +103,7 @@ mod acp;
 mod agent_runtime;
 mod agent_tool;
 mod bundled_skills;
+mod cache_command;
 mod choice_dialog;
 mod compaction;
 mod completion;
@@ -1684,6 +1685,12 @@ fn handle_repl_event(
                 let text = agents_command_text(&command, context);
                 writeln!(context.writer, "{text}")?;
             }
+            Ok(None)
+        }
+        InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
+            if cache_command::parse(&command).is_some() =>
+        {
+            cache_command::run(&command, context)?;
             Ok(None)
         }
         InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
@@ -7331,6 +7338,7 @@ fn show_slash_help(writer: &mut dyn Write) -> Result<()> {
                 "/session",
                 "/rewind",
                 "/compact",
+                "/cache",
                 "/review",
                 "/jobs",
                 "/background",
