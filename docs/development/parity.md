@@ -72,7 +72,7 @@ PR.
 | Vim editing | ✅ | ✅ | n/a | `/vim` |
 | Expand tool output (Ctrl+O) | ✅ | ✅ | ❌ | |
 | Search the transcript | ✅ | ❌ | n/a | #491 |
-| Search input history | ✅ | 🟡 | n/a | `/history search`; check Ctrl+R |
+| Search input history | ✅ | ✅ | n/a | Ctrl+R, `/history search` |
 | Syntax highlighting in answers | ✅ | ❌ | n/a | #483 |
 | Themes | ✅ | ❌ | n/a | #482 |
 | Copy an answer or code block | 🟡 | ❌ | n/a | #481 |
@@ -81,7 +81,7 @@ PR.
 | Desktop notifications | ✅ | ✅ | ❌ | |
 | Suggested next reply | ✅ | ✅ | ❌ | `CRUMB_SUGGESTIONS` |
 | Native shell in the same window | 🟡 | ➕ | n/a | Crumb is the shell; Claude Code has `!` commands |
-| Complete `/help` and docs | ✅ | 🟡 | ❌ | #478, #479 |
+| Complete `/help` and docs | ✅ | 🟡 | ❌ | #551 and #552 close #478 and #479 |
 
 ## Permissions and safety
 
