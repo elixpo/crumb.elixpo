@@ -1848,7 +1848,7 @@ impl FooterItem {
         match self {
             Self::Context => (
                 "Model context",
-                "How much of the model's context window this conversation uses; the cached share was served from the provider's prompt cache and costs less. Older tool output is shortened automatically as it fills.",
+                "How much of the model's context window this conversation uses; the cached share was served from the provider's prompt cache and costs less, and \"cache 4m\" is how long that cache stays warm for a cheap follow-up (see /cache). Older tool output is shortened automatically as it fills.",
             ),
             Self::Git => (
                 "Git branch",

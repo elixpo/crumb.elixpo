@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use crumb_a2a_exchanges::{ExchangeDirection, ExchangeRecord, ExchangeState};
@@ -539,6 +539,8 @@ pub struct AgentRuntime {
     provider_input_tokens: u64,
     provider_cached_input_tokens: u64,
     provider_output_tokens: u64,
+    /// When the prompt cache written by the latest native turn goes cold.
+    cache_warm_until: Option<Instant>,
     last_response: Option<String>,
     compactions: u32,
     /// What the last automatic compaction did, until the terminal shows it.
@@ -1005,6 +1007,7 @@ impl AgentRuntime {
             provider_input_tokens: 0,
             provider_cached_input_tokens: 0,
             provider_output_tokens: 0,
+            cache_warm_until: None,
             last_response: None,
             compactions: 0,
             compaction_notice: None,
@@ -1758,6 +1761,30 @@ impl AgentRuntime {
 
     /// Returns provider-reported input and output tokens for the active session.
     #[must_use]
+    /// When the prompt cache written by the latest native turn goes cold,
+    /// if that turn's model caches prompts.
+    #[must_use]
+    pub const fn cache_warm_until(&self) -> Option<Instant> {
+        self.cache_warm_until
+    }
+
+    /// Notes the prompt cache a finished native turn wrote or refreshed.
+    /// Every request refreshes the cached prefix, so the lifetime counts
+    /// from the end of the turn.
+    fn note_cache_write(
+        &mut self,
+        native: bool,
+        (config, route): (&AgentConfig, &crumb_agent::ModelRoute),
+        result: Option<&RunResult>,
+    ) {
+        if !native || result.is_none_or(|result| result.input_tokens == 0) {
+            return;
+        }
+        self.cache_warm_until = crate::cache_command::route_lifetime(config, route)
+            .and_then(crate::cache_timer::warm_time)
+            .map(|lifetime| Instant::now() + lifetime);
+    }
+
     pub const fn provider_token_usage(&self) -> (u64, u64, u64) {
         (
             self.provider_input_tokens,
@@ -2064,6 +2091,7 @@ impl AgentRuntime {
                 Some(HarnessConfig::Native | HarnessConfig::Process { .. })
             ),
         ) && native;
+        self.note_cache_write(native, (config, route), result.as_ref().ok());
         self.auto_compact(compacted, (config, route, &workspace), &mut on_activity);
         if !native {
             self.session
@@ -4048,6 +4076,7 @@ mod tests {
             provider_input_tokens: 0,
             provider_cached_input_tokens: 0,
             provider_output_tokens: 0,
+            cache_warm_until: None,
             last_response: None,
             compactions: 0,
             compaction_notice: None,
