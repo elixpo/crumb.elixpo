@@ -26,6 +26,7 @@ Start here if you are new: [Newcomer guide](NEWCOMERS.md).
 - [Crumb MCP boundary](development/mcp-boundary.md): Crumb's own tools served through a Rust-owned MCP server.
 - [Initial model policy](development/model-policy.md): which models the connector requests and where that list is set.
 - [Terminal-configurable providers](development/provider-configuration.md): providers configured from the terminal, with OpenRouter as a preset.
+- [Parity matrix](development/parity.md): where Crumb stands against Claude Code, feature by feature, in the terminal and in VS Code.
 - [Release process](development/release-process.md): release staging for the native CLI.
 - [Rewind](development/rewind.md): per-turn checkpoints behind `/rewind` and Esc Esc.
 - [Terminal input and accessibility](development/terminal-input.md): native programs stay in their PTY, with Reedline for the prompt.
