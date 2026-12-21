@@ -400,6 +400,26 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         description: "cancel the active agent turn",
     },
     SlashCommand {
+        usage: "/queued",
+        description: "list the follow-ups waiting behind the turn",
+    },
+    SlashCommand {
+        usage: "/queued edit ",
+        description: "edit queued follow-up N in place",
+    },
+    SlashCommand {
+        usage: "/queued drop ",
+        description: "remove queued follow-up N",
+    },
+    SlashCommand {
+        usage: "/queued move ",
+        description: "run queued follow-up N at position M",
+    },
+    SlashCommand {
+        usage: "/queued clear",
+        description: "remove every queued follow-up",
+    },
+    SlashCommand {
         usage: "/attach ",
         description: "attach a typed @ reference",
     },

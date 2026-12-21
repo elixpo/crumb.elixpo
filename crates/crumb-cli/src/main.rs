@@ -123,6 +123,7 @@ mod post_edit_check;
 mod project_instructions;
 mod provider_discovery;
 mod provider_projection;
+mod queue_command;
 mod rewind;
 mod session_resume;
 mod sessions_view;
@@ -6116,6 +6117,9 @@ struct SteeringInput {
     /// not stopped after [`CANCEL_GRACE`], returns to the prompt.
     cancel_requested: Option<std::time::Instant>,
     abandon: bool,
+    /// The queued message loaded into the line by `/queued edit N`;
+    /// submitting the line replaces it in place.
+    editing: Option<usize>,
 }
 
 /// How long a cancelled turn may take to stop before the prompt comes back
@@ -6133,7 +6137,69 @@ impl SteeringInput {
             interruption: TurnInterruption::None,
             cancel_requested: None,
             abandon: false,
+            editing: None,
         }
+    }
+
+    /// Handles `/queue`, `/queued …` and the submission of a queued message
+    /// loaded for editing. Returns `false` for any other input.
+    fn handle_queue_input(
+        &mut self,
+        input: &str,
+        steering: &mut SteeringQueue,
+        writer: &mut dyn Write,
+    ) -> Result<bool> {
+        if let Some(index) = self.editing.take() {
+            if input.is_empty() {
+                self.clear_line(writer)?;
+                let position = index + 1;
+                self.note(
+                    writer,
+                    format_args!("Queued message {position} left as it was"),
+                )?;
+                return Ok(true);
+            }
+            if !input.starts_with('/') {
+                self.clear_line(writer)?;
+                let position = index + 1;
+                match steering.replace_at(index, input) {
+                    Ok(()) => {
+                        self.note(writer, format_args!("Queued message {position} updated"))?
+                    }
+                    Err(error) => self.note(writer, format_args!("Edit rejected · {error}"))?,
+                }
+                writer.flush()?;
+                return Ok(true);
+            }
+        }
+        let Some(command) = queue_command::parse(input) else {
+            return Ok(false);
+        };
+        self.clear_line(writer)?;
+        match command.and_then(|command| queue_command::apply(&command, steering)) {
+            Ok(queue_command::QueueOutcome::Notices(lines)) => {
+                for line in lines {
+                    self.note(writer, format_args!("{line}"))?;
+                }
+            }
+            Ok(queue_command::QueueOutcome::Load(index, text)) => {
+                self.line.clear();
+                if self.line.insert_paste(&text) {
+                    self.editing = Some(index);
+                    let position = index + 1;
+                    self.note(
+                        writer,
+                        format_args!(
+                            "Editing queued message {position} · Enter saves it in place, Esc keeps it as it was"
+                        ),
+                    )?;
+                }
+            }
+            Err(error) => self.note(writer, format_args!("{error}"))?,
+        }
+        writer.flush()?;
+        self.redraw(writer)?;
+        Ok(true)
     }
 
     /// Adds a status line to the turn: to the transcript in full screen, so
@@ -6200,6 +6266,7 @@ impl SteeringInput {
             }
             TerminalKeyCode::Esc => {
                 self.line.clear();
+                self.editing = None;
                 self.clear_line(writer)?;
             }
             _ => {
@@ -6219,6 +6286,9 @@ impl SteeringInput {
         writer: &mut dyn Write,
     ) -> Result<SteeringInputAction> {
         let input = self.line.take().trim().to_owned();
+        if self.handle_queue_input(&input, steering, writer)? {
+            return Ok(SteeringInputAction::Continue);
+        }
         if input.is_empty() {
             self.line.clear();
             self.clear_line(writer)?;
@@ -6551,6 +6621,7 @@ impl SteeringInput {
             }
             TerminalKeyCode::Esc => {
                 self.line.clear();
+                self.editing = None;
                 self.clear_line(writer)?;
                 Ok(None)
             }
@@ -6570,6 +6641,9 @@ impl SteeringInput {
         writer: &mut dyn Write,
     ) -> Result<Option<PausedTurnAction>> {
         let input = self.line.take().trim().to_owned();
+        if self.handle_queue_input(&input, steering, writer)? {
+            return Ok(None);
+        }
         if input.is_empty() {
             self.clear_line(writer)?;
             return Ok(None);
@@ -7337,6 +7411,7 @@ fn show_slash_help(writer: &mut dyn Write) -> Result<()> {
                 "/pause",
                 "/resume",
                 "/cancel",
+                "/queued",
                 "/cost",
             ][..],
         ),
@@ -8089,6 +8164,7 @@ fn show_reserved(
         "/peer inbox" => show_peer_inbox(cwd, runtime, writer)?,
         "/peer" | "/peer file" => show_peer_help(writer)?,
         "/cost" => show_provider_usage(cwd, runtime.as_ref(), writer)?,
+        command if queue_command::parse(command).is_some() => queue_command::show_idle(writer)?,
         _ => {
             writeln!(writer, "◇ {command}")?;
             writeln!(writer, "  Reserved by Crumb; not available in this build.")?;
