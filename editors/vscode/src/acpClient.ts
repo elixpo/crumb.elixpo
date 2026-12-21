@@ -25,9 +25,55 @@ export interface ToolCallLocation {
   line?: number;
 }
 
+/** One value of a `select` session config option. */
+export interface ConfigOptionValue {
+  value: string;
+  name: string;
+  description?: string;
+}
+
+/** A named group of values of a `select` session config option. */
+export interface ConfigOptionGroup {
+  group: string;
+  name: string;
+  options: ConfigOptionValue[];
+}
+
+/** A session config option, such as the mode, model or reasoning effort. */
+export interface ConfigOption {
+  id: string;
+  name: string;
+  description?: string;
+  category?: string;
+  type: string;
+  currentValue: unknown;
+  options?: (ConfigOptionValue | ConfigOptionGroup)[];
+}
+
+export interface SessionMode {
+  id: string;
+  name: string;
+  description?: string;
+}
+
+/** The session modes an agent offers (ACP `modes`). */
+export interface SessionModeState {
+  currentModeId: string;
+  availableModes: SessionMode[];
+}
+
+/** The `session/new` result. Older Crumb versions send only the id. */
+export interface NewSessionResult {
+  sessionId: string;
+  modes?: SessionModeState | null;
+  configOptions?: ConfigOption[] | null;
+}
+
 /** The `update` of a `session/update` notification. */
 export interface SessionUpdate {
   sessionUpdate: string;
+  currentModeId?: string;
+  configOptions?: ConfigOption[];
   content?: TextContent | ToolCallContent[];
   toolCallId?: string;
   title?: string;
@@ -150,11 +196,20 @@ export class AgentConnection {
     return result;
   }
 
-  async newSession(cwd: string): Promise<string> {
-    const result = (await this.request("session/new", { cwd, mcpServers: [] })) as {
-      sessionId: string;
+  async newSession(cwd: string): Promise<NewSessionResult> {
+    return (await this.request("session/new", { cwd, mcpServers: [] })) as NewSessionResult;
+  }
+
+  async setMode(sessionId: string, modeId: string): Promise<void> {
+    await this.request("session/set_mode", { sessionId, modeId });
+  }
+
+  /** Sets a `select` config option and returns every option's new state. */
+  async setConfigOption(sessionId: string, configId: string, value: string): Promise<ConfigOption[] | undefined> {
+    const result = (await this.request("session/set_config_option", { sessionId, configId, value })) as {
+      configOptions?: ConfigOption[];
     };
-    return result.sessionId;
+    return result.configOptions;
   }
 
   async prompt(sessionId: string, text: string): Promise<string> {

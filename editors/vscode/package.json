@@ -59,6 +59,11 @@
         "icon": "$(debug-stop)"
       },
       {
+        "command": "crumb.cycleMode",
+        "title": "Cycle Mode",
+        "category": "Crumb"
+      },
+      {
         "command": "crumb.signIn",
         "title": "Sign In",
         "category": "Crumb"

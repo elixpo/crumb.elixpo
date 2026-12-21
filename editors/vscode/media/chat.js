@@ -4,6 +4,8 @@
   "use strict";
 
   const vscode = acquireVsCodeApi();
+  // pickers.js posts through this; a webview can acquire the API only once.
+  window.crumbPost = (message) => vscode.postMessage(message);
   const log = document.getElementById("log");
   const form = document.getElementById("composer");
   const input = document.getElementById("input");

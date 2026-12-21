@@ -4,12 +4,14 @@ import * as os from "os";
 import * as vscode from "vscode";
 import {
   AgentConnection,
+  NewSessionResult,
   PermissionAnswer,
   PermissionRequest,
   SessionUpdate,
   TextContent,
   ToolCallContent,
 } from "./acpClient";
+import { PickerView, SessionPickers } from "./pickers";
 
 /** Messages the extension posts to the webview. */
 type ToWebview =
@@ -19,6 +21,7 @@ type ToWebview =
   | { type: "turnEnd"; stopReason: string }
   | { type: "notice"; level: "info" | "error"; text: string }
   | { type: "busy"; busy: boolean }
+  | { type: "pickers"; pickers: PickerView[] }
   | { type: "reset" };
 
 /** Messages the webview posts to the extension. */
@@ -26,7 +29,9 @@ type FromWebview =
   | { type: "ready" }
   | { type: "prompt"; text: string }
   | { type: "cancel" }
-  | { type: "newSession" };
+  | { type: "newSession" }
+  | { type: "pick"; id: string; value: string }
+  | { type: "cycleMode" };
 
 /** Tool output kept for the view; the agent's own context is not limited. */
 const MAX_TOOL_OUTPUT = 20_000;
@@ -43,6 +48,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   private starting?: Promise<AgentConnection>;
   private sessionId?: string;
   private busy = false;
+  private readonly pickers = new SessionPickers();
 
   constructor(
     private readonly context: vscode.ExtensionContext,
@@ -71,6 +77,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     const previous = this.sessionId;
     this.sessionId = undefined;
     this.post({ type: "reset" });
+    this.resetPickers();
     if (previous && this.connection && !this.connection.isClosed) {
       this.connection.closeSession(previous).catch((error: unknown) => this.log.appendLine(describe(error)));
     }
@@ -91,6 +98,42 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     terminal.show();
   }
 
+  /** Crumb: Cycle Mode, and Shift+Tab in the message box. */
+  cycleMode(): void {
+    const next = this.pickers.nextMode();
+    if (next) {
+      void this.pick(next.id, next.value);
+    } else if (!this.sessionId) {
+      void vscode.window.showInformationMessage("Crumb offers its modes once a session starts. Send a message first.");
+    }
+  }
+
+  /** Sends a picker choice to Crumb, then shows what Crumb answered. */
+  private async pick(id: string, value: string): Promise<void> {
+    const sessionId = this.sessionId;
+    const connection = this.connection;
+    if (sessionId && connection && !connection.isClosed) {
+      try {
+        await this.pickers.choose(connection, sessionId, id, value);
+      } catch (error) {
+        this.post({ type: "notice", level: "error", text: describe(error) });
+      }
+    }
+    if (sessionId === this.sessionId) {
+      this.showPickers();
+    }
+  }
+
+  /** Takes a new session's pickers, or clears them without one. */
+  private resetPickers(setup?: NewSessionResult): void {
+    this.pickers.reset(setup);
+    this.showPickers();
+  }
+
+  private showPickers(): void {
+    this.post({ type: "pickers", pickers: this.pickers.view() });
+  }
+
   dispose(): void {
     this.connection?.dispose();
     this.connection = undefined;
@@ -104,6 +147,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
           void this.view?.webview.postMessage(queued);
         }
         this.post({ type: "busy", busy: this.busy });
+        this.showPickers();
         break;
       case "prompt":
         void this.prompt(message.text);
@@ -113,6 +157,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         break;
       case "newSession":
         this.newSession();
+        break;
+      case "pick":
+        void this.pick(message.id, message.value);
+        break;
+      case "cycleMode":
+        this.cycleMode();
         break;
     }
   }
@@ -140,7 +190,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     try {
       const agent = await this.agent();
       if (!this.sessionId) {
-        this.sessionId = await agent.newSession(workspaceFolder());
+        const created = await agent.newSession(workspaceFolder());
+        this.sessionId = created.sessionId;
+        this.resetPickers(created);
       }
       const stopReason = await agent.prompt(this.sessionId, text);
       this.post({ type: "turnEnd", stopReason });
@@ -192,6 +244,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     }
     this.connection = undefined;
     this.sessionId = undefined;
+    this.resetPickers();
     // A failed start is reported by the prompt that tried it.
     if (this.busy) {
       return;
@@ -201,6 +254,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
 
   private update(sessionId: string, update: SessionUpdate): void {
     if (sessionId !== this.sessionId) {
+      return;
+    }
+    if (this.pickers.apply(update)) {
+      this.showPickers();
       return;
     }
     switch (update.sessionUpdate) {
@@ -243,6 +300,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   private html(webview: vscode.Webview, media: vscode.Uri): string {
     const nonce = makeNonce();
     const script = webview.asWebviewUri(vscode.Uri.joinPath(media, "chat.js"));
+    const pickers = webview.asWebviewUri(vscode.Uri.joinPath(media, "pickers.js"));
     const style = webview.asWebviewUri(vscode.Uri.joinPath(media, "chat.css"));
     const csp = [
       "default-src 'none'",
@@ -264,10 +322,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
 <form id="composer">
 <textarea id="input" rows="3" placeholder="Ask Crumb… (Enter to send, Shift+Enter for a new line)" aria-label="Message"></textarea>
 <div class="actions">
+<div id="pickers" hidden></div>
 <button type="button" id="stop" hidden>Stop</button>
 <button type="submit" id="send">Send</button>
 </div>
 </form>
+<script nonce="${nonce}" src="${pickers}"></script>
 <script nonce="${nonce}" src="${script}"></script>
 </body>
 </html>`;
