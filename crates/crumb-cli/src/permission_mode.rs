@@ -30,6 +30,12 @@ pub(crate) fn cycle() {
     let _next = session_cell().cycle();
 }
 
+/// Sets the mode for an editor session in `crumb acp`, as `/permissions
+/// session <mode>` does. Only the user's own choice reaches this.
+pub(crate) fn set(mode: PermissionMode) {
+    session_cell().set(mode);
+}
+
 /// Puts the live mode in front of a turn's approval policy.
 pub(crate) fn guard(inner: Arc<dyn ApprovalBroker>, workspace: &Path) -> Arc<dyn ApprovalBroker> {
     Arc::new(ModeApprovals::new(
