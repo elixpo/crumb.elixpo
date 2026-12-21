@@ -67,9 +67,43 @@
         "command": "crumb.showLog",
         "title": "Show Log",
         "category": "Crumb"
+      },
+      {
+        "command": "crumb.acceptEdit",
+        "title": "Accept Edit",
+        "category": "Crumb",
+        "icon": "$(check)"
+      },
+      {
+        "command": "crumb.rejectEdit",
+        "title": "Reject Edit",
+        "category": "Crumb",
+        "icon": "$(close)"
       }
     ],
     "menus": {
+      "editor/title": [
+        {
+          "command": "crumb.acceptEdit",
+          "when": "resourceScheme == crumb-review",
+          "group": "navigation@1"
+        },
+        {
+          "command": "crumb.rejectEdit",
+          "when": "resourceScheme == crumb-review",
+          "group": "navigation@2"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "crumb.acceptEdit",
+          "when": "resourceScheme == crumb-review"
+        },
+        {
+          "command": "crumb.rejectEdit",
+          "when": "resourceScheme == crumb-review"
+        }
+      ],
       "view/title": [
         {
           "command": "crumb.newSession",

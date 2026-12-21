@@ -269,6 +269,20 @@
     return html.join("");
   }
 
+  // Shared with approvals.js, which draws approval cards and diff links.
+  window.crumbChat = {
+    vscode,
+    element,
+    input,
+    addBlock(node) {
+      current = null;
+      append(node);
+    },
+    toolBlock(id) {
+      return tools.get(id)?.details;
+    },
+  };
+
   // ---- Wiring -----------------------------------------------------------------
 
   function submit() {
@@ -324,5 +338,6 @@
 
   welcome();
   input.focus();
-  vscode.postMessage({ type: "ready" });
+  // After every script has run, so none of them misses a message.
+  document.addEventListener("DOMContentLoaded", () => vscode.postMessage({ type: "ready" }));
 })();
