@@ -18,6 +18,7 @@ mod streaming;
 pub use streaming::{LiveUpdate, StreamingResponse};
 
 mod diff;
+mod highlight;
 
 pub use diff::{DiffRow, change_counts, unified_diff};
 
@@ -2518,6 +2519,7 @@ fn render_terminal_markdown(ui: Renderer, markdown: &str, content_width: usize) 
 struct MarkdownState {
     fence: Option<String>,
     mermaid_source: Vec<String>,
+    highlighter: highlight::Highlighter,
 }
 
 impl MarkdownState {
@@ -2551,6 +2553,7 @@ impl MarkdownState {
                         ui.paint(&label, "35;1")
                     ));
                 }
+                self.highlighter = highlight::Highlighter::new(language);
                 self.fence = Some(language.to_owned());
             }
             return;
@@ -2567,8 +2570,15 @@ impl MarkdownState {
 
         if self.fence.is_some() {
             for chunk in wrap_terminal_line(line, content_width.saturating_sub(2).max(1)) {
+                // Colour only adds SGR codes, so widths stay as wrapped.
+                let chunk = if ui.settings.color {
+                    self.highlighter.chunk(&chunk)
+                } else {
+                    chunk
+                };
                 output_lines.push(format!("{} {chunk}", ui.paint("│", "2")));
             }
+            self.highlighter.end_line();
             return;
         }
 
@@ -3015,9 +3025,66 @@ mod tests {
     use super::{
         BrandingMode, COOKIE_SPINNER, FooterItem, GitSegment, MotionMode, OutputMode, PUNCHLINES,
         PeerActivity, PeerActivityState, PromptContext, Renderer, StartupContext, StatusTone,
-        UiSettings, apply_status_line, footer_item_at, footer_items, sanitize_status_line,
-        strip_sgr,
+        UiSettings, apply_status_line, footer_item_at, footer_items, render_terminal_markdown,
+        sanitize_status_line, strip_sgr,
     };
+
+    fn markdown_renderer(color: bool, output: OutputMode) -> Renderer {
+        Renderer::new(UiSettings {
+            color,
+            output,
+            motion: MotionMode::Reduced,
+            branding: BrandingMode::Disabled,
+        })
+    }
+
+    const HIGHLIGHT_SAMPLE: &str = "Run this:\n```rust\nfn main() {\n    let greeting = \"hello, world\"; // a fairly long comment that has to wrap\n}\n```\nDone.";
+
+    #[test]
+    fn code_blocks_are_highlighted_only_with_colour() {
+        let coloured = render_terminal_markdown(
+            markdown_renderer(true, OutputMode::Rich),
+            HIGHLIGHT_SAMPLE,
+            40,
+        );
+        assert!(coloured.contains("\x1b[35mfn\x1b[0m"));
+        assert!(coloured.contains("\x1b[35mlet\x1b[0m"));
+        for output in [
+            OutputMode::Plain,
+            OutputMode::ScreenReader,
+            OutputMode::Rich,
+        ] {
+            let plain =
+                render_terminal_markdown(markdown_renderer(false, output), HIGHLIGHT_SAMPLE, 40);
+            assert!(!plain.contains('\x1b'), "{output:?}");
+        }
+    }
+
+    #[test]
+    fn highlighting_keeps_widths_and_wrapping() {
+        let coloured = render_terminal_markdown(
+            markdown_renderer(true, OutputMode::Rich),
+            HIGHLIGHT_SAMPLE,
+            40,
+        );
+        let plain = render_terminal_markdown(
+            markdown_renderer(false, OutputMode::Rich),
+            HIGHLIGHT_SAMPLE,
+            40,
+        );
+        assert_eq!(strip_sgr(&coloured), plain);
+    }
+
+    #[test]
+    fn a_half_received_code_block_highlights() {
+        let partial = render_terminal_markdown(
+            markdown_renderer(true, OutputMode::Rich),
+            "```python\ndef f():\n    return \"unfinished",
+            40,
+        );
+        assert!(partial.contains("\x1b[35mdef\x1b[0m"));
+        assert!(partial.contains("\x1b[32munfinished\x1b[0m"));
+    }
 
     #[test]
     fn plain_prompt_is_deterministic() {
