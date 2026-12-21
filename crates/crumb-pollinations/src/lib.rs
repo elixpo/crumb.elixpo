@@ -14,6 +14,7 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use bytes::Bytes;
+use crumb_agent::CacheRetention;
 use crumb_llm::{
     ChatEvent, ChatRequest, ChatStream, EmbeddingRequest, EmbeddingResponse, LlmProvider,
     ModelInfo, ProviderError, ProviderErrorKind, ProviderFuture, ProviderResult,
@@ -57,6 +58,9 @@ pub struct PollinationsConfig {
     /// after every chunk, so long streamed answers are never cut off.
     pub stream_idle_timeout: Duration,
     pub retry: RetryPolicy,
+    /// How long cacheable prompt prefixes should stay cached. Defaults to
+    /// the provider's short lifetime.
+    pub cache_retention: CacheRetention,
 }
 
 impl PollinationsConfig {
@@ -81,6 +85,7 @@ impl PollinationsConfig {
             connect_timeout: Duration::from_secs(10),
             stream_idle_timeout: Duration::from_mins(3),
             retry: RetryPolicy::default(),
+            cache_retention: CacheRetention::Short,
         })
     }
 
@@ -95,6 +100,7 @@ impl PollinationsConfig {
             connect_timeout: Duration::from_secs(10),
             stream_idle_timeout: Duration::from_mins(3),
             retry: RetryPolicy::default(),
+            cache_retention: CacheRetention::Short,
         }
     }
 
@@ -142,6 +148,7 @@ impl fmt::Debug for PollinationsConfig {
             .field("connect_timeout", &self.connect_timeout)
             .field("stream_idle_timeout", &self.stream_idle_timeout)
             .field("retry", &self.retry)
+            .field("cache_retention", &self.cache_retention)
             .finish()
     }
 }
@@ -196,7 +203,7 @@ impl PollinationsProvider {
         request: &ChatRequest,
     ) -> ProviderResult<Box<dyn ChatStream>> {
         let endpoint = self.config.endpoint("/v1/chat/completions");
-        let body = ChatCompletionRequest::from(request);
+        let body = ChatCompletionRequest::new(request, self.config.cache_retention);
         let client = self.client()?;
         // Retrying is safe: it only happens before any response arrives, and
         // Pollinations documents that resending an identical request is fine.

@@ -240,6 +240,9 @@ pub(crate) fn native_chat_provider(
     if let Some(idle_ms) = provider_config.stream_idle_timeout_ms {
         client.stream_idle_timeout = Duration::from_millis(idle_ms);
     }
+    if let Some(retention) = provider_config.cache_retention {
+        client.cache_retention = retention;
+    }
     // An all-zero policy is the serde default and means "not configured".
     let retry = provider_config.retry;
     if retry.max_retries > 0 {
