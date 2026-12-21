@@ -25,6 +25,8 @@ export default function ShortcutsPage() {
       [<span key="11"><K>Ctrl + Home</K> / <K>Ctrl + End</K></span>, 'Jump to the oldest or the latest output. Clicking “↓ new below” also jumps to the latest.'],
       [<K key="12">Ctrl + O</K>, 'Expand or collapse the latest tool output. Click a tool output row to toggle that one.'],
       [<K key="13">F9</K>, "Select text: the terminal takes the mouse so you can select and copy. Press F9 again to scroll with the wheel."],
+      [<K key="14">Shift + Tab</K>, <>Cycle the permission mode: default, accept edits and plan. The footer shows the current one; <code>/permissions session</code> sets it by name.</>],
+      [<span key="15"><K>Esc</K> <K>Esc</K></span>, <>On an empty prompt, open <code>/rewind</code> to go back to an earlier message.</>],
       [<K key="10">Ctrl + C</K>, 'Clear what you typed.'],
     ]} />
 

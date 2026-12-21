@@ -7286,6 +7286,79 @@ fn handle_builtin(
     Ok(None)
 }
 
+/// The `/help` groups, by command root. Every root in
+/// `crumb_repl::SLASH_COMMANDS` must appear in one of them; a test checks.
+const HELP_GROUPS: &[(&str, &[&str])] = &[
+    (
+        "SHELL",
+        &[
+            "/help",
+            "/history",
+            "/platform",
+            "/version",
+            "/shell",
+            "/vim",
+            "/terminal-setup",
+            "/exit",
+        ],
+    ),
+    (
+        "AGENT",
+        &[
+            "/init",
+            "/mode",
+            "/model",
+            "/pack",
+            "/effort",
+            "/agents",
+            "/instance",
+            "/peers",
+            "/peer",
+            "/session",
+            "/sessions",
+            "/rewind",
+            "/compact",
+            "/review",
+            "/jobs",
+            "/background",
+            "/pause",
+            "/resume",
+            "/cancel",
+            "/cost",
+        ],
+    ),
+    (
+        "CONTEXT & CAPABILITIES",
+        &[
+            "/context",
+            "/attach",
+            "/detach",
+            "/skill",
+            "/skills",
+            "/plugins",
+            "/marketplace",
+            "/tools",
+            "/permissions",
+            "/memory",
+            "/graph",
+            "/profile",
+        ],
+    ),
+    (
+        "ACCOUNT & SYSTEM",
+        &["/auth", "/connectors", "/mcp", "/config", "/doctor"],
+    ),
+];
+
+/// Whether a help-group root lists `usage`: the root itself, or the root
+/// followed by arguments (so `/session` covers `/session list` but not
+/// `/sessions`).
+fn help_root_covers(root: &str, usage: &str) -> bool {
+    usage
+        .strip_prefix(root)
+        .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with(' '))
+}
+
 fn show_slash_help(writer: &mut dyn Write) -> Result<()> {
     writeln!(writer, "Crumb command palette")?;
     writeln!(
@@ -7303,73 +7376,15 @@ fn show_slash_help(writer: &mut dyn Write) -> Result<()> {
     )?;
     writeln!(
         writer,
-        "  F9 select and copy text · Esc or Ctrl+C stops a running request"
+        "  Shift+Tab permission mode · Esc Esc rewind · F9 select and copy text"
     )?;
-    for (title, roots) in [
-        (
-            "SHELL",
-            &[
-                "/help",
-                "/history",
-                "/platform",
-                "/version",
-                "/shell",
-                "/exit",
-            ][..],
-        ),
-        (
-            "AGENT",
-            &[
-                "/init",
-                "/mode",
-                "/model",
-                "/pack",
-                "/effort",
-                "/instance",
-                "/peers",
-                "/peer",
-                "/session",
-                "/rewind",
-                "/compact",
-                "/review",
-                "/jobs",
-                "/background",
-                "/pause",
-                "/resume",
-                "/cancel",
-                "/cost",
-            ][..],
-        ),
-        (
-            "CONTEXT & CAPABILITIES",
-            &[
-                "/context",
-                "/attach",
-                "/detach",
-                "/skill",
-                "/skills",
-                "/plugins",
-                "/marketplace",
-                "/tools",
-                "/permissions",
-                "/memory",
-                "/graph",
-                "/profile",
-            ][..],
-        ),
-        (
-            "ACCOUNT & SYSTEM",
-            &["/auth", "/connectors", "/mcp", "/config", "/doctor"][..],
-        ),
-    ] {
+    writeln!(writer, "  Esc or Ctrl+C stops a running request")?;
+    for (title, roots) in HELP_GROUPS {
         writeln!(writer, "\n  {title}")?;
         for command in crumb_repl::SLASH_COMMANDS.iter().filter(|command| {
-            roots.iter().any(|root| {
-                command
-                    .usage
-                    .strip_prefix(root)
-                    .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with(' '))
-            })
+            roots
+                .iter()
+                .any(|root| help_root_covers(root, command.usage))
         }) {
             writeln!(writer, "    {:<22} {}", command.usage, command.description)?;
         }
@@ -16214,6 +16229,31 @@ impl Drop for RawModeGuard {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn help_groups_cover_every_slash_command() {
+        let uncovered = crumb_repl::SLASH_COMMANDS
+            .iter()
+            .filter(|command| {
+                !super::HELP_GROUPS
+                    .iter()
+                    .flat_map(|(_, roots)| roots.iter())
+                    .any(|root| super::help_root_covers(root, command.usage))
+            })
+            .map(|command| command.usage)
+            .collect::<Vec<_>>();
+        assert!(
+            uncovered.is_empty(),
+            "add these to a /help group in HELP_GROUPS: {uncovered:?}"
+        );
+    }
+
+    #[test]
+    fn help_roots_do_not_cover_longer_names() {
+        assert!(super::help_root_covers("/session", "/session list"));
+        assert!(super::help_root_covers("/session", "/session"));
+        assert!(!super::help_root_covers("/session", "/sessions"));
+    }
+
     use std::ffi::OsString;
     use std::io::{Cursor, Write};
     use std::path::PathBuf;
