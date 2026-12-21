@@ -30,8 +30,8 @@ pub(crate) fn cycle() {
     let _next = session_cell().cycle();
 }
 
-/// Sets the mode for an editor session in `crumb acp`, as `/permissions
-/// session <mode>` does. Only the user's own choice reaches this.
+/// Sets the mode for an editor session in `crumb acp`, as the
+/// `/permissions session` command does. Only the user's choice reaches it.
 pub(crate) fn set(mode: PermissionMode) {
     session_cell().set(mode);
 }
