@@ -131,7 +131,7 @@ impl SteeringQueue {
         if next_bytes > self.max_bytes {
             bail!("steering queue limit reached");
         }
-        self.messages[index] = message.to_owned();
+        message.clone_into(&mut self.messages[index]);
         self.bytes = next_bytes;
         Ok(())
     }
