@@ -40,7 +40,7 @@ export default function ShortcutsPage() {
       [<span key="6"><K>PgUp</K> / <K>PgDn</K> / <K>Ctrl + O</K> / <K>F9</K></span>, 'Scroll the conversation, expand tool output and select text, as while typing.'],
       [<K key="5">Ctrl + B</K>, 'Detach a request to another Crumb instance into the background.'],
     ]} />
-    <p>Queued follow-ups can be changed before they run. <code>/queued</code> lists them; <code>/queued edit N</code> loads one into the line, where <K>Enter</K> saves it in place and <K>Esc</K> keeps it as it was; <code>/queued edit N text</code> replaces it directly; <code>/queued drop N</code>, <code>/queued move N M</code> and <code>/queued clear</code> remove, reorder and empty the queue. The same commands work while a request is paused.</p>
+    <p>Queued follow-ups can be changed before they run. In full screen they show just above the input, and <K>↑</K> on an empty follow-up line loads the last one for editing. <code>/queued</code> lists them all; <code>/queued edit N</code> loads one into the line, where <K>Enter</K> saves it in place and <K>Esc</K> keeps it as it was; <code>/queued edit N text</code> replaces it directly; <code>/queued drop N</code>, <code>/queued move N M</code> and <code>/queued clear</code> remove, reorder and empty the queue. The same commands work while a request is paused.</p>
 
     <h2 id="approvals">Approval prompts</h2>
     <OptionTable head={['Key', 'Answer']} rows={[

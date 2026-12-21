@@ -4244,6 +4244,7 @@ fn execute_agent_sequence(
 ) -> Result<()> {
     let (activity_capacity, steering_messages, steering_bytes) = agent_sequence_limits(config)?;
     let mut steering = SteeringQueue::new(steering_messages, steering_bytes)?;
+    let _queue_stack = QueueStackGuard;
     let mut request = initial_request;
     let mut active_runtime = runtime.take().context("agent runtime is unavailable")?;
     let mut live_context_tokens = active_runtime.token_usage().0;
@@ -4588,6 +4589,7 @@ fn observe_agent_turn(
     let terminal = context.terminal;
     let _agents = ActiveAgentsGuard::start();
     refresh_active_footer(renderer, terminal.fullscreen)?;
+    sync_queue_stack(steering, renderer, terminal)?;
     let mut activity = Some(start_activity(
         renderer,
         initial_activity,
@@ -5404,7 +5406,7 @@ fn handle_active_terminal_event(
                 indicator.finish();
             }
             Ok(
-                input.handle_key(key.code, key.modifiers, task, steering, writer)?
+                input.handle_key_and_sync(key.code, key.modifiers, task, steering, writer)?
                     == SteeringInputAction::Background,
             )
         }
@@ -6141,6 +6143,67 @@ impl SteeringInput {
         }
     }
 
+    /// Puts queued message `index` into the line; submitting it replaces
+    /// the message in place.
+    fn load_for_edit(&mut self, index: usize, text: &str, writer: &mut dyn Write) -> Result<()> {
+        self.line.clear();
+        if self.line.insert_paste(text) {
+            self.editing = Some(index);
+            let position = index + 1;
+            self.note(
+                writer,
+                format_args!(
+                    "Editing queued message {position} · Enter saves it in place, Esc keeps it as it was"
+                ),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Up on an empty line, with follow-ups queued, loads the last one for
+    /// editing. Returns `false` when the key is not that.
+    fn edit_last_queued(
+        &mut self,
+        code: TerminalKeyCode,
+        modifiers: TerminalModifiers,
+        steering: &SteeringQueue,
+        writer: &mut dyn Write,
+    ) -> Result<bool> {
+        if code != TerminalKeyCode::Up
+            || !modifiers.is_empty()
+            || !self.line.is_empty()
+            || self.editing.is_some()
+        {
+            return Ok(false);
+        }
+        let Some(index) = steering.len().checked_sub(1) else {
+            return Ok(false);
+        };
+        let text = steering.get(index).unwrap_or_default().to_owned();
+        self.load_for_edit(index, &text, writer)?;
+        self.redraw(writer)?;
+        Ok(true)
+    }
+
+    /// Handles a key during a turn, then shows any change to the queue
+    /// above the composer.
+    fn handle_key_and_sync(
+        &mut self,
+        code: TerminalKeyCode,
+        modifiers: TerminalModifiers,
+        task: &agent_runtime::AgentTurnTask,
+        steering: &mut SteeringQueue,
+        writer: &mut dyn Write,
+    ) -> Result<SteeringInputAction> {
+        let action = if self.edit_last_queued(code, modifiers, steering, writer)? {
+            SteeringInputAction::Continue
+        } else {
+            self.handle_key(code, modifiers, task, steering, writer)?
+        };
+        sync_queue_stack(steering, self.renderer, &self.terminal)?;
+        Ok(action)
+    }
+
     /// Handles `/queue`, `/queued …` and the submission of a queued message
     /// loaded for editing. Returns `false` for any other input.
     fn handle_queue_input(
@@ -6183,17 +6246,7 @@ impl SteeringInput {
                 }
             }
             Ok(queue_command::QueueOutcome::Load(index, text)) => {
-                self.line.clear();
-                if self.line.insert_paste(&text) {
-                    self.editing = Some(index);
-                    let position = index + 1;
-                    self.note(
-                        writer,
-                        format_args!(
-                            "Editing queued message {position} · Enter saves it in place, Esc keeps it as it was"
-                        ),
-                    )?;
-                }
+                self.load_for_edit(index, &text, writer)?;
             }
             Err(error) => self.note(writer, format_args!("{error}"))?,
         }
@@ -6533,7 +6586,9 @@ fn wait_for_paused_turn(
         if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
             continue;
         }
-        if let Some(action) = input.handle_paused_key(key.code, key.modifiers, steering, writer)? {
+        let action = input.handle_paused_key(key.code, key.modifiers, steering, writer)?;
+        sync_queue_stack(steering, renderer, terminal)?;
+        if let Some(action) = action {
             break action;
         }
     };
@@ -6608,6 +6663,9 @@ impl SteeringInput {
             self.line.clear();
             self.clear_line(writer)?;
             return Ok(Some(PausedTurnAction::Cancel));
+        }
+        if self.edit_last_queued(code, modifiers, steering, writer)? {
+            return Ok(None);
         }
         let newline = modifiers.intersects(TerminalModifiers::SHIFT | TerminalModifiers::ALT);
         match code {
@@ -15730,6 +15788,85 @@ const fn composer_context_row(composer_row: u16) -> u16 {
     composer_row.saturating_add(FULLSCREEN_COMPOSER_ROWS.saturating_sub(2))
 }
 
+/// The most rows the queued follow-ups take above the composer.
+const QUEUE_STACK_MAX_ROWS: usize = 3;
+
+/// One-line previews of the follow-ups queued behind the running turn, shown
+/// above the composer in full screen. Empty outside a turn.
+static QUEUE_STACK: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn queue_stack() -> std::sync::MutexGuard<'static, Vec<String>> {
+    QUEUE_STACK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn queue_stack_rows() -> u16 {
+    u16::try_from(queue_stack().len().min(QUEUE_STACK_MAX_ROWS)).unwrap_or(0)
+}
+
+/// The rows of the queue stack: every follow-up when they fit, otherwise
+/// the first ones and how many more wait.
+fn queue_stack_lines(renderer: Renderer) -> Vec<String> {
+    let stack = queue_stack();
+    let width = size().map_or(80, |(columns, _)| columns);
+    let shown = if stack.len() > QUEUE_STACK_MAX_ROWS {
+        QUEUE_STACK_MAX_ROWS - 1
+    } else {
+        stack.len()
+    };
+    let mut lines = stack
+        .iter()
+        .take(shown)
+        .enumerate()
+        .map(|(index, preview)| {
+            renderer.queued_follow_up_row(&format!("{} ▸ {preview}", index + 1), width)
+        })
+        .collect::<Vec<_>>();
+    if stack.len() > shown {
+        let more = format!("+{} more · /queued lists them all", stack.len() - shown);
+        lines.push(renderer.queued_follow_up_row(&more, width));
+    }
+    lines
+}
+
+/// Shows the queue above the composer in full screen, redrawing only when
+/// it changed.
+fn sync_queue_stack(
+    steering: &SteeringQueue,
+    renderer: Renderer,
+    terminal: &AgentTerminal,
+) -> io::Result<()> {
+    if !terminal.fullscreen {
+        return Ok(());
+    }
+    let previews = steering
+        .iter()
+        .map(queue_command::preview)
+        .collect::<Vec<_>>();
+    {
+        let mut stack = queue_stack();
+        if *stack == previews {
+            return Ok(());
+        }
+        *stack = previews;
+    }
+    let state = terminal
+        .transcript
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    render_transcript_view(&state, renderer, terminal.header_rows)
+}
+
+/// Empties the queue stack when a turn sequence ends, however it ends.
+struct QueueStackGuard;
+
+impl Drop for QueueStackGuard {
+    fn drop(&mut self) {
+        queue_stack().clear();
+    }
+}
+
 fn fullscreen_rows(header_rows: u16) -> io::Result<(u16, u16, u16, u16)> {
     let (_, rows) = size()?;
     Ok(fullscreen_rows_for_height(header_rows, rows))
@@ -15737,7 +15874,10 @@ fn fullscreen_rows(header_rows: u16) -> io::Result<(u16, u16, u16, u16)> {
 
 fn fullscreen_rows_for_height(header_rows: u16, rows: u16) -> (u16, u16, u16, u16) {
     let composer_row = rows.saturating_sub(FULLSCREEN_COMPOSER_ROWS);
-    let transcript_bottom = composer_row.saturating_sub(1);
+    // Queued follow-ups take rows just above the composer.
+    let transcript_bottom = composer_row
+        .saturating_sub(1)
+        .saturating_sub(queue_stack_rows());
     let transcript_top = header_rows.min(transcript_bottom);
     (
         transcript_top,
@@ -15942,6 +16082,10 @@ fn render_transcript_view(
     write!(frame, "\x1b[?7l")?;
     for (row, (_, text)) in (top..=bottom).zip(visible) {
         crossterm::execute!(frame, MoveTo(0, row))?;
+        write!(frame, "{text}")?;
+    }
+    for (row, text) in (bottom.saturating_add(1)..).zip(queue_stack_lines(renderer)) {
+        crossterm::execute!(frame, MoveTo(0, row), Clear(ClearType::CurrentLine))?;
         write!(frame, "{text}")?;
     }
     write!(frame, "\x1b[?7h")?;

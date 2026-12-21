@@ -173,7 +173,7 @@ fn list(queue: &SteeringQueue) -> Vec<String> {
 }
 
 /// The message on one line: line breaks shown as `⏎`, cut to fit.
-fn preview(message: &str) -> String {
+pub(crate) fn preview(message: &str) -> String {
     let flat = message.split('\n').collect::<Vec<_>>().join(" ⏎ ");
     if flat.chars().count() <= PREVIEW_CHARS {
         return flat;
