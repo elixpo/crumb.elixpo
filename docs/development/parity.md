@@ -34,7 +34,7 @@ PR.
 | Custom sub-agent types | ✅ | ✅ | ❌ | `.crumb/agents/*.md` |
 | Ask the user a structured question | ✅ | ✅ | ❌ | `ask_user` |
 | Web search and fetch | ✅ | ✅ | ❌ | |
-| Notebook editing | ✅ | ❌ | ❌ | not filed; low priority |
+| Notebook editing | ✅ | ❌ | ❌ | #545; low priority |
 | Plan mode | ✅ | ✅ | ❌ | Shift+Tab cycles modes |
 | Reasoning effort | ✅ | ✅ | ❌ | `/effort` |
 | Show model reasoning | ✅ | ❌ | ❌ | #485 |
@@ -53,14 +53,14 @@ PR.
 | Unified memory across projects and agents | ❌ | ❌ | ❌ | planned objective; to be defined |
 | Attach files and folders with `@` | ✅ | ✅ | ❌ | `@file:`, `@folder:` and more |
 | Paste images | ✅ | ✅ | ❌ | |
-| Context usage view | ✅ | 🟡 | ❌ | the footer shows a meter; no per-source breakdown |
+| Context usage view | ✅ | 🟡 | ❌ | the footer shows a meter; per-source breakdown is #548 |
 | Compaction, manual and automatic | ✅ | ✅ | ❌ | `/compact [focus]` |
 | Prompt-cache control | 🟡 | ➕ | ❌ | `/cache`, a warm-time countdown and a cost split (#519) |
-| Clear the conversation | ✅ | ❌ | ❌ | no `/clear`; not filed |
+| Clear the conversation | ✅ | ❌ | ❌ | #541 |
 | Resume sessions | ✅ | ✅ | ✅ (ACP) | `/sessions`, `crumb --resume` |
 | Rewind conversation and files | ✅ | ✅ | ❌ | `/rewind`, Esc Esc |
-| Export a session | ✅ | ❌ | ❌ | #480 |
-| Extra working directories | ✅ | ❌ | ❌ | no `/add-dir`; not filed |
+| Export a session | ✅ | 🟡 | ❌ | `/session export` prints a redacted export; Markdown to a file is #480 |
+| Extra working directories | ✅ | ❌ | ❌ | #542 |
 
 ## Terminal experience
 
@@ -105,8 +105,8 @@ PR.
 | Plugins and marketplaces | ✅ | ✅ | ❌ | `/marketplace`, `/plugins` |
 | Hooks: before and after tools, on stop | ✅ | ✅ | ✅ (runtime) | `pre_tool`, `post_tool`, `on_stop` |
 | Hooks: session start and prompt submit | ✅ | ❌ | ❌ | #484 |
-| Hooks: compaction, notification, sub-agent stop | ✅ | ❌ | ❌ | not filed |
-| Output styles | ✅ | ❌ | ❌ | not filed |
+| Hooks: compaction, notification, sub-agent stop | ✅ | ❌ | ❌ | #543 |
+| Output styles | ✅ | ❌ | ❌ | #544 |
 | MCP client (stdio and HTTP) | ✅ | ✅ | ✅ (runtime) | |
 | MCP OAuth sign-in | ✅ | ✅ | ❌ | `crumb mcp login`, GitHub device flow |
 | MCP management panel | ✅ | ✅ | ❌ | `/mcp` |
@@ -122,26 +122,14 @@ PR.
 | Headless runs with JSON output | ✅ | ✅ | n/a | `crumb exec --json`, `--stream-json` |
 | Scheduled and background jobs | 🟡 | ➕ | ❌ | `/jobs`, `crumb jobs` |
 | Git worktrees for parallel work | ✅ | ✅ | ❌ | |
-| GitHub app or Action | ✅ | ❌ | n/a | not filed |
-| Review pull request comments | ✅ | ❌ | ❌ | not filed |
+| GitHub app or Action | ✅ | ❌ | n/a | #546 |
+| Review pull request comments | ✅ | ❌ | ❌ | #547 |
 | Editor protocol | ✅ | ✅ | n/a | `crumb acp` (Zed today) |
 | VS Code extension | ✅ | n/a | ❌ | #530 |
 | JetBrains plugin | ✅ | n/a | ❌ | after VS Code |
 | Voice | 🟡 | ❌ | ❌ | #520 |
 | Choice of model provider | 🟡 | ➕ | ➕ | Pollinations by default, any OpenAI-compatible endpoint, model packs |
 | Distro packages | ❌ | ➕ | n/a | Debian (in review), APT, Homebrew, Scoop, WinGet |
-
-## Gaps not yet filed
-
-Each of these needs an issue before work starts:
-
-- `/clear` to start a fresh conversation in the same session
-- `/add-dir` for extra working directories
-- Hooks for compaction, notifications and sub-agent stop
-- Output styles
-- Notebook editing
-- A GitHub app or Action, and reviewing pull request comments
-- A per-source breakdown of context usage
 
 ## Keeping this current
 
