@@ -131,6 +131,7 @@ mod shell_completion;
 mod status_line;
 mod steering_line;
 mod terminal_setup;
+mod transcript_search;
 mod vim_mode;
 
 use agent_runtime::{
@@ -2147,6 +2148,8 @@ enum TranscriptAction {
     Redraw,
     /// F9: let the terminal select text, or give the mouse back to Crumb.
     ToggleSelection,
+    /// Ctrl+F: search the transcript.
+    Search,
 }
 
 #[derive(Default)]
@@ -2212,7 +2215,15 @@ impl FullscreenTranscript {
             TranscriptAction::ToggleLatestToolOutput => self.toggle_latest_tool_output(),
             TranscriptAction::Redraw => self.redraw(),
             TranscriptAction::ToggleSelection => self.toggle_selection(),
+            TranscriptAction::Search => self.search(),
         }
+    }
+
+    fn search(&mut self) -> io::Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        transcript_search::run(&self.state, self.renderer, self.header_rows)
     }
 
     fn position_composer(&self) -> io::Result<()> {
@@ -2367,6 +2378,8 @@ struct TranscriptState {
     footer_items: Vec<(FooterItem, String)>,
     /// Trailing lines that belong to the response block still streaming.
     live_lines: usize,
+    /// Matches to mark while Ctrl+F search is open.
+    search: Option<transcript_search::Highlight>,
 }
 
 struct TranscriptLine {
@@ -2411,10 +2424,11 @@ impl TranscriptState {
             if rows.len() >= height {
                 break;
             }
-            for row in crumb_ui::wrap_styled_line(&self.lines[index].text, width)
-                .into_iter()
-                .rev()
-            {
+            let text = self.search.as_ref().map_or(
+                std::borrow::Cow::Borrowed(self.lines[index].text.as_str()),
+                |highlight| transcript_search::decorate(&self.lines[index].text, index, highlight),
+            );
+            for row in crumb_ui::wrap_styled_line(&text, width).into_iter().rev() {
                 rows.push_front((index, row));
             }
         }
@@ -2899,6 +2913,9 @@ fn read_repl_submission(
         }
         Signal::HostCommand(command) if command == TOGGLE_SELECTION => {
             ReplSubmission::Transcript(TranscriptAction::ToggleSelection)
+        }
+        Signal::HostCommand(command) if command == transcript_search::HOST_COMMAND => {
+            ReplSubmission::Transcript(TranscriptAction::Search)
         }
         Signal::HostCommand(command) if command == permission_mode::CYCLE_HOST_COMMAND => {
             permission_mode::cycle();
@@ -5523,6 +5540,8 @@ fn apply_active_transcript_action(
             toggle_selection_mode()?;
             false
         }
+        // Search is offered at the prompt, not during a turn.
+        TranscriptAction::Search => false,
     };
     if changed {
         render_transcript_view(&state, input.renderer, terminal.header_rows)?;
@@ -14515,6 +14534,11 @@ fn crumb_keybindings() -> reedline::Keybindings {
             TOGGLE_LATEST_TOOL_OUTPUT,
         ),
         (KeyModifiers::NONE, KeyCode::F(9), TOGGLE_SELECTION),
+        (
+            KeyModifiers::CONTROL,
+            KeyCode::Char('f'),
+            transcript_search::HOST_COMMAND,
+        ),
     ] {
         keybindings.add_binding(
             modifiers,

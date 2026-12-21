@@ -23,6 +23,7 @@ export default function ShortcutsPage() {
       [<span key="8"><K>Alt + P</K> / <K>Alt + X</K></span>, 'Preview or remove an attachment.'],
       [<span key="9"><K>PgUp</K> / <K>PgDn</K></span>, 'Scroll the conversation half a screen. The mouse wheel scrolls too.'],
       [<span key="11"><K>Ctrl + Home</K> / <K>Ctrl + End</K></span>, 'Jump to the oldest or the latest output. Clicking “↓ new below” also jumps to the latest.'],
+      [<K key="16">Ctrl + F</K>, 'Search the conversation. Type to find text (case and colours are ignored); Enter or ↑ goes to the previous match and ↓ to the next, opening collapsed tool output that contains one. Ctrl + F again closes and stays there; Esc closes and goes back.'],
       [<K key="12">Ctrl + O</K>, 'Expand or collapse the latest tool output. Click a tool output row to toggle that one.'],
       [<K key="13">F9</K>, "Select text: the terminal takes the mouse so you can select and copy. Press F9 again to scroll with the wheel."],
       [<K key="10">Ctrl + C</K>, 'Clear what you typed.'],
