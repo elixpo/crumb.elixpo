@@ -234,7 +234,7 @@ impl Post {
             "Posted message {} to channel {} in server {server_id}.",
             message.id, channel.id
         );
-        if let Err(error) = append_audit(&crumb, &line) {
+        if let Err(error) = append_audit_line(&crumb, &line) {
             let _ = write!(
                 output,
                 " The audit log .crumb/{AUDIT_FILE} could not be written: {error}"
@@ -265,7 +265,13 @@ pub fn audit_line(
     .to_string()
 }
 
-fn append_audit(crumb: &Path, line: &str) -> std::io::Result<()> {
+/// Appends one audit line to `.crumb/discord-audit.jsonl` in `crumb_dir`,
+/// creating it readable by the user only (mode 0600 on Unix).
+///
+/// # Errors
+///
+/// Returns an error when the log cannot be opened or written.
+pub fn append_audit_line(crumb_dir: &Path, line: &str) -> std::io::Result<()> {
     let mut options = OpenOptions::new();
     options.create(true).append(true);
     #[cfg(unix)]
@@ -273,6 +279,6 @@ fn append_audit(crumb: &Path, line: &str) -> std::io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(0o600);
     }
-    let mut file = options.open(crumb.join(AUDIT_FILE))?;
+    let mut file = options.open(crumb_dir.join(AUDIT_FILE))?;
     writeln!(file, "{line}")
 }

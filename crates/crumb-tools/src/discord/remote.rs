@@ -439,8 +439,9 @@ fn list<'a>(value: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> {
         .flatten()
 }
 
-/// A Discord id: 1 to 20 ASCII digits.
+/// A Discord id (a snowflake): 17 to 20 ASCII digits, as every real
+/// user, server, channel and message id is today.
 #[must_use]
 pub fn is_snowflake(id: &str) -> bool {
-    !id.is_empty() && id.len() <= 20 && id.bytes().all(|byte| byte.is_ascii_digit())
+    (17..=20).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_digit())
 }

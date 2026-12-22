@@ -58,7 +58,6 @@ pub use tools::{
     ToolRegistry, ToolTransport, tool_activity_label,
 };
 pub use unattended::{
-    UNATTENDED_BUILTIN_TOOLS, UNATTENDED_CONFIG_FILE, UnattendedApprovals, UnattendedToolPolicy,
-    fence_untrusted_output, load_unattended_connectors, parse_unattended_connectors,
-    usable_connectors,
+    UNATTENDED_BUILTIN_TOOLS, UNATTENDED_DISCORD_READ_TOOLS, UnattendedApprovals,
+    UnattendedToolPolicy, fence_untrusted_output, usable_connectors, valid_connector_id,
 };

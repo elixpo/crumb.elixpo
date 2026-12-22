@@ -1888,7 +1888,9 @@ const SITUATIONAL_TOOLS: [(&str, &[&str]); 19] = [
         ],
     ),
     // Discord tools exist only when the user's bot is set up, and are
-    // offered when the request is about Discord.
+    // offered only when the request says "discord" (which also covers a
+    // `discord_*` tool named outright, since words split at `_`). "server"
+    // and "channel" alone are too common to count.
     ("discord_read_channel", DISCORD_TERMS),
     ("discord_thread", DISCORD_TERMS),
     ("discord_search", DISCORD_TERMS),
@@ -1943,7 +1945,7 @@ const BACKGROUND_TERMS: &[&str] = &[
     "meanwhile",
 ];
 
-const DISCORD_TERMS: &[&str] = &["discord", "server", "servers", "channel", "channels"];
+const DISCORD_TERMS: &[&str] = &["discord"];
 
 const PEER_TERMS: &[&str] = &[
     "peer", "peers", "agent", "agents", "session", "sessions", "send", "share", "message",
@@ -4466,6 +4468,16 @@ mod tests {
         assert!(super::situational_tool_relevant(
             "discord_post",
             &words("reply on Discord that it shipped")
+        ));
+        for tool in ["discord_post", "discord_read_channel"] {
+            assert!(!super::situational_tool_relevant(
+                tool,
+                &words("check the server channel list")
+            ));
+        }
+        assert!(super::situational_tool_relevant(
+            "discord_read_channel",
+            &words("use discord_read_channel on 123")
         ));
         // Tools outside the situational list are always offered.
         assert!(super::situational_tool_relevant(

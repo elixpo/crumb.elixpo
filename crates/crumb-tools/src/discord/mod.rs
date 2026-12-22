@@ -8,9 +8,11 @@
 //! [`discord_post_preview`].
 //!
 //! The tools reach Discord only through [`DiscordApi`], touch only the
-//! servers and channels in `.crumb/discord.json`, and are registered only
-//! when [`DiscordApi::is_configured`] is true. Discord content is untrusted
-//! and is fenced and sanitised before the model sees it.
+//! servers and channels in `.crumb/discord.json` (handed over through
+//! [`DiscordAllowlistSource`]), and are registered only when
+//! [`DiscordApi::is_configured`] is true. Discord content is untrusted: it is
+//! sanitised and wrapped with [`crumb_agent::fence_untrusted_output`], the
+//! one fence Crumb uses for outside content, before the model sees it.
 //!
 //! [`RiskClass::OutwardWrite`]: crumb_agent::RiskClass::OutwardWrite
 
@@ -22,25 +24,38 @@ mod render;
 #[cfg(test)]
 mod tests;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Result, bail};
 use crumb_agent::{CancellationToken, ToolHost, ToolOutput};
 use serde_json::Value;
 
-use allowlist::{ALLOWLIST_FILE, Allowlist};
+pub use allowlist::{Allowlist, Verdict};
 pub use inspect::{DISCORD_LIST_CHANNELS, DISCORD_READ_CHANNEL, DISCORD_SEARCH, DISCORD_THREAD};
-pub use outward::{AUDIT_FILE, DISCORD_POST, audit_line, discord_post_preview};
+pub use outward::{AUDIT_FILE, DISCORD_POST, append_audit_line, audit_line, discord_post_preview};
 pub use remote::{
     DiscordApi, DiscordChannel, DiscordGuild, DiscordMessage, MessageQuery, PostRequest,
-    SearchOutcome, SearchQuery, UnconfiguredDiscord,
+    SearchOutcome, SearchQuery, UnconfiguredDiscord, is_snowflake,
 };
 
+/// Where the Discord tools get the user's allowlist and the `.crumb`
+/// directory its audit log goes in. crumb-cli implements it with its single
+/// `.crumb/discord.json` loader, read on every call.
+pub trait DiscordAllowlistSource: Send + Sync {
+    /// The allowlist and its `.crumb` directory; `Ok(None)` when there is no
+    /// `.crumb/discord.json`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error (shown to the model) when the file exists but is
+    /// invalid.
+    fn load(&self) -> Result<Option<(Allowlist, PathBuf)>>;
+}
+
 /// Registers the Discord tools when `api` has a bot token, and does nothing
-/// otherwise. `project_dir` is where `.crumb/discord.json` is looked for
-/// (that directory or its nearest ancestor with one). Returns whether the
-/// tools were registered.
+/// otherwise. `scope` supplies the allowlist from `.crumb/discord.json` on
+/// every call. Returns whether the tools were registered.
 ///
 /// # Errors
 ///
@@ -49,7 +64,7 @@ pub use remote::{
 pub fn register_discord_tools(
     host: &mut ToolHost,
     api: Arc<dyn DiscordApi>,
-    project_dir: &Path,
+    scope: Arc<dyn DiscordAllowlistSource>,
     max_output_bytes: usize,
 ) -> Result<bool> {
     if max_output_bytes == 0 {
@@ -60,7 +75,7 @@ pub fn register_discord_tools(
     }
     let shared = Arc::new(Shared {
         api,
-        project_dir: project_dir.to_path_buf(),
+        scope,
         max_output_bytes,
     });
     inspect::register(host, &shared)?;
@@ -71,7 +86,7 @@ pub fn register_discord_tools(
 /// What every Discord tool needs.
 struct Shared {
     api: Arc<dyn DiscordApi>,
-    project_dir: PathBuf,
+    scope: Arc<dyn DiscordAllowlistSource>,
     max_output_bytes: usize,
 }
 
@@ -82,13 +97,15 @@ impl Shared {
     /// The allowlist and its `.crumb` directory, read fresh on every call so
     /// the user's edits apply at once.
     fn allowlist(&self) -> Step<(Allowlist, PathBuf)> {
-        match Allowlist::find(&self.project_dir) {
+        match self.scope.load() {
             Ok(Some(found)) => Ok(found),
-            Ok(None) => Err(format!(
-                "No Discord server is allowed: .crumb/{ALLOWLIST_FILE} does not exist. Only \
-                 the user can create it, for example {{\"servers\": {{\"<server id>\": \
-                 {{\"channels\": []}}}}}} (an empty list allows every channel in that server)."
-            )),
+            Ok(None) => Err(
+                "No Discord server is allowed: .crumb/discord.json does not exist. Only the \
+                 user can create it (`crumb discord init`), for example {\"servers\": \
+                 {\"<server id>\": {\"channels\": {\"<channel id>\": {}}}}}. A server \
+                 with an empty channels object allows no channel."
+                    .to_owned(),
+            ),
             Err(error) => Err(format!("{error:#}")),
         }
     }
@@ -127,7 +144,7 @@ fn snowflake(arguments: &Value, key: &str) -> Step<Option<String>> {
     if remote::is_snowflake(&id) {
         Ok(Some(id))
     } else {
-        Err(format!("{key} must be a Discord id (digits only)"))
+        Err(format!("{key} must be a Discord id (17 to 20 digits)"))
     }
 }
 

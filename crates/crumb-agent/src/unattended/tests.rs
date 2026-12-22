@@ -5,8 +5,8 @@ use anyhow::Result;
 use serde_json::{Value, json};
 
 use super::{
-    UNATTENDED_BUILTIN_TOOLS, UnattendedApprovals, UnattendedToolPolicy,
-    load_unattended_connectors, parse_unattended_connectors, usable_connectors,
+    UNATTENDED_BUILTIN_TOOLS, UNATTENDED_DISCORD_READ_TOOLS, UnattendedApprovals,
+    UnattendedToolPolicy, usable_connectors, valid_connector_id,
 };
 use crate::config::{AgentMode, ApprovalMode, ToolPermissions};
 use crate::session::CancellationToken;
@@ -63,6 +63,11 @@ fn full_host() -> ToolHost {
         native("github", RiskClass::NetworkAccess),
         native("github_issue", RiskClass::NetworkAccess),
         native("github_write", RiskClass::OutwardWrite),
+        native("discord_read_channel", RiskClass::NetworkAccess),
+        native("discord_thread", RiskClass::NetworkAccess),
+        native("discord_search", RiskClass::NetworkAccess),
+        native("discord_list_channels", RiskClass::NetworkAccess),
+        native("discord_post", RiskClass::OutwardWrite),
         mcp("github", "get_issue", Some(&json!({"readOnlyHint": true}))),
         mcp(
             "github",
@@ -98,9 +103,11 @@ fn set(values: &[&str]) -> BTreeSet<String> {
 }
 
 #[test]
-fn without_connectors_only_the_clock_and_web_reads_remain() {
+fn without_connectors_only_the_clock_web_and_discord_reads_remain() {
     let narrowed = UnattendedToolPolicy::default().apply(&full_host());
-    assert_eq!(names(&narrowed), set(&UNATTENDED_BUILTIN_TOOLS));
+    let mut expected = set(&UNATTENDED_BUILTIN_TOOLS);
+    expected.extend(set(&UNATTENDED_DISCORD_READ_TOOLS));
+    assert_eq!(names(&narrowed), expected);
 }
 
 #[test]
@@ -115,6 +122,7 @@ fn no_file_shell_write_or_subagent_tool_is_ever_offered() {
         "run_shell",
         "spawn_agents",
         "github_write",
+        "discord_post",
     ] {
         assert!(!narrowed.contains(refused), "{refused} must not be offered");
     }
@@ -284,64 +292,14 @@ fn hints_are_read_from_annotations_and_default_to_unknown() {
 }
 
 #[test]
-fn config_reads_connectors_and_ignores_the_discord_keys() {
-    let connectors = parse_unattended_connectors(
-        r#"{
-            "connectors": ["github", " linear "],
-            "servers": {"123456789012345678": {"channels": ["223456789012345678"]}},
-            "owner_id": "323456789012345678",
-            "allowed_users": {"123456789012345678": ["423456789012345678"]},
-            "auto_post": {"223456789012345678": {"daily_cap": 5}},
-            "rules": []
-        }"#,
-    )
-    .expect("config with other keys parses");
-    assert_eq!(connectors, set(&["github", "linear"]));
-    assert!(
-        parse_unattended_connectors(r#"{"servers": {}}"#)
-            .expect("parses")
-            .is_empty()
-    );
-    assert!(
-        parse_unattended_connectors("{}")
-            .expect("parses")
-            .is_empty()
-    );
-}
-
-#[test]
-fn config_rejects_bad_connector_lists() {
-    for text in [
-        r#"{"connectors": "github"}"#,
-        r#"{"connectors": [1]}"#,
-        r#"{"connectors": ["../github"]}"#,
-        r#"{"connectors": [""]}"#,
-        "not json",
-    ] {
-        assert!(parse_unattended_connectors(text).is_err(), "{text}");
+fn connector_ids_are_checked() {
+    for good in ["github", "linear-app", "my_server1"] {
+        assert!(valid_connector_id(good), "{good}");
     }
-}
-
-#[test]
-fn config_is_found_from_a_subdirectory_and_missing_means_none() {
-    let project = tempfile::tempdir().expect("temporary directory");
-    let nested = project.path().join("src").join("deep");
-    std::fs::create_dir_all(&nested).expect("nested directory");
-    assert!(
-        load_unattended_connectors(&nested)
-            .expect("no file is fine")
-            .is_empty()
-    );
-    std::fs::create_dir_all(project.path().join(".crumb")).expect(".crumb");
-    std::fs::write(
-        project.path().join(".crumb").join("discord.json"),
-        r#"{"connectors": ["linear"], "owner_id": "1"}"#,
-    )
-    .expect("write config");
-    assert_eq!(
-        load_unattended_connectors(&nested).expect("config loads"),
-        set(&["linear"])
-    );
+    let long = "x".repeat(65);
+    for bad in ["", "../github", "git hub", long.as_str()] {
+        assert!(!valid_connector_id(bad), "{bad}");
+    }
 }
 
 fn server(id: &str, enabled: bool) -> McpServer {
@@ -382,21 +340,37 @@ fn only_allowed_enabled_signed_in_servers_are_usable() {
 }
 
 #[test]
-fn a_project_policy_combines_the_file_and_sign_ins() {
-    let project = tempfile::tempdir().expect("temporary directory");
-    std::fs::create_dir_all(project.path().join(".crumb")).expect(".crumb");
-    std::fs::write(
-        project.path().join(".crumb").join("discord.json"),
-        r#"{"connectors": ["linear", "notion"]}"#,
-    )
-    .expect("write config");
-    let policy = UnattendedToolPolicy::for_project(
-        project.path(),
+fn a_policy_combines_the_allowed_list_and_sign_ins() {
+    let allowed = set(&["linear", "notion"]);
+    let usable = usable_connectors(
+        &allowed,
         &[server("linear", true), server("notion", true)],
         |server| Some(server.id == "linear"),
-    )
-    .expect("policy loads");
+    );
+    let policy = UnattendedToolPolicy::new(usable);
     assert_eq!(policy.connectors().collect::<Vec<_>>(), ["linear"]);
     let narrowed = names(&policy.apply(&full_host()));
     assert!(narrowed.contains("mcp__linear__list_issues"));
+}
+
+#[test]
+fn discord_reads_are_kept_unfenced_and_posting_is_dropped() {
+    let narrowed = UnattendedToolPolicy::default().apply(&full_host());
+    let kept = names(&narrowed);
+    for tool in UNATTENDED_DISCORD_READ_TOOLS {
+        assert!(kept.contains(tool), "{tool} must be offered");
+    }
+    assert!(!kept.contains("discord_post"));
+    let approvals = UnattendedApprovals::new(&ToolPermissions {
+        mode: ApprovalMode::SensitiveOnly,
+        ..ToolPermissions::default()
+    });
+    let cancellation = CancellationToken::default();
+    for tool in UNATTENDED_DISCORD_READ_TOOLS {
+        let output = narrowed
+            .call(tool, &json!({}), AgentMode::Auto, &approvals, &cancellation)
+            .expect("read runs");
+        // The tool fences its own output; the policy adds nothing.
+        assert_eq!(output.text, "ok", "{tool}");
+    }
 }

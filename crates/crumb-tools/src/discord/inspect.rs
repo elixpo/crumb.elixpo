@@ -259,6 +259,12 @@ fn search(shared: &Shared, arguments: &Value, cancellation: &CancellationToken) 
         }
         None => list.channels(&server_id).unwrap_or_default().to_vec(),
     };
+    if scope.is_empty() {
+        return Err(format!(
+            "No channel of server {server_id} is allowed in .crumb/discord.json, so there is \
+             nothing to search. Only the user can add channels there."
+        ));
+    }
     let request = SearchQuery {
         content: query.clone(),
         channel_ids: scope.clone(),
@@ -292,11 +298,10 @@ fn search(shared: &Shared, arguments: &Value, cancellation: &CancellationToken) 
     }
 }
 
-/// Whether a search hit is in the allowed scope: any channel when `scope` is
-/// empty, else a listed channel or a thread of one.
+/// Whether a search hit is in the allowed scope: a listed channel or a
+/// thread of one. An empty scope matches nothing.
 fn in_scope(scope: &[String], threads: &[DiscordChannel], channel_id: &str) -> bool {
-    scope.is_empty()
-        || scope.iter().any(|id| id == channel_id)
+    scope.iter().any(|id| id == channel_id)
         || threads.iter().any(|thread| {
             thread.id == channel_id
                 && thread.is_thread()
@@ -331,18 +336,8 @@ fn fallback(
     limit: u8,
     cancellation: &CancellationToken,
 ) -> Step<String> {
-    let channels: Vec<String> = if scope.is_empty() {
-        shared
-            .api
-            .channels(server_id, cancellation)
-            .map_err(|error| api_error(&error))?
-            .into_iter()
-            .filter(|channel| matches!(channel.kind, 0 | 5))
-            .map(|channel| channel.id)
-            .collect()
-    } else {
-        scope.to_vec()
-    };
+    // Only allowed channels are ever scanned; `search` refuses an empty scope.
+    let channels = scope;
     let needle = query.to_lowercase();
     let mut hits = Vec::new();
     let mut scanned = 0;

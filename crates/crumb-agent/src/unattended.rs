@@ -6,6 +6,9 @@
 //!
 //! - a small, fixed set of built-ins ([`UNATTENDED_BUILTIN_TOOLS`]): no file,
 //!   shell, write, peer or subagent tools;
+//! - the Discord read tools ([`UNATTENDED_DISCORD_READ_TOOLS`]), which only
+//!   reach the servers and channels the user allowed and fence their own
+//!   output; `discord_post` always asks, so it is never offered;
 //! - native tools that read a connector's account (`github`, `github_issue`),
 //!   only when that connector is allowed;
 //! - MCP tools of allowed connectors that their server marks with
@@ -17,7 +20,12 @@
 //! classes and approvals) pass through unchanged.
 //!
 //! Every kept tool except the clock returns outside content, so its output is
-//! fenced with [`fence_untrusted_output`].
+//! fenced with [`fence_untrusted_output`] (the Discord read tools fence their
+//! own output with the same helper).
+//!
+//! The connectors come from the caller: crumb-cli reads the `connectors`
+//! list of `.crumb/discord.json` with its single loader and passes it to
+//! [`usable_connectors`] and [`UnattendedToolPolicy::new`].
 //!
 //! [`UnattendedApprovals`] is the approval broker for these turns. It applies
 //! the user's configured policy and grants, and refuses whatever would need
@@ -26,25 +34,30 @@
 mod connectors;
 
 use std::collections::BTreeSet;
-use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::Result;
 
-pub use self::connectors::{
-    UNATTENDED_CONFIG_FILE, load_unattended_connectors, parse_unattended_connectors,
-    usable_connectors,
-};
+pub use self::connectors::{usable_connectors, valid_connector_id};
 use crate::config::{ApprovalMode, ToolPermissions};
 use crate::session::CancellationToken;
 use crate::tools::{
-    ApprovalBroker, ApprovalDecision, ApprovalRequest, ConfiguredApprovals, McpServer, RiskClass,
+    ApprovalBroker, ApprovalDecision, ApprovalRequest, ConfiguredApprovals, RiskClass,
     ToolDescriptor, ToolHandler, ToolHost, ToolOutput, ToolTransport,
 };
 
 /// The only built-in tools an unattended turn gets: the clock and public web
 /// reads. `web_fetch` already refuses private networks and redirects.
 pub const UNATTENDED_BUILTIN_TOOLS: [&str; 3] = ["current_time", "web_search", "web_fetch"];
+
+/// The Discord read tools. They touch only the servers and channels the
+/// user allowed in `.crumb/discord.json`, and they fence what they return.
+pub const UNATTENDED_DISCORD_READ_TOOLS: [&str; 4] = [
+    "discord_read_channel",
+    "discord_thread",
+    "discord_search",
+    "discord_list_channels",
+];
 
 /// Native tools that read with a connector's sign-in, and the connector that
 /// must be allowed for them.
@@ -53,6 +66,12 @@ const CONNECTOR_NATIVE_TOOLS: [(&str, &str); 2] =
 
 /// Tools whose output is Crumb's own, not outside content.
 const TRUSTED_OUTPUT_TOOLS: [&str; 1] = ["current_time"];
+
+/// Whether a kept tool's output goes through unchanged: Crumb's own output,
+/// or a Discord read that already fenced its content.
+fn passes_through(name: &str) -> bool {
+    TRUSTED_OUTPUT_TOOLS.contains(&name) || UNATTENDED_DISCORD_READ_TOOLS.contains(&name)
+}
 
 const FENCE_TAG: &str = "untrusted-tool-output";
 
@@ -78,27 +97,6 @@ impl UnattendedToolPolicy {
         }
     }
 
-    /// The policy for a project: the connectors listed in `.crumb/discord.json`
-    /// (found from `start` upwards) that are configured, enabled and signed
-    /// in. `signed_in` reports whether a server's sign-in is stored, without
-    /// reading the token itself.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when `.crumb/discord.json` exists but is invalid.
-    /// Callers should then fall back to [`UnattendedToolPolicy::default`],
-    /// which allows no connectors.
-    pub fn for_project(
-        start: &Path,
-        servers: &[McpServer],
-        signed_in: impl FnMut(&McpServer) -> Option<bool>,
-    ) -> Result<Self> {
-        let allowed = load_unattended_connectors(start)?;
-        Ok(Self {
-            connectors: usable_connectors(&allowed, servers, signed_in),
-        })
-    }
-
     /// The connectors this policy lets through.
     pub fn connectors(&self) -> impl Iterator<Item = &str> {
         self.connectors.iter().map(String::as_str)
@@ -117,6 +115,7 @@ impl UnattendedToolPolicy {
                     descriptor.risk,
                     RiskClass::ReadOnly | RiskClass::NetworkAccess
                 ) && (UNATTENDED_BUILTIN_TOOLS.contains(&name)
+                    || UNATTENDED_DISCORD_READ_TOOLS.contains(&name)
                     || CONNECTOR_NATIVE_TOOLS.iter().any(|(tool, connector)| {
                         *tool == name && self.connectors.contains(*connector)
                     }))
@@ -140,7 +139,7 @@ impl UnattendedToolPolicy {
             if !self.admits(descriptor) {
                 return None;
             }
-            if TRUSTED_OUTPUT_TOOLS.contains(&descriptor.name.as_str()) {
+            if passes_through(&descriptor.name) {
                 return Some(Arc::clone(handler));
             }
             Some(Arc::new(FencedOutput {

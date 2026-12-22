@@ -32,10 +32,12 @@ pub use checkpoint::{
 pub use clock::register_current_time_tool;
 pub use code_search::{CodeSearchLimits, register_code_search_tool};
 pub use discord::{
-    AUDIT_FILE as DISCORD_AUDIT_FILE, DISCORD_LIST_CHANNELS, DISCORD_POST, DISCORD_READ_CHANNEL,
-    DISCORD_SEARCH, DISCORD_THREAD, DiscordApi, DiscordChannel, DiscordGuild, DiscordMessage,
-    MessageQuery, PostRequest, SearchOutcome, SearchQuery, UnconfiguredDiscord, audit_line,
-    discord_post_preview, register_discord_tools,
+    AUDIT_FILE as DISCORD_AUDIT_FILE, Allowlist as DiscordAllowlist, DISCORD_LIST_CHANNELS,
+    DISCORD_POST, DISCORD_READ_CHANNEL, DISCORD_SEARCH, DISCORD_THREAD, DiscordAllowlistSource,
+    DiscordApi, DiscordChannel, DiscordGuild, DiscordMessage, MessageQuery, PostRequest,
+    SearchOutcome, SearchQuery, UnconfiguredDiscord, Verdict as DiscordVerdict,
+    append_audit_line as append_discord_audit_line, audit_line, discord_post_preview,
+    is_snowflake as is_discord_snowflake, register_discord_tools,
 };
 pub use disposable::{DisposableToolConfig, register_disposable_tool};
 pub use github::{GitHubIssueLimits, register_github_issue_tool};
