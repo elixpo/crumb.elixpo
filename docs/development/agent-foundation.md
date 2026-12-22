@@ -95,20 +95,35 @@ Hooks run user commands around native agent tool calls, configured in
 "hooks": {
   "pre_tool": [{"command": "./scripts/guard.sh", "tools": ["run_shell"]}],
   "post_tool": [{"command": "cargo fmt --all", "tools": ["edit_file", "write_file"]}],
-  "on_stop": [{"command": "notify-send 'Crumb is done'"}]
+  "on_stop": [{"command": "notify-send 'Crumb is done'"}],
+  "pre_compact": [{"command": "./scripts/save-notes.sh"}],
+  "notification": [{"command": "./scripts/push-to-phone.sh"}],
+  "sub_agent_stop": [{"command": "./scripts/log-helper.sh"}]
 }
 ```
 
 Each hook runs in the workspace with `sh -c` (`cmd /C` on Windows) and gets a
-JSON event on stdin (`event`, `tool`, `arguments`, `workspace`; `status` for
-`on_stop`) plus `CRUMB_HOOK_EVENT` and `CRUMB_WORKSPACE`. `tools` limits a hook
-to some tools (empty or `"*"` means all), and `timeout_secs` defaults to 30.
+JSON event on stdin (`event` and `workspace`, plus the fields below) and
+`CRUMB_HOOK_EVENT` and `CRUMB_WORKSPACE`. `tools` limits a `pre_tool` or
+`post_tool` hook to some tools (empty or `"*"` means all), and `timeout_secs`
+defaults to 30.
 
 - `pre_tool` runs before approval. Exit status 2 blocks the call; stderr is
   the reason reported to the model.
 - `post_tool` runs after a successful call. Exit status 2 appends stderr to
   the result the model sees.
-- `on_stop` runs when a turn ends; its outcome is ignored.
+- `on_stop` runs when a turn ends (`status`); its outcome is ignored.
+- `pre_compact` runs before `/compact` or automatic compaction (`trigger`:
+  `manual` or `auto`, `focus`, `session_id`, `turns`, `context_tokens`).
+  Exit status 2 cancels a manual `/compact` and shows stderr to the user;
+  automatic compaction always goes ahead.
+- `notification` runs on a background thread whenever Crumb raises a desktop
+  notification (`kind`: `turn_finished`, `turn_stopped` or
+  `approval_required`, `title`, `body`), even when the terminal cannot show
+  it. Its outcome is ignored and it never delays the turn.
+- `sub_agent_stop` runs when a `spawn_agents` helper finishes (`name`,
+  `role`, `status`: `done`, `failed` or `cancelled`, `write`, `tokens`,
+  `duration_ms`). Its outcome is ignored. No prompt or answer text is sent.
 
 Any other exit status, a timeout or a hook that cannot start lets the call
 proceed. Hooks can only block or annotate: they never approve a call or widen

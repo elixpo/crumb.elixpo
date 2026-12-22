@@ -30,7 +30,10 @@ use serde_json::{Value, json};
 
 use crate::custom_agents::{CustomAgent, CustomAgentSet, narrow_tools};
 use crate::worktree::{HelperWorktree, MergeOutcome};
-use crate::{EventSink, HarnessEvent, HarnessLimits, HarnessTurn, NativeHarness, TeamRegistry};
+use crate::{
+    EventSink, HarnessEvent, HarnessLimits, HarnessTurn, NativeHarness, SubAgentReport,
+    TeamRegistry, ToolHooks,
+};
 
 /// Builds the write tool set rooted at a helper's own worktree.
 pub type WriteToolFactory = Arc<dyn Fn(&Path) -> Result<ToolHost> + Send + Sync>;
@@ -94,6 +97,8 @@ pub struct ParallelAgentConfig {
     pub write_tools_for: Option<WriteToolFactory>,
     /// User-defined agent types the model may pick per assignment.
     pub custom_agents: CustomAgentSet,
+    /// The parent's hooks, told when each helper finishes.
+    pub hooks: Option<Arc<dyn ToolHooks>>,
 }
 
 /// Adds a non-recursive `spawn_agents` tool backed by independent native Harness turns.
@@ -242,6 +247,7 @@ fn run_team(
             objective: request.objective.clone(),
             assignments: assignments.clone(),
             index,
+            role: assignment.agent.as_ref().map(|agent| agent.name.clone()),
             persona: assignment.agent.map(|agent| agent.prompt),
             name: assignment.name,
             logo: assignment.logo,
@@ -565,6 +571,8 @@ struct WorkerSpec {
     name: String,
     logo: String,
     task: String,
+    /// The custom agent type's name.
+    role: Option<String>,
     /// A custom agent type's instructions.
     persona: Option<String>,
     provider: Arc<dyn LlmProvider>,
@@ -588,6 +596,7 @@ fn run_worker(worker: WorkerSpec) -> Result<Finding> {
         name,
         logo,
         task,
+        role,
         persona,
         provider,
         tools,
@@ -599,6 +608,7 @@ fn run_worker(worker: WorkerSpec) -> Result<Finding> {
         cancellation,
         activity,
     } = worker;
+    let started = std::time::Instant::now();
     publish_activity(&activity, format!("{logo} {name} · Inspecting assignment"));
     // Display identities are user-facing Unicode. Durable identifiers are
     // generated independently so spaces, emoji, and punctuation cannot make
@@ -615,27 +625,12 @@ fn run_worker(worker: WorkerSpec) -> Result<Finding> {
     let mut conversation = harness.conversation();
     let mut events = TeamEvents::new(name.clone(), activity.clone());
     events.helper.clone_from(&helper);
-    let roster = assignments
-        .iter()
-        .map(|assignment| {
-            format!(
-                "- {} {}: {}",
-                assignment.logo, assignment.name, assignment.task
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    let role = if write && isolated {
-        "a member of a Crumb agent team supervised by the parent Harness. You work in your own copy of the workspace; your file changes are applied to the user's workspace as soon as you finish, so keep to your assignment's scope and leave files a sibling owns alone. Verify your changes (build or test) before reporting. The user approves each action. Report what you changed and how you verified it."
-    } else if write {
-        "a member of a Crumb agent team supervised by the parent Harness. You may edit files and run commands, but only inside your assignment's scope: never touch files a sibling owns, and verify your changes (build or test) before reporting. The user approves each action. Report what you changed and how you verified it."
-    } else {
-        "one read-only member of a Crumb agent team supervised by the parent Harness. Do not request mutations."
-    };
+    let roster = team_roster(&assignments);
+    let role_text = helper_role_text(write, isolated);
     let turn = HarnessTurn {
         model: config.model,
         user_message: format!(
-            "You are {logo} {name}, {role} Work only on your assignment, avoid duplicating sibling scopes, cite concrete paths or evidence, and flag dependencies, disagreements, or uncertainty for parent synthesis. Do not claim to be the final answer.\n\nShared objective:\n{objective}\n\nTeam assignments:\n{roster}\n\nYour assignment:\n{task}"
+            "You are {logo} {name}, {role_text} Work only on your assignment, avoid duplicating sibling scopes, cite concrete paths or evidence, and flag dependencies, disagreements, or uncertainty for parent synthesis. Do not claim to be the final answer.\n\nShared objective:\n{objective}\n\nTeam assignments:\n{roster}\n\nYour assignment:\n{task}"
         ),
         images: Vec::new(),
         persona,
@@ -669,9 +664,15 @@ fn run_worker(worker: WorkerSpec) -> Result<Finding> {
             (format!("analysis failed: {error}"), true)
         }
     };
-    if let Some((registry, id)) = &helper {
-        registry.finish(*id, failed);
-    }
+    let report = SubAgentReport {
+        name: name.clone(),
+        role,
+        status: helper_status(failed, &cancellation),
+        write,
+        tokens: events.tokens,
+        duration: started.elapsed(),
+    };
+    finish_helper(helper.as_ref(), config.hooks.as_deref(), &report);
     Ok(Finding {
         name,
         logo,
@@ -681,6 +682,55 @@ fn run_worker(worker: WorkerSpec) -> Result<Finding> {
         changed_files: events.changed_files,
         merge: None,
     })
+}
+
+/// One line per assignment, shown to every helper.
+fn team_roster(assignments: &[AgentAssignment]) -> String {
+    assignments
+        .iter()
+        .map(|assignment| {
+            format!(
+                "- {} {}: {}",
+                assignment.logo, assignment.name, assignment.task
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The `sub_agent_stop` status for a helper's outcome.
+fn helper_status(failed: bool, cancellation: &CancellationToken) -> &'static str {
+    match (failed, cancellation.is_cancelled()) {
+        (false, _) => "done",
+        (true, true) => "cancelled",
+        (true, false) => "failed",
+    }
+}
+
+/// How a helper is described to itself in its first message.
+fn helper_role_text(write: bool, isolated: bool) -> &'static str {
+    if write && isolated {
+        "a member of a Crumb agent team supervised by the parent Harness. You work in your own copy of the workspace; your file changes are applied to the user's workspace as soon as you finish, so keep to your assignment's scope and leave files a sibling owns alone. Verify your changes (build or test) before reporting. The user approves each action. Report what you changed and how you verified it."
+    } else if write {
+        "a member of a Crumb agent team supervised by the parent Harness. You may edit files and run commands, but only inside your assignment's scope: never touch files a sibling owns, and verify your changes (build or test) before reporting. The user approves each action. Report what you changed and how you verified it."
+    } else {
+        "one read-only member of a Crumb agent team supervised by the parent Harness. Do not request mutations."
+    }
+}
+
+/// Marks a helper finished on the agent map and tells the `sub_agent_stop`
+/// hooks how it ended.
+fn finish_helper(
+    helper: Option<&(TeamRegistry, u64)>,
+    hooks: Option<&dyn ToolHooks>,
+    report: &SubAgentReport,
+) {
+    if let Some((registry, id)) = helper {
+        registry.finish(*id, report.status != "done");
+    }
+    if let Some(hooks) = hooks {
+        hooks.sub_agent_stopped(report);
+    }
 }
 
 fn team_id() -> String {
@@ -881,6 +931,8 @@ struct TeamEvents {
     reporting: bool,
     changed_files: Vec<String>,
     helper: Option<(TeamRegistry, u64)>,
+    /// Input plus output tokens used so far.
+    tokens: u64,
 }
 
 impl TeamEvents {
@@ -891,17 +943,21 @@ impl TeamEvents {
             reporting: false,
             changed_files: Vec::new(),
             helper: None,
+            tokens: 0,
         }
     }
 }
 
 impl EventSink for TeamEvents {
     fn emit(&mut self, event: HarnessEvent) {
-        if let (HarnessEvent::Usage(usage), Some((registry, id))) = (&event, &self.helper) {
+        if let HarnessEvent::Usage(usage) = &event {
             let tokens = usage.input_tokens.saturating_add(usage.output_tokens);
-            registry.update(*id, |helper| {
-                helper.tokens = helper.tokens.saturating_add(tokens);
-            });
+            self.tokens = self.tokens.saturating_add(tokens);
+            if let Some((registry, id)) = &self.helper {
+                registry.update(*id, |helper| {
+                    helper.tokens = helper.tokens.saturating_add(tokens);
+                });
+            }
         }
         let label = match event {
             HarnessEvent::TurnStarted => Some("Thinking".to_owned()),
@@ -1185,6 +1241,7 @@ mod tests {
                 project_instructions: Vec::new(),
                 write_tools_for: None,
                 custom_agents: crate::CustomAgentSet::default(),
+                hooks: None,
             },
         )
         .expect("parallel tool registers");
@@ -1316,6 +1373,7 @@ mod tests {
                 write_tools_for: Some(factory),
                 project_instructions: Vec::new(),
                 custom_agents: crate::CustomAgentSet::default(),
+                hooks: None,
             },
         )
         .expect("parallel tool registers");
@@ -1470,8 +1528,55 @@ mod tests {
         );
     }
 
+    /// Records every `sub_agent_stop` report.
+    #[derive(Default)]
+    struct StopRecorder(std::sync::Mutex<Vec<crate::SubAgentReport>>);
+
+    impl StopRecorder {
+        /// Asserts that exactly these read-only helpers finished cleanly.
+        fn assert_finished(&self, names: &[&str]) {
+            let mut stopped = self.0.lock().expect("stop lock").clone();
+            stopped.sort_by(|left, right| left.name.cmp(&right.name));
+            let stopped_names: Vec<_> = stopped.iter().map(|report| report.name.as_str()).collect();
+            assert_eq!(stopped_names, names);
+            assert!(
+                stopped.iter().all(|report| report.status == "done"
+                    && report.role.is_none()
+                    && !report.write)
+            );
+        }
+    }
+
+    impl crate::ToolHooks for StopRecorder {
+        fn before_tool(
+            &self,
+            _tool: &str,
+            _arguments: &serde_json::Value,
+            _cancellation: &CancellationToken,
+        ) -> Option<String> {
+            None
+        }
+
+        fn after_tool(
+            &self,
+            _tool: &str,
+            _arguments: &serde_json::Value,
+            _cancellation: &CancellationToken,
+        ) -> Option<String> {
+            None
+        }
+
+        fn turn_finished(&self, _status: crumb_agent::TurnStatus) {}
+
+        fn sub_agent_stopped(&self, report: &crate::SubAgentReport) {
+            self.0.lock().expect("stop lock").push(report.clone());
+        }
+    }
+
     #[test]
     fn registered_tool_runs_named_workers_and_journals_each_one() {
+        let stops = Arc::new(StopRecorder::default());
+        let hooks: Arc<dyn crate::ToolHooks> = Arc::clone(&stops);
         let workspace = TempDir::new().expect("workspace");
         let journal_root = workspace.path().join("sessions/agents");
         let provider = MockProvider::new(
@@ -1504,6 +1609,7 @@ mod tests {
                 project_instructions: Vec::new(),
                 write_tools_for: None,
                 custom_agents: crate::CustomAgentSet::default(),
+                hooks: Some(hooks),
             },
         )
         .expect("parallel tool registers");
@@ -1563,6 +1669,7 @@ mod tests {
                 .iter()
                 .any(|label| label.starts_with("🛠️ Builder ·"))
         );
+        stops.assert_finished(&["Builder", "UI Scout"]);
     }
 
     fn reviewer(tools: Option<Vec<&str>>) -> crate::CustomAgentSet {
@@ -1643,6 +1750,7 @@ mod tests {
             project_instructions: Vec::new(),
             write_tools_for: None,
             custom_agents: crate::CustomAgentSet::default(),
+            hooks: None,
         };
         let known = host
             .tools()
@@ -1697,6 +1805,7 @@ mod tests {
                 project_instructions: Vec::new(),
                 write_tools_for: None,
                 custom_agents: reviewer(Some(vec!["read_file", "ghost_tool"])),
+                hooks: None,
             },
         )
         .expect("parallel tool registers");

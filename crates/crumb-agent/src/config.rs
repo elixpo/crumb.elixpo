@@ -473,19 +473,32 @@ pub struct AgentConfig {
 /// Hooks receive a JSON description of the event on stdin. A `pre_tool` hook
 /// that exits with status 2 blocks the call (stderr is the reason given to
 /// the model); a `post_tool` hook that exits with status 2 adds its stderr
-/// to the result. Hooks never approve anything.
+/// to the result. A `pre_compact` hook that exits with status 2 cancels a
+/// manual `/compact`; automatic compaction always goes ahead. `notification`
+/// and `sub_agent_stop` hooks only observe. Hooks never approve anything.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct HookSettings {
     pub pre_tool: Vec<HookCommand>,
     pub post_tool: Vec<HookCommand>,
     pub on_stop: Vec<HookCommand>,
+    /// Before `/compact` or automatic compaction.
+    pub pre_compact: Vec<HookCommand>,
+    /// When Crumb raises a desktop notification. Runs in the background.
+    pub notification: Vec<HookCommand>,
+    /// When a `spawn_agents` helper finishes.
+    pub sub_agent_stop: Vec<HookCommand>,
 }
 
 impl HookSettings {
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.pre_tool.is_empty() && self.post_tool.is_empty() && self.on_stop.is_empty()
+        self.pre_tool.is_empty()
+            && self.post_tool.is_empty()
+            && self.on_stop.is_empty()
+            && self.pre_compact.is_empty()
+            && self.notification.is_empty()
+            && self.sub_agent_stop.is_empty()
     }
 }
 
@@ -496,8 +509,8 @@ pub struct HookCommand {
     /// Shell command (`sh -c` on Unix, `cmd /C` on Windows), run in the
     /// workspace.
     pub command: String,
-    /// Tool names this hook applies to; empty means every tool. Ignored for
-    /// `on_stop`.
+    /// Tool names this hook applies to; empty means every tool. Only used by
+    /// `pre_tool` and `post_tool`.
     #[serde(default)]
     pub tools: Vec<String>,
     /// Seconds before the hook is stopped and treated as passing.
@@ -1155,8 +1168,8 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::{
-        AgentConfig, AgentMode, ApprovalMode, HarnessConfig, LiveConfig, MistakePolicy, Modality,
-        ModelRoute,
+        AgentConfig, AgentMode, ApprovalMode, HarnessConfig, HookSettings, LiveConfig,
+        MistakePolicy, Modality, ModelRoute,
     };
     use crate::{CodingBackend, McpTransport, ModelCapabilities};
 
@@ -1204,6 +1217,26 @@ mod tests {
             Some("~/.crumb/status.sh")
         );
         assert!(serde_json::from_str::<AgentConfig>(r#"{"status_line":{"cmd":"x"}}"#).is_err());
+    }
+
+    #[test]
+    fn the_compaction_notification_and_helper_hooks_parse() {
+        let config = serde_json::from_str::<AgentConfig>(
+            r#"{"hooks":{
+                "pre_compact":[{"command":"./guard-compact.sh"}],
+                "notification":[{"command":"./ping.sh","timeout_secs":5}],
+                "sub_agent_stop":[{"command":"./log-helper.sh"}]
+            }}"#,
+        )
+        .expect("hooks parse");
+        let hooks = &config.hooks;
+        assert_eq!(hooks.pre_compact[0].command, "./guard-compact.sh");
+        assert_eq!(hooks.pre_compact[0].timeout_secs, 30);
+        assert_eq!(hooks.notification[0].timeout_secs, 5);
+        assert_eq!(hooks.sub_agent_stop[0].command, "./log-helper.sh");
+        assert!(!hooks.is_empty());
+        assert!(HookSettings::default().is_empty());
+        assert!(serde_json::from_str::<AgentConfig>(r#"{"hooks":{"pre_compaction":[]}}"#).is_err());
     }
 
     #[test]
