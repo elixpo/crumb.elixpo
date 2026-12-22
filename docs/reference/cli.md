@@ -17,6 +17,7 @@ reason to standard error and exits with a non-zero status.
 | [`crumb acp`](#crumb-acp) | Serve editors over the Agent Client Protocol |
 | [`crumb mcp serve`](#crumb-mcp-serve) | Serve Crumb's tools over MCP |
 | [`crumb mcp add`, `login`, …](#crumb-mcp-add-login-logout-list-remove) | Add remote MCP servers and sign in to them |
+| [`crumb discord`](#crumb-discord) | Run Crumb as your own Discord bot |
 | [`crumb review export`](#crumb-review-export) | Export edit checkpoints as JSON |
 | [`crumb completions`](#crumb-completions) | Print a shell completion script |
 | [`crumb jobs`](#crumb-jobs) | List and start background jobs |
@@ -156,6 +157,38 @@ with `--scope`. Tokens go to the system keyring, or to owner-only files under
 `logout` deletes the local token, `list` shows each server and whether it is
 signed in, and `remove` deletes the server and its token. See
 [MCP connectors](../development/mcp-connectors.md).
+
+## `crumb discord`
+
+Runs Crumb as your own Discord bot. You create the Discord application and
+Crumb holds the connection; nothing is hosted for you. See
+[Crumb on Discord](../guides/discord.md).
+
+```bash
+crumb discord setup
+crumb discord login
+crumb discord status
+crumb discord serve [--background]
+crumb discord logout
+```
+
+`setup` walks through creating the application, its token, the Message
+Content intent and the invite, and opens the Developer Portal. `login` asks for
+the bot token without showing it (or reads it from standard input), checks it
+with Discord, stores it in the system keyring (or `~/.crumb/discord/bot-token`,
+mode 0600, where there is no keyring) and prints the invite link. `status`
+shows whether a token is stored and valid, the bot's servers, and whether
+Message Content looks enabled. `logout` removes the token.
+
+`serve` keeps the bot online in the foreground and logs events by id only,
+never message text. Ctrl+C stops it. It exits non-zero when Discord refuses the
+token or the intents. `serve --background` instead lets the interactive
+terminal hold the connection as a background job each time it starts.
+
+Inside the terminal, `/discord` shows the same status plus the background job,
+`/discord on` and `/discord off` start and stop the job (and set
+`discord.autostart` in `~/.crumb/settings.json`), and `/discord recent` lists
+the last mentions and DMs. `CRUMB_DISCORD=0` keeps the job off for one session.
 
 ## `crumb review export`
 
