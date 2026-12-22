@@ -189,9 +189,23 @@ pub fn writable_paths(workspace: &Path) -> Vec<PathBuf> {
     paths
 }
 
+/// Paths inside the workspace that agent commands must not change: the
+/// project's `.crumb` folder, which holds Crumb's settings. Crumb writes its
+/// own state there from its own process, never from an agent command.
+///
+/// Only the macOS Seatbelt profile enforces this. Landlock only grants
+/// access, so a folder below the writable workspace cannot be made read-only
+/// again; on Linux Crumb instead notices changes to its settings made during
+/// a turn and does not apply them without the user's confirmation.
+#[must_use]
+pub fn read_only_paths(workspace: &Path) -> Vec<PathBuf> {
+    vec![workspace.join(".crumb")]
+}
+
 /// Arguments for `launcher` that run `program args…` inside the sandbox.
 pub(crate) fn wrapped_arguments(
     writable: &[PathBuf],
+    read_only: &[PathBuf],
     hidden: &[PathBuf],
     program: &Path,
     arguments: impl IntoIterator<Item = OsString>,
@@ -199,6 +213,10 @@ pub(crate) fn wrapped_arguments(
     let mut wrapped = vec![OsString::from(SANDBOX_EXEC_ARG)];
     for path in writable {
         wrapped.push(OsString::from("--write"));
+        wrapped.push(path.clone().into_os_string());
+    }
+    for path in read_only {
+        wrapped.push(OsString::from("--read-only"));
         wrapped.push(path.clone().into_os_string());
     }
     for path in hidden {
@@ -215,6 +233,8 @@ pub(crate) fn wrapped_arguments(
 #[derive(Debug, Eq, PartialEq)]
 pub struct SandboxExec {
     pub writable: Vec<PathBuf>,
+    /// Paths below `writable` that stay read-only (enforced on macOS only).
+    pub read_only: Vec<PathBuf>,
     pub hidden: Vec<PathBuf>,
     pub program: OsString,
     pub arguments: Vec<OsString>,
@@ -230,6 +250,7 @@ pub fn parse_sandbox_exec(
 ) -> Result<SandboxExec, String> {
     let mut arguments = arguments.into_iter();
     let mut writable = Vec::new();
+    let mut read_only = Vec::new();
     let mut hidden = Vec::new();
     loop {
         match arguments.next() {
@@ -238,6 +259,12 @@ pub fn parse_sandbox_exec(
                     .next()
                     .ok_or_else(|| "--write needs a directory".to_owned())?;
                 writable.push(PathBuf::from(path));
+            }
+            Some(flag) if flag == "--read-only" => {
+                let path = arguments
+                    .next()
+                    .ok_or_else(|| "--read-only needs a path".to_owned())?;
+                read_only.push(PathBuf::from(path));
             }
             Some(flag) if flag == "--hide" => {
                 let path = arguments
@@ -255,6 +282,7 @@ pub fn parse_sandbox_exec(
         .ok_or_else(|| "missing program to run".to_owned())?;
     Ok(SandboxExec {
         writable,
+        read_only,
         hidden,
         program,
         arguments: arguments.collect(),
@@ -333,10 +361,29 @@ fn expand_seatbelt_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
     expanded
 }
 
+/// Like [`expand_seatbelt_paths`], but resolves only the parent folder, so a
+/// path that does not exist yet is also covered under its resolved parent.
+fn expand_seatbelt_children(paths: &[PathBuf]) -> Vec<PathBuf> {
+    let mut expanded = Vec::new();
+    for path in paths {
+        if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+            && let Ok(canonical) = std::fs::canonicalize(parent)
+            && canonical != parent
+        {
+            expanded.push(canonical.join(name));
+        }
+        expanded.push(path.clone());
+    }
+    expanded.sort();
+    expanded.dedup();
+    expanded
+}
+
 /// Builds a macOS Seatbelt (SBPL) profile that allows reads everywhere except
-/// `hidden`, and denies writes everywhere except `writable`.
+/// `hidden`, and denies writes everywhere except `writable`. Paths in
+/// `read_only` stay unwritable even inside `writable`.
 #[must_use]
-pub fn seatbelt_profile(writable: &[PathBuf], hidden: &[PathBuf]) -> String {
+pub fn seatbelt_profile(writable: &[PathBuf], read_only: &[PathBuf], hidden: &[PathBuf]) -> String {
     use std::fmt::Write as _;
 
     let mut profile = String::from("(version 1)\n(allow default)\n(deny file-write*)\n");
@@ -344,6 +391,16 @@ pub fn seatbelt_profile(writable: &[PathBuf], hidden: &[PathBuf]) -> String {
     if !writable.is_empty() {
         profile.push_str("(allow file-write*\n");
         for path in writable {
+            let escaped = escape_seatbelt_string(&path.to_string_lossy());
+            let _ = writeln!(profile, "    (subpath \"{escaped}\")");
+        }
+        profile.push_str(")\n");
+    }
+    // Later rules win in SBPL, so this narrows the allow above.
+    let read_only = expand_seatbelt_children(read_only);
+    if !read_only.is_empty() {
+        profile.push_str("(deny file-write*\n");
+        for path in read_only {
             let escaped = escape_seatbelt_string(&path.to_string_lossy());
             let _ = writeln!(profile, "    (subpath \"{escaped}\")");
         }
@@ -392,9 +449,11 @@ mod tests {
     #[test]
     fn wrapped_arguments_round_trip_through_the_parser() {
         let writable = vec![PathBuf::from("/work"), PathBuf::from("/tmp")];
+        let read_only = vec![PathBuf::from("/work/.crumb")];
         let hidden = vec![PathBuf::from("/home/me/.ssh")];
         let wrapped = wrapped_arguments(
             &writable,
+            &read_only,
             &hidden,
             Path::new("/bin/sh"),
             [OsString::from("-c"), OsString::from("echo --write -- x")],
@@ -403,6 +462,7 @@ mod tests {
 
         let parsed = parse_sandbox_exec(wrapped.into_iter().skip(1)).expect("parses");
         assert_eq!(parsed.writable, writable);
+        assert_eq!(parsed.read_only, read_only);
         assert_eq!(parsed.hidden, hidden);
         assert_eq!(parsed.program, "/bin/sh");
         assert_eq!(parsed.arguments, ["-c", "echo --write -- x"]);
@@ -412,6 +472,7 @@ mod tests {
     fn malformed_invocations_are_rejected() {
         assert!(parse_sandbox_exec([OsString::from("--write")]).is_err());
         assert!(parse_sandbox_exec([OsString::from("--hide")]).is_err());
+        assert!(parse_sandbox_exec([OsString::from("--read-only")]).is_err());
         assert!(parse_sandbox_exec([OsString::from("sh")]).is_err());
         assert!(parse_sandbox_exec([OsString::from("--")]).is_err());
     }
@@ -573,11 +634,57 @@ mod tests {
     fn seatbelt_profile_escapes_paths_and_includes_writable_and_hidden() {
         let writable = vec![PathBuf::from(r#"/tmp/work "quoted"\dir"#)];
         let hidden = vec![PathBuf::from("/Users/me/.ssh")];
-        let profile = seatbelt_profile(&writable, &hidden);
+        let profile = seatbelt_profile(&writable, &[], &hidden);
         assert!(profile.starts_with("(version 1)\n(allow default)\n(deny file-write*)\n"));
         assert!(profile.contains(r#"(subpath "/tmp/work \"quoted\"\\dir")"#));
         assert!(profile.contains("(deny file-read*"));
         assert!(profile.contains(r#"(subpath "/Users/me/.ssh")"#));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn seatbelt_profile_keeps_project_settings_read_only() {
+        let workspace = PathBuf::from("/nonexistent-crumb-workspace");
+        let profile = seatbelt_profile(
+            std::slice::from_ref(&workspace),
+            &read_only_paths(&workspace),
+            &[],
+        );
+        let allow = profile.find("(allow file-write*").expect("allow rule");
+        let deny = profile
+            .find("(deny file-write*\n    (subpath \"/nonexistent-crumb-workspace/.crumb\")")
+            .expect("deny rule for the settings folder");
+        assert!(deny > allow, "the deny rule must come after the allow rule");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn seatbelt_blocks_writes_to_project_settings() {
+        if !sandbox_available() {
+            return;
+        }
+        let workspace = tempfile::tempdir().expect("workspace");
+        std::fs::create_dir(workspace.path().join(".crumb")).expect("settings folder");
+        let profile = seatbelt_profile(
+            &[workspace.path().to_path_buf()],
+            &read_only_paths(workspace.path()),
+            &[],
+        );
+        let write = |relative: &str| {
+            std::process::Command::new(SEATBELT_EXEC)
+                .args(["-p", &profile, "/bin/sh", "-c"])
+                .arg(format!(
+                    "echo x > \"{}\"",
+                    workspace.path().join(relative).display()
+                ))
+                .stderr(std::process::Stdio::null())
+                .status()
+                .expect("run write")
+                .success()
+        };
+        assert!(write("ok.txt"), "workspace write should succeed");
+        assert!(!write(".crumb/agent.json"), "settings write should fail");
+        assert!(!workspace.path().join(".crumb/agent.json").exists());
     }
 
     #[cfg(target_os = "macos")]
@@ -594,7 +701,7 @@ mod tests {
 
         let writable = vec![workspace.path().to_path_buf(), PathBuf::from("/dev")];
         let hidden = vec![secret_dir.path().to_path_buf()];
-        let profile = seatbelt_profile(&writable, &hidden);
+        let profile = seatbelt_profile(&writable, &[], &hidden);
 
         let inside_file = workspace.path().join("ok.txt");
         let outside_file = outside.path().join("blocked.txt");
@@ -640,7 +747,7 @@ mod tests {
         }
         let workspace = tempfile::tempdir().expect("workspace");
         let writable = writable_paths(workspace.path());
-        let profile = seatbelt_profile(&writable, &[]);
+        let profile = seatbelt_profile(&writable, &read_only_paths(workspace.path()), &[]);
         let status = std::process::Command::new(SEATBELT_EXEC)
             .args([
                 "-p",

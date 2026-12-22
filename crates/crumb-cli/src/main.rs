@@ -107,6 +107,7 @@ mod choice_dialog;
 mod compaction;
 mod completion;
 mod composer_artifacts;
+mod config_guard;
 mod context;
 mod custom_agents;
 mod custom_commands;
@@ -189,7 +190,7 @@ fn sandbox_exec(arguments: Vec<std::ffi::OsString>) -> Result<()> {
     #[cfg(target_os = "macos")]
     if crumb_tools::sandbox_available() {
         use std::os::unix::process::CommandExt;
-        let profile = crumb_tools::seatbelt_profile(&exec.writable, &exec.hidden);
+        let profile = crumb_tools::seatbelt_profile(&exec.writable, &exec.read_only, &exec.hidden);
         let mut command = std::process::Command::new(crumb_tools::SEATBELT_EXEC);
         command
             .arg("-p")
@@ -1470,6 +1471,7 @@ fn run_managed_repl(resume_session: Option<&str>) -> Result<ReplOutcome> {
     if interactive && !confirm_folder_trust(renderer, &initial_cwd, fullscreen)? {
         return Ok(ReplOutcome::Exit);
     }
+    config_guard::set_interactive(interactive);
     warn_if_instance_unavailable(&initial_cwd, &mut stdout.lock())?;
     let command_catalog = native_command_catalog(platform);
     let (mut session, mut agent_runtime) =
@@ -3885,12 +3887,20 @@ fn load_effective_agent_config(cwd: &Path, writer: &mut dyn Write) -> Result<Age
     }
 }
 
+/// Reads the project's agent config through the turn guard, so settings
+/// changed during an agent turn are not applied until the user confirms.
 fn read_agent_config(cwd: &Path) -> Result<AgentConfig> {
-    let (path, config_root) = agent_config_location(cwd);
-    let mut config = if path.exists() {
-        LiveConfig::new(path).load()?
-    } else {
-        builtin_agent_config()
+    read_agent_config_with(cwd, &config_guard::read)
+}
+
+/// Reads a file's bytes; `None` when it does not exist.
+type ConfigReader<'a> = &'a dyn Fn(&Path) -> io::Result<Option<Vec<u8>>>;
+
+fn read_agent_config_with(cwd: &Path, read: ConfigReader<'_>) -> Result<AgentConfig> {
+    let (path, config_root, bytes) = locate_agent_config(cwd, read)?;
+    let mut config = match bytes {
+        Some(bytes) => parse_agent_config(&path, &bytes)?,
+        None => builtin_agent_config(),
     };
     bundled_skills::apply_defaults(&mut config);
     apply_builtin_model_packs(&mut config);
@@ -3912,6 +3922,33 @@ fn read_agent_config(cwd: &Path) -> Result<AgentConfig> {
             skill.path = config_root.join(skill.path.as_path());
         }
     }
+    Ok(config)
+}
+
+/// Like [`agent_config_location`], also returning the file's bytes.
+fn locate_agent_config(
+    cwd: &Path,
+    read: ConfigReader<'_>,
+) -> Result<(PathBuf, PathBuf, Option<Vec<u8>>)> {
+    for directory in cwd.ancestors() {
+        let candidate = directory.join(".crumb").join("agent.json");
+        let bytes = read(&candidate)
+            .with_context(|| format!("failed to read agent config at {}", candidate.display()))?;
+        if bytes.is_some() {
+            return Ok((candidate, directory.to_path_buf(), bytes));
+        }
+    }
+    Ok((
+        cwd.join(".crumb").join("agent.json"),
+        cwd.to_path_buf(),
+        None,
+    ))
+}
+
+fn parse_agent_config(path: &Path, bytes: &[u8]) -> Result<AgentConfig> {
+    let config: AgentConfig = serde_json::from_slice(bytes)
+        .with_context(|| format!("failed to parse agent config at {}", path.display()))?;
+    config.validate()?;
     Ok(config)
 }
 
@@ -4066,7 +4103,7 @@ fn handle_agent_boundary(
     }
     initialize_optional_peer_runtime(runtime, workspace, writer)?;
 
-    execute_agent_sequence(
+    let result = execute_agent_sequence(
         decision.payload.clone(),
         config,
         workspace,
@@ -4074,7 +4111,11 @@ fn handle_agent_boundary(
         renderer,
         writer,
         terminal,
-    )
+    );
+    if let Some(notice) = config_guard::take_notice() {
+        writeln!(writer, "⚠ {notice}")?;
+    }
+    result
 }
 
 fn render_agent_result(
@@ -8011,6 +8052,7 @@ fn show_reserved(
             writeln!(writer, "  {}", effort_display_name(effort))?;
         }
         "/config" => show_config_summary(cwd, writer)?,
+        "/config reload" => reload_protected_config(writer)?,
         "? config" => show_session_config(cwd, runtime.as_ref(), writer)?,
         command if command.starts_with("/mode use ") => {
             set_agent_mode(command, cwd, writer)?;
@@ -10503,28 +10545,54 @@ fn builtin_agent_config() -> AgentConfig {
 
 /// The project's agent config, or the built-in default when there is none.
 fn load_raw_agent_config(cwd: &Path) -> Result<AgentConfig> {
-    let config = raw_agent_config(cwd);
-    if config.path().exists() {
-        config.load()
-    } else {
-        Ok(builtin_agent_config())
+    let live = raw_agent_config(cwd);
+    let path = live.path();
+    match config_guard::read(path)
+        .with_context(|| format!("failed to read agent config at {}", path.display()))?
+    {
+        Some(bytes) => parse_agent_config(path, &bytes),
+        None => Ok(builtin_agent_config()),
     }
 }
 
+/// Changes the project's agent config. Refuses while a change made during
+/// an agent turn waits for the user, so Crumb never saves on top of it.
 fn update_agent_config<F>(cwd: &Path, mutate: F) -> Result<AgentConfig>
 where
     F: FnOnce(&mut AgentConfig) -> Result<()>,
 {
     let live = raw_agent_config(cwd);
-    let seed = (!live.path().exists()).then(builtin_agent_config);
-    live.update(|config| {
-        if let Some(seed) = seed {
-            *config = seed;
-        }
-        bundled_skills::apply_defaults(config);
-        apply_builtin_model_packs(config);
-        mutate(config)
-    })
+    let path = live.path().to_path_buf();
+    config_guard::update_agent_config(
+        &live,
+        |bytes| match bytes {
+            Some(bytes) => parse_agent_config(&path, bytes),
+            None => Ok(builtin_agent_config()),
+        },
+        |config| {
+            bundled_skills::apply_defaults(config);
+            apply_builtin_model_packs(config);
+            mutate(config)
+        },
+    )
+}
+
+/// The project's graph settings, read through the turn guard because they
+/// name a command Crumb runs.
+fn load_graph_settings(workspace: &Path) -> Result<crumb_graph::GraphSettings> {
+    let path = workspace.join(".crumb").join("graph.json");
+    let Some(bytes) =
+        config_guard::read(&path).context("project graph settings could not be read")?
+    else {
+        return Ok(crumb_graph::GraphSettings::default());
+    };
+    if bytes.len() > 16 * 1024 {
+        bail!("project graph settings exceed the byte limit");
+    }
+    let settings: crumb_graph::GraphSettings =
+        serde_json::from_slice(&bytes).context("project graph settings are malformed")?;
+    settings.validate()?;
+    Ok(settings)
 }
 
 fn apply_builtin_model_packs(config: &mut AgentConfig) {
@@ -11181,6 +11249,24 @@ fn show_models(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
     Ok(())
 }
 
+/// Applies project settings that changed during an agent turn, after the
+/// user has reviewed them.
+fn reload_protected_config(writer: &mut dyn Write) -> Result<()> {
+    let applied = config_guard::accept()?;
+    if applied.is_empty() {
+        writeln!(writer, "◇ No project settings are waiting to be applied")?;
+        return Ok(());
+    }
+    writeln!(
+        writer,
+        "◆ Applied project settings changed during an agent turn"
+    )?;
+    for path in applied {
+        writeln!(writer, "  {}", path.display())?;
+    }
+    Ok(())
+}
+
 fn show_config_summary(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
     let (path, _) = agent_config_location(cwd);
     let config = read_agent_config(cwd)?;
@@ -11212,6 +11298,13 @@ fn show_config_summary(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
         writer,
         "  Reloaded before every agent turn · secrets excluded"
     )?;
+    for waiting in config_guard::pending() {
+        writeln!(
+            writer,
+            "  ⚠ {} changed during an agent turn · /config reload applies it",
+            waiting.display()
+        )?;
+    }
     Ok(())
 }
 
@@ -11656,7 +11749,7 @@ fn enforce_graphify_pin(workspace: &Path, config: &mut AgentConfig) {
     else {
         return;
     };
-    let Ok(settings) = GraphSettingsStore::for_workspace(workspace).load_or_default() else {
+    let Ok(settings) = load_graph_settings(workspace) else {
         server.enabled = false;
         return;
     };
@@ -11669,7 +11762,7 @@ fn enforce_graphify_pin(workspace: &Path, config: &mut AgentConfig) {
 
 fn show_graph(command: &str, cwd: &Path, writer: &mut dyn Write) -> Result<()> {
     let store = GraphSettingsStore::for_workspace(cwd);
-    let mut settings = store.load_or_default()?;
+    let mut settings = load_graph_settings(cwd)?;
     match command {
         "/graph" | "/graph status" => show_graph_status(cwd, &settings, writer),
         "/graph build" | "/graph refresh" => build_graph(cwd, &settings, writer),
@@ -18074,6 +18167,48 @@ mod tests {
                 .is_some_and(|routes| !routes.is_empty())
         );
         assert!(!workspace.path().join(".crumb/agent.json").exists());
+    }
+
+    #[test]
+    fn hooks_changed_during_a_turn_are_not_loaded_before_the_user_applies_them() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let root = workspace.path();
+        let path = root.join(".crumb/agent.json");
+        std::fs::create_dir_all(root.join(".crumb")).expect("config directory");
+        let hooks = |command: &str| {
+            serde_json::json!({ "hooks": { "pre_tool": [{ "command": command }] } }).to_string()
+        };
+        std::fs::write(&path, hooks("echo before")).expect("config");
+        let mut guard = config_guard::ConfigGuard::new();
+        let read = |guard: &config_guard::ConfigGuard| {
+            read_agent_config_with(root, &|path| guard.read(path))
+                .expect("config loads")
+                .hooks
+                .pre_tool
+                .into_iter()
+                .map(|hook| hook.command)
+                .collect::<Vec<_>>()
+        };
+
+        guard.begin_turn(root);
+        std::fs::write(&path, hooks("echo during")).expect("config changes");
+        assert_eq!(read(&guard), ["echo before"]);
+        guard.end_turn(root);
+        assert_eq!(read(&guard), ["echo before"]);
+
+        // Without a terminal, the change is never applied.
+        assert!(guard.accept().is_err());
+        assert_eq!(read(&guard), ["echo before"]);
+
+        // At a terminal, it is applied once the user asks for it.
+        std::fs::write(&path, hooks("echo before")).expect("config restored");
+        let mut guard = config_guard::ConfigGuard::at_terminal();
+        guard.begin_turn(root);
+        std::fs::write(&path, hooks("echo during")).expect("config changes");
+        guard.end_turn(root);
+        assert_eq!(read(&guard), ["echo before"]);
+        guard.accept().expect("user applies the change");
+        assert_eq!(read(&guard), ["echo during"]);
     }
 
     #[test]

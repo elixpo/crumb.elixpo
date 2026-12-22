@@ -1975,6 +1975,9 @@ impl AgentRuntime {
     ) -> Result<RunResult> {
         let workspace = std::fs::canonicalize(workspace)
             .with_context(|| format!("failed to resolve workspace `{}`", workspace.display()))?;
+        // Settings the agent changes during this turn are held back until
+        // the user applies them; see `config_guard`.
+        let _settings_guard = crate::config_guard::TurnScope::begin(&workspace);
         let application = apply_selected_profile(config, &workspace)
             .context("selected persona profile could not be applied")?;
         let config = &application.config;

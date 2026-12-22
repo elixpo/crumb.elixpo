@@ -1109,9 +1109,20 @@ impl LiveConfig {
     {
         let mut config = self.load_or_default()?;
         mutate(&mut config)?;
+        self.replace(&config)?;
+        Ok(config)
+    }
+
+    /// Validates `config` and atomically writes it as the live
+    /// configuration. Returns the bytes written.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `config` is invalid or cannot be persisted.
+    pub fn replace(&self, config: &AgentConfig) -> Result<Vec<u8>> {
         config.validate()?;
-        let mut encoded = serde_json::to_vec_pretty(&config)
-            .context("failed to serialize agent configuration")?;
+        let mut encoded =
+            serde_json::to_vec_pretty(config).context("failed to serialize agent configuration")?;
         encoded.push(b'\n');
 
         let parent = self
@@ -1146,7 +1157,7 @@ impl LiveConfig {
                     self.path.display()
                 )
             })?;
-        Ok(config)
+        Ok(encoded)
     }
 }
 
