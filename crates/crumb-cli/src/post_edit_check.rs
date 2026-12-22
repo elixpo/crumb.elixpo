@@ -15,6 +15,7 @@ use crumb_agent::{CancellationToken, CheckSettings};
 use crumb_harness::TurnVerifier;
 
 use crate::shell_command::shell_command;
+use crate::unsandboxed_scripts::{Launch, changed_files};
 
 /// Diagnostics sent back to the model are capped at this many bytes.
 const MAX_REPORT_BYTES: usize = 8 * 1024;
@@ -122,6 +123,14 @@ impl TurnVerifier for CommandVerifier {
     }
 
     fn verify(&self, cancellation: &CancellationToken) -> Option<String> {
+        // A configured check whose script changed during the turn is not
+        // run, like a check that cannot start; the user is told at the end
+        // of the turn.
+        if self.program == SHELL
+            && !changed_files(Launch::Shell(&self.args[0]), &self.workspace).is_empty()
+        {
+            return None;
+        }
         let mut child = self
             .command()
             .current_dir(&self.workspace)

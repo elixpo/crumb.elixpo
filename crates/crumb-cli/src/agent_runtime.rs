@@ -1977,7 +1977,7 @@ impl AgentRuntime {
             .with_context(|| format!("failed to resolve workspace `{}`", workspace.display()))?;
         // Settings the agent changes during this turn are held back until
         // the user applies them; see `config_guard`.
-        let _settings_guard = crate::config_guard::TurnScope::begin(&workspace);
+        let _settings_guard = crate::config_guard::TurnScope::begin(&workspace, config);
         let application = apply_selected_profile(config, &workspace)
             .context("selected persona profile could not be applied")?;
         let config = &application.config;
@@ -2184,6 +2184,7 @@ impl AgentRuntime {
         resources: TurnResources,
         on_activity: &mut dyn FnMut(HarnessActivity) -> Result<()>,
     ) -> Result<RunResult> {
+        crate::unsandboxed_scripts::ensure_harness_may_run(turn.config, turn.workspace)?;
         match turn
             .config
             .harness

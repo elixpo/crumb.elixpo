@@ -113,6 +113,43 @@ to some tools (empty or `"*"` means all), and `timeout_secs` defaults to 30.
 Any other exit status, a timeout or a hook that cannot start lets the call
 proceed. Hooks can only block or annotate: they never approve a call or widen
 permissions.
+
+## Scripts that run outside the sandbox
+
+Hooks, `status_line.command`, `checks.command`, an external `harness`
+command, local (`stdio`) MCP servers, `optimizers` and the `.crumb/graph.json`
+command all come from project settings and run outside the agent sandbox.
+When one of them runs a script in a folder the sandbox can write (the
+workspace, temporary folders, toolchain caches), Crumb records the script
+when each agent turn starts, alongside the settings in `.crumb/`.
+
+If such a script changes during a turn, Crumb does not run the command that
+uses it until you confirm the change:
+
+- a `pre_tool` hook blocks the tool call and tells the model why;
+- `post_tool` and `on_stop` hooks, the status line, `checks.command`, MCP
+  servers, optimizers, the harness and the graph command are skipped (or
+  report an error) instead of running;
+- at the terminal, a notice names the changed files when the turn ends, and
+  `/config reload` confirms them; `/config` lists what is waiting;
+- `crumb exec`, `crumb acp` and jobs never confirm a change: the command
+  stays refused for the rest of the process, with a warning on stderr.
+
+Crumb finds the script without guessing. It watches the program when it is
+written as a path (`./scripts/check.sh`, `tools/lint`), and the script given
+to `sh`, `bash`, `zsh`, `.`/`source`, `python`, `node`, `ruby`, `perl`,
+`pwsh`, `deno run`, `bun`, `npx` or `uv run` (the first argument after the
+flags it knows). Programs looked up on `PATH` are not watched, and neither
+are files the script itself reads, imports or runs.
+
+Some commands cannot be checked this way: shell lines with pipes, `&&`, `;`,
+redirections, variables, `$(...)` or globs; inline code such as `bash -c`,
+`python -c` or `node -e`; interpreter flags Crumb does not know; packages run
+by `npx`, `bunx`, `uv run` or `deno run`; and launchers such as `env`,
+`sudo`, `make`, `just` or `npm run`. They still run. Crumb lists them once
+per session, so you can point them at a script path, for example
+`{"command": "./scripts/pre-tool.sh"}` with the pipeline inside the script,
+or accept that they are not protected.
 ## Status line
 
 `status_line.command` in `.crumb/agent.json` replaces the fullscreen footer's
