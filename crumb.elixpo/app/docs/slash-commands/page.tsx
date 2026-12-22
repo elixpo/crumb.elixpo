@@ -8,7 +8,7 @@ export default function SlashCommandsPage() {
   return <article>
     <p className="docs-eyebrow">Using Crumb</p>
     <h1>Slash commands</h1>
-    <p className="docs-lede">Lines that start with <code>/</code> are Crumb&apos;s own commands. They never go to your shell, and only <code>/init</code> sends a prompt to the model. Type <code>/</code> and press <kbd>Tab</kbd> to browse them, or run <code>/help</code>.</p>
+    <p className="docs-lede">Lines that start with <code>/</code> are Crumb&apos;s own commands. They never go to your shell, and only <code>/init</code> and <code>/pr-comments --fix</code> send a prompt to the model. Type <code>/</code> and press <kbd>Tab</kbd> to browse them, or run <code>/help</code>.</p>
     <div className="page-intro"><p>Slash commands are Crumb&apos;s settings menu, typed instead of clicked: <code>/model</code> to see which AI model is in use, <code>/permissions</code> to see what the agent may do, <code>/exit</code> to leave.</p></div>
 
     <h2 id="shell">Shell</h2>
@@ -32,6 +32,7 @@ export default function SlashCommandsPage() {
       [<code key="7">/agents</code>, 'Open the map of helper agents and background jobs.'],
       [<code key="15">/mcp</code>, <>Open the MCP servers panel: status, sign in, sign out, enable, disable, remove. Also <code>/mcp add</code>, <code>login</code>, <code>logout</code>, <code>enable</code>, <code>disable</code>, <code>remove</code> and <code>list</code>. See <Link key="l" href="/docs/mcp#panel">MCP servers</Link>.</>],
       [<code key="8">/review</code>, <>Review the agent&apos;s edits: <code>list</code>, <code>diff</code>, <code>approve</code>, <code>reject</code>, <code>comment</code>, <code>export</code>. <code>rewind</code> is the same as <code>reject</code>.</>],
+      [<code key="17">/pr-comments</code>, <>Gather the open review threads on a GitHub pull request and put each one on the agent&apos;s task list. With no argument it finds the pull request for the current branch; give a number, <code>owner/repo#123</code> or a pull request URL to pick one. It shows the threads grouped by file with line, reviewer and a short quote, lists outdated threads separately and counts resolved ones; <code>--outdated</code> turns outdated threads into tasks too, <code>--resolved</code> lists resolved ones and <code>--all</code> does both. It does not change any code: ask Crumb to work through the tasks, or add <code>--fix</code> to start right away. Review text is treated as untrusted. Replies go through <code>github_write</code>, which always asks first. It signs in like the <code>github</code> tool: <code>GH_TOKEN</code>, <code>GITHUB_TOKEN</code> or <code>gh auth login</code>.</>],
       [<code key="9">/background</code>, 'Move the running turn into a background job.'],
       [<code key="10">/pause</code>, <>Pause the running turn; <code>/resume</code> continues it.</>],
       [<code key="11">/cancel</code>, 'Cancel the running or paused turn.'],

@@ -120,6 +120,7 @@ mod next_reply_model;
 mod notify;
 mod permission_mode;
 mod post_edit_check;
+mod pr_comments;
 mod project_instructions;
 mod provider_discovery;
 mod provider_projection;
@@ -1664,6 +1665,11 @@ fn handle_repl_event(
             if init_command::parse(&command).is_some() =>
         {
             init_command::run(&command, context).map(|()| None)
+        }
+        InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
+            if pr_comments::matches(&command) =>
+        {
+            pr_comments::run(&command, context).map(|()| None)
         }
         InputEvent::BuiltIn(BuiltInCommand::Reserved(command)) if command == "/terminal-setup" => {
             terminal_setup::run(context.writer)?;
@@ -7332,6 +7338,7 @@ fn show_slash_help(writer: &mut dyn Write) -> Result<()> {
                 "/rewind",
                 "/compact",
                 "/review",
+                "/pr-comments",
                 "/jobs",
                 "/background",
                 "/pause",

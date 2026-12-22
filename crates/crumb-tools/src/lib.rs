@@ -7,6 +7,7 @@ mod clock;
 mod code_search;
 mod disposable;
 mod github;
+mod github_graphql;
 mod github_read;
 mod github_write;
 mod rewind;
@@ -32,6 +33,7 @@ pub use clock::register_current_time_tool;
 pub use code_search::{CodeSearchLimits, register_code_search_tool};
 pub use disposable::{DisposableToolConfig, register_disposable_tool};
 pub use github::{GitHubIssueLimits, register_github_issue_tool};
+pub use github_graphql::github_graphql;
 pub use github_read::{GITHUB, register_github_read_tool};
 pub use github_write::{GITHUB_WRITE, github_write_preview, register_github_write_tool};
 pub use rewind::{
