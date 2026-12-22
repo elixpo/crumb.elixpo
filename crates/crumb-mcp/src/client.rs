@@ -466,8 +466,171 @@ fn read_frame(reader: &mut dyn BufRead, maximum: usize) -> Result<Option<Vec<u8>
     Ok(Some(frame))
 }
 
+// Match Crumb's own structured failure reasons before falling back to
+// broad redaction buckets so distinct causes remain distinguishable
+// without echoing untrusted payloads.
+const SPECIFIC_REDACTION_REASONS: &[(&str, &str)] = &[
+    (
+        "external MCP recursive launch is invalid",
+        "external MCP recursive launch is invalid",
+    ),
+    (
+        "external MCP tool namespace collision",
+        "external MCP tool namespace collision",
+    ),
+    (
+        "MCP limits must be positive",
+        "external MCP limits must be positive",
+    ),
+    (
+        "external MCP server is unavailable",
+        "external MCP server is unavailable",
+    ),
+    (
+        "external MCP stdin unavailable",
+        "external MCP stdin unavailable",
+    ),
+    (
+        "external MCP stdout unavailable",
+        "external MCP stdout unavailable",
+    ),
+    (
+        "external MCP returned malformed JSON",
+        "external MCP malformed",
+    ),
+    (
+        "failed to start external MCP response reader",
+        "external MCP response reader failed",
+    ),
+    (
+        "external MCP protocol version is invalid",
+        "external MCP protocol version is invalid",
+    ),
+    (
+        "external MCP tool list is malformed",
+        "external MCP tool list is malformed",
+    ),
+    (
+        "external MCP advertised too many tools",
+        "external MCP too many tools",
+    ),
+    (
+        "external MCP request state is unavailable",
+        "external MCP request state is unavailable",
+    ),
+    (
+        "external MCP response state is unavailable",
+        "external MCP response state is unavailable",
+    ),
+    (
+        "external MCP input state is unavailable",
+        "external MCP input state is unavailable",
+    ),
+    ("external MCP request cancelled", "external MCP cancelled"),
+    ("external MCP request timed out", "external MCP timed out"),
+    ("external MCP request failed", "external MCP request failed"),
+    (
+        "external MCP response has no result",
+        "external MCP response has no result",
+    ),
+    (
+        "external MCP server stopped unexpectedly",
+        "external MCP stopped unexpectedly",
+    ),
+    (
+        "external MCP request exceeded the byte limit",
+        "external MCP request exceeded the byte limit",
+    ),
+    ("external MCP input failed", "external MCP input failed"),
+    (
+        "external MCP tool name is missing",
+        "external MCP tool name is missing",
+    ),
+    (
+        "external MCP server ID is invalid",
+        "external MCP server ID is invalid",
+    ),
+    (
+        "external MCP tool name is invalid",
+        "external MCP tool name is invalid",
+    ),
+    (
+        "external MCP tool schema is invalid",
+        "external MCP tool schema is invalid",
+    ),
+    (
+        "external MCP tool output exceeded the byte limit",
+        "external MCP tool output exceeded the byte limit",
+    ),
+    (
+        "external MCP structured output exceeded the byte limit",
+        "external MCP structured output exceeded the byte limit",
+    ),
+    (
+        "external MCP response exceeded the byte limit",
+        "external MCP response exceeded the byte limit",
+    ),
+    (
+        "external MCP HTTP URL is missing",
+        "external MCP HTTP URL is missing",
+    ),
+    (
+        "external MCP HTTP runtime is unavailable",
+        "external MCP HTTP runtime is unavailable",
+    ),
+    (
+        "external MCP HTTP client is unavailable",
+        "external MCP HTTP client is unavailable",
+    ),
+    (
+        "external MCP HTTP request state is unavailable",
+        "external MCP HTTP request state is unavailable",
+    ),
+    (
+        "external MCP HTTP session state is unavailable",
+        "external MCP HTTP session state is unavailable",
+    ),
+    (
+        "external MCP tool list pagination is invalid",
+        "external MCP tool list pagination is invalid",
+    ),
+    (
+        "external MCP session ID is invalid",
+        "external MCP session ID is invalid",
+    ),
+    (
+        "external MCP credential is invalid",
+        "external MCP credential is invalid",
+    ),
+    (
+        "external MCP session expired",
+        "external MCP session expired",
+    ),
+    (
+        "external MCP HTTP request failed",
+        "external MCP HTTP request failed",
+    ),
+    (
+        "external MCP response ID is invalid",
+        "external MCP response ID is invalid",
+    ),
+    (
+        "external MCP HTTP response failed",
+        "external MCP HTTP response failed",
+    ),
+    (
+        "external MCP SSE response is malformed",
+        "external MCP SSE response is malformed",
+    ),
+];
+
 pub(crate) fn redacted_error(error: &anyhow::Error) -> String {
     let text = error.to_string();
+    for &(pattern, diagnostic) in SPECIFIC_REDACTION_REASONS {
+        if text.contains(pattern) {
+            return diagnostic.to_owned();
+        }
+    }
     for allowed in [
         "sign-in required",
         "unavailable",
@@ -704,6 +867,188 @@ mod tests {
             redacted_error(&detailed),
             "external MCP tool namespace collision"
         );
+    }
+
+    const REDACTION_CASES: &[(&str, &str)] = &[
+        // client.rs
+        (
+            "external MCP recursive launch is invalid",
+            "external MCP recursive launch is invalid",
+        ),
+        (
+            "external MCP tool namespace collision",
+            "external MCP tool namespace collision",
+        ),
+        (
+            "MCP limits must be positive",
+            "external MCP limits must be positive",
+        ),
+        (
+            "external MCP server is unavailable",
+            "external MCP server is unavailable",
+        ),
+        (
+            "external MCP stdin unavailable",
+            "external MCP stdin unavailable",
+        ),
+        (
+            "external MCP stdout unavailable",
+            "external MCP stdout unavailable",
+        ),
+        (
+            "external MCP returned malformed JSON",
+            "external MCP malformed",
+        ),
+        (
+            "failed to start external MCP response reader",
+            "external MCP response reader failed",
+        ),
+        (
+            "external MCP protocol version is invalid",
+            "external MCP protocol version is invalid",
+        ),
+        (
+            "external MCP tool list is malformed",
+            "external MCP tool list is malformed",
+        ),
+        (
+            "external MCP advertised too many tools",
+            "external MCP too many tools",
+        ),
+        (
+            "external MCP request state is unavailable",
+            "external MCP request state is unavailable",
+        ),
+        ("external MCP request cancelled", "external MCP cancelled"),
+        ("external MCP request timed out", "external MCP timed out"),
+        (
+            "external MCP response state is unavailable",
+            "external MCP response state is unavailable",
+        ),
+        ("external MCP request failed", "external MCP request failed"),
+        (
+            "external MCP response has no result",
+            "external MCP response has no result",
+        ),
+        (
+            "external MCP server stopped unexpectedly",
+            "external MCP stopped unexpectedly",
+        ),
+        (
+            "external MCP request exceeded the byte limit",
+            "external MCP request exceeded the byte limit",
+        ),
+        ("external MCP input failed", "external MCP input failed"),
+        (
+            "external MCP input state is unavailable",
+            "external MCP input state is unavailable",
+        ),
+        (
+            "external MCP tool name is missing",
+            "external MCP tool name is missing",
+        ),
+        (
+            "external MCP server ID is invalid",
+            "external MCP server ID is invalid",
+        ),
+        (
+            "external MCP tool name is invalid",
+            "external MCP tool name is invalid",
+        ),
+        (
+            "external MCP tool schema is invalid",
+            "external MCP tool schema is invalid",
+        ),
+        (
+            "external MCP tool output exceeded the byte limit",
+            "external MCP tool output exceeded the byte limit",
+        ),
+        (
+            "external MCP structured output exceeded the byte limit",
+            "external MCP structured output exceeded the byte limit",
+        ),
+        (
+            "external MCP response exceeded the byte limit",
+            "external MCP response exceeded the byte limit",
+        ),
+        // http_client.rs
+        (
+            "external MCP HTTP URL is missing",
+            "external MCP HTTP URL is missing",
+        ),
+        (
+            "external MCP HTTP runtime is unavailable",
+            "external MCP HTTP runtime is unavailable",
+        ),
+        (
+            "external MCP HTTP client is unavailable",
+            "external MCP HTTP client is unavailable",
+        ),
+        (
+            "external MCP HTTP request state is unavailable",
+            "external MCP HTTP request state is unavailable",
+        ),
+        (
+            "external MCP tool list pagination is invalid",
+            "external MCP tool list pagination is invalid",
+        ),
+        (
+            "external MCP HTTP session state is unavailable",
+            "external MCP HTTP session state is unavailable",
+        ),
+        (
+            "external MCP HTTP request failed",
+            "external MCP HTTP request failed",
+        ),
+        (
+            "external MCP HTTP request failed with status 502",
+            "external MCP HTTP request failed",
+        ),
+        (
+            "external MCP session ID is invalid",
+            "external MCP session ID is invalid",
+        ),
+        (
+            "external MCP credential is invalid",
+            "external MCP credential is invalid",
+        ),
+        (
+            "external MCP session expired",
+            "external MCP session expired",
+        ),
+        (
+            "external MCP response ID is invalid",
+            "external MCP response ID is invalid",
+        ),
+        (
+            "external MCP HTTP response failed",
+            "external MCP HTTP response failed",
+        ),
+        (
+            "external MCP SSE response is malformed",
+            "external MCP SSE response is malformed",
+        ),
+        // Unrecognized credential / external errors remain redacted
+        (
+            "credential super-secret-value is missing",
+            "external MCP unavailable",
+        ),
+    ];
+
+    #[test]
+    fn diagnostics_preserve_distinct_crumb_failure_reasons() {
+        for &(raw, expected) in REDACTION_CASES {
+            let error = anyhow::anyhow!("{raw}");
+            assert_eq!(redacted_error(&error), expected, "raw error: {raw}");
+
+            let with_secret = anyhow::anyhow!("{raw}: super-secret-detail");
+            assert_eq!(
+                redacted_error(&with_secret),
+                expected,
+                "raw error with secret: {raw}"
+            );
+            assert!(!redacted_error(&with_secret).contains("super-secret-detail"));
+        }
     }
 
     #[cfg(unix)]
