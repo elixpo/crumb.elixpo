@@ -23,6 +23,15 @@ send it and Shift+Enter for a new line.
   appear as collapsible blocks.
 - **Stop**, or Esc in the message box, stops the current turn.
 - **New Session** (the `+` in the view title) starts a fresh conversation.
+- **Resume Session** (the history button in the view title, or
+  **Crumb: Resume Session**) lists this workspace's sessions, newest first,
+  and continues the one you pick. Its earlier messages are shown again when
+  Crumb supports `session/load`; Crumb 1.9 continues the session without
+  showing them. A session started in the terminal can be resumed here, and a
+  session from the editor continues in the terminal with
+  `crumb --resume <session-id>` or the `/sessions` picker.
+- When a turn ends while the Crumb view is hidden, a notification says so;
+  **Show** opens the chat.
 - Crumb asks before it edits files or runs commands. For now the question
   opens as a dialog; approval cards in the chat come next.
 - **Crumb: Show Log** shows what `crumb acp` wrote to stderr.

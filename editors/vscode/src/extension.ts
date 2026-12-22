@@ -11,6 +11,7 @@ export function activate(context: vscode.ExtensionContext): void {
       webviewOptions: { retainContextWhenHidden: true },
     }),
     vscode.commands.registerCommand("crumb.newSession", () => chat.newSession()),
+    vscode.commands.registerCommand("crumb.resumeSession", () => chat.resumeSession()),
     vscode.commands.registerCommand("crumb.cancel", () => chat.cancel()),
     vscode.commands.registerCommand("crumb.signIn", () => chat.signIn()),
     vscode.commands.registerCommand("crumb.showLog", () => log.show()),
