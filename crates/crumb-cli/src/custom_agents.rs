@@ -61,14 +61,20 @@ fn render_list(set: &CustomAgentSet, workspace: &Path) -> String {
 
 /// A one-line pointer to `/agents defined`, when any agents or warnings exist.
 pub(crate) fn hint(workspace: &Path) -> Option<String> {
-    let set = load(workspace);
+    render_hint(&load(workspace))
+}
+
+fn render_hint(set: &CustomAgentSet) -> Option<String> {
     match (set.agents.len(), set.warnings.len()) {
         (0, 0) => None,
         (0, warnings) => Some(format!(
             "⚠ {warnings} custom agent file(s) skipped · /agents defined for details"
         )),
-        (count, _) => Some(format!(
+        (count, 0) => Some(format!(
             "◆ {count} custom agent type(s) defined · /agents defined to list them"
+        )),
+        (count, warnings) => Some(format!(
+            "◆ {count} custom agent type(s) defined · ⚠ {warnings} file(s) skipped · /agents defined for details"
         )),
     }
 }
@@ -79,7 +85,7 @@ mod tests {
 
     use crumb_harness::{CustomAgentSet, parse_definition};
 
-    use super::render_list;
+    use super::{render_hint, render_list};
 
     #[test]
     fn listing_shows_agents_fields_and_warnings() {
@@ -97,5 +103,38 @@ mod tests {
         assert!(text.contains("⚠ bad.md: skipped"));
         let empty = render_list(&CustomAgentSet::default(), Path::new("/w"));
         assert!(empty.contains("No custom agents defined"));
+    }
+
+    #[test]
+    fn hint_includes_warnings_when_agents_exist() {
+        assert_eq!(render_hint(&CustomAgentSet::default()), None);
+
+        let only_warnings = CustomAgentSet {
+            agents: Vec::new(),
+            warnings: vec!["a.md: skipped".to_owned(), "b.md: skipped".to_owned()],
+        };
+        let warn_hint = render_hint(&only_warnings).expect("hint");
+        assert!(warn_hint.contains("⚠ 2 custom agent file(s) skipped"));
+
+        let agent = parse_definition(
+            "reviewer",
+            "---\ndescription: Reviews diffs\n---\nBe strict.",
+        )
+        .expect("valid");
+        let only_agents = CustomAgentSet {
+            agents: vec![agent.clone()],
+            warnings: Vec::new(),
+        };
+        let agent_hint = render_hint(&only_agents).expect("hint");
+        assert!(agent_hint.contains("1 custom agent type(s) defined"));
+        assert!(!agent_hint.contains('⚠'));
+
+        let both = CustomAgentSet {
+            agents: vec![agent],
+            warnings: vec!["a.md: skipped".to_owned(), "b.md: skipped".to_owned()],
+        };
+        let both_hint = render_hint(&both).expect("hint");
+        assert!(both_hint.contains("1 custom agent type(s) defined"));
+        assert!(both_hint.contains("⚠ 2 file(s) skipped"));
     }
 }
