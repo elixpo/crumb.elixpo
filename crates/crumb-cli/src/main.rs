@@ -120,6 +120,7 @@ mod discord;
     reason = "wired to the Discord Gateway client in a follow-up"
 )]
 mod discord_inbound;
+mod discord_rules;
 mod hooks;
 mod init_command;
 mod mcp_command;
