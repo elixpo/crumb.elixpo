@@ -2986,8 +2986,24 @@ fn home_variable() -> &'static str {
     if cfg!(windows) { "USERPROFILE" } else { "HOME" }
 }
 
+/// Parses an on/off `CRUMB_*` environment variable value, falling back to
+/// `default` when unset or blank.
+///
+/// `"0"`, `"off"`, `"false"`, and `"no"` (case-insensitive, surrounding
+/// whitespace ignored) return `false`; any other non-empty value returns `true`.
+#[must_use]
+pub fn env_flag_enabled(value: Option<&str>, default: bool) -> bool {
+    let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+        return default;
+    };
+    !(value.eq_ignore_ascii_case("0")
+        || value.eq_ignore_ascii_case("off")
+        || value.eq_ignore_ascii_case("false")
+        || value.eq_ignore_ascii_case("no"))
+}
+
 fn env_flag(name: &str) -> bool {
-    env::var(name).is_ok_and(|value| !matches!(value.as_str(), "" | "0" | "false" | "no"))
+    env_flag_enabled(env::var(name).ok().as_deref(), false)
 }
 
 fn git_output(cwd: &Path, args: &[&str]) -> Option<String> {
@@ -4161,5 +4177,21 @@ mod tests {
             "Agent cancelled: stopped"
         );
         assert_eq!(renderer.branding(), "");
+    }
+
+    #[test]
+    fn env_flag_enabled_parses_off_values_case_insensitively_and_trimmed() {
+        for off in ["off", "OFF", "Off", " false ", "\tFalse\n", "0", "no", "NO"] {
+            assert!(!super::env_flag_enabled(Some(off), true), "value={off:?}");
+            assert!(!super::env_flag_enabled(Some(off), false), "value={off:?}");
+        }
+        for on in ["1", "on", "ON", "true", "yes", "model", " anything "] {
+            assert!(super::env_flag_enabled(Some(on), true), "value={on:?}");
+            assert!(super::env_flag_enabled(Some(on), false), "value={on:?}");
+        }
+        for unset in [None, Some(""), Some("   \t ")] {
+            assert!(super::env_flag_enabled(unset, true), "value={unset:?}");
+            assert!(!super::env_flag_enabled(unset, false), "value={unset:?}");
+        }
     }
 }
