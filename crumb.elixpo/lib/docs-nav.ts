@@ -50,6 +50,7 @@ export const DOCS_GROUPS: DocsGroup[] = [
     title: 'Automation and editors',
     pages: [
       { href: '/docs/exec', title: 'Headless mode', description: 'Run one agent request from scripts and CI with crumb exec.', keywords: 'ci json stream automation script exec', art: 'terminal' },
+      { href: '/docs/github-action', title: 'GitHub Action', description: 'Answer issue and pull request comments that mention @crumb.', keywords: 'github actions workflow issue pull request comment ci', art: 'plug' },
       { href: '/docs/editors', title: 'Editor integration', description: 'Use Crumb as the coding agent in Zed and other ACP editors.', keywords: 'zed acp agent client protocol ide', art: 'tools' },
     ],
   },

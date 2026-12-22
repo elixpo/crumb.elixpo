@@ -189,6 +189,11 @@ the request is sent and is never written to config, sessions or logs.
 Whoever launches Crumb can set the turn's approval policy with
 `--approvals always-ask|sensitive-only|full-access`; the model cannot change it.
 
+To have Crumb answer issue and pull request comments that mention `@crumb`,
+add the [Crumb GitHub Action](docs/guides/github-action.md)
+(`integrations/github-action`). It runs read-only by default, answers only
+trusted commenters, and opens a draft pull request when edits are allowed.
+
 ## Build from source and warm-up (no keys)
 
 <!-- Commands match .github/workflows/ci.yml (jobs "quality" and "test"). -->

@@ -11,6 +11,7 @@ Start here if you are new: [Newcomer guide](NEWCOMERS.md).
 ## Guides
 
 - [Custom slash commands](guides/custom-commands.md): reusable prompt templates as `/` commands.
+- [Crumb GitHub Action](guides/github-action.md): answer issue and pull request comments that mention `@crumb`.
 
 ## Development
 
