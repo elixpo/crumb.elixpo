@@ -121,6 +121,10 @@ mod discord;
 )]
 mod discord_inbound;
 mod discord_rules;
+// Not wired into clap yet: `crumb discord init` lands with the `crumb discord`
+// subcommand, and the integration step removes this allow.
+#[cfg_attr(not(test), allow(dead_code))]
+mod discord_init;
 mod hooks;
 mod init_command;
 mod mcp_command;
