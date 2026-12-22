@@ -91,9 +91,9 @@ creates `discord_links` and `discord_guilds`, and must be applied before this Wo
 3. **Lumi's Worker** (`lumi-discord` in agent.elixpo), with the Crumb bot as a second Gateway
    instance and a service binding to this Worker's entrypoint:
    ```jsonc
-   "services": [{ "binding": "CRUMB", "service": "crumb-discord", "entrypoint": "GatewayEvents" }]
+   "services": [{ "binding": "CRUMB_BOT", "service": "crumb-discord", "entrypoint": "GatewayEvents" }]
    ```
-   It calls `env.CRUMB.dispatch({ bot: "crumb", t, d, me })` for each event. Deploying Lumi first
+   It calls `env.CRUMB_BOT.dispatch({ bot: "crumb", t, d, me })` for each event. Deploying Lumi first
    fails, because the binding's target doesn't exist yet.
 4. Set the Interactions Endpoint URL (step 1.5) and add the bot to a test server through `/install`.
 
