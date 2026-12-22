@@ -1556,6 +1556,33 @@ impl AgentRuntime {
         })
     }
 
+    /// Ends the active conversation for `/clear` and returns the ended
+    /// session's id. The next turn starts a new session in the same folder.
+    ///
+    /// Nothing on disk is touched: the ended session stays saved, and its
+    /// live state is kept warm so resuming it this run picks up where it
+    /// stopped. Context and usage counters start again from zero; the
+    /// mode, model and permissions come from the config and are unaffected.
+    pub fn start_new_conversation(&mut self) -> Option<String> {
+        let ended = self.active_session_id().map(str::to_owned);
+        if let Some(mut supervisor) = self.supervisor.take() {
+            // A failed shutdown leaves nothing to keep: the next turn starts
+            // a new model process either way.
+            let _ = supervisor.shutdown();
+        }
+        self.supervisor_limits = None;
+        self.park_active_session_state();
+        self.restore_active_state(SessionRuntimeState::default());
+        self.session = None;
+        self.environment_revision = self.environment_revision.saturating_add(1);
+        self.compaction_notice = None;
+        self.resume_brief = None;
+        self.next_selected_skills = None;
+        self.review_notes.clear();
+        self.review_note_bytes = 0;
+        ended
+    }
+
     /// A line for the user about the resumed session's latest exchange.
     #[must_use]
     pub fn resume_recap(&self, workspace: &Path) -> Option<String> {
@@ -4885,6 +4912,66 @@ mod tests {
         )
         .expect("journal remains readable");
         assert!(!journal.contains("answer from a"));
+    }
+
+    #[test]
+    fn new_conversation_resets_context_and_keeps_the_old_session_resumable() {
+        let directory = tempfile::tempdir().expect("workspace");
+        let workspace = directory
+            .path()
+            .canonicalize()
+            .expect("canonical workspace");
+        let mut runtime = isolated_runtime();
+        runtime.session = Some(persisted_session(&workspace, "session-old"));
+        runtime.native_conversation = Some(Conversation::new(NonZeroUsize::MIN));
+        runtime.context_tokens_estimate = 1_500;
+        runtime.session_tokens_estimate = 2_500;
+        runtime.provider_input_tokens = 400;
+        runtime.provider_cached_input_tokens = 100;
+        runtime.provider_output_tokens = 50;
+        runtime.last_response = Some("old answer".to_owned());
+        runtime.compactions = 1;
+        runtime.resume_brief = Some("brief".to_owned());
+        let revision = runtime.environment_revision;
+
+        assert_eq!(
+            runtime.start_new_conversation().as_deref(),
+            Some("session-old")
+        );
+        assert_eq!(runtime.active_session_id(), None);
+        assert!(runtime.native_conversation.is_none());
+        assert_eq!(runtime.token_usage(), (0, 0, 0));
+        assert_eq!(runtime.provider_token_usage(), (0, 0, 0));
+        assert_eq!(runtime.last_response(), None);
+        assert!(runtime.resume_brief.is_none());
+        assert!(runtime.environment_revision > revision);
+        assert!(
+            super::session_root(&workspace)
+                .join("session-old")
+                .join("events.jsonl")
+                .exists(),
+            "the ended session stays on disk"
+        );
+
+        assert_eq!(
+            runtime
+                .resume(&workspace, "session-old")
+                .expect("resume old"),
+            ResumeContinuity::Warm
+        );
+        assert!(runtime.native_conversation.is_some());
+        assert_eq!(runtime.token_usage(), (1_500, 2_500, 1));
+        assert_eq!(runtime.last_response(), Some("old answer"));
+    }
+
+    #[test]
+    fn new_conversation_without_a_session_is_harmless() {
+        let mut runtime = isolated_runtime();
+        runtime.native_conversation = Some(Conversation::new(NonZeroUsize::MIN));
+        runtime.context_tokens_estimate = 700;
+        assert_eq!(runtime.start_new_conversation(), None);
+        assert!(runtime.native_conversation.is_none());
+        assert_eq!(runtime.token_usage(), (0, 0, 0));
     }
 
     #[test]

@@ -324,6 +324,10 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         description: "summarise earlier turns to free context (add a focus to steer it)",
     },
     SlashCommand {
+        usage: "/clear",
+        description: "start a fresh conversation; the old one stays in /sessions",
+    },
+    SlashCommand {
         usage: "/review",
         description: "review Crumb-owned edits",
     },

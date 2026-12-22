@@ -38,6 +38,7 @@ export default function SlashCommandsPage() {
       [<code key="12">/jobs</code>, <>Inspect, create, schedule and cancel background jobs.</>],
       [<code key="13">/cost</code>, 'Show token usage for this session.'],
       [<code key="15">/compact</code>, <>Replace all but the latest turn with a short summary written by the model, to free context. Add a focus to steer it: <code>/compact the failing tests</code>. Crumb also does this on its own when the context is nearly full and says so after the answer; files changed and commands run are always kept, and if the summary fails the older turns are dropped without one.</>],
+      [<code key="16">/clear</code>, <>Start a fresh conversation without leaving the terminal. The agent forgets the conversation, the transcript gets a <em>New conversation</em> divider and the context meter goes back to zero; the next request opens a new session in the same folder. The previous session stays saved and <code>/sessions</code> can resume it. The shell (folder, environment, history), the mode, model, permissions and memory are kept. While a turn is running, press Esc (or <code>/cancel</code>) first.</>],
       [<code key="14">/instance</code>, <>Show this workspace&apos;s Crumb identity, or rename it. <code>/peers</code> and <code>/peer</code> work with other instances.</>],
     ]} />
 
