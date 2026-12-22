@@ -60,6 +60,7 @@ export default function SlashCommandsPage() {
     <OptionTable rows={[
       [<code key="1">/auth</code>, <><code>login</code>, <code>status</code>, <code>logout</code>. See <Link key="l" href="/docs/authentication">Signing in</Link>.</>],
       [<code key="2">/connectors</code>, <>Show connected services. <code>on</code> and <code>off</code> switch Crumb&apos;s connectors (Gmail, Slack, Notion and more) for this project. See <Link key="l" href="/connect">Connect</Link>.</>],
+      [<code key="d">/discord</code>, <>Show your Discord bot, its servers and the background connection. <code>on</code> keeps the bot online while the shell runs, <code>off</code> stops it, and <code>recent</code> lists recent mentions and DMs. Set it up with <code>crumb discord setup</code>.</>],
       [<code key="3">/config</code>, 'Show and change provider and harness settings.'],
       [<code key="4">/doctor</code>, <>Check the agent setup and report problems. See <Link key="l" href="/docs/troubleshooting">Troubleshooting</Link>.</>],
       [<code key="5">/terminal-setup</code>, 'Set up Shift+Enter for a new line in VS Code\'s terminal.'],
