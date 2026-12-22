@@ -111,6 +111,7 @@ mod context;
 mod custom_agents;
 mod custom_commands;
 mod device_auth;
+mod discord;
 mod hooks;
 mod init_command;
 mod mcp_command;
@@ -268,6 +269,8 @@ Usage:
   crumb mcp serve               Run Crumb as an MCP server (stdio)
   crumb mcp list|add|login|logout|remove
                                 Manage remote MCP servers and their sign-ins
+  crumb discord setup|login|logout|status|serve
+                                Run Crumb as your own Discord bot
   crumb review export <id|all>  Export edit checkpoints for review
   crumb completions <shell>     Print a completion script (bash, zsh, fish, powershell)
   crumb jobs list|tick|run <id> Manage scheduled jobs
@@ -341,6 +344,7 @@ const COMMAND_USAGE: &[(&str, &str)] = &[
         "completions",
         "usage: crumb completions <bash|zsh|fish|powershell>",
     ),
+    ("discord", discord::command::USAGE),
     ("jobs", "usage: crumb jobs list|tick|run <id>"),
     ("mcp", mcp_command::USAGE),
     ("review", "usage: crumb review export <id|all>"),
@@ -382,8 +386,7 @@ fn run_command_line_action() -> Result<bool> {
         serve_mcp()?;
         return Ok(true);
     }
-    if let Some(command) = mcp_command::parse(&arguments)? {
-        mcp_command::run(command, &current_process_dir()?, &mut io::stdout().lock())?;
+    if run_group_command(&arguments)? {
         return Ok(true);
     }
     if let [group, shell] = arguments.as_slice()
@@ -460,6 +463,20 @@ fn run_command_line_action() -> Result<bool> {
     };
     handle_auth(action, &mut io::stdout().lock())?;
     Ok(true)
+}
+
+/// Runs `crumb mcp …` (other than `serve`) and `crumb discord …`; `false`
+/// for anything else.
+fn run_group_command(arguments: &[OsString]) -> Result<bool> {
+    if let Some(command) = mcp_command::parse(arguments)? {
+        mcp_command::run(command, &current_process_dir()?, &mut io::stdout().lock())?;
+        return Ok(true);
+    }
+    if let Some(command) = discord::command::parse(arguments)? {
+        discord::command::run(command, &mut io::stdout().lock())?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 /// How `crumb exec` reports its turn.
@@ -1585,7 +1602,10 @@ fn dispatch_repl_event(
     event: InputEvent,
     context: &mut InputContext<'_>,
 ) -> Result<Option<ReplOutcome>> {
-    match handle_repl_event(event, context) {
+    let result = handle_repl_event(event, context);
+    // Discord notices that arrived while the prompt was up.
+    discord::shell::write_pending_notices(context.renderer, context.writer)?;
+    match result {
         Ok(outcome) => Ok(outcome),
         Err(error) => {
             writeln!(
@@ -1673,6 +1693,12 @@ fn handle_repl_event(
             if command == "/vim" || command.starts_with("/vim ") =>
         {
             vim_mode::run_command(&command, context.writer)?;
+            Ok(None)
+        }
+        InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
+            if command == "/discord" || command.starts_with("/discord ") =>
+        {
+            discord::shell::handle_command(&command, context.writer)?;
             Ok(None)
         }
         InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
@@ -2847,7 +2873,12 @@ fn read_repl_submission(
     set_composer_folder(cwd);
     editor.composer_input_rows.store(1, Ordering::Relaxed);
     let repaint = editor.editor.repaint_signal();
+    let discord_repaint = repaint.clone();
     next_reply_model::attach_repaint(Box::new(move || repaint.request_repaint()));
+    discord::shell::attach_repaint(Box::new(move || discord_repaint.request_repaint()));
+    // Starts the Discord job, when enabled, once the first prompt is drawn;
+    // it returns at once and never touches the network on this thread.
+    discord::shell::autostart_once();
     if let Some(text) = rewind::take_composer_prefill() {
         editor
             .editor
@@ -7359,7 +7390,14 @@ fn show_slash_help(writer: &mut dyn Write) -> Result<()> {
         ),
         (
             "ACCOUNT & SYSTEM",
-            &["/auth", "/connectors", "/mcp", "/config", "/doctor"][..],
+            &[
+                "/auth",
+                "/connectors",
+                "/mcp",
+                "/discord",
+                "/config",
+                "/doctor",
+            ][..],
         ),
     ] {
         writeln!(writer, "\n  {title}")?;
@@ -10686,6 +10724,9 @@ fn show_job_list(store: &JobStore, writer: &mut dyn Write) -> Result<()> {
     writeln!(writer, "◆ Local agent jobs")?;
     if jobs.is_empty() {
         writeln!(writer, "  No jobs configured")?;
+    }
+    if let Some(line) = discord::shell::jobs_line() {
+        writeln!(writer, "  {line}")?;
     }
     for job in jobs.into_iter().take(20) {
         writeln!(
@@ -15451,7 +15492,7 @@ impl Prompt for CrumbPrompt {
         let input_rows = self.composer_input_rows.load(Ordering::Relaxed);
         let mut prompt = aligned_composer_prompt(
             &self.rendered,
-            &vim_mode::decorate_status(&self.right),
+            &discord::shell::decorate_status(&vim_mode::decorate_status(&self.right)),
             columns,
             rows,
             input_rows,
@@ -15483,7 +15524,10 @@ impl Prompt for CrumbPrompt {
         if self.anchor_to_composer {
             Cow::Borrowed("")
         } else {
-            vim_mode::decorate_status(&self.right)
+            Cow::Owned(
+                discord::shell::decorate_status(&vim_mode::decorate_status(&self.right))
+                    .into_owned(),
+            )
         }
     }
 
@@ -16335,6 +16379,7 @@ mod tests {
             "crumb review export",
             "crumb completions",
             "crumb jobs",
+            "crumb discord",
             "--version",
             "--resume",
         ] {
@@ -16371,6 +16416,7 @@ mod tests {
         );
         assert_eq!(error(&["review"]), "usage: crumb review export <id|all>");
         assert_eq!(error(&["mcp"]), super::mcp_command::USAGE);
+        assert_eq!(error(&["discord"]), super::discord::command::USAGE);
         assert_eq!(
             error(&["--resume", "a", "b"]),
             "usage: crumb --resume <session-id>"

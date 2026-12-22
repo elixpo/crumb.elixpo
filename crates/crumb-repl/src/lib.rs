@@ -168,6 +168,22 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         description: "toggle Vim editing in the composer (/vim on, /vim off)",
     },
     SlashCommand {
+        usage: "/discord",
+        description: "show your Discord bot and its background connection",
+    },
+    SlashCommand {
+        usage: "/discord on",
+        description: "keep your Discord bot online while the shell runs",
+    },
+    SlashCommand {
+        usage: "/discord off",
+        description: "stop the Discord background connection",
+    },
+    SlashCommand {
+        usage: "/discord recent",
+        description: "list recent Discord mentions and DMs",
+    },
+    SlashCommand {
         usage: "/agents",
         description: "show the agent map: helpers and background jobs",
     },
