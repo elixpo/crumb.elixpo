@@ -41,7 +41,8 @@ pub use rewind::{
 };
 pub use sandbox::{
     ReadGrants, SANDBOX_EXEC_ARG, SEATBELT_EXEC, SandboxExec, hidden_paths, parse_sandbox_exec,
-    read_grants, restrict_current_thread, sandbox_available, seatbelt_profile, writable_paths,
+    read_grants, read_only_paths, restrict_current_thread, sandbox_available, seatbelt_profile,
+    writable_paths,
 };
 pub use shell::{
     AgentShellConfig, RUN_SHELL_OUTSIDE_SANDBOX, register_shell_tool,

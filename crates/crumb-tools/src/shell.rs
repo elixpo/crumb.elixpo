@@ -444,6 +444,7 @@ pub(crate) fn shell_command(config: &AgentShellConfig, workspace: &Path, command
         let mut process = Command::new(launcher);
         process.args(crate::sandbox::wrapped_arguments(
             &crate::sandbox::writable_paths(workspace),
+            &crate::sandbox::read_only_paths(workspace),
             &crate::sandbox::hidden_paths(),
             &config.program,
             arguments,
