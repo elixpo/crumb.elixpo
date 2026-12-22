@@ -45,6 +45,20 @@ class FilterScenariosTests(unittest.TestCase):
         self.assertNotEqual(code, 0)
         self.assertIn("does-not-exist", stderr.getvalue())
 
+    def test_cli_returns_2_without_traceback_when_crumb_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            stderr = io.StringIO()
+            with (
+                mock.patch.object(eval_run, "REPO", Path(tmp)),
+                mock.patch.object(eval_run.shutil, "which", return_value=None),
+                mock.patch.object(sys, "argv", ["run.py"]),
+                redirect_stderr(stderr),
+            ):
+                code = eval_run.main()
+        self.assertEqual(code, 2)
+        self.assertIn("crumb binary not found", stderr.getvalue())
+        self.assertNotIn("Traceback", stderr.getvalue())
+
 
 class ScenarioValidationTests(unittest.TestCase):
     def test_fails_on_unknown_scenario_key(self) -> None:

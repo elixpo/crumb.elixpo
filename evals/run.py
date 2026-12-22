@@ -191,11 +191,11 @@ def main() -> int:
         print(f"error: {err}", file=sys.stderr)
         return 2
     if not arguments.crumb:
-        print("crumb binary not found (build with cargo build --release -p crumb-cli)")
+        print("crumb binary not found (build with cargo build --release -p crumb-cli)", file=sys.stderr)
         return 2
     arguments.crumb = str(Path(arguments.crumb).resolve())
     if not Path(arguments.crumb).exists():
-        print(f"crumb binary not found: {arguments.crumb} (build with cargo build --release -p crumb-cli)")
+        print(f"crumb binary not found: {arguments.crumb} (build with cargo build --release -p crumb-cli)", file=sys.stderr)
         return 2
     results = []
     for path, scenario in loaded_scenarios:
