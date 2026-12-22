@@ -474,6 +474,7 @@ pub(crate) fn redacted_error(error: &anyhow::Error) -> String {
         "timed out",
         "cancelled",
         "too many tools",
+        "tool namespace collision",
         "malformed",
         "byte limit",
         "invalid",
@@ -688,6 +689,21 @@ mod tests {
     fn diagnostics_never_echo_child_details() {
         let error = anyhow::anyhow!("external MCP returned malformed JSON: secret payload");
         assert_eq!(redacted_error(&error), "external MCP malformed");
+    }
+
+    #[test]
+    fn diagnostics_report_tool_namespace_collisions_distinctly() {
+        let error = anyhow::anyhow!("external MCP tool namespace collision");
+        assert_eq!(
+            redacted_error(&error),
+            "external MCP tool namespace collision"
+        );
+
+        let detailed = anyhow::anyhow!("external MCP tool namespace collision: secret_tool");
+        assert_eq!(
+            redacted_error(&detailed),
+            "external MCP tool namespace collision"
+        );
     }
 
     #[cfg(unix)]
