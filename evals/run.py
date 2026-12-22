@@ -32,6 +32,45 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 REPO = ROOT.parent
 DEFAULT_CONFIG = REPO / "crates/crumb-cli/assets/default-agent.json"
+ALLOWED_SCENARIO_KEYS = frozenset({
+    "prompt",
+    "category",
+    "files",
+    "answer_contains",
+    "answer_matches",
+    "answer_excludes",
+    "file_contains",
+    "files_absent",
+    "no_new_files",
+    "commands_succeed",
+    "max_tokens",
+})
+
+
+def filter_scenarios(scenarios: list[Path], only: list[str]) -> list[Path]:
+    """Filter scenario paths by --only stems, failing on unknown names."""
+    if not only:
+        return scenarios
+    available = {path.stem for path in scenarios}
+    unknown = [name for name in only if name not in available]
+    if unknown:
+        raise ValueError(f"unknown scenario(s) in --only: {', '.join(unknown)}")
+    selected = set(only)
+    return [path for path in scenarios if path.stem in selected]
+
+
+def validate_scenario(scenario: dict, name: str = "<scenario>") -> None:
+    """Ensure a scenario dict contains only recognized keys."""
+    unknown = sorted(set(scenario) - ALLOWED_SCENARIO_KEYS)
+    if unknown:
+        raise ValueError(f"scenario {name!r} has unknown key(s): {', '.join(unknown)}")
+
+
+def load_scenario(path: Path) -> dict:
+    """Load and validate a scenario JSON file."""
+    scenario = json.loads(path.read_text(encoding="utf-8"))
+    validate_scenario(scenario, path.stem)
+    return scenario
 
 
 def workspace_config() -> dict:
@@ -144,22 +183,28 @@ def main() -> int:
     parser.add_argument("--max-total-tokens", type=int, default=600_000)
     parser.add_argument("--keep", action="store_true", help="keep workspaces for inspection")
     arguments = parser.parse_args()
+    scenarios = sorted((ROOT / "scenarios").glob("*.json"))
+    try:
+        scenarios = filter_scenarios(scenarios, arguments.only)
+        loaded_scenarios = [(path, load_scenario(path)) for path in scenarios]
+    except ValueError as err:
+        print(f"error: {err}", file=sys.stderr)
+        return 2
+    if not arguments.crumb:
+        print("crumb binary not found (build with cargo build --release -p crumb-cli)")
+        return 2
     arguments.crumb = str(Path(arguments.crumb).resolve())
     if not Path(arguments.crumb).exists():
         print(f"crumb binary not found: {arguments.crumb} (build with cargo build --release -p crumb-cli)")
         return 2
-    scenarios = sorted((ROOT / "scenarios").glob("*.json"))
-    if arguments.only:
-        scenarios = [path for path in scenarios if path.stem in arguments.only]
     results = []
-    for path in scenarios:
+    for path, scenario in loaded_scenarios:
         spent = sum(result["tokens"] for result in results)
         if spent >= arguments.max_total_tokens:
             failure = f"skipped: run budget of {arguments.max_total_tokens} tokens spent"
             results.append({"scenario": path.stem, "passed": False, "failures": [failure], "tokens": 0})
             print(f"SKIP  {path.stem:<28} {failure}", flush=True)
             continue
-        scenario = json.loads(path.read_text())
         folder = Path(tempfile.mkdtemp(prefix=f"crumb-eval-{path.stem}-"))
         try:
             prepare(scenario, folder)
