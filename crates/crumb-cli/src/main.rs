@@ -111,6 +111,7 @@ mod context;
 mod custom_agents;
 mod custom_commands;
 mod device_auth;
+mod discord_rules;
 mod hooks;
 mod init_command;
 mod mcp_command;

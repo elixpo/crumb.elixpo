@@ -11,6 +11,7 @@ Start here if you are new: [Newcomer guide](NEWCOMERS.md).
 ## Guides
 
 - [Custom slash commands](guides/custom-commands.md): reusable prompt templates as `/` commands.
+- [Discord rules and digests](guides/discord-rules.md): per-channel rules and scheduled digests for the self-hosted Discord bot.
 
 ## Development
 
