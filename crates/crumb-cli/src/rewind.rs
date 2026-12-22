@@ -62,9 +62,13 @@ fn set_composer_prefill(text: String) {
 
 /// Swaps a turn's write and edit tools for ones that also save each file's
 /// previous content into `turns` while a turn is recording.
+///
+/// Directories added with `/add-dir` keep their place in the new tools;
+/// rewind itself covers workspace files only.
 pub(crate) fn attach_turn_checkpoints(
     tools: &mut ToolHost,
     workspace: &Path,
+    additional: &[std::path::PathBuf],
     max_file_bytes: u64,
     turns: &TurnCheckpoints,
 ) -> Result<()> {
@@ -72,9 +76,10 @@ pub(crate) fn attach_turn_checkpoints(
         return Ok(());
     }
     let mut replaced = tools.without(&["write_file", "edit_file"]);
-    crumb_tools::register_workspace_write_tool_with_rewind(
+    crumb_tools::register_workspace_write_tool_with_dirs(
         &mut replaced,
         workspace,
+        additional,
         WorkspaceWriteLimits {
             max_file_bytes: usize::try_from(max_file_bytes).unwrap_or(usize::MAX),
         },

@@ -44,7 +44,8 @@ pub(crate) fn proposed(cwd: &Path, tool: &str, arguments: &Value) -> Option<Map<
 
 /// What an edit that waits for approval would change.
 pub(crate) struct EditPreview {
-    /// The path as the tool call names it, relative to the workspace.
+    /// The path as the tool call names it, relative to the workspace, or
+    /// the full path of a file in a directory added with `/add-dir`.
     pub(crate) relative: PathBuf,
     target: PathBuf,
     /// The old text (`None` for a new file) and the new text, when they
@@ -57,13 +58,20 @@ pub(crate) struct EditPreview {
 pub(crate) fn preview(cwd: &Path, tool: &str, arguments: &Value) -> Option<EditPreview> {
     let requested = arguments.get("path").and_then(Value::as_str)?;
     let (relative, target) = workspace_file(cwd, requested)?;
+    // Secret checks look at the file's name; an added file's full path is
+    // not workspace-relative, so its name stands for it.
+    let checked = if relative.is_absolute() {
+        PathBuf::from(relative.file_name()?)
+    } else {
+        relative.clone()
+    };
     let texts = current_text(&target).ok().and_then(|before| {
         let (old_text, new_text) = match tool {
             "write_file" => (before, arguments.get("content")?.as_str()?.to_owned()),
             "edit_file" => edited(before, arguments)?,
             _ => return None,
         };
-        shown(cwd, &relative, old_text, new_text)
+        shown(cwd, &checked, old_text, new_text)
     });
     Some(EditPreview {
         relative,
@@ -134,6 +142,9 @@ fn shown(
 
 /// A workspace-relative file a write tool may touch, and its absolute path.
 fn workspace_file(cwd: &Path, requested: &str) -> Option<(PathBuf, PathBuf)> {
+    if Path::new(requested).is_absolute() {
+        return added_file(cwd, requested);
+    }
     let relative = Path::new(requested);
     let safe = relative.components().all(|component| {
         matches!(component, Component::Normal(name)
@@ -148,6 +159,37 @@ fn workspace_file(cwd: &Path, requested: &str) -> Option<(PathBuf, PathBuf)> {
         return None;
     }
     Some((relative.to_path_buf(), parent.join(relative.file_name()?)))
+}
+
+/// A file named by its absolute path inside a directory added with
+/// `/add-dir`, outside `.git`, `.crumb` and `.ssh`; it is shown by its full
+/// path. `None` for any other absolute path: the write tools refuse it.
+fn added_file(cwd: &Path, requested: &str) -> Option<(PathBuf, PathBuf)> {
+    let path = Path::new(requested);
+    if path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return None;
+    }
+    let parent = fs::canonicalize(path.parent()?).ok()?;
+    let target = parent.join(path.file_name()?);
+    let config = crate::read_agent_config(cwd).ok()?;
+    let root = crate::add_dir::effective(&config)
+        .into_iter()
+        .find(|directory| parent.starts_with(directory))?;
+    let protected = parent
+        .strip_prefix(&root)
+        .ok()?
+        .components()
+        .any(|component| {
+            matches!(
+                component.as_os_str().to_str(),
+                Some(".git" | ".crumb" | ".ssh")
+            )
+        });
+    (!protected && !parent.starts_with(fs::canonicalize(cwd).ok()?))
+        .then(|| (target.clone(), target))
 }
 
 /// The file's text now, `None` when it does not exist yet. An error when it

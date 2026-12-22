@@ -173,7 +173,7 @@ fn turn_approvals(
         }),
         None => Arc::new(configured),
     };
-    crate::permission_mode::guard(policy, workspace)
+    crate::permission_mode::guard(policy, workspace, crate::add_dir::effective(config))
 }
 
 /// Builds the native chat client for any `OpenAI` chat-completions provider,
@@ -1895,6 +1895,7 @@ impl AgentRuntime {
         crate::rewind::attach_turn_checkpoints(
             &mut tools,
             workspace,
+            &crate::add_dir::effective(config),
             config.limits.max_file_write_bytes,
             &self.turn_checkpoints,
         )?;
@@ -1917,13 +1918,17 @@ impl AgentRuntime {
         if let Some((id, jobs)) = &self.background
             && *id == session_id
         {
+            jobs.set_additional_directories(crate::add_dir::effective(config));
             return Ok(jobs.clone());
         }
         let max_output_bytes =
             usize::try_from(config.limits.max_output_bytes).unwrap_or(usize::MAX);
         let jobs = crumb_tools::BackgroundJobs::new(
             workspace,
-            crate::shell_tool_config(config, max_output_bytes),
+            crumb_tools::AgentShellConfig {
+                additional_directories: crate::add_dir::effective(config),
+                ..crate::shell_tool_config(config, max_output_bytes)
+            },
             session_root(workspace)
                 .join(session_id.as_str())
                 .join("jobs"),
@@ -2027,6 +2032,7 @@ impl AgentRuntime {
         trusted_context.extend(background.context_summary());
         trusted_context.extend(self.resume_brief.take());
         trusted_context.extend(crate::permission_mode::turn_context());
+        trusted_context.extend(crate::add_dir::turn_context_for(config));
         let dispatched_request = if native {
             request
         } else {

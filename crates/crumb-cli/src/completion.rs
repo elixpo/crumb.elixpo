@@ -43,7 +43,9 @@ impl Completer for CrumbCompleter {
             return CompletionResult::fresh(Vec::new());
         };
         let (_, token) = current_token(prefix);
-        let suggestions = if prefix.starts_with('/') && !prefix.contains('\n') {
+        let suggestions = if let Some(argument) = prefix.strip_prefix(ADD_DIR_PREFIX) {
+            add_dir_suggestions(argument, pos, &self.workspace.get())
+        } else if prefix.starts_with('/') && !prefix.contains('\n') {
             slash_suggestions(prefix, pos, &self.workspace.get())
         } else if token.starts_with('@') {
             reference_suggestions(prefix, pos, &self.workspace.get())
@@ -54,6 +56,23 @@ impl Completer for CrumbCompleter {
         };
         CompletionResult::fresh(suggestions)
     }
+}
+
+const ADD_DIR_PREFIX: &str = "/add-dir ";
+
+/// Folders for `/add-dir <path>`, or the session's added directories for
+/// `/add-dir remove <path>`.
+fn add_dir_suggestions(argument: &str, pos: usize, workspace: &Path) -> Vec<Suggestion> {
+    crate::add_dir::completion_candidates(argument, workspace)
+        .into_iter()
+        .map(|(value, description)| Suggestion {
+            display_override: Some(palette_row(&value, &description)),
+            span: Span::new(ADD_DIR_PREFIX.len(), pos),
+            append_whitespace: !value.ends_with(['/', ' ']),
+            value,
+            ..Suggestion::default()
+        })
+        .collect()
 }
 
 fn help_suggestions(line: &str, pos: usize, workspace: &Path) -> Vec<Suggestion> {

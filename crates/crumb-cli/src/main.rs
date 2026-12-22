@@ -78,11 +78,11 @@ use crumb_repl::{ReplOutcome, read_classified_line};
 use crumb_tools::{
     AgentShellConfig, CheckpointDecision, CheckpointStatus, CheckpointStore, CodeSearchLimits,
     DisposableToolConfig, GitHubIssueLimits, StackDetectionLimits, WaitToolLimits, WebFetchLimits,
-    WorkspaceToolLimits, WorkspaceWriteLimits, register_a2a_tools, register_code_search_tool,
-    register_current_time_tool, register_disposable_tool, register_github_issue_tool,
-    register_github_read_tool, register_shell_tool_with_optimizer, register_stack_detection_tool,
-    register_wait_tool, register_web_fetch_tool, register_workspace_read_tools,
-    register_workspace_write_tool,
+    WorkspaceToolLimits, WorkspaceWriteLimits, register_a2a_tools,
+    register_code_search_tool_with_dirs, register_current_time_tool, register_disposable_tool,
+    register_github_issue_tool, register_github_read_tool, register_shell_tool_with_optimizer,
+    register_stack_detection_tool, register_wait_tool, register_web_fetch_tool,
+    register_workspace_read_tools_with_dirs, register_workspace_write_tool_with_dirs,
 };
 use crumb_ui::{
     FooterItem, GitSegment, PeerActivity, PeerActivityState, PromptContext, Renderer,
@@ -100,6 +100,7 @@ use reedline::{
 use sha2::{Digest, Sha256};
 
 mod acp;
+mod add_dir;
 mod agent_runtime;
 mod agent_tool;
 mod bundled_skills;
@@ -1312,6 +1313,8 @@ fn workspace_read_host(
         .map_err(|_| anyhow!("max_directory_entries exceeds this platform's address space"))?;
     let max_file_write_bytes = usize::try_from(config.limits.max_file_write_bytes)
         .map_err(|_| anyhow!("max_file_write_bytes exceeds this platform's address space"))?;
+    // Directories the user added with /add-dir get what the workspace gets.
+    let additional = add_dir::effective(config);
     let mut host = ToolHost::default();
     register_current_time_tool(&mut host)?;
     register_wait_tool(
@@ -1321,27 +1324,35 @@ fn workspace_read_host(
             ..WaitToolLimits::default()
         },
     )?;
-    register_workspace_read_tools(
+    register_workspace_read_tools_with_dirs(
         &mut host,
         workspace,
+        &additional,
         WorkspaceToolLimits {
             max_output_bytes,
             max_directory_entries,
         },
     )?;
-    register_workspace_write_tool(
+    register_workspace_write_tool_with_dirs(
         &mut host,
         workspace,
+        &additional,
         WorkspaceWriteLimits {
             max_file_bytes: max_file_write_bytes,
         },
+        crumb_tools::TurnCheckpoints::default(),
     )?;
     register_stack_detection_tool(
         &mut host,
         workspace,
         StackDetectionLimits { max_output_bytes },
     )?;
-    register_code_search_tool(&mut host, workspace, CodeSearchLimits { max_output_bytes })?;
+    register_code_search_tool_with_dirs(
+        &mut host,
+        workspace,
+        &additional,
+        CodeSearchLimits { max_output_bytes },
+    )?;
     register_disposable_tool(
         &mut host,
         workspace,
@@ -1350,7 +1361,10 @@ fn workspace_read_host(
     register_shell_tool_with_optimizer(
         &mut host,
         workspace,
-        shell_tool_config(config, max_output_bytes),
+        AgentShellConfig {
+            additional_directories: additional,
+            ..shell_tool_config(config, max_output_bytes)
+        },
         Arc::new(configured_optimization_pipeline(config)),
     )?;
     register_web_fetch_tool(
@@ -1420,6 +1434,7 @@ fn shell_tool_config(config: &AgentConfig, max_output_bytes: usize) -> AgentShel
         command_rewriter: Some(PathBuf::from("rtk")),
         inherit_environment: config.permissions.mode == ApprovalMode::FullAccess,
         sandbox: sandbox_launcher(config),
+        additional_directories: Vec::new(),
         max_output_bytes: disposable.max_output_bytes,
         timeout: Duration::from_secs(config.limits.max_shell_command_seconds),
     }
@@ -1694,6 +1709,10 @@ fn handle_repl_event(
         }
         InputEvent::BuiltIn(BuiltInCommand::Reserved(command)) if command == "/rewind" => {
             rewind::handle_rewind_command(context)?;
+            Ok(None)
+        }
+        InputEvent::BuiltIn(BuiltInCommand::Reserved(command)) if add_dir::is_command(&command) => {
+            add_dir::run_command(&command, context.cwd, context.writer)?;
             Ok(None)
         }
         InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
@@ -3910,6 +3929,11 @@ fn read_agent_config(cwd: &Path) -> Result<AgentConfig> {
     for skill in &mut config.skills {
         if bundled_skills::id_from_path(&skill.path).is_none() && skill.path.is_relative() {
             skill.path = config_root.join(skill.path.as_path());
+        }
+    }
+    for directory in &mut config.additional_directories {
+        if directory.is_relative() && !directory.starts_with("~") {
+            *directory = config_root.join(directory.as_path());
         }
     }
     Ok(config)
@@ -7329,6 +7353,7 @@ fn show_slash_help(writer: &mut dyn Write) -> Result<()> {
                 "/peers",
                 "/peer",
                 "/session",
+                "/add-dir",
                 "/rewind",
                 "/compact",
                 "/review",
@@ -9177,6 +9202,7 @@ fn show_permissions(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
         joined_or_none(&config.permissions.allow_mcp_tools)
     )?;
     writeln!(writer, "  sandbox    {}", sandbox_status(&config))?;
+    writeln!(writer, "  dirs       {}", add_dir::permissions_row(&config))?;
     writeln!(
         writer,
         "  secrets    token variables (*_TOKEN, *_API_KEY, …) are never passed to agent commands"

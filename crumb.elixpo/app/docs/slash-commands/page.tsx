@@ -30,6 +30,7 @@ export default function SlashCommandsPage() {
       [<code key="5">/session</code>, <><code>list</code>, <code>search</code>, <code>resume</code>, <code>inspect</code>, <code>rename</code>, <code>archive</code>, <code>restore</code>, <code>export</code>, <code>delete</code>. See <Link key="l" href="/docs/sessions">Sessions</Link>.</>],
       [<code key="6">/sessions</code>, 'Open the session picker.'],
       [<code key="7">/agents</code>, 'Open the map of helper agents and background jobs.'],
+      [<code key="16">/add-dir</code>, <>Let the agent work in another folder for this session, such as a library checked out next to your project: <code>/add-dir ../library</code>. With no argument it lists the added folders; <code>/add-dir remove &lt;path&gt;</code> drops one. See <Link key="l" href="/docs/permissions#add-dir">Extra directories</Link>.</>],
       [<code key="15">/mcp</code>, <>Open the MCP servers panel: status, sign in, sign out, enable, disable, remove. Also <code>/mcp add</code>, <code>login</code>, <code>logout</code>, <code>enable</code>, <code>disable</code>, <code>remove</code> and <code>list</code>. See <Link key="l" href="/docs/mcp#panel">MCP servers</Link>.</>],
       [<code key="8">/review</code>, <>Review the agent&apos;s edits: <code>list</code>, <code>diff</code>, <code>approve</code>, <code>reject</code>, <code>comment</code>, <code>export</code>. <code>rewind</code> is the same as <code>reject</code>.</>],
       [<code key="9">/background</code>, 'Move the running turn into a background job.'],

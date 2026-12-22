@@ -153,7 +153,8 @@ credential stores from `sandbox::hidden_paths` (`~/.ssh`, `~/.gnupg`,
 Landlock has no deny rules, so `sandbox::read_grants` turns this into an
 allowlist: each directory leading to a hidden path gets only `ReadDir`, and
 its other entries get full read access, compared after resolving links.
-Writing is limited to the workspace, the temporary directories, `/dev`, and toolchain
+Writing is limited to the workspace, the directories the user added with
+`/add-dir` (see below), the temporary directories, `/dev`, and toolchain
 caches (`~/.cargo`, `~/.rustup`, `~/.cache`, `~/.npm`, `~/go`, plus
 `CARGO_HOME`, `RUSTUP_HOME`, `GOPATH`, `GOCACHE` and `XDG_CACHE_HOME`). A
 failed command whose error looks like a refused write gets a note pointing the
@@ -175,6 +176,36 @@ macOS without `sandbox-exec`, and on other platforms. On macOS,
 `crumb __sandbox-exec` generates a Seatbelt profile from `writable_paths()` and
 `hidden_paths()` and executes `/usr/bin/sandbox-exec -p <profile>`. Network
 access is not restricted yet. The interactive shell is never sandboxed.
+
+## Added directories
+
+`/add-dir <path>` (in `crates/crumb-cli/src/add_dir.rs`) lets the agent use a
+directory outside the workspace for the rest of the process;
+`additional_directories` in `.crumb/agent.json` adds directories for every
+session, relative to the folder holding `.crumb`. `/add-dir` lists them and
+`/add-dir remove <path>` drops a session directory. No tool can reach the
+list, so a model cannot add to it.
+
+A directory is resolved (symbolic links followed) and refused when it does
+not exist, is not a directory, is the filesystem root, is the home directory
+or lies outside it, sits in a `.git`, `.crumb` or `.ssh` folder, or is, holds
+or lies inside a credential store (`hidden_paths()` plus `~/.crumb`,
+`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.azure`, `~/.kube`, `~/.docker`, keyrings
+and forge sign-ins, whether or not they exist). A Landlock write grant
+covers reading too, so a directory holding a credential store would undo the
+read allowlist; `sandbox::writable_paths_with` drops such a directory again
+as a second check. Every directory is checked again before each turn.
+
+Each turn's tools get the surviving directories: `read_file`,
+`list_directory` and `search_code` accept absolute paths inside them, after
+resolving links; `write_file` and `edit_file` accept an absolute path whose
+parent resolves into one (outside the workspace) and then apply the usual
+`.git`/`.crumb`/`.ssh` and symlink checks relative to that directory, with
+checkpoints in its own `.crumb/checkpoints`. `/review` and rewind cover the
+workspace only. Accept-edits mode treats edits there as workspace edits;
+approval prompts name such files by their full path. The shell, background
+jobs and both sandboxes add them to the writable paths, and the turn's
+trusted context lists them for the model. `/permissions` shows them.
 ## GitHub write actions
 
 `github_write` posts to GitHub as the signed-in user: `create_pr` (head, base,
