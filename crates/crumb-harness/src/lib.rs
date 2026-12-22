@@ -1474,6 +1474,10 @@ impl ApprovalBroker for TimedApprovals<'_> {
         }
         decision
     }
+
+    fn denial_message(&self, request: &ApprovalRequest) -> String {
+        self.inner.denial_message(request)
+    }
 }
 
 fn invalid_tool_call_message(tools: &ToolHost, name: &str, error: &str) -> String {
