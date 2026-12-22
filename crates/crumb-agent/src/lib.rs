@@ -16,6 +16,7 @@ pub mod session;
 pub mod steering;
 pub mod tasks;
 pub mod tools;
+pub mod unattended;
 
 pub use approvals::{ApprovalInbox, InteractiveApprovalBroker, PendingApproval, approval_channel};
 pub use backend::{BackendDiscovery, CodingBackend};
@@ -52,7 +53,12 @@ pub use tasks::{
 };
 pub use tools::{
     ApprovalBroker, ApprovalDecision, ApprovalRequest, ConfiguredApprovals, DenyAllApprovals,
-    McpOAuth, McpServer, McpTransport, OutputKind, RiskClass, TokenOptimizer, ToolCallError,
-    ToolCallErrorKind, ToolDescriptor, ToolHandler, ToolHost, ToolOutput, ToolRegistry,
-    ToolTransport, tool_activity_label,
+    McpOAuth, McpServer, McpToolHints, McpTransport, OutputKind, RiskClass, TokenOptimizer,
+    ToolCallError, ToolCallErrorKind, ToolDescriptor, ToolHandler, ToolHost, ToolOutput,
+    ToolRegistry, ToolTransport, tool_activity_label,
+};
+pub use unattended::{
+    UNATTENDED_BUILTIN_TOOLS, UNATTENDED_CONFIG_FILE, UnattendedApprovals, UnattendedToolPolicy,
+    fence_untrusted_output, load_unattended_connectors, parse_unattended_connectors,
+    usable_connectors,
 };

@@ -32,6 +32,9 @@ third-party annotations never change Crumb's risk class or approval decision.
   reject the server instead of replacing an existing capability.
 - STDIO tools are classified as process execution. Streamable HTTP tools are
   classified as network access. Publisher annotations cannot lower either risk.
+  Crumb keeps a tool's `readOnlyHint` and `destructiveHint` only to leave
+  tools out of unattended turns (see
+  [mcp-connectors.md](mcp-connectors.md#connectors-in-unattended-turns)).
 - Remote discovery follows `nextCursor` pages (at most 64, no repeated
   cursor); the tool limit counts every page.
 - A remote `404` to a request carrying `Mcp-Session-Id` means the session is
