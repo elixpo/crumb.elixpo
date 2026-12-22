@@ -111,6 +111,10 @@ mod context;
 mod custom_agents;
 mod custom_commands;
 mod device_auth;
+// Not wired into clap yet: `crumb discord init` lands with the `crumb discord`
+// subcommand, and the integration step removes this allow.
+#[cfg_attr(not(test), allow(dead_code))]
+mod discord_init;
 mod hooks;
 mod init_command;
 mod mcp_command;

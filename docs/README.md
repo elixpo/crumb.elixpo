@@ -11,6 +11,7 @@ Start here if you are new: [Newcomer guide](NEWCOMERS.md).
 ## Guides
 
 - [Custom slash commands](guides/custom-commands.md): reusable prompt templates as `/` commands.
+- [Discord bot config](guides/discord-config.md): every key of `.crumb/discord.json`, and how to find Discord ids.
 
 ## Development
 
