@@ -67,6 +67,11 @@
         "command": "crumb.showLog",
         "title": "Show Log",
         "category": "Crumb"
+      },
+      {
+        "command": "crumb.showTasks",
+        "title": "Show Tasks",
+        "category": "Crumb"
       }
     ],
     "menus": {

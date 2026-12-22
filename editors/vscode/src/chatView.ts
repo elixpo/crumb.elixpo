@@ -10,6 +10,7 @@ import {
   TextContent,
   ToolCallContent,
 } from "./acpClient";
+import { CommandLists, PlanEntry, SlashCommand, planEntries, slashCommands } from "./plan";
 
 /** Messages the extension posts to the webview. */
 type ToWebview =
@@ -19,6 +20,9 @@ type ToWebview =
   | { type: "turnEnd"; stopReason: string }
   | { type: "notice"; level: "info" | "error"; text: string }
   | { type: "busy"; busy: boolean }
+  | { type: "plan"; entries: PlanEntry[] }
+  | { type: "commands"; commands: SlashCommand[] }
+  | { type: "showPlan" }
   | { type: "reset" };
 
 /** Messages the webview posts to the extension. */
@@ -43,6 +47,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   private starting?: Promise<AgentConnection>;
   private sessionId?: string;
   private busy = false;
+  private readonly commandLists = new CommandLists();
 
   constructor(
     private readonly context: vscode.ExtensionContext,
@@ -80,6 +85,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     if (this.busy && this.sessionId && this.connection && !this.connection.isClosed) {
       this.connection.cancel(this.sessionId);
     }
+  }
+
+  /** Shows the chat with its task list open. */
+  showTasks(): void {
+    void vscode.commands.executeCommand(`${ChatViewProvider.viewType}.focus`).then(() => this.post({ type: "showPlan" }));
   }
 
   signIn(): void {
@@ -141,6 +151,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       const agent = await this.agent();
       if (!this.sessionId) {
         this.sessionId = await agent.newSession(workspaceFolder());
+        this.post({ type: "plan", entries: [] });
+        this.post({ type: "commands", commands: this.commandLists.get(this.sessionId) });
       }
       const stopReason = await agent.prompt(this.sessionId, text);
       this.post({ type: "turnEnd", stopReason });
@@ -192,6 +204,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     }
     this.connection = undefined;
     this.sessionId = undefined;
+    this.commandLists.clear();
+    this.post({ type: "commands", commands: [] });
     // A failed start is reported by the prompt that tried it.
     if (this.busy) {
       return;
@@ -200,6 +214,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   }
 
   private update(sessionId: string, update: SessionUpdate): void {
+    if (update.sessionUpdate === "available_commands_update") {
+      // This can arrive before session/new answers, so keep it by session.
+      const commands = slashCommands(update);
+      this.commandLists.set(sessionId, commands);
+      if (sessionId === this.sessionId) {
+        this.post({ type: "commands", commands });
+      }
+      return;
+    }
     if (sessionId !== this.sessionId) {
       return;
     }
@@ -234,8 +257,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         });
         break;
       }
+      case "plan":
+        this.post({ type: "plan", entries: planEntries(update) });
+        break;
       default:
-        // Plans and command lists come in a later version.
         break;
     }
   }
@@ -244,6 +269,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     const nonce = makeNonce();
     const script = webview.asWebviewUri(vscode.Uri.joinPath(media, "chat.js"));
     const style = webview.asWebviewUri(vscode.Uri.joinPath(media, "chat.css"));
+    const planScript = webview.asWebviewUri(vscode.Uri.joinPath(media, "plan.js"));
+    const commandsScript = webview.asWebviewUri(vscode.Uri.joinPath(media, "commands.js"));
+    const planStyle = webview.asWebviewUri(vscode.Uri.joinPath(media, "plan.css"));
     const csp = [
       "default-src 'none'",
       `style-src ${webview.cspSource}`,
@@ -257,6 +285,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
 <meta http-equiv="Content-Security-Policy" content="${csp}">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <link rel="stylesheet" href="${style}">
+<link rel="stylesheet" href="${planStyle}">
 <title>Crumb</title>
 </head>
 <body>
@@ -269,6 +298,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
 </div>
 </form>
 <script nonce="${nonce}" src="${script}"></script>
+<script nonce="${nonce}" src="${planScript}"></script>
+<script nonce="${nonce}" src="${commandsScript}"></script>
 </body>
 </html>`;
   }

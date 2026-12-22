@@ -26,6 +26,14 @@ send it and Shift+Enter for a new line.
 - Crumb asks before it edits files or runs commands. For now the question
   opens as a dialog; approval cards in the chat come next.
 - **Crumb: Show Log** shows what `crumb acp` wrote to stderr.
+- When Crumb works from a plan, its tasks show above the message box with
+  a mark for each one (to do, in progress, done) and an "N of M done"
+  count. Click the header to fold the list. **Crumb: Show Tasks** opens it.
+  A new session clears it.
+- When Crumb offers slash commands, typing `/` at the start of a message
+  opens a list of them. ↑ and ↓ move, Enter or Tab fills in the command,
+  and Esc closes the list. If a command takes input, a hint shows what to
+  type next. Without commands from Crumb, `/` is plain text.
 
 ## Settings
 
