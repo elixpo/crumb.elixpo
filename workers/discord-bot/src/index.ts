@@ -1,35 +1,19 @@
 /**
- * crumb-discord: the hosted Crumb bot for Discord (elixpo/crumb.elixpo#572).
+ * crumb-discord: the Crumb relay for Discord (elixpo/crumb.elixpo#572, per-user routing).
  *
- * It routes; it does not think. A turn always runs on the user's own Crumb, which connects to its
- * CrumbRelay over a WebSocket. Nothing in this Worker calls a model.
+ * The Discord bot runs on its owner's machine (`crumb discord serve`). When someone else mentions
+ * or DMs it, the bot sends a `route` here, and the relay passes it to that person's own Crumb, which
+ * runs the turn with their own connectors, memory and balance. The approved reply comes back the same
+ * way and the owner's bot posts it. Nothing here calls a model or talks to Discord.
  *
- * - HTTP (app.ts): the interactions endpoint, the install redirect and the relay WebSocket.
- * - GatewayEvents: an RPC entrypoint that Lumi's Worker (lumi-discord, which holds the Gateway
- *   connection for both bots) calls through a service binding. It has no public URL.
+ * - HTTP (app.ts): `GET /relay` (WebSocket) and `GET /`.
  * - CrumbRelay (relay.ts): one Durable Object per crumb.elixpo account.
- *
- * This file is the only one that imports `cloudflare:workers`, so the rest can be tested with plain Node.
  */
 
-import { WorkerEntrypoint } from "cloudflare:workers";
-
 import { handleFetch } from "./app.ts";
-import { type Env, type GatewayEvent, log } from "./env.ts";
-import { handleGatewayEvent } from "./routing.ts";
+import type { Env } from "./env.ts";
 
 export { CrumbRelay } from "./relay.ts";
-
-export class GatewayEvents extends WorkerEntrypoint<Env> {
-  /** Returns at once; the work continues in waitUntil. Never throws back to the caller. */
-  async dispatch(event: GatewayEvent): Promise<void> {
-    try {
-      this.ctx.waitUntil(handleGatewayEvent(this.env, event));
-    } catch (err) {
-      log("dispatch_failed", { error: (err as Error).message });
-    }
-  }
-}
 
 export default {
   fetch(request: Request, env: Env): Promise<Response> {

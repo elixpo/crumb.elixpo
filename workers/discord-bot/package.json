@@ -6,7 +6,6 @@
   "scripts": {
     "deploy": "wrangler deploy",
     "dev": "wrangler dev --port 8790",
-    "register": "node scripts/register-commands.mjs",
     "test": "node --test test/*.test.ts",
     "typecheck": "tsc --noEmit"
   },

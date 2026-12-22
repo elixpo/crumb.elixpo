@@ -1,109 +1,73 @@
 # crumb-discord
 
-The hosted Crumb bot for Discord (elixpo/crumb.elixpo#572, milestone 1). It routes Discord messages
-to the user's own Crumb over a WebSocket relay. It does not think: nothing here calls a model, and
-every turn runs on the user's Crumb with its own permissions and connectors.
+The Crumb relay for Discord (elixpo/crumb.elixpo#572, per-user routing).
+
+Each server owner runs their own Discord bot with `crumb discord serve`. When someone else mentions
+or DMs that bot, the bot sends a `route` to this relay, and the relay passes it to that person's own
+Crumb. Their Crumb runs the turn with their connectors, memory, sessions and Pollinations balance,
+asks them to approve the reply, and sends it back; the owner's bot posts it.
 
 ```
-Discord ⇄ lumi-discord (Gateway Durable Object, agent.elixpo) ─service binding→ crumb-discord ⇄ CrumbRelay ⇄ the user's Crumb
+Discord ⇄ owner's bot (crumb discord serve) ⇄ CrumbRelay (owner) ⇄ CrumbRelay (user) ⇄ the user's Crumb
 ```
 
-## What it does (milestone 1)
+The relay never calls a model, never talks to Discord and holds no Discord credentials. It stores
+no message text and logs ids only. The protocol is in [PROTOCOL.md](PROTOCOL.md).
 
-- `POST /interactions`: Discord's interactions endpoint, Ed25519-checked.
-  `/crumb status`, `/crumb link` and `/crumb help`, all private (ephemeral).
-- `GET /install`: redirects to Discord's "add to server" page with the bot's permissions.
-- `GET /relay`: the WebSocket for the user's Crumb. See [PROTOCOL.md](PROTOCOL.md).
-- `GatewayEvents` (RPC entrypoint, no public URL): Lumi's Worker hands it `MESSAGE_CREATE`,
-  `GUILD_CREATE`, `GUILD_DELETE` and `READY` for the Crumb bot.
-  - `GUILD_CREATE` / `GUILD_DELETE` keep `discord_guilds` up to date.
-  - A mention or DM from a linked user, in an installed server and an allowed channel, goes to
-    that user's `CrumbRelay` as an `event`. With no device connected, the bot says so once
-    (at most every 10 minutes per account).
-  - Unlinked users, bots and webhooks are ignored.
+## What it does
+
+- `GET /relay`: the WebSocket for both kinds of connection, signed in with a Crumb CLI token:
+  - **user**: an account's own Crumb (terminal, background job or VS Code);
+  - **bot**: an owner's bot, which registers its Discord bot id and servers. The bot id is bound to
+    the owner's account in D1 (`discord_bots`) on first use, and refused for any other account.
+- `GET /`: a health note.
 - `CrumbRelay`: one SQLite-backed Durable Object per crumb.elixpo account, using WebSocket
-  hibernation, so idle connections cost no duration.
-
-Safety: every post has `allowed_mentions: {parse: []}`; per-user rate limiting (5 a minute);
-message content is never stored in D1 or written to logs (logs carry ids only).
+  hibernation, so idle connections cost no duration. Up to 10 connections per account, of which at
+  most 2 distinct bots. Open requests (route → draft → post) are kept for 24 hours.
+- Routing looks up `discord_links` (Discord user → Crumb account, from the site). Unlinked users get
+  a link to `https://crumb.elixpo.com/connect/discord`; nobody spends anyone else's balance.
 
 ## Files
 
 ```
-src/index.ts         entry: default fetch, GatewayEvents, CrumbRelay export (the only cloudflare:workers import)
-src/app.ts           HTTP routes
-src/interactions.ts  slash commands
-src/routing.ts       Gateway events: install tracking and message routing
-src/relay.ts         CrumbRelay Durable Object and protocol 1
-src/auth.ts          Crumb CLI token check (same rules as crumb.elixpo/lib/accounts-device.ts)
-src/discord.ts       REST helpers, Ed25519 check, install permissions
-scripts/register-commands.mjs   registers /crumb globally
-test/*.test.ts       node --test, no keys and no network
+src/index.ts   entry: default fetch and the CrumbRelay export
+src/app.ts     HTTP routes (GET /relay, GET /)
+src/relay.ts   CrumbRelay Durable Object and protocol 2
+src/auth.ts    Crumb CLI token check (same rules as crumb.elixpo/lib/accounts-device.ts)
+src/env.ts     bindings, logging
+test/*.test.ts node --test, no keys and no network
 ```
 
 ## Setup
 
-### 1. The Discord application
+There is no Discord application on the server side.
 
-1. In the [Developer Portal](https://discord.com/developers/applications), create an application
-   named **Crumb**. This is its own application, separate from Lumi.
-2. **Bot**: reset and copy the token. Turn on **Message Content Intent** (privileged); Server Members
-   and Presence are not needed. Make the bot public, so anyone can add it.
-3. **General Information**: copy the Application ID and Public Key.
-4. **Installation**: guild install only, scopes `bot` and `applications.commands`, permissions
-   `309237730304` (or leave the install link off there and use `GET /install`).
-5. After the first deploy, set **Interactions Endpoint URL** to
-   `https://crumb-discord.<account>.workers.dev/interactions`. Discord sends a PING to check it.
-
-The permission integer is View Channels (1<<10) + Send Messages (1<<11) + Embed Links (1<<14)
-+ Read Message History (1<<16) + Create Public Threads (1<<35) + Send Messages in Threads (1<<38)
-= `309237730304`. See `INSTALL_PERMISSIONS` in `src/discord.ts`.
-
-### 2. Config
-
-Set the application id in `wrangler.jsonc` (`vars.DISCORD_APPLICATION_ID`). Then the secrets
-(names only; values never go in the repo):
-
-```sh
-cd workers/discord-bot
-npx wrangler secret put DISCORD_PUBLIC_KEY       # the Crumb application's public key
-npx wrangler secret put DISCORD_BOT_TOKEN        # the Crumb bot's token
-npx wrangler secret put ACCOUNTS_CLI_CLIENT_ID   # same value as the site's NEXT_PUBLIC_ELIXPO_CLIENT_ID_CLI
-```
-
-Without `ACCOUNTS_CLI_CLIENT_ID` every relay connection is refused.
-
-The Worker uses the site's D1 database (`crumb-elixpo`). It adds no migrations: the site's migration
-creates `discord_links` and `discord_guilds`, and must be applied before this Worker routes anything.
-
-### 3. Deploy order
-
-1. **The site migration** (`discord_links`, `discord_guilds`) on the `crumb-elixpo` database,
-   through the site's normal deploy.
-2. **This Worker**, so the `GatewayEvents` entrypoint exists:
+1. **Apply the site migrations** on the `crumb-elixpo` D1 database, through the site's normal
+   deploy: `0005_discord.sql` (`discord_links`, from #573) and `0006_discord_bots.sql`
+   (`discord_bots`).
+2. **Set the one secret** (the value never goes in the repo):
    ```sh
    cd workers/discord-bot
+   npx wrangler secret put ACCOUNTS_CLI_CLIENT_ID   # same value as the site's NEXT_PUBLIC_ELIXPO_CLIENT_ID_CLI
+   ```
+   Without it every connection is refused.
+3. **Deploy the Worker:**
+   ```sh
    npm ci
    npm test
    npx wrangler deploy
-   DISCORD_BOT_TOKEN=… DISCORD_APPLICATION_ID=… npm run register
    ```
-3. **Lumi's Worker** (`lumi-discord` in agent.elixpo), with the Crumb bot as a second Gateway
-   instance and a service binding to this Worker's entrypoint:
-   ```jsonc
-   "services": [{ "binding": "CRUMB_BOT", "service": "crumb-discord", "entrypoint": "GatewayEvents" }]
-   ```
-   It calls `env.CRUMB_BOT.dispatch({ bot: "crumb", t, d, me })` for each event. Deploying Lumi first
-   fails, because the binding's target doesn't exist yet.
-4. Set the Interactions Endpoint URL (step 1.5) and add the bot to a test server through `/install`.
+
+`wrangler.jsonc` also has the D1 binding, the `LIMITER` rate limit (20 routed events a minute per
+linked account) and the Durable Object binding.
 
 ## Development
 
 ```sh
-npm test         # node --test, Node 22.18+ (runs TypeScript directly)
+npm test           # node --test, Node 22.18+ (runs TypeScript directly)
 npm run typecheck
 npx wrangler dev
 ```
 
-Tests fake D1, the relay namespace and `fetch`, and generate a throwaway Ed25519 key, so they need
-no Discord application, no Cloudflare account and no network.
+Tests fake D1, the Durable Object state and sockets, and wire several accounts' relays together
+through a fake namespace, so they need no Cloudflare account, no Discord and no network.

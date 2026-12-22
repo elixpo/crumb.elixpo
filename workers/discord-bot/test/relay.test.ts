@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { afterEach, describe, test } from "node:test";
 
 import { handleFetch } from "../src/app.ts";
-import { CLOSE, CrumbRelay, type RelayEvent, type RelayState, deviceLabel } from "../src/relay.ts";
-import { fakeDB, fakeRelay, makeEnv, mockFetch, token } from "./helpers.ts";
+import { CLOSE, CrumbRelay, MAX_DEVICES, deviceLabel } from "../src/relay.ts";
+import { fakeRelay, fakeSocket, fakeState, future, makeEnv, mockFetch, token } from "./helpers.ts";
 
 let restore: (() => void) | undefined;
 afterEach(() => {
@@ -14,39 +14,17 @@ afterEach(() => {
 const relayRequest = (headers: Record<string, string> = {}) =>
   new Request("https://crumb-discord.test/relay", { headers: { upgrade: "websocket", ...headers } });
 
-/** A socket stand-in that records what was sent and how it was closed. */
-function fakeSocket(attachment: Record<string, unknown> | null) {
-  let att = attachment;
-  const sent: any[] = [];
-  const closed: { code?: number; reason?: string }[] = [];
-  return {
-    sent,
-    closed,
-    send: (s: string) => sent.push(JSON.parse(s)),
-    close: (code?: number, reason?: string) => closed.push({ code, reason }),
-    serializeAttachment: (v: Record<string, unknown>) => (att = v),
-    deserializeAttachment: () => att,
-  };
-}
-
-function fakeState(sockets: ReturnType<typeof fakeSocket>[] = []) {
-  const store = new Map<string, unknown>();
-  const state: RelayState = {
-    storage: {
-      get: async <T>(k: string) => store.get(k) as T | undefined,
-      put: async (k, v) => void store.set(k, v),
-    },
-    acceptWebSocket: () => undefined,
-    getWebSockets: () => sockets as unknown as WebSocket[],
-  };
-  return state;
-}
-
-const future = () => Math.floor(Date.now() / 1000) + 3600;
-const event: RelayEvent = {
-  type: "event", id: "e-1", kind: "mention", guild_id: "g-1", channel_id: "c-1", message_id: "m-1",
-  author: { id: "d-1", username: "ana" }, content: "hi",
-};
+describe("HTTP surface", () => {
+  test("only GET /relay and GET / exist; the old Discord routes are gone", async () => {
+    assert.equal((await handleFetch(new Request("https://crumb-discord.test/"), makeEnv())).status, 200);
+    for (const path of ["/interactions", "/install", "/event"]) {
+      const res = await handleFetch(new Request(`https://crumb-discord.test${path}`), makeEnv());
+      assert.equal(res.status, 404, path);
+    }
+    const post = await handleFetch(new Request("https://crumb-discord.test/interactions", { method: "POST", body: "{}" }), makeEnv());
+    assert.equal(post.status, 405);
+  });
+});
 
 describe("relay auth at the Worker (offline claims)", () => {
   test("no token, a malformed token, or a non-Bearer header is 401 and touches no Durable Object", async () => {
@@ -123,9 +101,10 @@ describe("relay auth in the Durable Object (accounts.elixpo)", () => {
     assert.equal(accounts.calls.length, 0);
   });
 
-  test("too many devices is 429, before the upgrade", async () => {
+  test("too many connections (bots included) is 429, before the upgrade", async () => {
     restore = mockFetch(() => new Response(JSON.stringify({ id: "acct-1", email: "a@test" }))).restore;
-    const sockets = Array.from({ length: 10 }, () => fakeSocket({ account: "acct-1", exp: future(), ready: true, device: null }));
+    const sockets = Array.from({ length: MAX_DEVICES }, (_, i) =>
+      fakeSocket({ account: "acct-1", exp: future(), ready: true, role: i ? "user" : "bot", device: null }));
     assert.equal((await connect(new CrumbRelay(fakeState(sockets), makeEnv()))).status, 429);
   });
 
@@ -141,48 +120,42 @@ describe("relay auth in the Durable Object (accounts.elixpo)", () => {
   });
 });
 
-describe("relay protocol", () => {
-  test("hello gets hello_ok with the account and link state; then events arrive", async () => {
-    const ws = fakeSocket({ account: "acct-1", exp: future(), ready: false, device: null });
-    const relay = new CrumbRelay(fakeState([ws]), makeEnv({ db: fakeDB({ links: { "d-1": "acct-1" } }) }));
-
-    assert.deepEqual(await relay.deliver(event), { delivered: 0, notify: true }); // not ready yet
-    await relay.webSocketMessage(ws as unknown as WebSocket, JSON.stringify({ type: "hello", protocol: 1, device: "laptop\n(zsh)" }));
-    assert.deepEqual(ws.sent[0], { type: "hello_ok", protocol: 1, account: "acct-1", discord_linked: true });
-    assert.equal((ws.deserializeAttachment() as any).device, "laptop(zsh)");
-
-    assert.deepEqual(await relay.deliver(event), { delivered: 1, notify: false });
-    assert.deepEqual(ws.sent[1], event);
-  });
-
-  test("ping gets pong; unknown types and bad JSON get errors", async () => {
-    const ws = fakeSocket({ account: "acct-1", exp: future(), ready: true, device: null });
+describe("connection basics", () => {
+  test("ping gets pong; unknown types, bad JSON and messages before hello get errors", async () => {
+    const ws = fakeSocket({ account: "acct-1", exp: future(), ready: false, role: null, device: null });
     const relay = new CrumbRelay(fakeState([ws]), makeEnv());
-    await relay.webSocketMessage(ws as unknown as WebSocket, '{"type":"ping"}');
-    await relay.webSocketMessage(ws as unknown as WebSocket, '{"type":"post"}');
-    await relay.webSocketMessage(ws as unknown as WebSocket, "not json");
-    assert.deepEqual(ws.sent.map((m) => m.type === "error" ? m.code : m.type), ["pong", "unknown_type", "bad_json"]);
+    for (const raw of ['{"type":"ping"}', '{"type":"post","request_id":"req-00001"}', "not json", "[1]"]) {
+      await relay.webSocketMessage(ws as unknown as WebSocket, raw);
+    }
+    await relay.webSocketMessage(ws as unknown as WebSocket, '{"type":"hello","protocol":2}');
+    await relay.webSocketMessage(ws as unknown as WebSocket, '{"type":"whatever"}');
+    assert.deepEqual(ws.sent.map((m) => m.type === "error" ? m.code : m.type), ["pong", "not_ready", "bad_json", "bad_message", "hello_ok", "unknown_type"]);
   });
 
-  test("a different protocol version is refused and closed", async () => {
-    const ws = fakeSocket({ account: "acct-1", exp: future(), ready: false, device: null });
-    await new CrumbRelay(fakeState([ws]), makeEnv()).webSocketMessage(ws as unknown as WebSocket, '{"type":"hello","protocol":2}');
-    assert.equal(ws.sent[0].code, "unsupported_protocol");
+  test("protocol 1 (or anything but 2) is refused and closed", async () => {
+    for (const protocol of [1, 3, "2", undefined]) {
+      const ws = fakeSocket({ account: "acct-1", exp: future(), ready: false, role: null, device: null });
+      await new CrumbRelay(fakeState([ws]), makeEnv()).webSocketMessage(ws as unknown as WebSocket, JSON.stringify({ type: "hello", protocol }));
+      assert.equal(ws.sent[0].code, "unsupported_protocol", String(protocol));
+      assert.equal(ws.sent[0].protocol, 2);
+      assert.equal(ws.closed[0].code, CLOSE.protocol);
+    }
+  });
+
+  test("an unknown role is refused", async () => {
+    const ws = fakeSocket({ account: "acct-1", exp: future(), ready: false, role: null, device: null });
+    await new CrumbRelay(fakeState([ws]), makeEnv()).webSocketMessage(ws as unknown as WebSocket, '{"type":"hello","protocol":2,"role":"admin"}');
+    assert.equal(ws.sent[0].code, "bad_hello");
     assert.equal(ws.closed[0].code, CLOSE.protocol);
   });
 
-  test("an expired sign-in is closed with 4001 and gets no events", async () => {
-    const ws = fakeSocket({ account: "acct-1", exp: Math.floor(Date.now() / 1000) - 1, ready: true, device: null });
+  test("an expired sign-in is closed with 4001", async () => {
+    const ws = fakeSocket({ account: "acct-1", exp: Math.floor(Date.now() / 1000) - 1, ready: true, role: "user", device: null });
     const relay = new CrumbRelay(fakeState([ws]), makeEnv());
-    assert.equal((await relay.deliver(event)).delivered, 0);
+    assert.equal(relay.sockets("user").length, 0);
     assert.equal(ws.closed[0].code, CLOSE.expired);
+    await relay.webSocketMessage(ws as unknown as WebSocket, '{"type":"ping"}');
     assert.equal(ws.sent.length, 0);
-  });
-
-  test("the offline note is due once per window", async () => {
-    const relay = new CrumbRelay(fakeState([]), makeEnv());
-    assert.deepEqual(await relay.deliver(event), { delivered: 0, notify: true });
-    assert.deepEqual(await relay.deliver(event), { delivered: 0, notify: false });
   });
 
   test("device labels are short and printable", () => {

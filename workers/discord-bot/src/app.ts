@@ -1,39 +1,16 @@
 /**
- * The public HTTP side of crumb-discord:
- *   POST /interactions  Discord's interactions endpoint (Ed25519-checked)
- *   GET  /install       redirect to Discord's "add the bot to a server" page
- *   GET  /relay         WebSocket for the user's Crumb (Authorization: Bearer <crumb CLI token>)
- *   GET  /              a short "running" note
- * Gateway events do NOT come in over HTTP: they arrive through the GatewayEvents RPC entrypoint.
+ * The public HTTP side of the relay:
+ *   GET /relay   WebSocket for a Crumb (a user's device or an owner's bot), Authorization: Bearer <crumb CLI token>
+ *   GET /        a short "running" note
+ * Nothing else. The Discord bot runs on its owner's machine (`crumb discord serve`), not here.
  */
 
 import { bearer, checkClaims } from "./auth.ts";
-import { installUrl, json, verify } from "./discord.ts";
-import type { Env, Json } from "./env.ts";
-import { handleInteraction } from "./interactions.ts";
+import { type Env, json } from "./env.ts";
 
 export async function handleFetch(request: Request, env: Env): Promise<Response> {
   const path = new URL(request.url).pathname.replace(/\/+$/, "") || "/";
-
-  if (path === "/interactions") {
-    if (request.method !== "POST") return new Response("Method not allowed", { status: 405 });
-    const body = await request.text();
-    if (!(await verify(request, body, env.DISCORD_PUBLIC_KEY))) return new Response("Bad signature", { status: 401 });
-    let interaction: Json;
-    try {
-      interaction = JSON.parse(body);
-    } catch {
-      return new Response("Bad request", { status: 400 });
-    }
-    return handleInteraction(env, interaction);
-  }
-
   if (request.method !== "GET") return new Response("Method not allowed", { status: 405 });
-
-  if (path === "/install") {
-    if (!env.DISCORD_APPLICATION_ID) return new Response("Not configured", { status: 503 });
-    return Response.redirect(installUrl(env.DISCORD_APPLICATION_ID), 302);
-  }
 
   if (path === "/relay") {
     // The offline claim check runs here, so a bad token never reaches (or creates) a Durable Object.
@@ -50,6 +27,6 @@ export async function handleFetch(request: Request, env: Env): Promise<Response>
     return stub.fetch(new Request("https://relay.internal/connect", { method: "GET", headers }));
   }
 
-  if (path === "/") return new Response("Crumb on Discord is running.", { status: 200 });
+  if (path === "/") return new Response("Crumb relay is running.", { status: 200 });
   return new Response("Not found", { status: 404 });
 }
