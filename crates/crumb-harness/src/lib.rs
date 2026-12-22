@@ -1788,7 +1788,7 @@ const WORK_TERMS: [&str; 49] = [
 /// Tools most turns never use, with the words that call for them. Their
 /// schemas are large, so they are offered only when the request mentions
 /// what they are for; every other tool is always offered.
-const SITUATIONAL_TOOLS: [(&str, &[&str]); 14] = [
+const SITUATIONAL_TOOLS: [(&str, &[&str]); 19] = [
     (
         "jev_decide",
         &[
@@ -1883,6 +1883,13 @@ const SITUATIONAL_TOOLS: [(&str, &[&str]); 14] = [
             "post",
         ],
     ),
+    // Discord tools exist only when the user's bot is set up, and are
+    // offered when the request is about Discord.
+    ("discord_read_channel", DISCORD_TERMS),
+    ("discord_thread", DISCORD_TERMS),
+    ("discord_search", DISCORD_TERMS),
+    ("discord_list_channels", DISCORD_TERMS),
+    ("discord_post", DISCORD_TERMS),
     ("start_background", BACKGROUND_TERMS),
     ("check_background", BACKGROUND_TERMS),
     ("stop_background", BACKGROUND_TERMS),
@@ -1931,6 +1938,8 @@ const BACKGROUND_TERMS: &[&str] = &[
     "while",
     "meanwhile",
 ];
+
+const DISCORD_TERMS: &[&str] = &["discord", "server", "servers", "channel", "channels"];
 
 const PEER_TERMS: &[&str] = &[
     "peer", "peers", "agent", "agents", "session", "sessions", "send", "share", "message",
@@ -4445,6 +4454,14 @@ mod tests {
         assert!(super::situational_tool_relevant(
             "github_write",
             &words("open a PR for this branch")
+        ));
+        assert!(!super::situational_tool_relevant(
+            "discord_post",
+            &words("fix the failing test")
+        ));
+        assert!(super::situational_tool_relevant(
+            "discord_post",
+            &words("reply on Discord that it shipped")
         ));
         // Tools outside the situational list are always offered.
         assert!(super::situational_tool_relevant(
