@@ -22,6 +22,9 @@ export async function config() {
     accountsCliAudience: value('ACCOUNTS_CLI_AUDIENCE') || 'crumb.elixpo.com',
     pollinationsAppKey: value('POLLINATIONS_APP_KEY'),
     connectorEncryptionKey: value('CONNECTOR_ENCRYPTION_KEY'),
+    discordClientId: value('DISCORD_CLIENT_ID'),
+    discordClientSecret: value('DISCORD_CLIENT_SECRET'),
+    discordInstallUrl: value('CRUMB_DISCORD_INSTALL_URL'),
   }
 }
 

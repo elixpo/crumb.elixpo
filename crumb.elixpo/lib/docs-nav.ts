@@ -58,6 +58,7 @@ export const DOCS_GROUPS: DocsGroup[] = [
     pages: [
       { href: '/docs/authentication', title: 'Signing in', description: 'The website, your terminal and Pollinations: three separate sign-ins.', keywords: 'login auth device', art: 'key' },
       { href: '/docs/pollinations', title: 'Connect Pollinations', description: 'Give the agent its AI models without copying a key.', keywords: 'models provider oauth', art: 'plug' },
+      { href: '/docs/discord', title: 'Discord', description: 'Link your Discord account and add the Crumb bot to a server.', keywords: 'discord bot server link', art: 'people' },
     ],
   },
   {
