@@ -1367,6 +1367,7 @@ fn workspace_read_host(
     register_github_issue_tool(&mut host, github_limits)?;
     register_github_read_tool(&mut host, github_limits)?;
     crumb_tools::register_github_write_tool(&mut host, github_limits)?;
+    crumb_tools::register_discord_tools(&mut host, discord_api(), workspace, max_output_bytes)?;
     let search_route = config
         .models
         .get(&Modality::WebSearch)
@@ -1386,6 +1387,13 @@ fn workspace_read_host(
         register_a2a_tools(&mut host, runtime)?;
     }
     Ok(host)
+}
+
+/// The Discord connection the agent tools use. Until the bot token can be
+/// stored (`crumb discord login`), it is unconfigured and no Discord tool is
+/// offered.
+fn discord_api() -> Arc<dyn crumb_tools::DiscordApi> {
+    Arc::new(crumb_tools::UnconfiguredDiscord)
 }
 
 fn disposable_tool_config(config: &AgentConfig, max_output_bytes: usize) -> DisposableToolConfig {
@@ -5826,10 +5834,12 @@ fn approval_prompt_for_request(
 ) -> String {
     let request = pending.request();
     if request.risk.always_asks() {
-        let preview = (request.tool == crumb_tools::GITHUB_WRITE)
-            .then(|| crumb_tools::github_write_preview(pending.arguments()))
-            .flatten()
-            .unwrap_or_else(|| "The request is invalid and will fail without posting.".to_owned());
+        let preview = match request.tool.as_str() {
+            crumb_tools::GITHUB_WRITE => crumb_tools::github_write_preview(pending.arguments()),
+            crumb_tools::DISCORD_POST => crumb_tools::discord_post_preview(pending.arguments()),
+            _ => None,
+        }
+        .unwrap_or_else(|| "The request is invalid and will fail without posting.".to_owned());
         return renderer.outward_approval_prompt(
             &request.tool,
             &request.arguments_digest,
@@ -6983,6 +6993,14 @@ fn finished_tool_activity(
         ("github", false) => "GitHub read failed",
         ("github_write", true) => "Posted to GitHub",
         ("github_write", false) => "GitHub post failed",
+        ("discord_read_channel" | "discord_thread", true) => "Read Discord",
+        ("discord_read_channel" | "discord_thread", false) => "Discord read failed",
+        ("discord_search", true) => "Searched Discord",
+        ("discord_search", false) => "Discord search failed",
+        ("discord_list_channels", true) => "Listed Discord channels",
+        ("discord_list_channels", false) => "Discord listing failed",
+        ("discord_post", true) => "Posted to Discord",
+        ("discord_post", false) => "Discord post failed",
         ("write_file", true) => "Edited file",
         ("write_file", false) => "Edit failed",
         ("list_peer_agents", true) => "Listed peer agents",
@@ -8943,6 +8961,7 @@ fn set_native_harness(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
 
 fn show_agent_tools(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
     let config = read_agent_config(cwd)?;
+    let discord = discord_api().is_configured();
     writeln!(writer, "◆ Agent tools")?;
     for (name, risk, available) in [
         ("current_time", "local time", true),
@@ -8961,6 +8980,11 @@ fn show_agent_tools(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
         ("github_issue", "network", true),
         ("github", "network", true),
         ("github_write", "posts as you · always asks", true),
+        ("discord_read_channel", "network", discord),
+        ("discord_thread", "network", discord),
+        ("discord_search", "network", discord),
+        ("discord_list_channels", "network", discord),
+        ("discord_post", "posts as your bot · always asks", discord),
         (
             "web_search",
             "network",
@@ -8976,6 +9000,10 @@ fn show_agent_tools(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
         ),
         ("ask_user", "asks you", true),
     ] {
+        // Discord tools appear once the user's bot is set up.
+        if !available && name.starts_with("discord_") {
+            continue;
+        }
         let explicitly_granted = matches!(
             name,
             "current_time"
@@ -8989,15 +9017,16 @@ fn show_agent_tools(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
         ) || config.permissions.allow_network_tools.contains(name)
             || config.permissions.allow_workspace_tools.contains(name)
             || config.permissions.allow_execution_tools.contains(name);
-        let (marker, policy) = if name == crumb_tools::GITHUB_WRITE {
-            ("○", "")
-        } else if explicitly_granted || config.permissions.mode == ApprovalMode::FullAccess {
-            ("●", "")
-        } else if config.permissions.mode == ApprovalMode::SensitiveOnly {
-            ("◐", " · asks if sensitive")
-        } else {
-            ("○", "")
-        };
+        let (marker, policy) =
+            if name == crumb_tools::GITHUB_WRITE || name == crumb_tools::DISCORD_POST {
+                ("○", "")
+            } else if explicitly_granted || config.permissions.mode == ApprovalMode::FullAccess {
+                ("●", "")
+            } else if config.permissions.mode == ApprovalMode::SensitiveOnly {
+                ("◐", " · asks if sensitive")
+            } else {
+                ("○", "")
+            };
         writeln!(
             writer,
             "  {marker} {name:<18} {risk}{policy}{}",
