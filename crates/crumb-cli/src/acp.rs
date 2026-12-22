@@ -13,6 +13,7 @@
 //! tested without a model; [`RuntimeBackend`] runs real Crumb turns.
 
 pub(crate) mod diff;
+pub(crate) mod discord;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, Write};
@@ -40,6 +41,8 @@ const INTERNAL_ERROR: i64 = -32603;
 
 /// How often a running turn checks for editor messages between events.
 const TURN_POLL: Duration = Duration::from_millis(25);
+/// How often an idle connection checks for Discord draft changes.
+const IDLE_POLL: Duration = Duration::from_millis(250);
 
 const ALLOW_ONCE: &str = "allow-once";
 const ALLOW_ALWAYS: &str = "allow-always";
@@ -192,6 +195,10 @@ pub(crate) trait AcpBackend {
     fn session_cwd(&self, session: &str) -> Option<PathBuf>;
     fn start_turn(&mut self, session: &str, prompt: String) -> Result<Self::Turn>;
     fn finish_turn(&mut self, session: &str, turn: Self::Turn, cancelled: bool) -> TurnEnd;
+    /// The owner's pending Discord drafts, when a Discord bot is configured.
+    fn discord_drafts(&mut self) -> Option<&mut dyn discord::DraftStore> {
+        None
+    }
 }
 
 /// The protocol side of `crumb acp`: one editor connection.
@@ -199,6 +206,8 @@ pub(crate) struct AcpServer<B: AcpBackend, W: Write> {
     backend: B,
     out: W,
     next_request: u64,
+    /// Whether `initialize` advertised Discord drafts, so changes are sent.
+    discord_notify: bool,
 }
 
 impl<B: AcpBackend, W: Write> AcpServer<B, W> {
@@ -207,15 +216,20 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
             backend,
             out,
             next_request: 0,
+            discord_notify: false,
         }
     }
 
     /// Serves messages until the editor closes the connection.
     pub(crate) fn run(&mut self, incoming: &Receiver<Incoming>) -> Result<()> {
-        while let Ok(message) = incoming.recv() {
-            self.handle(message, incoming)?;
+        loop {
+            match incoming.recv_timeout(IDLE_POLL) {
+                Ok(message) => self.handle(message, incoming)?,
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Ok(()),
+            }
+            self.notify_discord_drafts()?;
         }
-        Ok(())
     }
 
     fn handle(&mut self, message: Incoming, incoming: &Receiver<Incoming>) -> Result<()> {
@@ -236,7 +250,12 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
 
     fn request(&mut self, method: &str, params: &Value) -> Result<Value, (i64, String)> {
         match method {
-            "initialize" => Ok(initialize_result(params)),
+            "initialize" => {
+                let mut result = initialize_result(params);
+                let supported = self.backend.discord_drafts().is_some();
+                self.discord_notify = discord::advertise(&mut result, supported);
+                Ok(result)
+            }
             "authenticate" => authenticate(params),
             "session/new" => {
                 let cwd = cwd_param(params)?;
@@ -280,8 +299,33 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
                     info
                 }).collect::<Vec<_>>()}))
             }
+            extension if extension.starts_with(discord::METHOD_PREFIX) => {
+                self.discord_request(extension, params)
+            }
             other => Err((METHOD_NOT_FOUND, format!("method not found: {other}"))),
         }
+    }
+
+    /// Answers a `_crumb/discord/*` request, or "method not found" when no
+    /// Discord bot is configured.
+    fn discord_request(&mut self, method: &str, params: &Value) -> Result<Value, (i64, String)> {
+        match self.backend.discord_drafts() {
+            Some(store) => discord::request(store, method, params),
+            None => Err((METHOD_NOT_FOUND, format!("method not found: {method}"))),
+        }
+    }
+
+    /// Tells the editor when the pending Discord drafts changed.
+    fn notify_discord_drafts(&mut self) -> Result<()> {
+        let changed = self.discord_notify
+            && self
+                .backend
+                .discord_drafts()
+                .is_some_and(discord::DraftStore::take_changed);
+        if changed {
+            self.send(&discord::changed_notification())?;
+        }
+        Ok(())
     }
 
     fn prompt(&mut self, id: &Value, params: &Value, incoming: &Receiver<Incoming>) -> Result<()> {
@@ -348,6 +392,7 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
                     Incoming::Notification { .. } => {}
                 }
             }
+            self.notify_discord_drafts()?;
             match turn.poll(TURN_POLL) {
                 TurnSignal::Activity(activity) => {
                     for update in tools.updates(&activity) {
@@ -1119,6 +1164,7 @@ pub(crate) fn serve(approvals: Option<ApprovalMode>) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{Sender, channel};
     use std::sync::{Arc, Mutex};
     use std::thread::JoinHandle;
@@ -1157,6 +1203,69 @@ mod tests {
         sessions: usize,
         cancelled: Arc<Mutex<bool>>,
         cwd: Option<PathBuf>,
+        drafts: Option<FakeDrafts>,
+    }
+
+    /// Pending Discord drafts; the owner's decisions are recorded.
+    #[derive(Clone, Default)]
+    struct FakeDrafts {
+        pending: Arc<Mutex<Vec<discord::DiscordDraft>>>,
+        decisions: Arc<Mutex<Vec<String>>>,
+        changed: Arc<AtomicBool>,
+    }
+
+    impl FakeDrafts {
+        fn with(drafts: Vec<discord::DiscordDraft>) -> Self {
+            let store = Self::default();
+            *store.pending.lock().unwrap() = drafts;
+            store
+        }
+
+        fn decide(&self, id: &str, decision: String) -> Result<()> {
+            let mut pending = self.pending.lock().unwrap();
+            let before = pending.len();
+            pending.retain(|draft| draft.id != id);
+            if pending.len() == before {
+                bail!("no pending draft `{id}`");
+            }
+            self.decisions.lock().unwrap().push(decision);
+            self.changed.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    impl discord::DraftStore for FakeDrafts {
+        fn list(&self) -> Result<Vec<discord::DiscordDraft>> {
+            Ok(self.pending.lock().unwrap().clone())
+        }
+
+        fn approve(&mut self, id: &str) -> Result<()> {
+            self.decide(id, format!("approve {id}"))
+        }
+
+        fn edit_and_post(&mut self, id: &str, text: &str) -> Result<()> {
+            self.decide(id, format!("edit {id}: {text}"))
+        }
+
+        fn reject(&mut self, id: &str) -> Result<()> {
+            self.decide(id, format!("reject {id}"))
+        }
+
+        fn take_changed(&mut self) -> bool {
+            self.changed.swap(false, Ordering::SeqCst)
+        }
+    }
+
+    fn draft(id: &str, text: &str, link: Option<&str>) -> discord::DiscordDraft {
+        discord::DiscordDraft {
+            id: id.to_owned(),
+            server: "Crumb".to_owned(),
+            channel: "general".to_owned(),
+            author: "ana".to_owned(),
+            text: text.to_owned(),
+            expires_at_ms: 1_766_400_000_000,
+            link: link.map(str::to_owned),
+        }
     }
 
     impl AcpBackend for FakeBackend {
@@ -1202,6 +1311,12 @@ mod tests {
 
         fn finish_turn(&mut self, _session: &str, _turn: ScriptedTurn, cancelled: bool) -> TurnEnd {
             turn_end(Ok(None), cancelled)
+        }
+
+        fn discord_drafts(&mut self) -> Option<&mut dyn discord::DraftStore> {
+            self.drafts
+                .as_mut()
+                .map(|drafts| drafts as &mut dyn discord::DraftStore)
         }
     }
 
@@ -1823,5 +1938,112 @@ mod tests {
         });
         assert_eq!(changed[0]["toolCallId"], "call-1");
         assert_eq!(changed[0]["locations"], json!([{"path": path}]));
+    }
+
+    #[test]
+    fn discord_drafts_are_advertised_only_with_a_draft_store() {
+        let editor = Editor::start(FakeBackend::default());
+        editor.request(0, "initialize", json!({"protocolVersion": 1}));
+        let result = editor.next()["result"].clone();
+        editor.request(1, "_crumb/discord/drafts", json!({}));
+        let error = editor.next()["error"]["code"].clone();
+        editor.close();
+        assert_eq!(
+            result["agentCapabilities"]["_meta"][discord::CAPABILITY],
+            false
+        );
+        assert_eq!(error, METHOD_NOT_FOUND);
+
+        let editor = Editor::start(FakeBackend {
+            drafts: Some(FakeDrafts::default()),
+            ..FakeBackend::default()
+        });
+        editor.request(0, "initialize", json!({"protocolVersion": 1}));
+        let result = editor.next()["result"].clone();
+        editor.close();
+        assert_eq!(
+            result["agentCapabilities"]["_meta"][discord::CAPABILITY],
+            true
+        );
+    }
+
+    #[test]
+    fn discord_drafts_are_listed_approved_edited_and_rejected() {
+        let store = FakeDrafts::with(vec![
+            draft(
+                "d1",
+                "Sure, see the docs.",
+                Some("https://discord.com/channels/1/2/3"),
+            ),
+            draft("d2", "\nFirst line\nsecond line", None),
+            draft("d3", "no thanks", None),
+        ]);
+        let decisions = Arc::clone(&store.decisions);
+        let editor = Editor::start(FakeBackend {
+            drafts: Some(store),
+            ..FakeBackend::default()
+        });
+        editor.request(0, "_crumb/discord/drafts", json!({}));
+        let listed = editor.next()["result"]["drafts"].clone();
+        editor.request(1, "_crumb/discord/approve", json!({"id": "d1"}));
+        let approved = editor.next();
+        editor.request(2, "_crumb/discord/edit", json!({"id": "d2", "text": "  "}));
+        let blank = editor.next();
+        editor.request(
+            3,
+            "_crumb/discord/edit",
+            json!({"id": "d2", "text": "Better"}),
+        );
+        let edited = editor.next();
+        editor.request(4, "_crumb/discord/reject", json!({"id": "d3"}));
+        let rejected = editor.next();
+        editor.request(5, "_crumb/discord/approve", json!({"id": "d1"}));
+        let again = editor.next();
+        editor.request(6, "_crumb/discord/unknown", json!({}));
+        let unknown = editor.next();
+        editor.close();
+        assert_eq!(
+            listed[0],
+            json!({
+                "id": "d1", "server": "Crumb", "channel": "general", "author": "ana",
+                "preview": "Sure, see the docs.", "text": "Sure, see the docs.",
+                "expiresAt": 1_766_400_000_000_u64,
+                "link": "https://discord.com/channels/1/2/3",
+            })
+        );
+        assert_eq!(listed[1]["preview"], "First line");
+        assert!(listed[1].get("link").is_none());
+        assert_eq!(approved["result"], json!({}));
+        assert_eq!(blank["error"]["code"], INVALID_PARAMS);
+        assert_eq!(edited["result"], json!({}));
+        assert_eq!(rejected["result"], json!({}));
+        // A draft that is already posted cannot be posted twice.
+        assert_eq!(again["error"]["code"], INTERNAL_ERROR);
+        assert_eq!(unknown["error"]["code"], METHOD_NOT_FOUND);
+        assert_eq!(
+            *decisions.lock().unwrap(),
+            ["approve d1", "edit d2: Better", "reject d3"]
+        );
+    }
+
+    #[test]
+    fn drafts_changed_is_sent_once_the_capability_was_advertised() {
+        let store = FakeDrafts::with(vec![draft("d1", "hi", None)]);
+        store.changed.store(true, Ordering::SeqCst);
+        let editor = Editor::start(FakeBackend {
+            drafts: Some(store),
+            ..FakeBackend::default()
+        });
+        // Before `initialize` the change waits.
+        std::thread::sleep(IDLE_POLL * 2);
+        editor.request(0, "initialize", json!({"protocolVersion": 1}));
+        assert_eq!(editor.next()["id"], 0);
+        assert_eq!(
+            editor.next(),
+            json!({"jsonrpc": "2.0", "method": discord::CHANGED, "params": {}})
+        );
+        // One change, one notification.
+        assert!(editor.from_server.recv_timeout(IDLE_POLL * 3).is_err());
+        editor.close();
     }
 }
