@@ -24,6 +24,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use crumb_agent::{
     AgentConfig, ApprovalMode, ApprovalRequest, PendingApproval, QuestionAnswer, RiskClass,
 };
+use crumb_harness::ConversationSnapshot;
 use crumb_harness_dsh::HarnessActivity;
 use serde_json::{Map, Value, json};
 
@@ -180,6 +181,8 @@ pub(crate) struct ListedSession {
     pub id: String,
     pub cwd: PathBuf,
     pub title: Option<String>,
+    /// When the session last did something, in Unix milliseconds.
+    pub updated_at_ms: Option<u64>,
 }
 
 pub(crate) trait AcpBackend {
@@ -188,6 +191,9 @@ pub(crate) trait AcpBackend {
     fn resume_session(&mut self, session: &str, cwd: &Path) -> Result<()>;
     fn close_session(&mut self, session: &str) -> Result<()>;
     fn list_sessions(&self, cwd: Option<&Path>) -> Result<Vec<ListedSession>>;
+    /// The redacted conversation saved for an open session, which
+    /// `session/load` replays to the editor.
+    fn saved_conversation(&self, session: &str) -> Option<ConversationSnapshot>;
     /// The workspace a session's tools run in, for edit paths and diffs.
     fn session_cwd(&self, session: &str) -> Option<PathBuf>;
     fn start_turn(&mut self, session: &str, prompt: String) -> Result<Self::Turn>;
@@ -256,6 +262,17 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
                     .map_err(|error| internal(&error))?;
                 Ok(json!({}))
             }
+            "session/load" => {
+                let session = session_param(params)?;
+                let cwd = cwd_param(params)?;
+                warn_unused_mcp_servers(params);
+                self.backend
+                    .resume_session(&session, &cwd)
+                    .map_err(|error| internal(&error))?;
+                self.replay_history(&session)
+                    .map_err(|error| internal(&error))?;
+                Ok(json!({}))
+            }
             "session/close" => {
                 let session = session_param(params)?;
                 self.backend
@@ -269,16 +286,7 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
                     .backend
                     .list_sessions(cwd.as_deref())
                     .map_err(|error| internal(&error))?;
-                Ok(json!({"sessions": sessions.iter().map(|session| {
-                    let mut info = json!({
-                        "sessionId": session.id,
-                        "cwd": session.cwd.display().to_string(),
-                    });
-                    if let Some(title) = &session.title {
-                        info["title"] = Value::from(title.as_str());
-                    }
-                    info
-                }).collect::<Vec<_>>()}))
+                Ok(json!({"sessions": sessions.iter().map(session_info).collect::<Vec<_>>()}))
             }
             other => Err((METHOD_NOT_FOUND, format!("method not found: {other}"))),
         }
@@ -401,6 +409,18 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
         Ok(request)
     }
 
+    /// Replays a loaded session's saved conversation before `session/load`
+    /// answers, as the protocol asks.
+    fn replay_history(&mut self, session: &str) -> Result<()> {
+        let Some(saved) = self.backend.saved_conversation(session) else {
+            return Ok(());
+        };
+        for update in history_updates(&saved) {
+            self.update(session, &update)?;
+        }
+        Ok(())
+    }
+
     fn update(&mut self, session: &str, update: &Value) -> Result<()> {
         self.send(&json!({
             "jsonrpc": "2.0",
@@ -422,6 +442,76 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
         self.out.flush()?;
         Ok(())
     }
+}
+
+/// One entry of a `session/list` result.
+fn session_info(session: &ListedSession) -> Value {
+    let mut info = json!({
+        "sessionId": session.id,
+        "cwd": session.cwd.display().to_string(),
+    });
+    if let Some(title) = &session.title {
+        info["title"] = Value::from(title.as_str());
+    }
+    if let Some(updated) = session.updated_at_ms.and_then(iso_timestamp) {
+        info["updatedAt"] = Value::from(updated);
+    }
+    info
+}
+
+/// An ISO 8601 UTC time for Unix milliseconds.
+fn iso_timestamp(ms: u64) -> Option<String> {
+    i64::try_from(ms)
+        .ok()
+        .and_then(chrono::DateTime::from_timestamp_millis)
+        .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+}
+
+/// The longest title made from a session's first request.
+const TITLE_CHARS: usize = 80;
+
+/// A title for a session without a label: the first non-empty line of its
+/// first request, shortened.
+fn request_title(request: &str) -> Option<String> {
+    let line = request
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    if line.chars().count() <= TITLE_CHARS {
+        return Some(line.to_owned());
+    }
+    let mut title: String = line.chars().take(TITLE_CHARS - 1).collect();
+    title.push('…');
+    Some(title)
+}
+
+/// The `session/update`s that replay a saved conversation for
+/// `session/load`: the summary of compacted turns first, then each exchange
+/// as a user message and an agent message. Only the saved (redacted) text is
+/// replayed; tool calls, reasoning and plans are not.
+fn history_updates(saved: &ConversationSnapshot) -> Vec<Value> {
+    let mut updates = Vec::new();
+    if let Some(summary) = saved
+        .summary
+        .as_deref()
+        .filter(|text| !text.trim().is_empty())
+    {
+        updates.push(chunk(
+            "agent_message_chunk",
+            &format!("Summary of earlier turns:\n\n{summary}"),
+        ));
+    }
+    for turn in &saved.turns {
+        for (kind, text) in [
+            ("user_message_chunk", &turn.user),
+            ("agent_message_chunk", &turn.assistant),
+        ] {
+            if !text.trim().is_empty() {
+                updates.push(chunk(kind, text));
+            }
+        }
+    }
+    updates
 }
 
 fn internal(error: &anyhow::Error) -> (i64, String) {
@@ -557,7 +647,7 @@ pub(crate) fn initialize_result(params: &Value) -> Value {
     json!({
         "protocolVersion": PROTOCOL_VERSION,
         "agentCapabilities": {
-            "loadSession": false,
+            "loadSession": true,
             "promptCapabilities": {"image": false, "audio": false, "embeddedContext": true},
             "mcpCapabilities": {"http": false, "sse": false},
             "sessionCapabilities": {"resume": {}, "list": {}, "close": {}},
@@ -968,12 +1058,28 @@ impl AcpBackend for RuntimeBackend {
         sessions.sort_by_key(|session| std::cmp::Reverse(session.last_event_at_ms));
         Ok(sessions
             .into_iter()
-            .map(|session| ListedSession {
-                id: session.id.as_str().to_owned(),
-                cwd: session.workspace,
-                title: session.label,
+            .map(|session| {
+                let id = session.id.as_str().to_owned();
+                // Unlabelled sessions are titled by their first request.
+                let title = session.label.or_else(|| {
+                    crate::session_resume::load_conversation(&root.join(&id))
+                        .and_then(|saved| request_title(&saved.turns.first()?.user))
+                });
+                ListedSession {
+                    id,
+                    cwd: session.workspace,
+                    title,
+                    updated_at_ms: Some(session.last_event_at_ms),
+                }
             })
             .collect())
+    }
+
+    fn saved_conversation(&self, session: &str) -> Option<ConversationSnapshot> {
+        let open = self.sessions.get(session)?;
+        crate::session_resume::load_conversation(
+            &crate::agent_runtime::session_root(&open.cwd).join(session),
+        )
     }
 
     fn session_cwd(&self, session: &str) -> Option<PathBuf> {
@@ -1157,6 +1263,7 @@ mod tests {
         sessions: usize,
         cancelled: Arc<Mutex<bool>>,
         cwd: Option<PathBuf>,
+        saved: Option<ConversationSnapshot>,
     }
 
     impl AcpBackend for FakeBackend {
@@ -1183,7 +1290,12 @@ mod tests {
                 id: "s1".to_owned(),
                 cwd: PathBuf::from("/work"),
                 title: Some("fix tests".to_owned()),
+                updated_at_ms: Some(1_700_000_000_000),
             }])
+        }
+
+        fn saved_conversation(&self, _session: &str) -> Option<ConversationSnapshot> {
+            self.saved.clone()
         }
 
         fn session_cwd(&self, _session: &str) -> Option<PathBuf> {
@@ -1337,7 +1449,7 @@ mod tests {
             result["agentCapabilities"]["sessionCapabilities"],
             json!({"resume": {}, "list": {}, "close": {}})
         );
-        assert_eq!(result["agentCapabilities"]["loadSession"], false);
+        assert_eq!(result["agentCapabilities"]["loadSession"], true);
         // Browser sign-in works in every editor, so it is always offered.
         assert_eq!(result["authMethods"], json!([browser_login_method()]));
     }
@@ -1566,9 +1678,82 @@ mod tests {
         assert_eq!(out[0]["result"], json!({}));
         assert_eq!(out[1]["error"]["code"], INTERNAL_ERROR);
         assert_eq!(out[2]["result"]["sessions"][0]["title"], "fix tests");
+        assert_eq!(
+            out[2]["result"]["sessions"][0]["updatedAt"],
+            "2023-11-14T22:13:20Z"
+        );
         assert_eq!(out[3]["error"]["code"], INVALID_PARAMS);
         assert_eq!(out[4]["error"]["code"], METHOD_NOT_FOUND);
         assert_eq!(out[5]["error"]["code"], INVALID_PARAMS);
+    }
+
+    #[test]
+    fn loading_a_session_replays_its_conversation_before_answering() {
+        let saved = ConversationSnapshot {
+            turns: vec![
+                crumb_harness::SavedTurn {
+                    user: "fix the tests".to_owned(),
+                    assistant: "Fixed two assertions.".to_owned(),
+                },
+                crumb_harness::SavedTurn {
+                    user: "now run them".to_owned(),
+                    assistant: String::new(),
+                },
+            ],
+            summary: Some("Set up the project.".to_owned()),
+            ..ConversationSnapshot::default()
+        };
+        let editor = Editor::start(FakeBackend {
+            saved: Some(saved),
+            ..FakeBackend::default()
+        });
+        editor.request(
+            1,
+            "session/load",
+            json!({"sessionId": "s1", "cwd": work_dir(), "mcpServers": []}),
+        );
+        let out = editor.until_response(1);
+        editor.request(2, "session/load", json!({"sessionId": "missing"}));
+        let refused = editor.next();
+        editor.close();
+        let replayed: Vec<(&str, &str)> = out[..out.len() - 1]
+            .iter()
+            .map(|message| {
+                assert_eq!(message["method"], "session/update");
+                assert_eq!(message["params"]["sessionId"], "s1");
+                let update = &message["params"]["update"];
+                (
+                    update["sessionUpdate"].as_str().unwrap(),
+                    update["content"]["text"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            replayed,
+            [
+                (
+                    "agent_message_chunk",
+                    "Summary of earlier turns:\n\nSet up the project."
+                ),
+                ("user_message_chunk", "fix the tests"),
+                ("agent_message_chunk", "Fixed two assertions."),
+                ("user_message_chunk", "now run them"),
+            ]
+        );
+        assert_eq!(out.last().unwrap()["result"], json!({}));
+        assert_eq!(refused["error"]["code"], INVALID_PARAMS);
+    }
+
+    #[test]
+    fn untitled_sessions_are_named_by_their_first_request() {
+        assert_eq!(
+            request_title("\n  fix the flaky test  \nmore detail").as_deref(),
+            Some("fix the flaky test")
+        );
+        assert_eq!(request_title(" \n "), None);
+        let long = request_title(&"x".repeat(200)).unwrap();
+        assert_eq!(long.chars().count(), TITLE_CHARS);
+        assert!(long.ends_with('…'));
     }
 
     #[test]
