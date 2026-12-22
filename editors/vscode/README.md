@@ -27,6 +27,17 @@ send it and Shift+Enter for a new line.
   opens as a dialog; approval cards in the chat come next.
 - **Crumb: Show Log** shows what `crumb acp` wrote to stderr.
 
+### Discord drafts
+
+If your Crumb runs a Discord bot (`crumb discord setup`), a **Discord** view
+appears in the Crumb sidebar once Crumb has started. It lists the replies
+Crumb drafted on Discord, with a count badge. Click one to see the server,
+channel, who asked and the full text, then **Approve**, **Edit** or
+**Reject** it. These are the same choices as `/discord approve` in the
+terminal. Posts never ping anyone. A new draft shows a notification while
+the view is hidden. **Crumb: Show Discord Drafts** starts Crumb and opens
+the view.
+
 ## Settings
 
 | Setting | Default | Meaning |

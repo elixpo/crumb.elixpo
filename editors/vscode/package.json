@@ -42,6 +42,11 @@
           "type": "webview",
           "id": "crumb.chat",
           "name": "Chat"
+        },
+        {
+          "id": "crumb.discord",
+          "name": "Discord",
+          "when": "crumb.discordDrafts"
         }
       ]
     },
@@ -67,6 +72,40 @@
         "command": "crumb.showLog",
         "title": "Show Log",
         "category": "Crumb"
+      },
+      {
+        "command": "crumb.discord.show",
+        "title": "Show Discord Drafts",
+        "category": "Crumb"
+      },
+      {
+        "command": "crumb.discord.refresh",
+        "title": "Refresh Discord Drafts",
+        "category": "Crumb",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "crumb.discord.open",
+        "title": "Open Discord Draft",
+        "category": "Crumb"
+      },
+      {
+        "command": "crumb.discord.approve",
+        "title": "Approve Discord Draft",
+        "category": "Crumb",
+        "icon": "$(check)"
+      },
+      {
+        "command": "crumb.discord.edit",
+        "title": "Edit Discord Draft",
+        "category": "Crumb",
+        "icon": "$(edit)"
+      },
+      {
+        "command": "crumb.discord.reject",
+        "title": "Reject Discord Draft",
+        "category": "Crumb",
+        "icon": "$(close)"
       }
     ],
     "menus": {
@@ -75,6 +114,50 @@
           "command": "crumb.newSession",
           "when": "view == crumb.chat",
           "group": "navigation"
+        },
+        {
+          "command": "crumb.discord.refresh",
+          "when": "view == crumb.discord",
+          "group": "navigation"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "crumb.discord.approve",
+          "when": "view == crumb.discord && viewItem == discordDraft",
+          "group": "inline@1"
+        },
+        {
+          "command": "crumb.discord.edit",
+          "when": "view == crumb.discord && viewItem == discordDraft",
+          "group": "inline@2"
+        },
+        {
+          "command": "crumb.discord.reject",
+          "when": "view == crumb.discord && viewItem == discordDraft",
+          "group": "inline@3"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "crumb.discord.refresh",
+          "when": "crumb.discordDrafts"
+        },
+        {
+          "command": "crumb.discord.open",
+          "when": "false"
+        },
+        {
+          "command": "crumb.discord.approve",
+          "when": "false"
+        },
+        {
+          "command": "crumb.discord.edit",
+          "when": "false"
+        },
+        {
+          "command": "crumb.discord.reject",
+          "when": "false"
         }
       ]
     },
@@ -88,7 +171,13 @@
           "markdownDescription": "Path to the `crumb` executable. Leave empty to use `crumb` from your `PATH`."
         }
       }
-    }
+    },
+    "viewsWelcome": [
+      {
+        "view": "crumb.discord",
+        "contents": "No Discord drafts are waiting. When Crumb drafts a reply on Discord, it shows up here for you to approve, edit or reject."
+      }
+    ]
   },
   "scripts": {
     "compile": "tsc -p .",
