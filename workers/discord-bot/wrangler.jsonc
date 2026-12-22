@@ -1,0 +1,32 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "crumb-discord",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-08-29",
+  "workers_dev": true,
+  "observability": { "enabled": true },
+  // Served at https://crumb-discord.<account>.workers.dev:
+  //   POST /interactions (set as the Interactions Endpoint URL), GET /install, GET /relay (WebSocket).
+  // Gateway events come from Lumi's Worker through the GatewayEvents entrypoint (a service binding), not HTTP.
+  //
+  // Secrets (set once with `wrangler secret put`): DISCORD_PUBLIC_KEY, DISCORD_BOT_TOKEN, ACCOUNTS_CLI_CLIENT_ID.
+  "vars": {
+    // The Crumb bot's application id (public). Fill in before the first deploy.
+    "DISCORD_APPLICATION_ID": "",
+    "ACCOUNTS_ORIGIN": "https://accounts.elixpo.com",
+    "ACCOUNTS_CLI_AUDIENCE": "crumb.elixpo.com",
+    "CRUMB_SITE": "https://crumb.elixpo.com"
+  },
+  // The site's database. The site (crumb.elixpo/migrations) owns the schema; this Worker adds no migrations.
+  "d1_databases": [
+    { "binding": "DB", "database_name": "crumb-elixpo", "database_id": "5aa328e7-1577-4a71-9281-5c25549258b4" }
+  ],
+  // Each Discord user may run /crumb status and reach their Crumb 5 times a minute.
+  // The namespace id is per Cloudflare account: 1001 is Lumi's, so this one is separate.
+  "ratelimits": [{ "name": "LIMITER", "namespace_id": "1201", "simple": { "limit": 5, "period": 60 } }],
+  // One CrumbRelay per crumb.elixpo account, SQLite-backed (the free plan's Durable Object type).
+  "durable_objects": {
+    "bindings": [{ "name": "RELAY", "class_name": "CrumbRelay" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["CrumbRelay"] }]
+}
