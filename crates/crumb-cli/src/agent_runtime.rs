@@ -555,7 +555,14 @@ pub struct AgentRuntime {
     jobs_slot: Arc<Mutex<Option<crumb_tools::BackgroundJobs>>>,
     /// Saves files' previous content per turn so `/rewind` can restore them.
     turn_checkpoints: crumb_tools::TurnCheckpoints,
+    /// Narrows every turn's tools for a background runtime, such as Discord
+    /// inbound turns. Such a runtime keeps its own interrupt slot, so Ctrl-C
+    /// in the terminal never cancels it.
+    tool_filter: Option<ToolFilter>,
 }
+
+/// Narrows a turn's final tool set after every registration.
+pub(crate) type ToolFilter = Arc<dyn Fn(&ToolHost) -> ToolHost + Send + Sync>;
 
 /// Live state behind the agent map, safe to read from the terminal thread
 /// while a turn runs.
@@ -1015,6 +1022,7 @@ impl AgentRuntime {
             team: crumb_harness::TeamRegistry::default(),
             jobs_slot: std::sync::Arc::default(),
             turn_checkpoints: crumb_tools::TurnCheckpoints::default(),
+            tool_filter: None,
         })
     }
 
@@ -1936,6 +1944,34 @@ impl AgentRuntime {
         Ok(jobs)
     }
 
+    /// Restricts every later turn of this runtime to the tools `filter`
+    /// keeps, applied after all tools are registered (helpers included), and
+    /// detaches its turns from the terminal's Ctrl-C. Only the native harness
+    /// can run such turns.
+    #[must_use]
+    #[allow(
+        dead_code,
+        reason = "Discord inbound turns use it; wired in a follow-up"
+    )]
+    pub(crate) fn with_tool_filter(mut self, filter: ToolFilter) -> Self {
+        self.tool_filter = Some(filter);
+        self
+    }
+
+    fn restrict_tools(&self, tools: &mut ToolHost) {
+        if let Some(filter) = &self.tool_filter {
+            *tools = filter(tools);
+        }
+    }
+
+    fn turn_cancellation_slot(&self) -> Arc<Mutex<Option<CancellationToken>>> {
+        if self.tool_filter.is_some() {
+            Arc::default()
+        } else {
+            Arc::clone(&self.active_cancellation)
+        }
+    }
+
     pub fn prepare_local_job(&mut self, mode: AgentMode, workspace: &Path) -> Result<SessionId> {
         let workspace = std::fs::canonicalize(workspace)
             .with_context(|| format!("failed to resolve workspace `{}`", workspace.display()))?;
@@ -2032,7 +2068,7 @@ impl AgentRuntime {
         } else {
             prepared_request.as_str()
         };
-        let cancellation_slot = Arc::clone(&self.active_cancellation);
+        let cancellation_slot = self.turn_cancellation_slot();
         let _active = ActiveCancellation::new(&cancellation_slot, cancellation.clone())?;
         let result = self.dispatch_harness_turn(
             PreparedTurn {
@@ -2181,6 +2217,10 @@ impl AgentRuntime {
         resources: TurnResources,
         on_activity: &mut dyn FnMut(HarnessActivity) -> Result<()>,
     ) -> Result<RunResult> {
+        if self.tool_filter.is_some() && !matches!(turn.config.harness, Some(HarnessConfig::Native))
+        {
+            bail!("restricted background turns need the native harness");
+        }
         match turn
             .config
             .harness
@@ -2358,6 +2398,7 @@ impl AgentRuntime {
                 custom_agents: crate::custom_agents::load(&workspace),
             },
         )?;
+        self.restrict_tools(&mut tools);
         let harness = with_turn_checks(
             NativeHarness::new(provider, tools, approvals, harness_limits).with_task_board(tasks),
             config,
@@ -4060,7 +4101,27 @@ mod tests {
             team: crumb_harness::TeamRegistry::default(),
             jobs_slot: std::sync::Arc::default(),
             turn_checkpoints: crumb_tools::TurnCheckpoints::default(),
+            tool_filter: None,
         }
+    }
+
+    #[test]
+    fn a_tool_filter_narrows_tools_and_detaches_from_ctrl_c() {
+        let runtime = isolated_runtime();
+        assert!(std::sync::Arc::ptr_eq(
+            &runtime.turn_cancellation_slot(),
+            &runtime.active_cancellation
+        ));
+        let runtime =
+            runtime.with_tool_filter(std::sync::Arc::new(|_: &ToolHost| ToolHost::default()));
+        let mut tools = ToolHost::default();
+        crumb_tools::register_current_time_tool(&mut tools).expect("clock tool");
+        runtime.restrict_tools(&mut tools);
+        assert_eq!(tools.tools().count(), 0);
+        assert!(!std::sync::Arc::ptr_eq(
+            &runtime.turn_cancellation_slot(),
+            &runtime.active_cancellation
+        ));
     }
 
     #[test]
