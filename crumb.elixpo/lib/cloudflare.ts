@@ -24,7 +24,6 @@ export async function config() {
     connectorEncryptionKey: value('CONNECTOR_ENCRYPTION_KEY'),
     discordClientId: value('DISCORD_CLIENT_ID'),
     discordClientSecret: value('DISCORD_CLIENT_SECRET'),
-    discordInstallUrl: value('CRUMB_DISCORD_INSTALL_URL'),
   }
 }
 

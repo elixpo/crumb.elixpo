@@ -17,7 +17,7 @@ export default function PrivacyPage() {
     <h2>Pollinations</h2>
     <p>If you connect Pollinations, Crumb stores the access token Pollinations gives it, encrypted, along with the permissions it was granted and when it expires. Disconnecting on the <a href="/connect">Connect</a> page deletes it. To cut off access everywhere, also revoke Crumb in your Pollinations account.</p>
     <h2>Discord</h2>
-    <p>If you link Discord, Crumb stores your Discord user ID and username and the date you linked them. It does not keep a Discord token or read your messages. Unlinking on the <a href="/connect/discord">Discord</a> page deletes the link.</p>
+    <p>If you link Discord, Crumb stores your Discord user ID and username and the date you linked them, so that a Crumb bot can send your mentions to your own Crumb. It does not keep a Discord token or store your messages: the Crumb relay passes each message between the bot and your Crumb without storing it. Unlinking on the <a href="/connect/discord">Discord</a> page deletes the link.</p>
     <h2>Terminal sign-ins</h2>
     <p>When you run <code>crumb auth login</code>, the website records the first and most recent time your account signed in from a terminal. That is how the home page knows to skip the install step. It does not store device names, IP addresses or anything from your computer.</p>
     <h2>What the website never sees</h2>

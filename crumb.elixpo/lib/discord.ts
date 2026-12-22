@@ -95,13 +95,3 @@ export async function discordLink(userId: string): Promise<DiscordLink | null> {
   }
 }
 
-/** The public "Add Crumb to a server" link, or '' while it isn't configured. */
-export async function installUrl(): Promise<string> {
-  const value = (await config()).discordInstallUrl
-  try {
-    const url = new URL(value)
-    return url.protocol === 'https:' ? url.toString() : ''
-  } catch {
-    return ''
-  }
-}

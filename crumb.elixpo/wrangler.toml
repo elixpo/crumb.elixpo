@@ -23,5 +23,3 @@ id = "8311e9c3a73d446d92e4dc50653e9ac9"
 [vars]
 ACCOUNTS_ORIGIN = "https://accounts.elixpo.com"
 ACCOUNTS_CLI_AUDIENCE = "crumb.elixpo.com"
-# Public "Add Crumb to a server" link served by the Crumb Discord bot Worker.
-CRUMB_DISCORD_INSTALL_URL = "https://crumb-discord.<workers-domain>/install"

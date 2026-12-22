@@ -11,5 +11,4 @@ interface CloudflareEnv {
   ACCOUNTS_CLI_AUDIENCE: string
   DISCORD_CLIENT_ID: string
   DISCORD_CLIENT_SECRET: string
-  CRUMB_DISCORD_INSTALL_URL: string
 }
