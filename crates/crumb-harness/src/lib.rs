@@ -2206,7 +2206,10 @@ fn render_successful_tool_fallback(outputs: &[String]) -> String {
 }
 
 fn safe_successful_action_fact(call: &ToolCall) -> Option<String> {
-    if matches!(call.name.as_str(), "write_file" | "edit_file") {
+    if matches!(
+        call.name.as_str(),
+        "write_file" | "edit_file" | "notebook_edit"
+    ) {
         let path = call.arguments.get("path")?.as_str()?.trim();
         return safe_path_anchor(path).then(|| format!("Updated {path}."));
     }
@@ -2598,8 +2601,10 @@ fn emit_tool_output(sink: &mut dyn EventSink, call: &ToolCall, result: &Executed
         name: call.name.clone(),
         content: result.content.clone(),
     });
-    if matches!(call.name.as_str(), "write_file" | "edit_file")
-        && result.success
+    if matches!(
+        call.name.as_str(),
+        "write_file" | "edit_file" | "notebook_edit"
+    ) && result.success
         && let Some(change) = result.structured.as_ref()
         && let (Some(path), Some(additions), Some(deletions)) = (
             change.get("path").and_then(serde_json::Value::as_str),
@@ -3348,7 +3353,7 @@ fn tool_request_detail(name: &str, arguments: &serde_json::Value) -> Option<Stri
         "run_shell" => "command",
         "web_search" => "query",
         "web_fetch" => "url",
-        "read_file" | "list_directory" | "write_file" | "edit_file" => "path",
+        "read_file" | "list_directory" | "write_file" | "edit_file" | "notebook_edit" => "path",
         // Peer activity may identify the selected instance, but must never
         // project the message body or a shared file's local path.
         "send_peer_message" | "share_peer_file" => "peer",
@@ -6542,7 +6547,7 @@ mod tests {
 
     #[test]
     fn successful_workspace_edits_are_retained_as_authoritative_path_anchors() {
-        for name in ["write_file", "edit_file"] {
+        for name in ["write_file", "edit_file", "notebook_edit"] {
             let call = ToolCall {
                 id: format!("{name}-1"),
                 name: name.to_owned(),
@@ -6569,7 +6574,7 @@ mod tests {
 
     #[test]
     fn successful_workspace_writes_and_edits_emit_file_change_events() {
-        for name in ["write_file", "edit_file"] {
+        for name in ["write_file", "edit_file", "notebook_edit"] {
             let call = ToolCall {
                 id: format!("{name}-1"),
                 name: name.to_owned(),

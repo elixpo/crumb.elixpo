@@ -22,10 +22,10 @@ newest turn first.
 
 ## What is tracked
 
-Before `write_file` or `edit_file` changes a file during a native agent turn,
-the file's previous content (or the fact that it did not exist) is saved in
-`.crumb/sessions/crumb/<session>/rewind/t-<seq>/`, owner-only (0600 files,
-0700 folders). Only the first change to a file in a turn is saved. A session
+Before `write_file`, `edit_file` or `notebook_edit` changes a file during a
+native agent turn, the file's previous content (or the fact that it did not
+exist) is saved in `.crumb/sessions/crumb/<session>/rewind/t-<seq>/`,
+owner-only (0600 files, 0700 folders). Only the first change to a file in a turn is saved. A session
 keeps its newest 200 turns.
 
 Not tracked, and never undone:

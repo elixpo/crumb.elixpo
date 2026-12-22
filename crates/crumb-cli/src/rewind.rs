@@ -60,8 +60,8 @@ fn set_composer_prefill(text: String) {
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(text);
 }
 
-/// Swaps a turn's write and edit tools for ones that also save each file's
-/// previous content into `turns` while a turn is recording.
+/// Swaps a turn's write, edit and notebook edit tools for ones that also
+/// save each file's previous content into `turns` while a turn is recording.
 pub(crate) fn attach_turn_checkpoints(
     tools: &mut ToolHost,
     workspace: &Path,
@@ -71,7 +71,8 @@ pub(crate) fn attach_turn_checkpoints(
     if tools.descriptor("write_file").is_none() || tools.descriptor("edit_file").is_none() {
         return Ok(());
     }
-    let mut replaced = tools.without(&["write_file", "edit_file"]);
+    let had_notebook_edit = tools.descriptor("notebook_edit").is_some();
+    let mut replaced = tools.without(&["write_file", "edit_file", "notebook_edit"]);
     crumb_tools::register_workspace_write_tool_with_rewind(
         &mut replaced,
         workspace,
@@ -80,6 +81,10 @@ pub(crate) fn attach_turn_checkpoints(
         },
         turns.clone(),
     )?;
+    // A tool list that left notebook_edit out keeps it out.
+    if !had_notebook_edit {
+        replaced = replaced.without(&["notebook_edit"]);
+    }
     *tools = replaced;
     Ok(())
 }

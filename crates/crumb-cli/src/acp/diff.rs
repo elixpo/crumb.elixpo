@@ -5,12 +5,15 @@
 //! editor gets absolute `locations`, and a `diff` when both sides are UTF-8
 //! text within [`MAX_DIFF_SIDE`] and pass the checkpoint's secret checks.
 //! Otherwise it gets the locations only.
+//!
+//! The editor's diff always holds the file's real text. The terminal's own
+//! diffs show a notebook as cells instead (see [`readable`]).
 
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
-use crumb_tools::CheckpointStore;
+use crumb_tools::{CheckpointStore, edit_notebook, notebook_view};
 use serde_json::{Map, Value, json};
 
 /// The most text sent for each side of a diff; larger edits send locations.
@@ -18,7 +21,7 @@ pub(crate) const MAX_DIFF_SIDE: usize = 256 * 1024;
 
 /// Crumb's own file-editing tools, whose calls carry a diff.
 pub(crate) fn is_edit_tool(name: &str) -> bool {
-    matches!(name, "write_file" | "edit_file")
+    matches!(name, "write_file" | "edit_file" | "notebook_edit")
 }
 
 /// `locations`, and `content` with one diff when `texts` is shown.
@@ -52,8 +55,8 @@ pub(crate) struct EditPreview {
     pub(crate) texts: Option<(Option<String>, String)>,
 }
 
-/// Previews a `write_file` or `edit_file` call from its arguments and the
-/// file on disk. `None` when it names no safe workspace file.
+/// Previews a `write_file`, `edit_file` or `notebook_edit` call from its
+/// arguments and the file on disk. `None` when it names no safe workspace file.
 pub(crate) fn preview(cwd: &Path, tool: &str, arguments: &Value) -> Option<EditPreview> {
     let requested = arguments.get("path").and_then(Value::as_str)?;
     let (relative, target) = workspace_file(cwd, requested)?;
@@ -61,6 +64,11 @@ pub(crate) fn preview(cwd: &Path, tool: &str, arguments: &Value) -> Option<EditP
         let (old_text, new_text) = match tool {
             "write_file" => (before, arguments.get("content")?.as_str()?.to_owned()),
             "edit_file" => edited(before, arguments)?,
+            "notebook_edit" => {
+                let before = before?;
+                let after = edit_notebook(&before, arguments).ok()?.text;
+                (Some(before), after)
+            }
             _ => return None,
         };
         shown(cwd, &relative, old_text, new_text)
@@ -73,15 +81,36 @@ pub(crate) fn preview(cwd: &Path, tool: &str, arguments: &Value) -> Option<EditP
 }
 
 /// The old and new text of a finished edit, from the checkpoint its tool
-/// output names. `None` when there is no checkpoint or it is not text.
+/// output names, made [`readable`]. `None` when there is no checkpoint or it
+/// is not text.
 pub(crate) fn completed_texts(cwd: &Path, output: &str) -> Option<(Option<String>, String)> {
     let id = output
         .lines()
         .find_map(|line| line.strip_prefix("checkpoint: "))?
         .trim();
     let store = CheckpointStore::new(cwd, MAX_DIFF_SIDE).ok()?;
-    let (_, before, after) = store.texts(id).ok()?;
-    Some((before, after))
+    let (checkpoint, before, after) = store.texts(id).ok()?;
+    Some(readable(&checkpoint.file.path, (before, after)))
+}
+
+/// For a notebook, both sides as numbered cells rather than JSON, so a diff
+/// shows source text instead of escaped strings. Other files, and notebooks
+/// that do not parse, are returned unchanged.
+pub(crate) fn readable(
+    relative: &Path,
+    texts: (Option<String>, String),
+) -> (Option<String>, String) {
+    let notebook = relative
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("ipynb"));
+    if !notebook {
+        return texts;
+    }
+    let (before, after) = &texts;
+    match (before.as_deref().map(notebook_view), notebook_view(after)) {
+        (Some(None), _) | (_, None) => texts,
+        (before_view, Some(after_view)) => (before_view.flatten(), after_view),
+    }
 }
 
 /// A finished edit from its checkpoint, named in the tool's output.
@@ -283,6 +312,67 @@ mod tests {
                 "{path}"
             );
         }
+    }
+
+    const NOTEBOOK: &str = r#"{
+ "cells": [
+  {
+   "cell_type": "code",
+   "execution_count": 1,
+   "metadata": {},
+   "outputs": [],
+   "source": [
+    "x = \"a\"\n",
+    "print(x)"
+   ]
+  }
+ ],
+ "metadata": {},
+ "nbformat": 4,
+ "nbformat_minor": 4
+}
+"#;
+
+    #[test]
+    fn a_notebook_edit_previews_the_whole_file() {
+        let dir = workspace();
+        fs::write(dir.path().join("nb.ipynb"), NOTEBOOK).unwrap();
+        let fields = proposed(
+            dir.path(),
+            "notebook_edit",
+            &json!({"path": "nb.ipynb", "cell_index": 0, "new_source": "y = 2"}),
+        )
+        .unwrap();
+        assert_eq!(fields["content"][0]["oldText"], NOTEBOOK);
+        let new_text = fields["content"][0]["newText"].as_str().unwrap();
+        assert!(new_text.contains("\"y = 2\""), "{new_text}");
+        assert!(new_text.contains("\"execution_count\": null"), "{new_text}");
+        // A call that names no cell still points at the file.
+        let fields = proposed(
+            dir.path(),
+            "notebook_edit",
+            &json!({"path": "nb.ipynb", "cell_index": 9, "new_source": "y"}),
+        )
+        .unwrap();
+        assert!(fields.get("content").is_none());
+    }
+
+    #[test]
+    fn notebook_diffs_read_as_cells() {
+        let after = edit_notebook(
+            NOTEBOOK,
+            &json!({"cell_index": 0, "new_source": "y = \"b\"\n"}),
+        )
+        .unwrap()
+        .text;
+        let (before, after) = readable(Path::new("nb.ipynb"), (Some(NOTEBOOK.to_owned()), after));
+        let before = before.unwrap();
+        assert!(before.contains("x = \"a\"\nprint(x)\n"), "{before}");
+        assert!(after.contains("[cell 0] code\ny = \"b\"\n"), "{after}");
+        // Other files, and notebooks that do not parse, stay as they are.
+        let texts = (Some("{".to_owned()), "{}".to_owned());
+        assert_eq!(readable(Path::new("nb.ipynb"), texts.clone()), texts);
+        assert_eq!(readable(Path::new("a.json"), texts.clone()), texts);
     }
 
     #[test]
