@@ -2,7 +2,7 @@ import Link from 'next/link'
 import { pageMetadata } from '@/lib/seo'
 import { Callout, OptionTable } from '../DocsKit'
 
-export const metadata = pageMetadata({ title: 'Slash commands', description: 'Every / command available inside Crumb: shell, agent, context, capabilities, account and system.', path: '/docs/slash-commands', keywords: ['/help', '/mode', '/model', '/skills', '/marketplace', '/permissions', '/session'] })
+export const metadata = pageMetadata({ title: 'Slash commands', description: 'Every / command available inside Crumb: shell, agent, context, capabilities, account and system.', path: '/docs/slash-commands', keywords: ['/help', '/mode', '/model', '/style', '/skills', '/marketplace', '/permissions', '/session'] })
 
 export default function SlashCommandsPage() {
   return <article>
@@ -27,6 +27,7 @@ export default function SlashCommandsPage() {
       [<code key="2">/model</code>, <>Show the model; <code>/model use &lt;provider&gt;/&lt;model&gt;</code> switches it.</>],
       [<code key="3">/pack</code>, <>Switch the router, vision, image and coding models together: <code>/pack use &lt;id&gt;</code>.</>],
       [<code key="4">/effort</code>, <>How hard the model thinks: <code>/effort use light</code>, <code>medium</code>, <code>high</code>, <code>extra high</code> or <code>default</code>.</>],
+      [<code key="16">/style</code>, <>List output styles and show the current one; <code>/style &lt;name&gt;</code> switches. Built in: <code>default</code>, <code>concise</code> (short answers, no recaps) and <code>explanatory</code> (explains its choices as it works). Add your own as Markdown files in <code>.crumb/styles/</code> or <code>~/.crumb/styles/</code>: the body is the instructions, and only <code>name</code> and <code>description</code> are read from the front matter. A style changes how the agent writes, never its tools, permissions or model. The choice is saved in <code>~/.crumb/settings.json</code>.</>],
       [<code key="5">/session</code>, <><code>list</code>, <code>search</code>, <code>resume</code>, <code>inspect</code>, <code>rename</code>, <code>archive</code>, <code>restore</code>, <code>export</code>, <code>delete</code>. See <Link key="l" href="/docs/sessions">Sessions</Link>.</>],
       [<code key="6">/sessions</code>, 'Open the session picker.'],
       [<code key="7">/agents</code>, 'Open the map of helper agents and background jobs.'],
