@@ -405,6 +405,7 @@ const CREDENTIAL_MARKERS: &[&str] = &[
     ".pypirc",
     ".cargo/credentials",
     ".crumb/mcp-oauth",
+    ".crumb/discord",
     "pollinations.key",
     "gh auth token",
     "glab auth",
