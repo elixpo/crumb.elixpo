@@ -244,6 +244,10 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         description: "print a redacted session export",
     },
     SlashCommand {
+        usage: "/export",
+        description: "save a redacted session as Markdown",
+    },
+    SlashCommand {
         usage: "/session delete ",
         description: "move a session to recoverable trash",
     },

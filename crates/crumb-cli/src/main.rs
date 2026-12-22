@@ -7329,6 +7329,7 @@ fn show_slash_help(writer: &mut dyn Write) -> Result<()> {
                 "/peers",
                 "/peer",
                 "/session",
+                "/export",
                 "/rewind",
                 "/compact",
                 "/review",
@@ -8058,9 +8059,7 @@ fn show_reserved(
         "/config harness native" => set_native_harness(cwd, writer)?,
         "/doctor" => show_doctor(cwd, writer)?,
         "/plugins" => show_plugins(cwd, writer)?,
-        command if command.starts_with("/plugins ") => {
-            configure_plugin(command, cwd, writer)?;
-        }
+        command if command.starts_with("/plugins ") => configure_plugin(command, cwd, writer)?,
         command if command == "/marketplace" || command.starts_with("/marketplace ") => {
             show_marketplace(command, cwd, writer)?;
         }
@@ -8082,12 +8081,15 @@ fn show_reserved(
         command if command == "/session" || command.starts_with("/session ") => {
             show_sessions(command, cwd, runtime, writer)?;
         }
+        command if command == "/export" || command.starts_with("/export ") => {
+            export_session_markdown_command(command, cwd, runtime.as_ref(), writer)?;
+        }
         command if command == "/instance" || command.starts_with("/instance ") => {
             show_instance_command(command, cwd, runtime, writer)?;
         }
-        "/peers" | "/peer status" => show_peers(cwd, runtime, writer)?,
-        "/peer inbox" => show_peer_inbox(cwd, runtime, writer)?,
-        "/peer" | "/peer file" => show_peer_help(writer)?,
+        "/peers" | "/peer" | "/peer status" | "/peer inbox" | "/peer file" => {
+            show_peer_slash_command(command, cwd, runtime, writer)?;
+        }
         "/cost" => show_provider_usage(cwd, runtime.as_ref(), writer)?,
         _ => {
             writeln!(writer, "◇ {command}")?;
@@ -8132,6 +8134,19 @@ fn show_instance(command: &str, cwd: &Path, writer: &mut dyn Write) -> Result<()
         "  workspace sessions · memory · graph · jobs · checkpoints · a2a"
     )?;
     Ok(())
+}
+
+fn show_peer_slash_command(
+    command: &str,
+    cwd: &Path,
+    runtime: &mut Option<AgentRuntime>,
+    writer: &mut dyn Write,
+) -> Result<()> {
+    match command {
+        "/peers" | "/peer status" => show_peers(cwd, runtime, writer),
+        "/peer inbox" => show_peer_inbox(cwd, runtime, writer),
+        _ => show_peer_help(writer),
+    }
 }
 
 fn show_instance_command(
@@ -11032,6 +11047,245 @@ fn show_sessions(
         )?,
     }
     Ok(())
+}
+
+fn format_export_timestamp_ms(at_ms: u64) -> String {
+    i64::try_from(at_ms)
+        .ok()
+        .and_then(chrono::DateTime::from_timestamp_millis)
+        .map_or_else(
+            || at_ms.to_string(),
+            |timestamp| timestamp.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        )
+}
+
+fn format_agent_mode(mode: crumb_agent::AgentMode) -> &'static str {
+    match mode {
+        crumb_agent::AgentMode::Auto => "auto",
+        crumb_agent::AgentMode::Negotiate => "negotiate",
+        crumb_agent::AgentMode::Plan => "plan",
+    }
+}
+
+fn format_turn_status(status: crumb_agent::TurnStatus) -> &'static str {
+    match status {
+        crumb_agent::TurnStatus::Complete => "complete",
+        crumb_agent::TurnStatus::Cancelled => "cancelled",
+        crumb_agent::TurnStatus::Failed => "failed",
+        crumb_agent::TurnStatus::LimitReached => "limit reached",
+    }
+}
+
+/// Renders a redacted [`crumb_agent::SessionExport`] into Markdown.
+fn render_session_markdown(export: &crumb_agent::SessionExport) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    let summary = &export.summary;
+    match &summary.label {
+        Some(label) => {
+            let _ = writeln!(out, "# Session {} — {label}\n", summary.id.as_str());
+        }
+        None => {
+            let _ = writeln!(out, "# Session {}\n", summary.id.as_str());
+        }
+    }
+    let model = export
+        .events
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            crumb_agent::SessionEvent::ModelSelected {
+                provider,
+                model,
+                reasoning_effort,
+                ..
+            } => Some(match reasoning_effort {
+                Some(effort) => format!("{provider}/{model} ({effort})"),
+                None => format!("{provider}/{model}"),
+            }),
+            _ => None,
+        })
+        .unwrap_or_else(|| "unknown".to_owned());
+    let workspace_name = summary
+        .workspace
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .map_or_else(|| summary.workspace.display().to_string(), str::to_owned);
+
+    let _ = writeln!(
+        out,
+        "- Date: {}",
+        format_export_timestamp_ms(summary.started_at_ms)
+    );
+    let _ = writeln!(out, "- Model: {model}");
+    let _ = writeln!(out, "- Workspace: {workspace_name}");
+    let _ = writeln!(out, "- Mode: {}", format_agent_mode(summary.mode));
+    let _ = writeln!(out, "- Turns: {}", summary.turns);
+
+    let mut turn_number = 0_u32;
+    for event in &export.events {
+        render_session_event_markdown(&mut out, event, &mut turn_number);
+    }
+    out
+}
+
+fn render_session_event_markdown(
+    out: &mut String,
+    event: &crumb_agent::SessionEvent,
+    turn_number: &mut u32,
+) {
+    use std::fmt::Write as _;
+
+    match event {
+        crumb_agent::SessionEvent::SessionStarted { .. } => {}
+        crumb_agent::SessionEvent::TurnStarted {
+            at_ms,
+            request_bytes,
+            request_digest,
+        } => {
+            *turn_number += 1;
+            let short_digest: String = request_digest.chars().take(12).collect();
+            let _ = writeln!(
+                out,
+                "\n## Turn {turn_number} ({})\n",
+                format_export_timestamp_ms(*at_ms)
+            );
+            let _ = writeln!(
+                out,
+                "- User request (redacted, {request_bytes} bytes, digest {short_digest})"
+            );
+        }
+        crumb_agent::SessionEvent::MemoryRetrieved {
+            record_ids,
+            omitted,
+            ..
+        } => {
+            let _ = writeln!(
+                out,
+                "- Memory retrieved: {} record(s) ({omitted} omitted)",
+                record_ids.len()
+            );
+        }
+        crumb_agent::SessionEvent::ToolRequested { name, risk, .. } => {
+            let _ = writeln!(out, "- Tool `{name}` requested ({risk:?})");
+        }
+        crumb_agent::SessionEvent::ToolFinished {
+            name,
+            success,
+            output_bytes,
+            ..
+        } => {
+            let outcome = if *success { "succeeded" } else { "failed" };
+            let _ = writeln!(out, "- Tool `{name}` {outcome} ({output_bytes} bytes)");
+        }
+        crumb_agent::SessionEvent::TurnFinished {
+            status,
+            steps,
+            tool_calls,
+            ..
+        } => {
+            let _ = writeln!(
+                out,
+                "- Turn {} ({steps} step(s), {tool_calls} tool call(s))",
+                format_turn_status(*status)
+            );
+        }
+        crumb_agent::SessionEvent::ModeChanged { mode, .. } => {
+            let _ = writeln!(out, "- Mode changed to {}", format_agent_mode(*mode));
+        }
+        crumb_agent::SessionEvent::ModelSelected {
+            provider,
+            model,
+            reasoning_effort,
+            ..
+        } => match reasoning_effort {
+            Some(effort) => {
+                let _ = writeln!(out, "- Model selected: {provider}/{model} ({effort})");
+            }
+            None => {
+                let _ = writeln!(out, "- Model selected: {provider}/{model}");
+            }
+        },
+    }
+}
+
+fn export_session_markdown_command(
+    command: &str,
+    cwd: &Path,
+    runtime: Option<&AgentRuntime>,
+    writer: &mut dyn Write,
+) -> Result<()> {
+    let root = sessions_view::session_root(cwd);
+    let arguments = command.split_whitespace().skip(1).collect::<Vec<_>>();
+    let active_id = runtime.and_then(AgentRuntime::active_session_id);
+    let (id, destination) = match arguments.as_slice() {
+        [] => {
+            let id = active_id
+                .context("no active session; pass a session id: /export <session-id> [path]")?
+                .to_owned();
+            let path = cwd.join(format!("crumb-session-{id}.md"));
+            (id, path)
+        }
+        [single] => {
+            let is_known_session = crumb_agent::SessionId::new(*single).is_ok()
+                && crumb_agent::session_summary(&root, single).is_ok();
+            if is_known_session {
+                let id = (*single).to_owned();
+                let path = cwd.join(format!("crumb-session-{id}.md"));
+                (id, path)
+            } else {
+                let id = active_id
+                    .context("no active session; pass a session id: /export <session-id> [path]")?
+                    .to_owned();
+                let path = resolve_markdown_export_path(cwd, single);
+                (id, path)
+            }
+        }
+        [id, path] => ((*id).to_owned(), resolve_markdown_export_path(cwd, path)),
+        _ => bail!("usage: /export [session-id] [path]"),
+    };
+
+    let export = export_session(&root, &id)?;
+    let markdown = render_session_markdown(&export);
+    if let Some(parent) = destination.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create directory {}", parent.display()))?;
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&destination)
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                anyhow!(
+                    "{} already exists; refusing to overwrite without confirmation",
+                    destination.display()
+                )
+            } else {
+                anyhow!(error).context(format!("failed to create export {}", destination.display()))
+            }
+        })?;
+    file.write_all(markdown.as_bytes())
+        .with_context(|| format!("failed to write export {}", destination.display()))?;
+    writeln!(
+        writer,
+        "◆ Exported session {id} to {}",
+        destination.display()
+    )?;
+    Ok(())
+}
+
+fn resolve_markdown_export_path(cwd: &Path, raw: &str) -> PathBuf {
+    let candidate = Path::new(raw);
+    if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        cwd.join(candidate)
+    }
 }
 
 /// After a resume, names the request that was cut off and how to continue it.
@@ -16250,24 +16504,25 @@ mod tests {
         composer_visual_rows, configure_permissions, configure_plugin, crumb_keybindings,
         edit_approval_preview, edit_diff_body, effort_display_name, effort_wire_name,
         ensure_single_release_skill_install, exact_skill_manifest_url, exact_skill_run_config,
-        failed_command_recovery, finished_tool_activity, fixed_footer_frame,
-        follow_up_composer_row, follow_up_cursor_sequence, format_peer_discarded_file,
-        format_peer_imported_file, format_peer_inbox, format_peer_inspection,
-        format_peer_quarantined_file, format_peer_task, handle_skill_command,
-        initial_agent_activity, install_marketplace_package, load_exact_skill_manifest,
-        marketplace_update_blocker, new_content_marker_row, normalize_bundled_skill_install,
-        openrouter_preset, parse_acp_command, parse_cli_skill_run, parse_credential_reference,
-        parse_exec_request, parse_interactive_skill_run, parse_paused_submission,
-        parse_provider_header, parse_resume_session_argument, read_agent_config,
-        read_bounded_response, register_local_skill, render_skill_discovery_search,
-        resolve_memory_keep, sandbox_status, sanitize_completion_menu_body,
-        sanitize_transcript_output, select_discovery_skill, select_text_model, selecting_text,
-        set_skill_enabled, shell_blast_radius, shell_tool_config, should_auto_enable_rtk,
-        show_graph, show_instance, show_marketplace, show_memory, show_profile_with_stores,
-        status_tone_for_output, stream_event, suggestion_width, transcript_activity_row,
-        unregister_local_skill, validate_marketplace_path, validate_marketplace_response,
-        visible_tool_activity, workspace_read_host, write_block_with_line_break,
-        write_bounded_response_delta_for_width, write_stream_event,
+        export_session_markdown_command, failed_command_recovery, finished_tool_activity,
+        fixed_footer_frame, follow_up_composer_row, follow_up_cursor_sequence,
+        format_peer_discarded_file, format_peer_imported_file, format_peer_inbox,
+        format_peer_inspection, format_peer_quarantined_file, format_peer_task,
+        handle_skill_command, initial_agent_activity, install_marketplace_package,
+        load_exact_skill_manifest, marketplace_update_blocker, new_content_marker_row,
+        normalize_bundled_skill_install, openrouter_preset, parse_acp_command, parse_cli_skill_run,
+        parse_credential_reference, parse_exec_request, parse_interactive_skill_run,
+        parse_paused_submission, parse_provider_header, parse_resume_session_argument,
+        read_agent_config, read_bounded_response, register_local_skill, render_session_markdown,
+        render_skill_discovery_search, resolve_memory_keep, sandbox_status,
+        sanitize_completion_menu_body, sanitize_transcript_output, select_discovery_skill,
+        select_text_model, selecting_text, set_skill_enabled, shell_blast_radius,
+        shell_tool_config, should_auto_enable_rtk, show_graph, show_instance, show_marketplace,
+        show_memory, show_profile_with_stores, show_slash_help, status_tone_for_output,
+        stream_event, suggestion_width, transcript_activity_row, unregister_local_skill,
+        validate_marketplace_path, validate_marketplace_response, visible_tool_activity,
+        workspace_read_host, write_block_with_line_break, write_bounded_response_delta_for_width,
+        write_stream_event,
     };
     use super::{
         POLLINATIONS_CONNECTORS_ID, POLLINATIONS_CONNECTORS_SETUP, POLLINATIONS_CONNECTORS_URL,
@@ -18976,5 +19231,132 @@ mod tests {
             enabled: false,
         });
         assert!(!should_auto_enable_rtk(&config));
+    }
+
+    #[test]
+    fn session_markdown_export_renders_redacted_export() {
+        use crumb_agent::{
+            AgentMode, RiskClass, SessionEvent, SessionExport, SessionId, SessionSummary,
+            TurnStatus,
+        };
+
+        let workspace = tempfile::tempdir().expect("workspace");
+        let project = workspace.path().join("my-repo");
+        std::fs::create_dir_all(&project).expect("project dir");
+
+        let fixed_export = SessionExport {
+            summary: SessionSummary {
+                id: SessionId::new("sess-1").expect("id"),
+                label: Some("Debug build".to_owned()),
+                archived: false,
+                workspace: project,
+                mode: AgentMode::Auto,
+                started_at_ms: 1_700_000_000_000,
+                last_event_at_ms: 1_700_000_005_000,
+                turns: 1,
+                last_status: Some(TurnStatus::Complete),
+            },
+            events: vec![
+                SessionEvent::ModelSelected {
+                    at_ms: 1_700_000_000_000,
+                    provider: "openai".to_owned(),
+                    model: "gpt-5".to_owned(),
+                    reasoning_effort: Some("high".to_owned()),
+                },
+                SessionEvent::TurnStarted {
+                    at_ms: 1_700_000_001_000,
+                    request_bytes: 42,
+                    request_digest: "abcdef0123456789deadbeef".to_owned(),
+                },
+                SessionEvent::ToolRequested {
+                    at_ms: 1_700_000_002_000,
+                    name: "read_file".to_owned(),
+                    risk: RiskClass::ReadOnly,
+                    arguments_digest: "112233445566".to_owned(),
+                },
+                SessionEvent::ToolFinished {
+                    at_ms: 1_700_000_003_000,
+                    name: "read_file".to_owned(),
+                    success: true,
+                    output_bytes: 128,
+                },
+                SessionEvent::TurnFinished {
+                    at_ms: 1_700_000_005_000,
+                    status: TurnStatus::Complete,
+                    steps: 2,
+                    tool_calls: 1,
+                },
+            ],
+        };
+
+        let rendered = render_session_markdown(&fixed_export);
+        assert!(rendered.starts_with("# Session sess-1 — Debug build\n"));
+        assert!(rendered.contains("- Date: 2023-11-14T22:13:20Z\n"));
+        assert!(rendered.contains("- Model: openai/gpt-5 (high)\n"));
+        assert!(rendered.contains("- Workspace: my-repo\n"));
+        assert!(rendered.contains("- Mode: auto\n"));
+        assert!(rendered.contains("- Turns: 1\n"));
+        assert!(rendered.contains("## Turn 1 (2023-11-14T22:13:21Z)\n"));
+        assert!(rendered.contains("- User request (redacted, 42 bytes, digest abcdef012345)\n"));
+        assert!(rendered.contains("- Tool `read_file` requested (ReadOnly)\n"));
+        assert!(rendered.contains("- Tool `read_file` succeeded (128 bytes)\n"));
+        assert!(rendered.contains("- Turn complete (2 step(s), 1 tool call(s))\n"));
+    }
+
+    #[test]
+    fn export_command_writes_markdown_without_overwriting_and_appears_in_help() {
+        use crumb_agent::{AgentMode, SessionEvent, SessionId, SessionJournal, TurnStatus};
+
+        let workspace = tempfile::tempdir().expect("workspace");
+        let project = workspace.path().join("my-repo");
+        std::fs::create_dir_all(&project).expect("project dir");
+
+        let root = crate::sessions_view::session_root(&project);
+        let file_id = SessionId::new("sess-file").expect("id");
+        let mut journal = SessionJournal::open(&root, &file_id).expect("open journal");
+        journal
+            .append(&SessionEvent::SessionStarted {
+                at_ms: 1_700_000_000_000,
+                session_id: file_id,
+                workspace: project.clone(),
+                mode: AgentMode::Auto,
+            })
+            .expect("record start");
+        journal
+            .append(&SessionEvent::TurnStarted {
+                at_ms: 1_700_000_001_000,
+                request_bytes: 25,
+                request_digest: "deadbeef12345678".to_owned(),
+            })
+            .expect("record turn");
+        journal
+            .append(&SessionEvent::TurnFinished {
+                at_ms: 1_700_000_002_000,
+                status: TurnStatus::Complete,
+                steps: 1,
+                tool_calls: 0,
+            })
+            .expect("finish turn");
+
+        let mut output = Vec::new();
+        export_session_markdown_command("/export sess-file", &project, None, &mut output)
+            .expect("export to default path");
+        let default_file = project.join("crumb-session-sess-file.md");
+        assert!(default_file.exists());
+        let file_contents = std::fs::read_to_string(&default_file).expect("read exported md");
+        assert!(file_contents.contains("# Session sess-file"));
+        assert!(String::from_utf8_lossy(&output).contains("crumb-session-sess-file.md"));
+
+        let overwrite = export_session_markdown_command(
+            "/export sess-file crumb-session-sess-file.md",
+            &project,
+            None,
+            &mut Vec::new(),
+        );
+        assert!(overwrite.is_err(), "must not overwrite existing file");
+
+        let mut help = Vec::new();
+        show_slash_help(&mut help).expect("help");
+        assert!(String::from_utf8_lossy(&help).contains("/export"));
     }
 }
