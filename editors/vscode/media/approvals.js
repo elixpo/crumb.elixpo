@@ -21,7 +21,7 @@
 
   function addCard(message) {
     const card = element("div", "approval");
-    card.tabIndex = -1;
+    card.tabIndex = 0;
     card.setAttribute("role", "group");
     card.setAttribute("aria-label", "Crumb asks to run " + message.title);
 
@@ -91,11 +91,9 @@
     });
 
     cards.set(message.id, { card, actions, reviews });
+    // The card never takes focus by itself, so a key meant for the message
+    // box cannot answer it. Click a button, or focus the card for the keys.
     chat.addBlock(card);
-    // Take the keyboard unless the user is in the middle of typing a message.
-    if (!(document.activeElement === input && input.value)) {
-      card.focus();
-    }
   }
 
   function choose(id, optionId) {
@@ -122,7 +120,7 @@
     for (const review of entry.reviews) {
       review.remove();
     }
-    entry.card.dataset.state = /denied|cancelled/i.test(message.outcome) ? "denied" : "allowed";
+    entry.card.dataset.state = /denied|expired/i.test(message.outcome) ? "denied" : "allowed";
     entry.card.appendChild(element("div", "approval-outcome", message.outcome));
     if (hadFocus) {
       input.focus();

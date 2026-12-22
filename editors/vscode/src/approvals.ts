@@ -170,7 +170,7 @@ export class Approvals implements vscode.Disposable {
   /** Answers every waiting card with `cancelled`. */
   cancelAll(): void {
     for (const id of [...this.pending.keys()]) {
-      this.finish(id, undefined, "Request cancelled");
+      this.finish(id, undefined, "Request expired");
     }
   }
 

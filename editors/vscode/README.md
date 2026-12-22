@@ -36,10 +36,12 @@ or the files it changes. The buttons use the terminal's wording:
   in Crumb's own settings. Crumb offers it only for tools it can remember.
 - **Deny** (`n` or Esc) rejects the call.
 
-The card takes keyboard focus when it appears, unless you are typing a
-message. Once answered, it shows the outcome, for example "Tool allowed
-once". Stopping the turn, starting a new session or closing the view
-cancels any card that is still waiting, and Crumb treats that as a denial.
+The card never takes keyboard focus by itself, so typing in the message
+box cannot answer it. Click a button, or click the card (or Tab to it) to
+use the keys. Once answered, it shows the outcome, for example "Tool
+allowed once". Stopping the turn, starting a new session or closing the
+view expires any card that is still waiting ("Request expired"), and Crumb
+treats that as a denial.
 If the chat is hidden when a request arrives, a notification with a
 **Show** button opens it.
 
