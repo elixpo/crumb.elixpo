@@ -113,6 +113,13 @@ mod custom_agents;
 mod custom_commands;
 mod device_auth;
 mod discord;
+// Inbound Discord turns (#572, milestone 3). A follow-up wires this to the
+// Gateway client and the `/discord` command; until then only tests use it.
+#[allow(
+    dead_code,
+    reason = "wired to the Discord Gateway client in a follow-up"
+)]
+mod discord_inbound;
 mod hooks;
 mod init_command;
 mod mcp_command;
