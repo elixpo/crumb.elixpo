@@ -279,6 +279,7 @@ exec options:
   --resume <session-id>         Continue a saved session
   --model <provider>/<model>    Use a configured model for this turn
   --approvals always-ask|sensitive-only|full-access
+  --max-steps <n>               Stop the turn after at most n model steps
 
 Project settings live in .crumb/agent.json; Crumb also follows AGENTS.md.
 Docs and issues: https://github.com/elixpo/crumb.elixpo
@@ -476,7 +477,8 @@ enum ExecOutput {
 
 const EXEC_USAGE: &str = "usage: crumb exec [--json | --stream-json] [--resume <session-id>] \
                           [--model <provider>/<model>] \
-                          [--approvals always-ask|sensitive-only|full-access] [--] <request>";
+                          [--approvals always-ask|sensitive-only|full-access] \
+                          [--max-steps <n>] [--] <request>";
 
 /// Environment variables that point `crumb exec` at an OpenAI-compatible
 /// endpoint for one turn, as harness runners do with a local relay. The key
@@ -497,6 +499,8 @@ struct ExecRequest {
     model: Option<(String, String)>,
     /// The approval mode for this turn, set by whoever launches Crumb.
     approvals: Option<ApprovalMode>,
+    /// Lower the step limit for this turn, as CI runs do to bound cost.
+    max_steps: Option<u32>,
     request: String,
 }
 
@@ -519,6 +523,7 @@ fn parse_exec_request(arguments: &[OsString]) -> Result<Option<ExecCommand>> {
     let mut resume = None;
     let mut model = None;
     let mut approvals = None;
+    let mut max_steps = None;
     let mut rest = arguments[1..].iter();
     let mut request = Vec::new();
     while let Some(argument) = rest.next() {
@@ -527,7 +532,7 @@ fn parse_exec_request(arguments: &[OsString]) -> Result<Option<ExecCommand>> {
             .context("exec request arguments must be UTF-8")?;
         // `--option=value` is the same as `--option value`.
         let (argument, inline_value) = match argument.split_once('=') {
-            Some((option @ ("--resume" | "--model" | "--approvals"), value)) => {
+            Some((option @ ("--resume" | "--model" | "--approvals" | "--max-steps"), value)) => {
                 (option, Some(value))
             }
             _ => (argument, None),
@@ -536,7 +541,7 @@ fn parse_exec_request(arguments: &[OsString]) -> Result<Option<ExecCommand>> {
             "--help" | "-h" if inline_value.is_none() => return Ok(Some(ExecCommand::Help)),
             "--json" => output = ExecOutput::Json,
             "--stream-json" => output = ExecOutput::StreamJson,
-            "--resume" | "--model" | "--approvals" => {
+            "--resume" | "--model" | "--approvals" | "--max-steps" => {
                 let value = inline_value
                     .or_else(|| rest.next().and_then(|value| value.to_str()))
                     .map(str::trim)
@@ -548,6 +553,16 @@ fn parse_exec_request(arguments: &[OsString]) -> Result<Option<ExecCommand>> {
                     approvals = Some(parse_approval_flag(value).with_context(|| {
                         format!("unknown approval mode `{value}`; {EXEC_USAGE}")
                     })?);
+                } else if argument == "--max-steps" {
+                    max_steps = Some(
+                        value
+                            .parse::<u32>()
+                            .ok()
+                            .filter(|steps| *steps > 0)
+                            .with_context(|| {
+                                format!("--max-steps expects a positive number; {EXEC_USAGE}")
+                            })?,
+                    );
                 } else {
                     let (provider, name) = value
                         .split_once('/')
@@ -583,6 +598,7 @@ fn parse_exec_request(arguments: &[OsString]) -> Result<Option<ExecCommand>> {
         resume,
         model,
         approvals,
+        max_steps,
         request,
     })))
 }
@@ -712,6 +728,9 @@ fn apply_exec_overrides(
     }
     if let Some(mode) = exec.approvals {
         config.permissions.mode = mode;
+    }
+    if let Some(steps) = exec.max_steps {
+        config.limits.max_steps = steps;
     }
     Ok(())
 }
@@ -16458,6 +16477,7 @@ mod tests {
                 resume: None,
                 model: None,
                 approvals: None,
+                max_steps: None,
                 request: text.to_owned(),
             }))
         };
@@ -16500,6 +16520,7 @@ mod tests {
                 resume: resume.map(str::to_owned),
                 model: model.map(|(provider, name)| (provider.to_owned(), name.to_owned())),
                 approvals: None,
+                max_steps: None,
                 request: text.to_owned(),
             })
         };
@@ -16555,6 +16576,13 @@ mod tests {
         assert_eq!(full.approvals, Some(ApprovalMode::FullAccess));
         assert!(parse(&["exec", "--approvals", "yolo", "task"]).is_err());
 
+        let bounded = parse(&["exec", "--max-steps", "12", "task"])
+            .unwrap()
+            .expect("exec action");
+        assert_eq!(bounded.max_steps, Some(12));
+        assert!(parse(&["exec", "--max-steps", "0", "task"]).is_err());
+        assert!(parse(&["exec", "--max-steps=many", "task"]).is_err());
+
         // `--option=value` sets the option instead of starting the request.
         let inline = parse(&[
             "exec",
@@ -16594,6 +16622,7 @@ mod tests {
             resume: None,
             model: model.map(|(provider, name)| (provider.to_owned(), name.to_owned())),
             approvals,
+            max_steps: None,
             request: "task".to_owned(),
         };
         let env = |name: &str| match name {

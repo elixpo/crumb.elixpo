@@ -40,7 +40,8 @@ calls a model, so it needs a provider.
 ```bash
 crumb exec [--json | --stream-json] [--resume <session-id>] \
   [--model <provider>/<model>] \
-  [--approvals always-ask|sensitive-only|full-access] [--] <request>
+  [--approvals always-ask|sensitive-only|full-access] \
+  [--max-steps <n>] [--] <request>
 ```
 
 ```bash
@@ -48,7 +49,9 @@ crumb exec -- "fix the failing test in crates/api"
 ```
 
 `--json` prints one JSON object and `--stream-json` prints one JSON event per
-line. `crumb exec --help` prints the usage line. See
+line. `--max-steps <n>` lowers the turn's step limit (default 60, set in
+`.crumb/agent.json` as `limits.max_steps`), as CI runs do to bound cost.
+`crumb exec --help` prints the usage line. See
 [Use it from other agents](../../README.md#use-it-from-other-agents) for the
 event types and for pointing a turn at another endpoint, and
 [Environment variables](environment.md) for `CRUMB_EXEC_BASE_URL` and related
