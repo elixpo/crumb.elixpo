@@ -176,7 +176,8 @@ to `settings.json`:
 
 Crumb's text, reasoning and tool calls (with their output) stream into the
 editor, approvals appear there as permission prompts, and sessions can be
-listed and resumed. Add `--approvals always-ask|sensitive-only|full-access`
+listed and resumed. The agent's task list shows as the editor's plan, and your
+[custom commands](docs/guides/custom-commands.md) are offered as `/` commands. Add `--approvals always-ask|sensitive-only|full-access`
 to `args` to override the workspace's approval policy. Crumb speaks ACP v1;
 image and audio prompts, and MCP servers offered by the editor, are not
 supported yet.

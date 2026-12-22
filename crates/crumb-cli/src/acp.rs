@@ -6,7 +6,9 @@
 //! notifications, approvals become `session/request_permission` requests to
 //! the editor, and `session/cancel` cancels the turn. Crumb's file edits
 //! carry a `diff` so the editor can show them, before approval when one is
-//! needed and once they are done. stdout carries protocol
+//! needed and once they are done. The agent's task list is sent as the
+//! session's `plan`, and the workspace's custom commands are offered as `/`
+//! commands that expand as they do in the terminal. stdout carries protocol
 //! messages only; diagnostics go to stderr.
 //!
 //! The protocol loop is written against [`AcpBackend`] so that it can be
@@ -224,8 +226,7 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
                 if method == "session/prompt" {
                     return self.prompt(&id, &params, incoming);
                 }
-                let reply = self.request(&method, &params);
-                self.reply(&id, reply)
+                self.answer(&id, &method, &params)
             }
             Incoming::Invalid(error) => self.send(&error),
             // Notifications outside a turn (a late cancel) and stray
@@ -284,9 +285,55 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
         }
     }
 
+    /// Answers a request; a session that opened also gets its commands.
+    fn answer(&mut self, id: &Value, method: &str, params: &Value) -> Result<()> {
+        let reply = self.request(method, params);
+        let opened = match &reply {
+            Ok(result) if matches!(method, "session/new" | "session/resume" | "session/load") => {
+                result
+                    .get("sessionId")
+                    .or_else(|| params.get("sessionId"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            }
+            _ => None,
+        };
+        self.reply(id, reply)?;
+        if let Some(session) = opened {
+            self.announce_commands(&session)?;
+        }
+        Ok(())
+    }
+
+    /// Tells the editor which `/` commands work in a session's prompts: the
+    /// workspace's custom commands. Terminal-only commands are not listed.
+    fn announce_commands(&mut self, session: &str) -> Result<()> {
+        let Some(cwd) = self.backend.session_cwd(session) else {
+            return Ok(());
+        };
+        let commands = available_commands(&crate::custom_commands::load(&cwd).commands);
+        self.update(
+            session,
+            &json!({"sessionUpdate": "available_commands_update", "availableCommands": commands}),
+        )
+    }
+
+    /// A prompt that starts with a custom command becomes the command's
+    /// expanded prompt, as in the terminal; any other text is unchanged.
+    fn expand_command(&self, session: &str, text: String) -> Result<String, (i64, String)> {
+        let Some(cwd) = self.backend.session_cwd(session) else {
+            return Ok(text);
+        };
+        match crate::custom_commands::expand_input(&text, &cwd) {
+            Ok(expanded) => Ok(expanded.unwrap_or(text)),
+            Err(error) => Err((INVALID_PARAMS, format!("{error:#}"))),
+        }
+    }
+
     fn prompt(&mut self, id: &Value, params: &Value, incoming: &Receiver<Incoming>) -> Result<()> {
         let started = session_param(params).and_then(|session| {
             let text = prompt_text(params.get("prompt").unwrap_or(&Value::Null))?;
+            let text = self.expand_command(&session, text)?;
             let turn = self
                 .backend
                 .start_turn(&session, text)
@@ -341,8 +388,7 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
                         )?;
                     }
                     Incoming::Request { id, method, params } => {
-                        let reply = self.request(&method, &params);
-                        self.reply(&id, reply)?;
+                        self.answer(&id, &method, &params)?;
                     }
                     Incoming::Invalid(error) => self.send(&error)?,
                     Incoming::Notification { .. } => {}
@@ -615,6 +661,80 @@ pub(crate) fn prompt_text(blocks: &Value) -> Result<String, (i64, String)> {
     Ok(text)
 }
 
+/// ACP's `availableCommands` for Crumb's custom commands. A command with
+/// an empty prompt cannot run, so it is left out.
+pub(crate) fn available_commands(commands: &[crate::custom_commands::CustomCommand]) -> Value {
+    commands
+        .iter()
+        .filter(|command| !command.body.is_empty())
+        .map(|command| {
+            let mut entry = json!({
+                "name": command.name,
+                "description": command.description.as_deref().unwrap_or("Custom prompt"),
+            });
+            if let Some(hint) = &command.argument_hint {
+                entry["input"] = json!({"hint": hint});
+            }
+            entry
+        })
+        .collect()
+}
+
+/// The ACP `plan` for an `update_tasks` result. The harness reports the
+/// tool's text only, so the list is read back from the checklist that
+/// `crumb_agent::render_tasks` writes: a `Tasks N/M done` line, then one
+/// marked line per task. Anything else, such as an error, gives no plan.
+pub(crate) fn plan_update(tool: &str, output: &str) -> Option<Value> {
+    if tool != crumb_agent::UPDATE_TASKS {
+        return None;
+    }
+    let mut lines = output.lines();
+    let total = lines
+        .next()?
+        .strip_prefix("Tasks ")?
+        .strip_suffix(" done")?
+        .split_once('/')?
+        .1
+        .parse::<usize>()
+        .ok()?;
+    let mut entries: Vec<(&str, String)> = Vec::new();
+    // A user hook's note follows a blank line.
+    for line in lines.take_while(|line| !line.is_empty()) {
+        match plan_entry(line) {
+            Some(entry) => entries.push(entry),
+            // A task written over several lines.
+            None => {
+                let (_, content) = entries.last_mut()?;
+                content.push('\n');
+                content.push_str(line);
+            }
+        }
+    }
+    (entries.len() == total).then(|| {
+        let entries = entries
+            .into_iter()
+            .map(|(status, content)| {
+                json!({"content": content, "priority": "medium", "status": status})
+            })
+            .collect::<Vec<_>>();
+        json!({"sessionUpdate": "plan", "entries": entries})
+    })
+}
+
+/// One checklist line as an ACP status and content. ACP has no blocked
+/// state, so a blocked task stays pending and says it is blocked.
+fn plan_entry(line: &str) -> Option<(&'static str, String)> {
+    let text = line.get(4..)?;
+    let (status, prefix) = match line.get(..4)? {
+        "[x] " => ("completed", ""),
+        "[~] " => ("in_progress", ""),
+        "[ ] " => ("pending", ""),
+        "[!] " => ("pending", "Blocked: "),
+        _ => return None,
+    };
+    Some((status, format!("{prefix}{text}")))
+}
+
 /// Gives Crumb's tool events the call ids ACP needs, pairing each finish
 /// with the earliest open call of the same tool.
 #[derive(Default)]
@@ -786,7 +906,11 @@ impl ToolCalls {
                 name,
                 content: Some(content),
                 ..
-            } => self.output(name, content).into_iter().collect(),
+            } => {
+                let mut updates: Vec<Value> = self.output(name, content).into_iter().collect();
+                updates.extend(plan_update(name, content));
+                updates
+            }
             // Crumb reports the change after the edit's finish and output.
             HarnessActivity::FileChanged { path, .. } => self
                 .edit_id()
@@ -1771,6 +1895,144 @@ mod tests {
         assert_eq!(
             *decision.lock().unwrap(),
             Some(PermissionChoice::AllowAlways)
+        );
+    }
+
+    #[test]
+    fn task_list_changes_become_full_plans() {
+        let tasks = vec![
+            crumb_agent::Task {
+                content: "Read the failing test".to_owned(),
+                status: crumb_agent::TaskStatus::Completed,
+                note: None,
+            },
+            crumb_agent::Task {
+                content: "Fix the parser".to_owned(),
+                status: crumb_agent::TaskStatus::InProgress,
+                note: None,
+            },
+            crumb_agent::Task {
+                content: "Run the suite".to_owned(),
+                status: crumb_agent::TaskStatus::Pending,
+                note: None,
+            },
+            crumb_agent::Task {
+                content: "Deploy".to_owned(),
+                status: crumb_agent::TaskStatus::Blocked,
+                note: Some("needs credentials".to_owned()),
+            },
+        ];
+        // A user hook's note after the list is not a task.
+        let output = format!(
+            "{}\n\nUser hook: checked",
+            crumb_agent::render_tasks(&tasks)
+        );
+        let mut tools = ToolCalls::default();
+        tools.updates(&HarnessActivity::ToolStarted {
+            name: crumb_agent::UPDATE_TASKS.to_owned(),
+            detail: None,
+        });
+        tools.updates(&HarnessActivity::ToolFinished {
+            name: crumb_agent::UPDATE_TASKS.to_owned(),
+            success: true,
+        });
+        let updates = tools.updates(&HarnessActivity::ToolOutput {
+            name: crumb_agent::UPDATE_TASKS.to_owned(),
+            bytes: None,
+            content: Some(output),
+        });
+        assert_eq!(updates[0]["sessionUpdate"], "tool_call_update");
+        let entry = |content: &str, status: &str| json!({"content": content, "priority": "medium", "status": status});
+        assert_eq!(
+            updates[1],
+            json!({"sessionUpdate": "plan", "entries": [
+                entry("Read the failing test", "completed"),
+                entry("Fix the parser", "in_progress"),
+                entry("Run the suite", "pending"),
+                entry("Blocked: Deploy (needs credentials)", "pending"),
+            ]})
+        );
+        // An emptied list clears the editor's plan.
+        assert_eq!(
+            plan_update(crumb_agent::UPDATE_TASKS, &crumb_agent::render_tasks(&[])),
+            Some(json!({"sessionUpdate": "plan", "entries": []}))
+        );
+        // Errors, other tools and truncated lists give no plan.
+        assert!(plan_update(crumb_agent::UPDATE_TASKS, "keep the list to 40 tasks").is_none());
+        assert!(plan_update("read_file", "Tasks 0/0 done").is_none());
+        assert!(plan_update(crumb_agent::UPDATE_TASKS, "Tasks 0/2 done\n[ ] one").is_none());
+    }
+
+    #[test]
+    fn custom_commands_are_offered_and_expanded() {
+        let workspace = tempfile::tempdir().unwrap();
+        let cwd = std::fs::canonicalize(workspace.path()).unwrap();
+        let commands = cwd.join(".crumb/commands");
+        std::fs::create_dir_all(commands.join("git")).unwrap();
+        std::fs::write(
+            commands.join("acp-explain.md"),
+            "---\ndescription: Explain a file\nargument-hint: <path>\n---\nExplain $1 simply.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            commands.join("git/acp-commit.md"),
+            "Write a commit message.",
+        )
+        .unwrap();
+        std::fs::write(commands.join("acp-empty.md"), "").unwrap();
+        let backend = FakeBackend {
+            cwd: Some(cwd.clone()),
+            ..FakeBackend::default()
+        };
+        let prompts = Arc::clone(&backend.prompts);
+        let editor = Editor::start(backend);
+        let cwd_text = cwd.display().to_string();
+        editor.request(0, "session/new", json!({"cwd": cwd_text, "mcpServers": []}));
+        assert_eq!(editor.next()["result"]["sessionId"], "s1");
+        let offered = editor.next();
+        editor.request(
+            1,
+            "session/resume",
+            json!({"sessionId": "s7", "cwd": cwd_text}),
+        );
+        assert_eq!(editor.next()["result"], json!({}));
+        let resumed = editor.next();
+        editor.request(
+            2,
+            "session/prompt",
+            text_prompt("s1", "/acp-explain src/lib.rs"),
+        );
+        editor.until_response(2);
+        editor.request(3, "session/prompt", text_prompt("s1", "/vim"));
+        editor.until_response(3);
+        editor.close();
+        assert_eq!(offered["method"], "session/update");
+        assert_eq!(offered["params"]["sessionId"], "s1");
+        assert_eq!(resumed["params"]["sessionId"], "s7");
+        let update = &offered["params"]["update"];
+        assert_eq!(update["sessionUpdate"], "available_commands_update");
+        assert_eq!(resumed["params"]["update"], *update);
+        let listed = update["availableCommands"].as_array().unwrap();
+        let find = |name: &str| listed.iter().find(|command| command["name"] == name);
+        assert_eq!(
+            find("acp-explain"),
+            Some(&json!({
+                "name": "acp-explain",
+                "description": "Explain a file",
+                "input": {"hint": "<path>"},
+            }))
+        );
+        assert_eq!(
+            find("git:acp-commit"),
+            Some(&json!({"name": "git:acp-commit", "description": "Custom prompt"}))
+        );
+        // An empty command cannot run; terminal commands such as /vim are
+        // not offered.
+        assert!(find("acp-empty").is_none());
+        assert!(find("vim").is_none());
+        assert_eq!(
+            *prompts.lock().unwrap(),
+            ["Explain src/lib.rs simply.", "/vim"]
         );
     }
 
