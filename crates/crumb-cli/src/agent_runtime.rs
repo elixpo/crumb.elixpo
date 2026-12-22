@@ -37,6 +37,7 @@ use crumb_tools::register_current_time_tool;
 use sha2::{Digest, Sha256};
 
 use crate::compaction::{AUTO_KEEP_TURNS, COMMAND_KEEP_TURNS, CompactionNotice, Summariser};
+use crate::context_breakdown::LastRequest;
 use crate::provider_projection::project_provider;
 
 type TurnThreadResult = (AgentRuntime, Result<RunResult>);
@@ -555,6 +556,8 @@ pub struct AgentRuntime {
     jobs_slot: Arc<Mutex<Option<crumb_tools::BackgroundJobs>>>,
     /// Saves files' previous content per turn so `/rewind` can restore them.
     turn_checkpoints: crumb_tools::TurnCheckpoints,
+    /// What the last native request carried, for `/context`.
+    last_request: Option<LastRequest>,
 }
 
 /// Live state behind the agent map, safe to read from the terminal thread
@@ -807,6 +810,7 @@ struct SessionRuntimeState {
     provider_output_tokens: u64,
     last_response: Option<String>,
     compactions: u32,
+    last_request: Option<LastRequest>,
 }
 
 struct WarmSessionState {
@@ -1015,6 +1019,7 @@ impl AgentRuntime {
             team: crumb_harness::TeamRegistry::default(),
             jobs_slot: std::sync::Arc::default(),
             turn_checkpoints: crumb_tools::TurnCheckpoints::default(),
+            last_request: None,
         })
     }
 
@@ -1689,6 +1694,7 @@ impl AgentRuntime {
             provider_output_tokens: std::mem::take(&mut self.provider_output_tokens),
             last_response: self.last_response.take(),
             compactions: std::mem::take(&mut self.compactions),
+            last_request: self.last_request.take(),
         }
     }
 
@@ -1701,6 +1707,7 @@ impl AgentRuntime {
         self.provider_output_tokens = state.provider_output_tokens;
         self.last_response = state.last_response;
         self.compactions = state.compactions;
+        self.last_request = state.last_request;
     }
 
     /// Ensures a session exists and persists one typed context reference.
@@ -1741,6 +1748,11 @@ impl AgentRuntime {
             return Ok(Vec::new());
         };
         session_attachments(&session_root(session.workspace()), session.id().as_str())
+    }
+
+    /// What the last native request carried, until compaction changes it.
+    pub(crate) const fn last_request(&self) -> Option<&LastRequest> {
+        self.last_request.as_ref()
     }
 
     /// Returns estimated context, total session tokens, and compaction count.
@@ -2006,6 +2018,7 @@ impl AgentRuntime {
             &workspace,
             application.profile.as_ref(),
         );
+        let memory_bytes = memory.context.as_ref().map_or(0, String::len);
         if let Some(audit) = memory.audit {
             self.session
                 .as_mut()
@@ -2051,6 +2064,7 @@ impl AgentRuntime {
             TurnResources { tools, approvals },
             &mut on_activity,
         );
+        LastRequest::note_memory(&mut self.last_request, memory_bytes);
         let status = turn_status(&result, cancellation);
         let compacted = self.record_token_estimate(
             &prepared_request,
@@ -2120,6 +2134,7 @@ impl AgentRuntime {
             &workspace,
         )?;
         self.compactions = self.compactions.saturating_add(1);
+        self.last_request = None;
         if let Some(route) = route {
             let reset = context_token_budget(config, route).saturating_mul(16) / 100;
             self.context_tokens_estimate = self.context_tokens_estimate.min(reset);
@@ -2181,6 +2196,7 @@ impl AgentRuntime {
         resources: TurnResources,
         on_activity: &mut dyn FnMut(HarnessActivity) -> Result<()>,
     ) -> Result<RunResult> {
+        self.last_request = None;
         match turn
             .config
             .harness
@@ -2265,6 +2281,7 @@ impl AgentRuntime {
         let threshold = limit.saturating_mul(4) / 5;
         if auto_compaction && threshold > 0 && self.context_tokens_estimate >= threshold {
             self.context_tokens_estimate = limit.saturating_mul(16) / 100;
+            self.last_request = None;
             self.compactions = self.compactions.saturating_add(1);
             return true;
         }
@@ -2409,6 +2426,7 @@ impl AgentRuntime {
         }
         events.finish()?;
         let outcome = outcome.map_err(anyhow::Error::new)?;
+        self.last_request = Some(LastRequest::of(&outcome, request));
         Ok(RunResult {
             session_id: session_id.to_owned(),
             final_response: outcome.text,
@@ -4060,6 +4078,7 @@ mod tests {
             team: crumb_harness::TeamRegistry::default(),
             jobs_slot: std::sync::Arc::default(),
             turn_checkpoints: crumb_tools::TurnCheckpoints::default(),
+            last_request: None,
         }
     }
 

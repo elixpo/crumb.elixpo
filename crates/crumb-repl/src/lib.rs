@@ -109,7 +109,7 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     },
     SlashCommand {
         usage: "/context",
-        description: "show inline reference syntax",
+        description: "show what fills the context, and reference syntax",
     },
     SlashCommand {
         usage: "/history",

@@ -19,6 +19,7 @@ Start here if you are new: [Newcomer guide](NEWCOMERS.md).
 - [Account connector development](development/account-connector.md): the account connector and the Next.js site it runs on.
 - [Local background jobs](development/background-jobs.md): opt-in background work, kept separate from the interactive shell PTY.
 - [Conversation compaction](development/compaction.md): how `/compact` and automatic compaction summarise older turns.
+- [Context breakdown](development/context-breakdown.md): what `/context` reports about the context window and how it is measured.
 - [Coding-agent backends](development/coding-backends.md): installed coding-agent CLIs as optional, replaceable harnesses.
 - [Debian packaging](development/debian-packaging.md): the two Debian distribution tracks and how they differ.
 - [DeepSeek Harness adapter](development/deepseek-harness.md): the DeepSeek adapter and the output path it follows.
