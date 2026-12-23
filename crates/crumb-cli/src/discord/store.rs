@@ -102,11 +102,6 @@ pub(crate) fn set_setting(key: &str, value: Option<Value>) -> Result<()> {
     write_key(&path, key, value)
 }
 
-/// `~/.crumb`, for files the relay keeps next to the bot token.
-pub(crate) fn home() -> Option<PathBuf> {
-    crumb_home()
-}
-
 /// Whether the shell starts the bot by itself (`discord.autostart`).
 pub(crate) fn autostart() -> bool {
     settings_path().is_some_and(|path| {

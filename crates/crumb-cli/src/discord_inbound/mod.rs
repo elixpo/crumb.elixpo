@@ -251,7 +251,9 @@ impl InboundService {
                     .into_iter()
                     .collect(),
                 InteractionKind::Button { .. } | InteractionKind::ModalSubmit { .. } => {
-                    self.on_draft_interaction(&interaction);
+                    if !self.router.component(&interaction) {
+                        self.on_draft_interaction(&interaction);
+                    }
                     Vec::new()
                 }
                 InteractionKind::Other => Vec::new(),
@@ -290,7 +292,7 @@ impl InboundService {
             return Vec::new();
         }
         if caller == Caller::Denied {
-            self.route_message(&message);
+            self.route_message(&message, &home);
             return Vec::new();
         }
         let request = strip_bot_mention(&message.content, &bot);
@@ -389,10 +391,11 @@ impl InboundService {
 
     /// A mention or DM from someone the owner does not serve: asks the route
     /// hook, and replies (at most once an hour per person) when it says so.
-    fn route_message(&self, message: &InboundMessage) {
+    fn route_message(&self, message: &InboundMessage, home: &str) {
         let request = RouteRequest {
             guild_id: message.guild_id.clone(),
             channel_id: message.channel_id.clone(),
+            home_channel: home.to_owned(),
             author: message.author.clone(),
             kind: RouteKind::Message {
                 message_id: message.id.clone(),
@@ -425,6 +428,7 @@ impl InboundService {
         let request = RouteRequest {
             guild_id: interaction.guild_id.clone(),
             channel_id: channel_id.to_owned(),
+            home_channel: channel_id.to_owned(),
             author: interaction.user.clone(),
             kind: RouteKind::Command {
                 name: name.to_owned(),

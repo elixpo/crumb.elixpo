@@ -13,22 +13,25 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{BufRead, IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Once, PoisonError};
 
 use anyhow::Result;
 use tokio::sync::watch;
 
 use super::RelaySettings;
-use super::bot::{self, BotLink, ProjectRules, Report};
+use super::bot::{self, BotLink, BotParts, ConfigRules, Report};
 use super::client::RelayStatus;
 use super::consent::{AllowList, AllowedBot, consent_answer};
-use super::turns::IsolatedTurns;
+use super::turns::UnattendedTurns;
 use super::user::{
     self, ConsentRequest, Decision, DraftView, UserCore, UserInput, UserLink, UserSink,
 };
 use crate::discord::BotToken;
+use crate::discord::bridge::AuditLog;
 use crate::discord::rest::Rest;
+use crate::discord_inbound::Notify;
+use crate::discord_inbound::ports::ProjectConfig;
 
 #[derive(Default)]
 struct State {
@@ -188,7 +191,10 @@ fn run_user_role(place: &'static str, interactive: bool) {
         url,
         core,
         place,
-        Arc::new(IsolatedTurns::new(workspace)),
+        Arc::new(UnattendedTurns::new(
+            workspace,
+            settings.include_personal_memory,
+        )),
         Arc::new(ShellSink),
         stop,
     );
@@ -206,10 +212,14 @@ fn run_user_role(place: &'static str, interactive: bool) {
 }
 
 /// The bot role for a Gateway client, when `discord.relay` is on: the link
-/// to feed Gateway updates into, and the future to run next to the client.
-/// `None` when routing is off or cannot start; the reason is reported once.
+/// to feed Gateway updates into and route through, and the future to run
+/// next to the client. The owner's rules come from the `.crumb/discord.json`
+/// found from `start`, and posts are audited in `crumb_dir`. `None` when
+/// routing is off or cannot start; the reason is reported once.
 pub(crate) fn bot_role(
-    token: BotToken,
+    token: &BotToken,
+    start: &Path,
+    crumb_dir: &Path,
     stop: watch::Receiver<bool>,
     report: Box<dyn FnMut(Report) + Send>,
 ) -> Option<(BotLink, impl Future<Output = ()>)> {
@@ -224,33 +234,33 @@ pub(crate) fn bot_role(
             return None;
         }
     };
-    let workspace = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let rules = Arc::new(ProjectRules::load(&workspace));
-    let rest = Rest::new(token).ok()?;
-    Some(bot::start(rest, url, rules, stop, report))
+    let parts = BotParts {
+        rest: Rest::new(token.clone()).ok()?,
+        rules: Arc::new(ConfigRules::new(Arc::new(ProjectConfig::new(start)))),
+        audit: Arc::new(AuditLog::new(crumb_dir.to_path_buf())),
+    };
+    Some(bot::start(parts, url, stop, report))
 }
 
-/// The shell's report handler for the bot role: one quiet notice per kind.
-pub(crate) fn shell_bot_report() -> Box<dyn FnMut(Report) + Send> {
-    Box::new(|report: Report| {
-        if let Some((kind, text)) = report_notice("bot", &report) {
-            notice_once(kind, text);
+/// The bot role's report handler: one quiet notice per kind, through the
+/// bot's own `notify` (the `serve` log, or the shell's notices).
+pub(crate) fn notify_report(notify: Notify) -> Box<dyn FnMut(Report) + Send> {
+    let mut shown = BTreeSet::new();
+    Box::new(move |report: Report| {
+        let notice = match &report {
+            Report::Status(RelayStatus::Connected) => Some((
+                "bot-connected",
+                "Discord relay: connected; other people's mentions go to their own Crumb"
+                    .to_owned(),
+            )),
+            _ => report_notice("bot", &report),
+        };
+        if let Some((kind, text)) = notice
+            && shown.insert(kind)
+        {
+            notify(&text);
         }
     })
-}
-
-/// A `serve` log line for a bot-role report: no names, text or tokens.
-pub(crate) fn serve_log_line(report: &Report) -> String {
-    let what = match report {
-        Report::Status(RelayStatus::Connecting) => "relay connecting".to_owned(),
-        Report::Status(RelayStatus::Connected) => "relay connected".to_owned(),
-        Report::Status(RelayStatus::Retrying { delay, reason }) => format!(
-            "relay: {reason}; reconnecting in {} s",
-            delay.as_secs().max(1)
-        ),
-        Report::Stopped(fatal) => format!("relay stopped: {fatal}"),
-    };
-    format!("{} {what}", chrono::Local::now().format("%H:%M:%S"))
 }
 
 /// Reads one answer line from the terminal.
@@ -368,8 +378,10 @@ pub(crate) fn status_line() -> String {
     )
 }
 
-/// Runs `/discord bots …`, `/discord drafts`, `/discord approve|edit|reject
-/// …`. `Ok(false)` when `words` is not one of them.
+/// Runs `/discord bots …` and the relay draft commands, `/discord draft
+/// rN`, `/discord approve|reject rN` and `/discord edit rN <text>`.
+/// `Ok(false)` for anything else, including the project's own draft ids,
+/// which are hex and never start with `r`.
 ///
 /// # Errors
 ///
@@ -401,10 +413,14 @@ pub(crate) fn handle_command(words: &[&str], writer: &mut dyn Write) -> Result<b
                 writeln!(writer, "Bot {id} is not on the list.")?;
             }
         }
-        ["drafts"] => list_drafts(writer)?,
-        ["approve", which] => decide(which, Decision::Approve, writer)?,
-        ["reject", which] => decide(which, Decision::Reject, writer)?,
-        ["edit", which, text @ ..] if !text.is_empty() => {
+        ["draft", which] if relay_number(which).is_some() => show_draft(which, writer)?,
+        ["approve", which] if relay_number(which).is_some() => {
+            decide(which, Decision::Approve, writer)?;
+        }
+        ["reject", which] if relay_number(which).is_some() => {
+            decide(which, Decision::Reject, writer)?;
+        }
+        ["edit", which, text @ ..] if relay_number(which).is_some() && !text.is_empty() => {
             decide(which, Decision::Edit(text.join(" ")), writer)?;
         }
         _ => return Ok(false),
@@ -433,15 +449,39 @@ fn list_bots(writer: &mut dyn Write) -> Result<()> {
     Ok(())
 }
 
-fn list_drafts(writer: &mut dyn Write) -> Result<()> {
+/// `r3` → 3: how relay drafts are numbered, apart from the project's own
+/// hex draft ids.
+fn relay_number(which: &str) -> Option<usize> {
+    which
+        .strip_prefix('r')?
+        .parse::<usize>()
+        .ok()
+        .filter(|number| *number > 0)
+}
+
+/// The relay drafts after the project's own in `/discord drafts`: replies
+/// this Crumb drafted for mentions other people's bots routed here. They
+/// live with the relay connection, not in `.crumb/discord-drafts.json`,
+/// since they are posted through the relay by request id, not by this
+/// computer's bot token. Nothing is printed when there are none.
+///
+/// # Errors
+///
+/// Fails when writing fails.
+pub(crate) fn list_drafts(writer: &mut dyn Write) -> Result<()> {
     let drafts: Vec<DraftView> = state().drafts.values().cloned().collect();
     if drafts.is_empty() {
-        writeln!(writer, "No Discord drafts are waiting.")?;
+        return Ok(());
     }
+    writeln!(
+        writer,
+        "{} routed draft(s) waiting (replies your Crumb drafted for other people's bots):",
+        drafts.len()
+    )?;
     for (index, view) in drafts.iter().enumerate() {
         writeln!(
             writer,
-            "{}. reply to {}{}",
+            "  r{}  reply to {}{}",
             index + 1,
             view.origin,
             if view.in_discord {
@@ -451,29 +491,41 @@ fn list_drafts(writer: &mut dyn Write) -> Result<()> {
             }
         )?;
         for line in crate::sanitize_terminal_text(&view.text, false).lines() {
-            writeln!(writer, "   │ {line}")?;
+            writeln!(writer, "      │ {line}")?;
         }
     }
-    if !drafts.is_empty() {
-        writeln!(
-            writer,
-            "usage: /discord approve <n> | edit <n> <text> | reject <n>"
-        )?;
+    writeln!(
+        writer,
+        "Post or discard with /discord approve|reject rN, or /discord edit rN <text>."
+    )?;
+    Ok(())
+}
+
+/// The relay draft `which` (`rN`), by its request id.
+fn relay_draft(which: &str) -> Option<DraftView> {
+    let index = relay_number(which)?.checked_sub(1)?;
+    state().drafts.values().nth(index).cloned()
+}
+
+fn show_draft(which: &str, writer: &mut dyn Write) -> Result<()> {
+    let Some(view) = relay_draft(which) else {
+        writeln!(writer, "No draft {which}; `/discord drafts` lists them.")?;
+        return Ok(());
+    };
+    writeln!(writer, "Draft {which} · reply to {}", view.origin)?;
+    for line in crate::sanitize_terminal_text(&view.text, false).lines() {
+        writeln!(writer, "  │ {line}")?;
     }
     Ok(())
 }
 
 fn decide(which: &str, decision: Decision, writer: &mut dyn Write) -> Result<()> {
-    let request_id = which
-        .parse::<usize>()
-        .ok()
-        .and_then(|number| state().drafts.keys().nth(number.checked_sub(1)?).cloned());
-    let Some(request_id) = request_id else {
+    let Some(view) = relay_draft(which) else {
         writeln!(writer, "No draft {which}; `/discord drafts` lists them.")?;
         return Ok(());
     };
     if send(UserInput::Decision {
-        request_id,
+        request_id: view.request_id,
         decision,
     }) {
         writeln!(writer, "◆ Sent.")?;

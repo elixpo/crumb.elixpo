@@ -6,29 +6,35 @@
 //! `role: "bot"` with the bot's id and the listed servers it is in (again
 //! whenever that list changes).
 //!
-//! - A mention or DM from someone other than the owner, in a listed server
-//!   and allowed channel ([`RouteDecision`]), becomes a `route` with recent
-//!   context. `route_result` then gets 👀 (`delivered`) or one short reply,
-//!   rate limited per person (`offline`, `unlinked`, `rate_limited`,
-//!   `unavailable`).
-//! - `post` passes the owner's channel allowlist and caps ([`BotRules`]),
-//!   is posted as a reply with no allowed mentions, is written to the audit
-//!   log, and answered with `post_result`.
+//! - The inbound service (`discord_inbound`) decides who is routed: someone
+//!   who is neither the owner nor in `allowed_users`, mentioning the bot in
+//!   a listed server and allowed channel, or DMing it. It asks the
+//!   [`RouteDecision`] hook, which [`RelayRouter`] implements: the message
+//!   becomes a `route` with recent context. `route_result` then gets 👀
+//!   (`delivered`) or one short reply, rate limited per person (`offline`,
+//!   `unlinked`, `rate_limited`, `unavailable`).
+//! - `post` passes the owner's channel allowlist from `.crumb/discord.json`
+//!   and a per-channel rate cap ([`ConfigRules`]), is posted as a reply with
+//!   no allowed mentions, is written to the project's audit log
+//!   (`.crumb/discord-audit.jsonl`, rule `relay-approved`), and answered
+//!   with `post_result`. The daily auto-post cap does not apply: the person
+//!   who asked approved this reply, so it is not an auto-post.
 //! - `request_buttons` DMs the person who asked Approve / Edit / Reject
-//!   buttons only they can press; presses go back as `button`.
+//!   buttons only they can press. Presses reach the inbound service like
+//!   every other interaction, which hands `crumb-relay:` ones to
+//!   [`RelayRouter`]; they go back as `button`.
 //! - `cancel` drops the request and its button DM.
 //!
 //! The owner's bot never holds anyone else's credentials, and it never
 //! treats `post` text as instructions. Nothing here logs Discord text.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::Path;
+use std::collections::{BTreeSet, HashMap};
+use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use serde::Deserialize;
+use reqwest::Method;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, watch};
 
 use super::client::{self, AccountTokens, Pipe, RelayStatus};
@@ -36,9 +42,15 @@ use super::protocol::{
     ButtonAction, ContextEntry, Message, PROTOCOL, Role, Route, RouteKind, RouteStatus, clip,
     fit_route, postable, request_id, valid_discord_id, valid_request_id,
 };
-use crate::discord::gateway::{Event, RELAY_CUSTOM_ID_PREFIX, RelayPress, Update};
+use crate::discord::gateway::{Event, Update};
 use crate::discord::rest::Rest;
-use crate::discord::{MessageInfo, attention};
+use crate::discord_inbound::access::strip_bot_mention;
+use crate::discord_inbound::drafts::{DraftAction, channel_post, content_hash};
+use crate::discord_inbound::events::{Interaction, InteractionKind};
+use crate::discord_inbound::ports::{
+    self, Clock as _, InboundConfigSource, PostAudit, PostRecord, RouteDecision, RouteOutcome,
+    RouteRequest, SystemClock,
+};
 
 /// How many earlier messages go along as context.
 const CONTEXT_MESSAGES: u8 = 20;
@@ -55,203 +67,59 @@ const MAX_TOLD: usize = 2000;
 /// 👀, percent-encoded for the reactions endpoint.
 const DELIVERED_EMOJI: &str = "%F0%9F%91%80";
 
+/// Custom ids of the approval buttons the bot role sends. The owner's own
+/// draft buttons use `crumb:draft:` instead.
+pub(crate) const RELAY_CUSTOM_ID_PREFIX: &str = "crumb-relay:";
+
 pub(crate) const OFFLINE_TEXT: &str = "Your Crumb isn't running, so it can't answer this. Start Crumb with Discord receiving on and ask again.";
 pub(crate) const RATE_LIMITED_TEXT: &str = "Too many requests right now; try again in a minute.";
 pub(crate) const UNAVAILABLE_TEXT: &str =
     "Crumb's relay is unavailable right now; try again later.";
-
-/// What happened to a mention or DM handed to [`RouteDecision::route`].
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum RouteOutcome {
-    /// Queued for the relay; the person's own Crumb answers.
-    Routed,
-    /// Not for the relay (routing off, the owner, a server or channel the
-    /// rules don't allow): handle it as before.
-    NotRouted,
-}
-
-/// The hook the inbound path calls for mentions and DMs from people other
-/// than the owner. Part I (`integrate/discord`) calls it from its inbound
-/// path; until then [`BotCore`] calls the same check for Gateway messages.
-pub(crate) trait RouteDecision: Send + Sync {
-    fn route(&self, event: &MessageInfo) -> RouteOutcome;
-}
-
-/// The owner's rules the bot role needs. Part I's `.crumb/discord.json`
-/// rules and auto-post caps replace [`ProjectRules`] behind this trait.
-pub(crate) trait BotRules: Send + Sync {
-    fn is_owner(&self, user_id: &str) -> bool;
-    /// The servers listed in the owner's configuration.
-    fn listed_guilds(&self) -> Vec<String>;
-    /// Whether a message here may be routed: a listed server and allowed
-    /// channel, or a DM (`guild_id` is `None`).
-    fn may_route(&self, guild_id: Option<&str>, channel_id: &str) -> bool;
-    /// Whether a reply may be posted here now; uses up a cap slot.
-    ///
-    /// # Errors
-    ///
-    /// The reason, for `post_result`.
-    fn check_post(&self, guild_id: Option<&str>, channel_id: &str) -> Result<(), String>;
-}
-
-/// The Discord calls the bot role makes, so tests can fake them.
-pub(crate) trait BotDiscord {
-    /// Up to [`CONTEXT_MESSAGES`] messages before `before`, oldest first.
-    async fn context(&self, channel_id: &str, before: &str) -> Vec<ContextEntry>;
-    /// A reply to `message_id` with no allowed mentions; the new id.
-    async fn reply(&self, channel_id: &str, message_id: &str, text: &str)
-    -> Result<String, String>;
-    async fn react(&self, channel_id: &str, message_id: &str);
-    /// DMs `user_id` the message `body`; the DM channel and message ids.
-    async fn dm(&self, user_id: &str, body: &Value) -> Result<(String, String), String>;
-    async fn delete(&self, channel_id: &str, message_id: &str);
-    async fn answer(&self, press: &RelayPress, body: &Value);
-}
-
-/// One line of the post audit log: ids and a content hash, never text.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct AuditLine {
-    pub request_id: String,
-    pub guild_id: Option<String>,
-    pub channel_id: String,
-    pub message_id: String,
-    /// Lowercase hex SHA-256 of the posted text.
-    pub content_sha256: String,
-}
-
-/// Where posts are recorded. Part I's audit log replaces [`FileAudit`].
-pub(crate) trait PostAudit: Send + Sync {
-    fn record(&self, line: &AuditLine);
-}
-
-/// Appends audit lines to `~/.crumb/discord/relay-posts.jsonl` (mode 0600).
-pub(crate) struct FileAudit;
-
-impl PostAudit for FileAudit {
-    fn record(&self, line: &AuditLine) {
-        use std::io::Write;
-        let Some(folder) = crate::discord::store::home().map(|home| home.join("discord")) else {
-            return;
-        };
-        if std::fs::create_dir_all(&folder).is_err() {
-            return;
-        }
-        let entry = json!({
-            "at": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-            "rule": "relay-approved",
-            "request_id": line.request_id,
-            "guild_id": line.guild_id,
-            "channel_id": line.channel_id,
-            "message_id": line.message_id,
-            "content_sha256": line.content_sha256,
-        });
-        let mut options = std::fs::OpenOptions::new();
-        options.create(true).append(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        if let Ok(mut file) = options.open(folder.join("relay-posts.jsonl")) {
-            let _ = writeln!(file, "{entry}");
-        }
-    }
-}
-
-/// The minimal rules from `.crumb/discord.json` in the folder `crumb
-/// discord serve` runs in: `owner_id` and each listed server's `channels`.
-/// A placeholder for Part I's full configuration; replies are also capped
-/// per channel ([`MAX_POSTS_PER_HOUR`], [`MIN_POST_GAP`]).
-#[derive(Debug, Default)]
-pub(crate) struct ProjectRules {
-    owner_id: String,
-    servers: BTreeMap<String, BTreeSet<String>>,
-    posts: Mutex<HashMap<String, Vec<Instant>>>,
-}
+/// The answer to `/ask` or `/summarize` from someone who is routed: the
+/// relay protocol carries mentions and DMs only.
+pub(crate) const COMMAND_TEXT: &str =
+    "Mention the bot with your question instead; your own Crumb answers it.";
 
 /// Routed replies one channel may get in an hour.
 pub(crate) const MAX_POSTS_PER_HOUR: usize = 20;
 /// The shortest gap between two routed replies in one channel.
 pub(crate) const MIN_POST_GAP: Duration = Duration::from_secs(3);
 
-#[derive(Deserialize, Default)]
-struct DiscordJson {
-    #[serde(default)]
-    owner_id: String,
-    #[serde(default)]
-    servers: BTreeMap<String, ServerJson>,
+/// The owner's rules the bot role needs.
+pub(crate) trait BotRules: Send + Sync {
+    /// The servers listed in the owner's configuration.
+    fn listed_guilds(&self) -> Vec<String>;
+    /// Whether a reply may be posted now in `home_channel` (the allowed
+    /// channel, or a thread's parent) of `guild_id`, or in a DM when
+    /// `guild_id` is `None`. Uses up a cap slot.
+    ///
+    /// # Errors
+    ///
+    /// The reason, for `post_result`.
+    fn check_post(&self, guild_id: Option<&str>, home_channel: &str) -> Result<(), String>;
 }
 
-#[derive(Deserialize, Default)]
-struct ServerJson {
-    #[serde(default)]
-    channels: Vec<String>,
+/// [`BotRules`] from the project's `.crumb/discord.json` (read fresh each
+/// time, through the one strict loader) and a per-channel rate cap:
+/// [`MAX_POSTS_PER_HOUR`] and [`MIN_POST_GAP`].
+pub(crate) struct ConfigRules {
+    config: Arc<dyn InboundConfigSource>,
+    posts: Mutex<HashMap<String, Vec<Instant>>>,
 }
 
-impl ProjectRules {
-    /// Parses a `discord.json`; placeholders and other non-ids are skipped.
-    pub(crate) fn from_json(text: &str) -> Self {
-        let parsed: DiscordJson = serde_json::from_str(text).unwrap_or_default();
-        let servers = parsed
-            .servers
-            .into_iter()
-            .filter(|(id, _)| valid_discord_id(id))
-            .map(|(id, server)| {
-                let channels = server
-                    .channels
-                    .into_iter()
-                    .filter(|channel| valid_discord_id(channel))
-                    .collect();
-                (id, channels)
-            })
-            .collect();
+impl ConfigRules {
+    pub(crate) fn new(config: Arc<dyn InboundConfigSource>) -> Self {
         Self {
-            owner_id: if valid_discord_id(&parsed.owner_id) {
-                parsed.owner_id
-            } else {
-                String::new()
-            },
-            servers,
+            config,
             posts: Mutex::new(HashMap::new()),
         }
     }
 
-    /// Reads `<workspace>/.crumb/discord.json`; empty rules (nothing is
-    /// routed) when it is missing or unreadable.
-    pub(crate) fn load(workspace: &Path) -> Self {
-        std::fs::read_to_string(workspace.join(".crumb").join("discord.json"))
-            .map(|text| Self::from_json(&text))
-            .unwrap_or_default()
-    }
-}
-
-impl BotRules for ProjectRules {
-    fn is_owner(&self, user_id: &str) -> bool {
-        !self.owner_id.is_empty() && self.owner_id == user_id
-    }
-
-    fn listed_guilds(&self) -> Vec<String> {
-        self.servers.keys().cloned().collect()
-    }
-
-    fn may_route(&self, guild_id: Option<&str>, channel_id: &str) -> bool {
-        match guild_id {
-            Some(guild) => self
-                .servers
-                .get(guild)
-                .is_some_and(|channels| channels.contains(channel_id)),
-            // DMs only once the owner has listed a server at all.
-            None => !self.servers.is_empty(),
-        }
-    }
-
-    fn check_post(&self, guild_id: Option<&str>, channel_id: &str) -> Result<(), String> {
-        if !self.may_route(guild_id, channel_id) {
-            return Err("channel not allowed".to_owned());
-        }
+    /// Takes a slot of `channel`'s cap.
+    fn take_slot(&self, channel: &str) -> Result<(), String> {
         let now = Instant::now();
         let mut posts = self.posts.lock().unwrap_or_else(PoisonError::into_inner);
-        let recent = posts.entry(channel_id.to_owned()).or_default();
+        let recent = posts.entry(channel.to_owned()).or_default();
         recent.retain(|at| now.duration_since(*at) < Duration::from_hours(1));
         if recent.len() >= MAX_POSTS_PER_HOUR {
             return Err("this channel's hourly reply cap is reached".to_owned());
@@ -267,35 +135,41 @@ impl BotRules for ProjectRules {
     }
 }
 
-/// Whether the bot role should route `message`: a mention of the bot or a
-/// DM to it, from a person who isn't the owner, where the rules allow it.
-pub(crate) fn should_route(rules: &dyn BotRules, bot_id: &str, message: &MessageInfo) -> bool {
-    !bot_id.is_empty()
-        && attention(message, bot_id).is_some()
-        && !rules.is_owner(&message.author_id)
-        && valid_discord_id(&message.author_id)
-        && valid_discord_id(&message.channel_id)
-        && valid_discord_id(&message.id)
-        && message.guild_id.as_deref().is_none_or(valid_discord_id)
-        && rules.may_route(message.guild_id.as_deref(), &message.channel_id)
+impl BotRules for ConfigRules {
+    fn listed_guilds(&self) -> Vec<String> {
+        match self.config.load() {
+            Ok(Some(config)) => config.servers.keys().cloned().collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn check_post(&self, guild_id: Option<&str>, home_channel: &str) -> Result<(), String> {
+        let Ok(Some(config)) = self.config.load() else {
+            return Err("the bot's .crumb/discord.json is missing or invalid".to_owned());
+        };
+        let allowed = match guild_id {
+            Some(guild) => config.channel_allowed(guild, home_channel),
+            // A DM reply, once the owner lists any server at all.
+            None => !config.servers.is_empty(),
+        };
+        if !allowed {
+            return Err("channel not allowed".to_owned());
+        }
+        self.take_slot(home_channel)
+    }
 }
 
-/// The content without the bot's own mention.
-pub(crate) fn strip_mention(content: &str, bot_id: &str) -> String {
-    content
-        .replace(&format!("<@{bot_id}>"), "")
-        .replace(&format!("<@!{bot_id}>"), "")
-        .trim()
-        .to_owned()
-}
-
-/// A reply to `message_id` that pings nobody.
-pub(crate) fn reply_body(text: &str, message_id: &str) -> Value {
-    json!({
-        "content": text,
-        "allowed_mentions": { "parse": [] },
-        "message_reference": { "message_id": message_id, "fail_if_not_exists": false },
-    })
+/// The Discord calls the bot role makes, so tests can fake them.
+pub(crate) trait BotDiscord {
+    /// Up to [`CONTEXT_MESSAGES`] messages before `before`, oldest first.
+    async fn context(&self, channel_id: &str, before: &str) -> Vec<ContextEntry>;
+    /// Posts `body` in `channel_id`; the new message id.
+    async fn create(&self, channel_id: &str, body: &Value) -> Result<String, String>;
+    async fn react(&self, channel_id: &str, message_id: &str);
+    /// DMs `user_id` the message `body`; the DM channel and message ids.
+    async fn dm(&self, user_id: &str, body: &Value) -> Result<(String, String), String>;
+    async fn delete(&self, channel_id: &str, message_id: &str);
+    async fn answer(&self, press: &RelayPress, body: &Value);
 }
 
 /// The approval DM: where the request came from, the draft, and three
@@ -324,10 +198,11 @@ pub(crate) fn buttons_body(request_id: &str, origin: &str, text: &str) -> Value 
     })
 }
 
-/// The edit form, filled with the draft.
+/// The edit form, filled with the draft. Its text input is `text`, the
+/// field the inbound service reads from a modal submit.
 pub(crate) fn edit_form(request_id: &str, text: &str) -> Value {
     json!({
-        "type": 9,
+        "type": crate::discord_inbound::callback::MODAL,
         "data": {
             "custom_id": format!("{RELAY_CUSTOM_ID_PREFIX}edited:{request_id}"),
             "title": "Edit the reply",
@@ -350,37 +225,33 @@ pub(crate) fn edit_form(request_id: &str, text: &str) -> Value {
 
 /// Replaces the pressed DM's text and removes its buttons.
 fn update_answer(content: &str) -> Value {
-    json!({ "type": 7, "data": { "content": content, "components": [] } })
+    json!({
+        "type": crate::discord_inbound::callback::UPDATE_MESSAGE,
+        "data": { "content": content, "components": [] },
+    })
 }
 
 /// A note only the presser sees.
 fn private_answer(content: &str) -> Value {
-    json!({ "type": 4, "data": { "content": content, "flags": 64 } })
+    json!({
+        "type": crate::discord_inbound::callback::MESSAGE,
+        "data": { "content": content, "flags": crate::discord_inbound::callback::EPHEMERAL },
+    })
 }
 
-/// What a press on an approval DM asks for.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Press {
-    Approve,
-    /// Open the edit form.
-    Edit,
-    Reject,
-    /// The edit form was submitted.
-    Edited,
-}
-
-/// Splits `crumb-relay:<action>:<request id>`.
-pub(crate) fn parse_custom_id(custom_id: &str) -> Option<(Press, &str)> {
+/// Splits `crumb-relay:<action>:<request id>`. The actions are those of the
+/// owner's own draft buttons.
+pub(crate) fn parse_custom_id(custom_id: &str) -> Option<(DraftAction, &str)> {
     let rest = custom_id.strip_prefix(RELAY_CUSTOM_ID_PREFIX)?;
     let (action, request_id) = rest.split_once(':')?;
-    let press = match action {
-        "approve" => Press::Approve,
-        "edit" => Press::Edit,
-        "reject" => Press::Reject,
-        "edited" => Press::Edited,
+    let action = match action {
+        "approve" => DraftAction::Approve,
+        "edit" => DraftAction::Edit,
+        "reject" => DraftAction::Reject,
+        "edited" => DraftAction::Edited,
         _ => return None,
     };
-    valid_request_id(request_id).then_some((press, request_id))
+    valid_request_id(request_id).then_some((action, request_id))
 }
 
 /// The `unlinked` reply, with the relay's link when it is an https URL.
@@ -397,12 +268,75 @@ pub(crate) fn unlinked_text(link_url: Option<&str>) -> String {
     format!("Link your Discord account to Crumb at {link} so your own Crumb can answer you here.")
 }
 
+/// A press on a relay approval DM, or the edit form it opened. The
+/// interaction token answers it, so `Debug` hides the token.
+#[derive(Clone, Eq, PartialEq)]
+pub(crate) struct RelayPress {
+    pub id: String,
+    pub token: String,
+    /// Who pressed.
+    pub user_id: String,
+    pub custom_id: String,
+    /// The text typed into the edit form, for a form submission.
+    pub text: Option<String>,
+}
+
+impl fmt::Debug for RelayPress {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RelayPress")
+            .field("id", &self.id)
+            .field("user_id", &self.user_id)
+            .field("custom_id", &self.custom_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl RelayPress {
+    /// The press, when `interaction` is a button or form of a relay DM.
+    pub(crate) fn from_interaction(interaction: &Interaction) -> Option<Self> {
+        let (custom_id, text) = match &interaction.kind {
+            InteractionKind::Button { custom_id } => (custom_id, None),
+            InteractionKind::ModalSubmit { custom_id, fields } => (
+                custom_id,
+                fields
+                    .iter()
+                    .find(|(name, _)| name == "text")
+                    .map(|(_, value)| value.clone()),
+            ),
+            _ => return None,
+        };
+        custom_id.starts_with(RELAY_CUSTOM_ID_PREFIX).then(|| Self {
+            id: interaction.handle.id.clone(),
+            token: interaction.handle.token.clone(),
+            user_id: interaction.user.id.clone(),
+            custom_id: custom_id.clone(),
+            text,
+        })
+    }
+}
+
+/// A mention or DM the inbound service routed.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct RoutedMessage {
+    pub guild_id: Option<String>,
+    pub channel_id: String,
+    /// The allowed channel it belongs to: `channel_id`, or a thread's
+    /// parent. Caps and the allowlist check use it.
+    pub home_channel: String,
+    pub author_id: String,
+    pub message_id: String,
+    /// Untrusted message text, mention included.
+    pub content: String,
+}
+
 /// A request the bot routed and hasn't closed.
 #[derive(Clone, Debug)]
 struct Pending {
     discord_user_id: String,
     guild_id: Option<String>,
     channel_id: String,
+    home_channel: String,
     message_id: String,
     origin: String,
     created: Instant,
@@ -415,54 +349,70 @@ struct Pending {
 /// Input from the Gateway side.
 #[derive(Clone, Debug)]
 pub(crate) enum BotInput {
+    /// A typed Gateway update: READY and the servers the bot is in.
     Gateway(Update),
-    /// A message [`RouteDecision::route`] accepted.
-    Route(MessageInfo),
+    /// A message [`RelayRouter`] accepted.
+    Route(RoutedMessage),
+    /// A press on a relay approval DM.
+    Press(RelayPress),
 }
 
-/// State shared between [`BotCore`] and [`RelayRouter`].
-pub(crate) struct Shared {
-    pub rules: Arc<dyn BotRules>,
-    pub bot_id: Mutex<String>,
-}
-
-/// The [`RouteDecision`] implementation: checks the rules at once and
-/// queues the message for [`BotCore`].
+/// The [`RouteDecision`] for the inbound service when `discord.relay` is
+/// on: queues routed messages and relay button presses for [`BotCore`].
 #[derive(Clone)]
 pub(crate) struct RelayRouter {
-    shared: Arc<Shared>,
     inputs: mpsc::Sender<BotInput>,
 }
 
 impl RouteDecision for RelayRouter {
-    fn route(&self, event: &MessageInfo) -> RouteOutcome {
-        let bot_id = self
-            .shared
-            .bot_id
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        if !should_route(self.shared.rules.as_ref(), &bot_id, event) {
-            return RouteOutcome::NotRouted;
+    fn route(&self, request: &RouteRequest) -> RouteOutcome {
+        let ports::RouteKind::Message {
+            message_id,
+            content,
+        } = &request.kind
+        else {
+            return RouteOutcome::Reply(COMMAND_TEXT.to_owned());
+        };
+        let ids_valid = valid_discord_id(&request.author.id)
+            && valid_discord_id(&request.channel_id)
+            && valid_discord_id(&request.home_channel)
+            && valid_discord_id(message_id)
+            && request.guild_id.as_deref().is_none_or(valid_discord_id);
+        if !ids_valid {
+            return RouteOutcome::Ignore;
         }
-        match self.inputs.try_send(BotInput::Route(event.clone())) {
-            Ok(()) => RouteOutcome::Routed,
-            Err(_) => RouteOutcome::NotRouted,
+        let message = RoutedMessage {
+            guild_id: request.guild_id.clone(),
+            channel_id: request.channel_id.clone(),
+            home_channel: request.home_channel.clone(),
+            author_id: request.author.id.clone(),
+            message_id: message_id.clone(),
+            content: content.clone(),
+        };
+        match self.inputs.try_send(BotInput::Route(message)) {
+            Ok(()) => RouteOutcome::Handled,
+            Err(_) => RouteOutcome::Reply(UNAVAILABLE_TEXT.to_owned()),
         }
+    }
+
+    fn component(&self, interaction: &Interaction) -> bool {
+        let Some(press) = RelayPress::from_interaction(interaction) else {
+            return false;
+        };
+        // A relay id is never a local draft's, so it is ours either way.
+        let _ = self.inputs.try_send(BotInput::Press(press));
+        true
     }
 }
 
 /// The bot role's state.
 pub(crate) struct BotCore<D: BotDiscord> {
     discord: D,
-    shared: Arc<Shared>,
+    rules: Arc<dyn BotRules>,
     audit: Arc<dyn PostAudit>,
     outbox: mpsc::Sender<Message>,
     hello: watch::Sender<Option<Message>>,
     device: String,
-    /// Route Gateway mentions here (until Part I's inbound path calls
-    /// [`RouteDecision`] itself).
-    self_route: bool,
     bot_id: String,
     joined: BTreeSet<String>,
     guild_names: HashMap<String, String>,
@@ -474,19 +424,18 @@ pub(crate) struct BotCore<D: BotDiscord> {
 impl<D: BotDiscord> BotCore<D> {
     pub(crate) fn new(
         discord: D,
-        shared: Arc<Shared>,
+        rules: Arc<dyn BotRules>,
         audit: Arc<dyn PostAudit>,
         outbox: mpsc::Sender<Message>,
         hello: watch::Sender<Option<Message>>,
     ) -> Self {
         Self {
             discord,
-            shared,
+            rules,
             audit,
             outbox,
             hello,
             device: super::device_label("bot"),
-            self_route: true,
             bot_id: String::new(),
             joined: BTreeSet::new(),
             guild_names: HashMap::new(),
@@ -507,7 +456,6 @@ impl<D: BotDiscord> BotCore<D> {
             return;
         }
         let guild_ids: Vec<String> = self
-            .shared
             .rules
             .listed_guilds()
             .into_iter()
@@ -534,23 +482,19 @@ impl<D: BotDiscord> BotCore<D> {
     pub(crate) async fn on_input(&mut self, input: BotInput) {
         match input {
             BotInput::Route(message) => self.on_route(message).await,
-            BotInput::Gateway(Update::Event(event)) => self.on_gateway(event).await,
+            BotInput::Press(press) => self.on_press(&press).await,
+            BotInput::Gateway(Update::Event(event)) => self.on_gateway(event),
             BotInput::Gateway(Update::Status(_)) => {}
         }
     }
 
-    async fn on_gateway(&mut self, event: Event) {
+    /// Keeps the bot id, its servers and their names. Messages and
+    /// interactions come through the inbound service instead.
+    fn on_gateway(&mut self, event: Event) {
         match event {
             Event::Ready {
                 bot_id, guild_ids, ..
             } => {
-                bot_id.clone_into(
-                    &mut self
-                        .shared
-                        .bot_id
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner),
-                );
                 self.bot_id = bot_id;
                 self.joined = guild_ids.into_iter().collect();
                 self.refresh_hello();
@@ -565,15 +509,7 @@ impl<D: BotDiscord> BotCore<D> {
                 self.joined.remove(&id);
                 self.refresh_hello();
             }
-            Event::Message(message) => {
-                if self.self_route
-                    && should_route(self.shared.rules.as_ref(), &self.bot_id, &message)
-                {
-                    self.on_route(message).await;
-                }
-            }
-            Event::RelayPress(press) => self.on_press(&press).await,
-            Event::Resumed | Event::Interaction { .. } => {}
+            _ => {}
         }
     }
 
@@ -604,9 +540,15 @@ impl<D: BotDiscord> BotCore<D> {
         }
     }
 
-    /// Sends `route` for a message [`should_route`] accepted.
-    pub(crate) async fn on_route(&mut self, message: MessageInfo) {
-        let context = self.discord.context(&message.channel_id, &message.id).await;
+    /// Sends `route` for a message the inbound service routed.
+    pub(crate) async fn on_route(&mut self, message: RoutedMessage) {
+        if self.bot_id.is_empty() {
+            return;
+        }
+        let context = self
+            .discord
+            .context(&message.channel_id, &message.message_id)
+            .await;
         let guild_name = message
             .guild_id
             .as_ref()
@@ -625,8 +567,8 @@ impl<D: BotDiscord> BotCore<D> {
             guild_name,
             channel_id: message.channel_id.clone(),
             channel_name: self.channel_names.get(&message.channel_id).cloned(),
-            message_id: message.id.clone(),
-            content: strip_mention(&message.content, &self.bot_id),
+            message_id: message.message_id.clone(),
+            content: strip_bot_mention(&message.content, &self.bot_id),
             context,
         };
         let Some(route) = fit_route(route) else {
@@ -640,7 +582,8 @@ impl<D: BotDiscord> BotCore<D> {
                 discord_user_id: message.author_id,
                 guild_id: message.guild_id,
                 channel_id: message.channel_id,
-                message_id: message.id,
+                home_channel: message.home_channel,
+                message_id: message.message_id,
                 origin,
                 created: Instant::now(),
                 draft: None,
@@ -679,7 +622,7 @@ impl<D: BotDiscord> BotCore<D> {
                 ..
             } => {
                 self.on_route_result(&request_id, status, link_url.as_deref())
-                    .await
+                    .await;
             }
             Message::RequestButtons { request_id, text } => {
                 self.on_request_buttons(&request_id, text).await;
@@ -746,10 +689,8 @@ impl<D: BotDiscord> BotCore<D> {
         if let Some((kind, text)) = reply
             && self.may_tell(&pending.discord_user_id, kind)
         {
-            let _ = self
-                .discord
-                .reply(&pending.channel_id, &pending.message_id, &text)
-                .await;
+            let body = channel_post(&text, Some(&pending.message_id));
+            let _ = self.discord.create(&pending.channel_id, &body).await;
         }
     }
 
@@ -781,20 +722,21 @@ impl<D: BotDiscord> BotCore<D> {
         if !postable(text) {
             return Err("the reply must be 1 to 2000 characters".to_owned());
         }
-        self.shared
-            .rules
-            .check_post(pending.guild_id.as_deref(), &pending.channel_id)?;
+        self.rules
+            .check_post(pending.guild_id.as_deref(), &pending.home_channel)?;
+        let body = channel_post(text, Some(&pending.message_id));
         let message_id = self
             .discord
-            .reply(&pending.channel_id, &pending.message_id, text)
+            .create(&pending.channel_id, &body)
             .await
             .map_err(|_| "Discord refused the post".to_owned())?;
-        self.audit.record(&AuditLine {
-            request_id: request_id.to_owned(),
+        self.audit.record_post(&PostRecord {
             guild_id: pending.guild_id.clone(),
             channel_id: pending.channel_id.clone(),
-            message_id: message_id.clone(),
-            content_sha256: format!("{:x}", Sha256::digest(text.as_bytes())),
+            message_id: Some(message_id.clone()),
+            rule: "relay-approved",
+            content_sha256: content_hash(body["content"].as_str().unwrap_or_default()),
+            at_unix: SystemClock.now_unix(),
         });
         self.pending.remove(request_id);
         Ok(message_id)
@@ -802,7 +744,7 @@ impl<D: BotDiscord> BotCore<D> {
 
     /// A press on an approval DM: only the person who asked may press.
     pub(crate) async fn on_press(&mut self, press: &RelayPress) {
-        let Some((kind, request_id)) = parse_custom_id(&press.custom_id) else {
+        let Some((action, request_id)) = parse_custom_id(&press.custom_id) else {
             return;
         };
         let Some(pending) = self.pending.get(request_id).cloned() else {
@@ -820,21 +762,21 @@ impl<D: BotDiscord> BotCore<D> {
                 .await;
             return;
         }
-        let (answer, action, text) = match kind {
-            Press::Approve => (
+        let (answer, action, text) = match action {
+            DraftAction::Approve => (
                 update_answer("Approved. Your Crumb is posting it."),
                 ButtonAction::Approve,
                 None,
             ),
-            Press::Reject => (update_answer("Rejected."), ButtonAction::Reject, None),
-            Press::Edit => {
+            DraftAction::Reject => (update_answer("Rejected."), ButtonAction::Reject, None),
+            DraftAction::Edit => {
                 let draft = pending.draft.unwrap_or_default();
                 self.discord
                     .answer(press, &edit_form(request_id, &draft))
                     .await;
                 return;
             }
-            Press::Edited => match press.text.as_deref().filter(|text| postable(text)) {
+            DraftAction::Edited => match press.text.as_deref().filter(|text| postable(text)) {
                 Some(text) => (
                     update_answer("Edited. Your Crumb is posting it."),
                     ButtonAction::Edit,
@@ -860,63 +802,114 @@ impl<D: BotDiscord> BotCore<D> {
     }
 }
 
+/// A Discord id for a URL path: digits only, so nothing from a message can
+/// change the request.
+fn path_id(id: &str) -> Result<&str, String> {
+    if valid_discord_id(id) {
+        Ok(id)
+    } else {
+        Err("not a Discord id".to_owned())
+    }
+}
+
+/// The `id` of a message or channel Discord created.
+fn created_id(value: &Value) -> Result<String, String> {
+    value
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| "Discord sent no id".to_owned())
+}
+
 impl BotDiscord for Rest {
     async fn context(&self, channel_id: &str, before: &str) -> Vec<ContextEntry> {
-        let mut messages = self
-            .messages_before(channel_id, before, CONTEXT_MESSAGES)
-            .await
-            .unwrap_or_default();
+        let (Ok(channel), Ok(before)) = (path_id(channel_id), path_id(before)) else {
+            return Vec::new();
+        };
+        let query = [
+            ("before", before.to_owned()),
+            ("limit", CONTEXT_MESSAGES.to_string()),
+        ];
+        let path = format!("/channels/{channel}/messages");
+        let Ok(Value::Array(mut messages)) = self.send(Method::GET, &path, &query, None).await
+        else {
+            return Vec::new();
+        };
         // Discord answers newest first; the protocol wants oldest first.
         messages.reverse();
         messages
-            .into_iter()
-            .map(|message| ContextEntry {
-                id: message.id,
-                author_name: message
-                    .author
-                    .global_name
-                    .filter(|name| !name.trim().is_empty())
-                    .unwrap_or(message.author.username),
-                author_id: message.author.id,
-                content: clip(&message.content, CONTEXT_ENTRY_CHARS),
+            .iter()
+            .filter_map(|message| {
+                let author = message.get("author")?;
+                let text = |value: &Value, key: &str| {
+                    value.get(key).and_then(Value::as_str).map(str::to_owned)
+                };
+                Some(ContextEntry {
+                    id: text(message, "id")?,
+                    author_id: text(author, "id")?,
+                    author_name: text(author, "global_name")
+                        .filter(|name| !name.trim().is_empty())
+                        .or_else(|| text(author, "username"))
+                        .unwrap_or_default(),
+                    content: clip(
+                        &text(message, "content").unwrap_or_default(),
+                        CONTEXT_ENTRY_CHARS,
+                    ),
+                })
             })
             .collect()
     }
 
-    async fn reply(
-        &self,
-        channel_id: &str,
-        message_id: &str,
-        text: &str,
-    ) -> Result<String, String> {
-        self.create_message(channel_id, &reply_body(text, message_id))
+    async fn create(&self, channel_id: &str, body: &Value) -> Result<String, String> {
+        let path = format!("/channels/{}/messages", path_id(channel_id)?);
+        let created = self
+            .send(Method::POST, &path, &[], Some(body))
             .await
-            .map(|created| created.id)
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        created_id(&created)
     }
 
     async fn react(&self, channel_id: &str, message_id: &str) {
-        let _ = Rest::react(self, channel_id, message_id, DELIVERED_EMOJI).await;
+        let (Ok(channel), Ok(message)) = (path_id(channel_id), path_id(message_id)) else {
+            return;
+        };
+        let path =
+            format!("/channels/{channel}/messages/{message}/reactions/{DELIVERED_EMOJI}/@me");
+        let _ = self.send(Method::PUT, &path, &[], None).await;
     }
 
     async fn dm(&self, user_id: &str, body: &Value) -> Result<(String, String), String> {
+        let recipient = json!({ "recipient_id": path_id(user_id)? });
         let channel = self
-            .open_dm(user_id)
+            .send(Method::POST, "/users/@me/channels", &[], Some(&recipient))
             .await
             .map_err(|error| error.to_string())?;
-        let message = self
-            .create_message(&channel.id, body)
-            .await
-            .map_err(|error| error.to_string())?;
-        Ok((channel.id, message.id))
+        let channel = created_id(&channel)?;
+        let message = self.create(&channel, body).await?;
+        Ok((channel, message))
     }
 
     async fn delete(&self, channel_id: &str, message_id: &str) {
-        let _ = self.delete_message(channel_id, message_id).await;
+        let (Ok(channel), Ok(message)) = (path_id(channel_id), path_id(message_id)) else {
+            return;
+        };
+        let path = format!("/channels/{channel}/messages/{message}");
+        let _ = self.send(Method::DELETE, &path, &[], None).await;
     }
 
     async fn answer(&self, press: &RelayPress, body: &Value) {
-        let _ = self.answer_interaction(&press.id, &press.token, body).await;
+        let token_safe = press
+            .token
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'));
+        let Ok(id) = path_id(&press.id) else {
+            return;
+        };
+        if !token_safe || press.token.is_empty() {
+            return;
+        }
+        let path = format!("/interactions/{id}/{}/callback", press.token);
+        let _ = self.send(Method::POST, &path, &[], Some(body)).await;
     }
 }
 
@@ -927,54 +920,55 @@ pub(crate) struct BotLink {
 }
 
 impl BotLink {
-    /// Passes a Gateway update on. Never blocks: when the role falls far
-    /// behind, updates are dropped.
+    /// Passes a typed Gateway update on. Never blocks: when the role falls
+    /// far behind, updates are dropped.
     pub(crate) fn gateway(&self, update: &Update) {
-        if matches!(update, Update::Event(_)) {
+        if matches!(
+            update,
+            Update::Event(
+                Event::Ready { .. } | Event::GuildAvailable(_) | Event::GuildRemoved { .. }
+            )
+        ) {
             let _ = self.inputs.try_send(BotInput::Gateway(update.clone()));
         }
     }
 
-    /// The [`RouteDecision`] for Part I's inbound path.
-    #[allow(
-        dead_code,
-        reason = "Part I's inbound path (integrate/discord) calls it"
-    )]
-    pub(crate) fn router(&self) -> RelayRouter {
-        self.router.clone()
+    /// The [`RouteDecision`] for the inbound service
+    /// (`InboundParts::router`).
+    pub(crate) fn router(&self) -> Arc<dyn RouteDecision> {
+        Arc::new(self.router.clone())
     }
+}
+
+/// What [`start`] needs besides the relay URL.
+pub(crate) struct BotParts {
+    pub rest: Rest,
+    pub rules: Arc<dyn BotRules>,
+    pub audit: Arc<dyn PostAudit>,
 }
 
 /// Starts the bot role: returns the link for the Gateway side and the
 /// future that runs the relay client and the role until `stop` fires or the
 /// relay refuses the bot. `report` hears statuses and the fatal reason.
 pub(crate) fn start(
-    rest: Rest,
+    parts: BotParts,
     url: url::Url,
-    rules: Arc<dyn BotRules>,
     stop: watch::Receiver<bool>,
     mut report: Box<dyn FnMut(Report) + Send>,
 ) -> (BotLink, impl Future<Output = ()>) {
     let (inputs, mut input_receiver) = mpsc::channel(256);
-    let shared = Arc::new(Shared {
-        rules,
-        bot_id: Mutex::new(String::new()),
-    });
     let link = BotLink {
         inputs: inputs.clone(),
-        router: RelayRouter {
-            shared: Arc::clone(&shared),
-            inputs,
-        },
+        router: RelayRouter { inputs },
     };
     let task = async move {
         let (hello_sender, hello) = watch::channel(None);
         let (outbox_sender, outbox) = mpsc::channel(256);
         let (inbox, mut relay_messages) = mpsc::channel(256);
         let mut core = BotCore::new(
-            rest,
-            shared,
-            Arc::new(FileAudit),
+            parts.rest,
+            parts.rules,
+            parts.audit,
             outbox_sender,
             hello_sender,
         );
@@ -1038,12 +1032,17 @@ mod tests {
     use tokio::sync::{mpsc, watch};
 
     use super::{
-        AuditLine, BotCore, BotDiscord, BotInput, BotRules, OFFLINE_TEXT, PostAudit, Press,
-        ProjectRules, Shared, parse_custom_id, reply_body, should_route, strip_mention,
-        unlinked_text,
+        BotCore, BotDiscord, BotInput, BotRules, COMMAND_TEXT, ConfigRules, OFFLINE_TEXT,
+        RelayPress, RelayRouter, RoutedMessage, parse_custom_id, unlinked_text,
     };
-    use crate::discord::MessageInfo;
-    use crate::discord::gateway::{Event, RelayPress, Update};
+    use crate::discord::config::DiscordConfig;
+    use crate::discord::gateway::{Event, Update};
+    use crate::discord_inbound::drafts::{DraftAction, channel_post};
+    use crate::discord_inbound::events::{Author, Interaction, InteractionHandle, InteractionKind};
+    use crate::discord_inbound::ports::{
+        InboundConfigSource, PostAudit, PostRecord, RouteDecision, RouteKind as Asked,
+        RouteOutcome, RouteRequest,
+    };
     use crate::discord_relay::protocol::{
         ButtonAction, ContextEntry, Message, Role, RouteKind, RouteStatus,
     };
@@ -1070,13 +1069,15 @@ mod tests {
             }]
         }
 
-        async fn reply(
-            &self,
-            channel_id: &str,
-            message_id: &str,
-            text: &str,
-        ) -> Result<String, String> {
-            self.log(format!("reply {channel_id} {message_id} {text}"));
+        async fn create(&self, channel_id: &str, body: &Value) -> Result<String, String> {
+            assert_eq!(body["allowed_mentions"]["parse"], serde_json::json!([]));
+            self.log(format!(
+                "reply {channel_id} {} {}",
+                body["message_reference"]["message_id"]
+                    .as_str()
+                    .unwrap_or("-"),
+                body["content"].as_str().unwrap_or_default()
+            ));
             Ok("130".to_owned())
         }
 
@@ -1107,19 +1108,12 @@ mod tests {
     }
 
     impl BotRules for FakeRules {
-        fn is_owner(&self, user_id: &str) -> bool {
-            user_id == "1"
-        }
-
         fn listed_guilds(&self) -> Vec<String> {
             vec!["100".to_owned(), "101".to_owned()]
         }
 
-        fn may_route(&self, guild_id: Option<&str>, channel_id: &str) -> bool {
-            guild_id.is_none_or(|guild| guild == "100" && channel_id == "110")
-        }
-
-        fn check_post(&self, _guild_id: Option<&str>, _channel_id: &str) -> Result<(), String> {
+        fn check_post(&self, _guild_id: Option<&str>, home_channel: &str) -> Result<(), String> {
+            assert_eq!(home_channel, "110");
             if self.refuse_posts {
                 Err("channel not allowed".to_owned())
             } else {
@@ -1129,11 +1123,11 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct Recorded(Mutex<Vec<AuditLine>>);
+    struct Recorded(Mutex<Vec<PostRecord>>);
 
     impl PostAudit for Recorded {
-        fn record(&self, line: &AuditLine) {
-            self.0.lock().expect("audit").push(line.clone());
+        fn record_post(&self, record: &PostRecord) {
+            self.0.lock().expect("audit").push(record.clone());
         }
     }
 
@@ -1149,15 +1143,11 @@ mod tests {
         fn new(refuse_posts: bool) -> Self {
             let discord = Arc::new(FakeDiscord::default());
             let audit = Arc::new(Recorded::default());
-            let shared = Arc::new(Shared {
-                rules: Arc::new(FakeRules { refuse_posts }),
-                bot_id: Mutex::new(String::new()),
-            });
             let (outbox, sent) = mpsc::channel(32);
             let (hello_sender, hello) = watch::channel(None);
             let core = BotCore::new(
                 Arc::clone(&discord),
-                shared,
+                Arc::new(FakeRules { refuse_posts }),
                 Arc::clone(&audit) as Arc<dyn PostAudit>,
                 outbox,
                 hello_sender,
@@ -1193,12 +1183,7 @@ mod tests {
                         guild_ids: vec!["100".to_owned(), "555".to_owned()],
                     }))),
             );
-            block_on(
-                self.core
-                    .on_input(BotInput::Gateway(Update::Event(Event::Message(mention(
-                        author,
-                    ))))),
-            );
+            block_on(self.core.on_input(BotInput::Route(routed(author))));
             match self.drain().pop() {
                 Some(Message::Route(route)) => route.request_id,
                 other => panic!("expected a route, got {other:?}"),
@@ -1206,16 +1191,14 @@ mod tests {
         }
     }
 
-    fn mention(author: &str) -> MessageInfo {
-        MessageInfo {
-            id: "120".to_owned(),
-            channel_id: "110".to_owned(),
+    fn routed(author: &str) -> RoutedMessage {
+        RoutedMessage {
             guild_id: Some("100".to_owned()),
+            channel_id: "110".to_owned(),
+            home_channel: "110".to_owned(),
             author_id: author.to_owned(),
-            author_name: "ana".to_owned(),
-            mention_ids: vec!["900".to_owned()],
+            message_id: "120".to_owned(),
             content: "<@900> summarise this".to_owned(),
-            ..MessageInfo::default()
         }
     }
 
@@ -1277,7 +1260,7 @@ mod tests {
                     guild_ids: vec!["100".to_owned()],
                 }))),
         );
-        block_on(fixture.core.on_route(mention("200")));
+        block_on(fixture.core.on_route(routed("200")));
         let Some(Message::Route(route)) = fixture.drain().pop() else {
             panic!("expected a route");
         };
@@ -1289,30 +1272,92 @@ mod tests {
         assert_eq!(fixture.calls(), vec!["context 110 120".to_owned()]);
     }
 
-    #[test]
-    fn the_owner_and_other_channels_are_not_routed() {
-        let rules = FakeRules {
-            refuse_posts: false,
-        };
-        assert!(should_route(&rules, "900", &mention("200")));
-        assert!(!should_route(&rules, "900", &mention("1")));
-        assert!(!should_route(&rules, "", &mention("200")));
-        let elsewhere = MessageInfo {
+    fn request(kind: Asked) -> RouteRequest {
+        RouteRequest {
+            guild_id: Some("100".to_owned()),
             channel_id: "111".to_owned(),
-            ..mention("200")
-        };
-        assert!(!should_route(&rules, "900", &elsewhere));
-        let unmentioned = MessageInfo {
-            mention_ids: Vec::new(),
-            ..mention("200")
-        };
-        assert!(!should_route(&rules, "900", &unmentioned));
-        let dm = MessageInfo {
+            home_channel: "110".to_owned(),
+            author: Author {
+                id: "200".to_owned(),
+                name: "ana".to_owned(),
+                bot: false,
+            },
+            kind,
+        }
+    }
+
+    fn interaction(kind: InteractionKind) -> Interaction {
+        Interaction {
+            handle: InteractionHandle {
+                id: "1".to_owned(),
+                token: "token".to_owned(),
+                application_id: "5".to_owned(),
+            },
             guild_id: None,
-            mention_ids: Vec::new(),
-            ..mention("200")
+            channel_id: Some("7".to_owned()),
+            user: Author {
+                id: "200".to_owned(),
+                name: "ana".to_owned(),
+                bot: false,
+            },
+            kind,
+        }
+    }
+
+    #[test]
+    fn the_router_queues_mentions_and_answers_commands() {
+        let (inputs, mut queued) = mpsc::channel(4);
+        let router = RelayRouter { inputs };
+        let outcome = router.route(&request(Asked::Message {
+            message_id: "120".to_owned(),
+            content: "<@900> hi".to_owned(),
+        }));
+        assert_eq!(outcome, RouteOutcome::Handled);
+        let Ok(BotInput::Route(message)) = queued.try_recv() else {
+            panic!("expected a routed message");
         };
-        assert!(should_route(&rules, "900", &dm));
+        assert_eq!(message.channel_id, "111");
+        assert_eq!(message.home_channel, "110");
+        assert_eq!(message.author_id, "200");
+        let command = router.route(&request(Asked::Command {
+            name: "ask".to_owned(),
+        }));
+        assert_eq!(command, RouteOutcome::Reply(COMMAND_TEXT.to_owned()));
+        let bad = router.route(&request(Asked::Message {
+            message_id: "not an id".to_owned(),
+            content: "hi".to_owned(),
+        }));
+        assert_eq!(bad, RouteOutcome::Ignore);
+        assert!(queued.try_recv().is_err());
+    }
+
+    #[test]
+    fn relay_presses_take_the_inbound_path_and_draft_presses_do_not() {
+        let (inputs, mut queued) = mpsc::channel(4);
+        let router = RelayRouter { inputs };
+        let id = "6f1c0a52-aaaa-4bbb";
+        assert!(router.component(&interaction(InteractionKind::Button {
+            custom_id: format!("crumb-relay:approve:{id}"),
+        })));
+        let Ok(BotInput::Press(press)) = queued.try_recv() else {
+            panic!("expected a press");
+        };
+        assert_eq!(press.user_id, "200");
+        assert_eq!(press.text, None);
+        assert!(!format!("{press:?}").contains("token"));
+        assert!(router.component(&interaction(InteractionKind::ModalSubmit {
+            custom_id: format!("crumb-relay:edited:{id}"),
+            fields: vec![("text".to_owned(), "Shorter".to_owned())],
+        })));
+        let Ok(BotInput::Press(form)) = queued.try_recv() else {
+            panic!("expected a form");
+        };
+        assert_eq!(form.text.as_deref(), Some("Shorter"));
+        // The owner's own draft buttons stay with the inbound service.
+        assert!(!router.component(&interaction(InteractionKind::Button {
+            custom_id: "crumb:draft:approve:abc123".to_owned(),
+        })));
+        assert!(queued.try_recv().is_err());
     }
 
     #[test]
@@ -1410,7 +1455,8 @@ mod tests {
         );
         let audit = fixture.audit.0.lock().expect("audit").clone();
         assert_eq!(audit.len(), 1);
-        assert_eq!(audit[0].message_id, "130");
+        assert_eq!(audit[0].message_id.as_deref(), Some("130"));
+        assert_eq!(audit[0].rule, "relay-approved");
         assert_eq!(audit[0].content_sha256.len(), 64);
         // The request is closed: a second post is refused.
         block_on(fixture.core.on_relay(Message::Post {
@@ -1425,7 +1471,7 @@ mod tests {
 
     #[test]
     fn replies_ping_nobody() {
-        let body = reply_body("@everyone hi", "120");
+        let body = channel_post("@everyone hi", Some("120"));
         assert_eq!(body["allowed_mentions"]["parse"], serde_json::json!([]));
         assert_eq!(body["message_reference"]["message_id"], "120");
     }
@@ -1502,30 +1548,39 @@ mod tests {
         let id = "6f1c0a52-aaaa-4bbb";
         assert_eq!(
             parse_custom_id(&format!("crumb-relay:edited:{id}")),
-            Some((Press::Edited, id))
+            Some((DraftAction::Edited, id))
         );
         assert_eq!(parse_custom_id("crumb-relay:launch:6f1c0a52-aaaa"), None);
         assert_eq!(parse_custom_id("other:approve:6f1c0a52-aaaa"), None);
         assert_eq!(parse_custom_id("crumb-relay:approve:bad id"), None);
-        assert_eq!(strip_mention("<@900> hi <@!900>", "900"), "hi");
+    }
+
+    struct Fixed(String);
+
+    impl InboundConfigSource for Fixed {
+        fn load(&self) -> anyhow::Result<Option<DiscordConfig>> {
+            Ok(Some(DiscordConfig::parse(&self.0)?))
+        }
     }
 
     #[test]
-    fn project_rules_read_discord_json() {
-        let rules = ProjectRules::from_json(
-            r#"{"owner_id":"1","servers":{"100":{"channels":["110"]},"REPLACE_WITH_SERVER_ID":{"channels":["x"]}}}"#,
-        );
-        assert!(rules.is_owner("1"));
-        assert_eq!(rules.listed_guilds(), vec!["100".to_owned()]);
-        assert!(rules.may_route(Some("100"), "110"));
-        assert!(!rules.may_route(Some("100"), "111"));
-        assert!(rules.may_route(None, "5"));
-        assert!(rules.check_post(Some("100"), "110").is_ok());
+    fn config_rules_use_the_allowlist_and_a_channel_cap() {
+        const SERVER: &str = "100000000000000011";
+        const CHANNEL: &str = "100000000000000110";
+        let rules = ConfigRules::new(Arc::new(Fixed(format!(
+            r#"{{"servers": {{"{SERVER}": {{"channels": {{"{CHANNEL}": {{}}}}}}}}}}"#
+        ))));
+        assert_eq!(rules.listed_guilds(), vec![SERVER.to_owned()]);
+        assert!(rules.check_post(Some(SERVER), CHANNEL).is_ok());
         // Too fast after the last post.
-        assert!(rules.check_post(Some("100"), "110").is_err());
-        assert!(rules.check_post(Some("100"), "111").is_err());
-        let empty = ProjectRules::from_json("not json");
-        assert!(!empty.may_route(None, "5"));
-        assert!(!empty.is_owner(""));
+        assert!(rules.check_post(Some(SERVER), CHANNEL).is_err());
+        assert_eq!(
+            rules.check_post(Some(SERVER), "100000000000000111"),
+            Err("channel not allowed".to_owned())
+        );
+        assert!(rules.check_post(None, "100000000000000222").is_ok());
+        let empty = ConfigRules::new(Arc::new(Fixed("{}".to_owned())));
+        assert!(empty.check_post(None, "100000000000000222").is_err());
+        assert!(empty.listed_guilds().is_empty());
     }
 }

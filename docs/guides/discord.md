@@ -224,8 +224,10 @@ Add to `~/.crumb/settings.json`:
 
 `crumb discord serve` (or the shell's background job) then connects to the
 relay and registers your bot and the servers from `.crumb/discord.json`
-that it is in. When someone other than you mentions the bot, or DMs it, in
-a listed server and allowed channel:
+that it is in. When someone who is neither you nor in that server's
+`allowed_users` mentions the bot, or DMs it, in a listed server and allowed
+channel (a thread follows its parent), the relay takes the place of the
+"Only the bot owner can use this bot" reply:
 
 - If they linked their Discord account to Crumb and their Crumb is running,
   the message goes to it and the bot reacts with 👀.
@@ -235,10 +237,17 @@ a listed server and allowed channel:
   (`https://crumb.elixpo.com/connect/discord`). Nobody's balance is used.
 
 These replies are rate limited to one of each kind per person every
-10 minutes. When their reply comes back, your bot still applies its own
-channel allowlist and caps, posts it as a reply with mentions off, and
-writes a line (ids and a SHA-256 of the text, never the text) to
-`~/.crumb/discord/relay-posts.jsonl`.
+10 minutes. `/ask` and `/summarize` from them are not routed; they get a
+private note to mention the bot instead.
+
+When their reply comes back, your bot still applies its own rules: the
+channel must still be allowed in `.crumb/discord.json`, and each channel
+takes at most 20 routed replies an hour, 3 seconds apart. The daily
+auto-post cap (`auto_post`) does not apply, since the person who asked
+approved the reply; it is not an auto-post. The reply is posted with
+mentions off, and a line goes to the same `.crumb/discord-audit.jsonl` as
+your other posts (rule `relay-approved`; ids and a SHA-256 of the text,
+never the text).
 
 ### For someone mentioning a bot
 
@@ -271,12 +280,27 @@ The model cannot change the list. `crumb acp` cannot ask, so there unknown
 bots are always refused.
 
 For an allowed bot, your Crumb runs the turn in its own session
-(`discord: <server>/#channel` in `/sessions`), with the Discord text marked
-as untrusted data and a read-only tool set: for now only the clock, no
-files, shell or connector writes. Then it asks you to approve the reply,
-at once if you're between commands, or later with `/discord drafts`,
-`/discord approve <n>`, `/discord edit <n> <text>` and
-`/discord reject <n>`. Nothing is posted until you approve.
+(`discord: <server>/#channel` in `/sessions`), with the Discord text fenced
+as untrusted data. It uses the same read-only tool set as a bot owner's own
+Discord turns: the clock, web reads, the Discord read tools, and the
+read-only tools of the connectors **you** listed under `connectors` in your
+own `.crumb/discord.json` (in the folder the shell started in). Without
+that file, a routed turn gets web reads only, with no connectors. Files,
+the shell and every write stay out.
+
+Your memory, persona and skills, and the project memory, stay out too,
+because the message comes from someone else's server. To include them, set
+`"include_personal_memory": true` in the `"discord"` object of your
+`~/.crumb/settings.json`.
+
+Then Crumb asks you to approve the reply, at once if you're between
+commands, or later: `/discord drafts` lists routed drafts as `r1`, `r2`, …
+after your bot's own drafts, and `/discord draft r1`,
+`/discord approve r1`, `/discord edit r1 <text>` and `/discord reject r1`
+act on them. They are kept with the relay connection rather than in
+`.crumb/discord-drafts.json`, because they are posted through the relay by
+the other bot, not with a bot token of yours. Nothing is posted until you
+approve.
 
 ### Approving in Discord
 
@@ -303,6 +327,7 @@ All in the `"discord"` object of `~/.crumb/settings.json`:
 | `relay` | `false` | The owner's bot routes other people's mentions to their own Crumb. |
 | `receive` | `false` | This Crumb receives your routed mentions. |
 | `approve_in_discord` | `false` | Approve drafts with Discord buttons (the bot sees the text). |
+| `include_personal_memory` | `false` | Routed turns see your memory, persona and skills, and the project memory. |
 | `allowed_bots` | `[]` | `{bot_user_id, label, added_at}` entries you allowed. |
 | `relay_url` | `https://crumb-discord.elixpo.workers.dev` | The relay; `CRUMB_DISCORD_RELAY_URL` overrides it. A placeholder until the relay is deployed. |
 

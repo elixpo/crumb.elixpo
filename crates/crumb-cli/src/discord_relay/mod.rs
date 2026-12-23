@@ -12,11 +12,13 @@
 //! - [`protocol`]: the messages, limits and request ids.
 //! - [`client`]: the WebSocket client (sign-in, keepalive, backoff, close
 //!   codes), shared by both roles.
-//! - [`bot`]: the bot role inside `crumb discord serve` and the shell job,
-//!   and the [`bot::RouteDecision`] hook.
+//! - [`bot`]: the bot role inside `crumb discord serve` and the shell job.
+//!   [`bot::RelayRouter`] is the inbound service's route hook
+//!   (`discord_inbound::ports::RouteDecision`) while `discord.relay` is on.
 //! - [`user`]: the user role (consent, turns, drafts, approval).
 //! - [`consent`]: the bots a user allows, in `~/.crumb/settings.json`.
-//! - [`turns`]: the real turn runner and the untrusted-content fence.
+//! - [`turns`]: the real turn runner (the unattended, read-only policy)
+//!   and the routed prompt, fenced as untrusted.
 //! - [`shell`]: wiring into the shell, `crumb discord serve` and `crumb acp`.
 //!
 //! Everything is off unless the user switches it on (`discord.relay` for an
@@ -64,6 +66,12 @@ pub(crate) struct RelaySettings {
     pub approve_in_discord: bool,
     /// `discord.relay_url`, when set.
     pub relay_url: Option<String>,
+    /// `discord.include_personal_memory`: routed turns on this Crumb see the
+    /// user's memory, persona and skills, and the project memory. Off by
+    /// default, since a routed turn's content comes from someone else's
+    /// server. (The owner's own bot reads `include_personal_memory` from
+    /// `.crumb/discord.json` instead.)
+    pub include_personal_memory: bool,
 }
 
 impl RelaySettings {
@@ -74,6 +82,7 @@ impl RelaySettings {
             relay: flag("relay"),
             receive: flag("receive"),
             approve_in_discord: flag("approve_in_discord"),
+            include_personal_memory: flag("include_personal_memory"),
             relay_url: section
                 .get("relay_url")
                 .and_then(Value::as_str)

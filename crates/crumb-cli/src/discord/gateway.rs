@@ -696,19 +696,61 @@ fn tls_config() -> Result<rustls::ClientConfig, String> {
         .with_no_client_auth())
 }
 
-/// Opens a Gateway socket at `url`.
-async fn connect(url: &str) -> Result<WebSocket, String> {
+/// Why a WebSocket could not be opened.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum OpenError {
+    /// The server answered the upgrade with this HTTP status.
+    Status(u16),
+    /// Anything else; short and without secrets.
+    Other(String),
+}
+
+impl fmt::Display for OpenError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Status(status) => write!(formatter, "the server answered HTTP {status}"),
+            Self::Other(reason) => formatter.write_str(reason),
+        }
+    }
+}
+
+/// Opens a WebSocket for `request` over the same rustls setup as the
+/// Gateway, accepting messages of at most `max_bytes`. The Discord relay
+/// client uses it too, with its `Authorization` header on `request`.
+pub(crate) async fn open_socket(
+    request: tokio_tungstenite::tungstenite::handshake::client::Request,
+    max_bytes: usize,
+) -> Result<WebSocket, OpenError> {
     let config = WebSocketConfig::default()
-        .max_message_size(Some(MAX_FRAME_BYTES))
-        .max_frame_size(Some(MAX_FRAME_BYTES));
-    let connector = Connector::Rustls(Arc::new(tls_config()?));
-    let handshake =
-        tokio_tungstenite::connect_async_tls_with_config(url, Some(config), true, Some(connector));
+        .max_message_size(Some(max_bytes))
+        .max_frame_size(Some(max_bytes));
+    let connector = Connector::Rustls(Arc::new(tls_config().map_err(OpenError::Other)?));
+    let handshake = tokio_tungstenite::connect_async_tls_with_config(
+        request,
+        Some(config),
+        true,
+        Some(connector),
+    );
     match tokio::time::timeout(CONNECT_TIMEOUT, handshake).await {
         Ok(Ok((socket, _response))) => Ok(WebSocket(socket)),
-        Ok(Err(error)) => Err(error.to_string()),
-        Err(_) => Err("timed out connecting to the Gateway".to_owned()),
+        Ok(Err(tokio_tungstenite::tungstenite::Error::Http(response))) => {
+            Err(OpenError::Status(response.status().as_u16()))
+        }
+        // Errors name the URL at most, never a header.
+        Ok(Err(error)) => Err(OpenError::Other(error.to_string())),
+        Err(_) => Err(OpenError::Other("timed out connecting".to_owned())),
     }
+}
+
+/// Opens a Gateway socket at `url`.
+async fn connect(url: &str) -> Result<WebSocket, String> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let request = url
+        .into_client_request()
+        .map_err(|error| error.to_string())?;
+    open_socket(request, MAX_FRAME_BYTES)
+        .await
+        .map_err(|error| error.to_string())
 }
 
 /// Sleeps for `delay` unless `stop` fires first; `true` when stopped.

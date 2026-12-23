@@ -486,9 +486,11 @@ fn drive_sends_hello_again_when_it_changes() {
 fn settings_default_off_and_urls() {
     let settings = RelaySettings::from_section(&serde_json::Map::new());
     assert!(!settings.relay && !settings.receive && !settings.approve_in_discord);
-    let section = json!({"relay": true, "receive": true, "approve_in_discord": true, "relay_url": "https://relay.example"});
+    assert!(!settings.include_personal_memory);
+    let section = json!({"relay": true, "receive": true, "approve_in_discord": true, "include_personal_memory": true, "relay_url": "https://relay.example"});
     let settings = RelaySettings::from_section(section.as_object().expect("object"));
     assert!(settings.relay && settings.receive && settings.approve_in_discord);
+    assert!(settings.include_personal_memory);
     assert_eq!(settings.relay_url.as_deref(), Some("https://relay.example"));
 
     assert_eq!(

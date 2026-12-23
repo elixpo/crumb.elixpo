@@ -16,7 +16,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::events::{Author, InboundEvent, InteractionHandle};
+use super::events::{Author, InboundEvent, Interaction, InteractionHandle};
 use crate::discord::config::DiscordConfig;
 
 /// What [`InboundSource::next_event`] found.
@@ -89,6 +89,10 @@ pub struct RouteRequest {
     /// `None` for a DM.
     pub guild_id: Option<String>,
     pub channel_id: String,
+    /// The allowed channel the event belongs to: `channel_id`, or the
+    /// parent channel of a thread. The same as `channel_id` for a DM or a
+    /// command.
+    pub home_channel: String,
     pub author: Author,
     pub kind: RouteKind,
 }
@@ -126,6 +130,15 @@ pub enum RouteOutcome {
 /// and balance. [`OwnerOnly`] is the default.
 pub trait RouteDecision: Send + Sync {
     fn route(&self, request: &RouteRequest) -> RouteOutcome;
+
+    /// A button press or modal submit on a message this hook sent (the
+    /// relay's approval DMs, `crumb-relay:` custom ids). `true` when it is
+    /// one of its own and was handled; the inbound service then leaves it
+    /// alone. Presses on the owner's draft DMs (`crumb:draft:`) never get
+    /// here as handled, so both kinds share one interaction path.
+    fn component(&self, _interaction: &Interaction) -> bool {
+        false
+    }
 }
 
 /// The default: tell them only the owner can use this bot for now.
@@ -244,7 +257,9 @@ pub struct PostRecord {
     pub channel_id: String,
     pub message_id: Option<String>,
     /// What allowed the post: `draft-approved`, `draft-edited`,
-    /// `terminal-approved`, `auto-post`, `rule-auto-post` or `route-reply`.
+    /// `terminal-approved`, `auto-post`, `rule-auto-post`, `route-reply`, or
+    /// `relay-approved` (a reply the asker approved on their own Crumb,
+    /// posted through the relay).
     pub rule: &'static str,
     /// Lowercase hex SHA-256 of the posted text.
     pub content_sha256: String,

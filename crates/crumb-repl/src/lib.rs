@@ -189,7 +189,7 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     },
     SlashCommand {
         usage: "/discord drafts",
-        description: "review routed Discord replies waiting for your approval",
+        description: "list Discord drafts waiting for approval: the bot's own and routed replies",
     },
     SlashCommand {
         usage: "/agents",
