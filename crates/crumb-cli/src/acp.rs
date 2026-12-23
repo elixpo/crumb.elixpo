@@ -700,14 +700,13 @@ pub(crate) fn plan_update(tool: &str, output: &str) -> Option<Value> {
     let mut entries: Vec<(&str, String)> = Vec::new();
     // A user hook's note follows a blank line.
     for line in lines.take_while(|line| !line.is_empty()) {
-        match plan_entry(line) {
-            Some(entry) => entries.push(entry),
+        if let Some(entry) = plan_entry(line) {
+            entries.push(entry);
+        } else {
             // A task written over several lines.
-            None => {
-                let (_, content) = entries.last_mut()?;
-                content.push('\n');
-                content.push_str(line);
-            }
+            let (_, content) = entries.last_mut()?;
+            content.push('\n');
+            content.push_str(line);
         }
     }
     (entries.len() == total).then(|| {
