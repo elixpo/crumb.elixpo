@@ -378,6 +378,26 @@ const fn enabled() -> bool {
     true
 }
 
+/// Settings for automatic skill discovery.
+///
+/// When `auto_discover` is on, the native agent is shown the names and
+/// descriptions of the skills it can load and gets a read-only `load_skill`
+/// tool. Turning it off leaves explicit `@skill:<id>` references,
+/// `crumb skill run` and the built-in keyword routing unchanged.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SkillDiscoverySettings {
+    pub auto_discover: bool,
+}
+
+impl Default for SkillDiscoverySettings {
+    fn default() -> Self {
+        Self {
+            auto_discover: true,
+        }
+    }
+}
+
 /// Optional output optimizer executable.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct OptimizerConfig {
@@ -459,6 +479,9 @@ pub struct AgentConfig {
     pub model_packs: BTreeMap<String, ModelPack>,
     pub active_model_pack: Option<String>,
     pub skills: Vec<SkillConfig>,
+    /// Automatic discovery of `SKILL.md` folders in `.crumb/skills/` and
+    /// `~/.crumb/skills/`.
+    pub skill_discovery: SkillDiscoverySettings,
     pub mcp_servers: Vec<crate::tools::McpServer>,
     pub optimizers: Vec<OptimizerConfig>,
     pub permissions: ToolPermissions,
@@ -1221,6 +1244,18 @@ mod tests {
     fn secrets_are_not_part_of_the_config_schema() {
         let result = serde_json::from_str::<AgentConfig>(r#"{"api_key":"secret"}"#);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn skill_discovery_defaults_on_and_can_be_turned_off() {
+        assert!(AgentConfig::default().skill_discovery.auto_discover);
+        let config =
+            serde_json::from_str::<AgentConfig>(r#"{"skill_discovery":{"auto_discover":false}}"#)
+                .expect("skill discovery settings parse");
+        assert!(!config.skill_discovery.auto_discover);
+        assert!(
+            serde_json::from_str::<AgentConfig>(r#"{"skill_discovery":{"unknown":1}}"#).is_err()
+        );
     }
 
     #[test]

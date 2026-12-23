@@ -178,6 +178,25 @@ by `npx`, `bunx`, `uv run` or `deno run`; and launchers such as `env`,
 per session, so you can point them at a script path, for example
 `{"command": "./scripts/pre-tool.sh"}` with the pipeline inside the script,
 or accept that they are not protected.
+
+## Skill discovery
+
+`crates/crumb-cli/src/skill_discovery.rs` finds skills in
+`.crumb/skills/<name>/SKILL.md` (project), `~/.crumb/skills/<name>/SKILL.md`
+(user), the turned-on registered and marketplace skills, and the built-in
+ones, in that order of precedence. At the start of each native turn it gives
+the model an Available skills list of names and descriptions (under 3 KiB)
+and registers the read-only `load_skill` tool. The set is a turn-start
+snapshot: files created or changed during the turn wait for the next one.
+Loaded bodies get the untrusted-guidance notice, count against the 128 KiB
+per-turn skill limit and leave receipts with no grants. Built-in skills
+without routing words are never added to every turn. A project or user
+skill that shadows a built-in one replaces it everywhere: the built-in text
+is not keyword-routed, and `@skill:<name>` and `load_skill` return the
+shadowing skill.
+`"skill_discovery": {"auto_discover": false}` turns discovery off. The format
+and rules are in [`docs/reference/skill-format.md`](../reference/skill-format.md).
+
 ## Status line
 
 `status_line.command` in `.crumb/agent.json` replaces the fullscreen footer's

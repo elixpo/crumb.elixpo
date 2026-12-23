@@ -406,7 +406,9 @@ impl Conversation {
         messages
     }
 
-    fn retain_selected_skills(&mut self, skills: &[SelectedSkill]) {
+    /// Keeps receipts for skills used in a turn, such as skills the agent
+    /// loaded with a tool. Receipts are metadata and grant nothing.
+    pub fn retain_selected_skills(&mut self, skills: &[SelectedSkill]) {
         for skill in skills {
             let Some(skill) = normalize_selected_skill(skill) else {
                 continue;
@@ -3408,6 +3410,7 @@ fn tool_request_detail(name: &str, arguments: &serde_json::Value) -> Option<Stri
         "web_search" => "query",
         "web_fetch" => "url",
         "read_file" | "list_directory" | "write_file" | "edit_file" | "notebook_edit" => "path",
+        "load_skill" => "name",
         // Peer activity may identify the selected instance, but must never
         // project the message body or a shared file's local path.
         "send_peer_message" | "share_peer_file" => "peer",

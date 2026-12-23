@@ -104,6 +104,29 @@ Without the new flags, `crumb exec` behaves as before.
 - Pollinations-compatible providers now wait for `Retry-After` before
   retrying a 429, and accept tool calls streamed whole.
 
+### Added
+
+- Skill discovery. Crumb finds skills in `.crumb/skills/<name>/SKILL.md` and
+  `~/.crumb/skills/<name>/SKILL.md` without `/skills add`, next to registered,
+  marketplace and built-in skills. The native agent sees a short list of
+  names and descriptions each turn and reads a skill with the new read-only
+  `load_skill` tool. Project skills win over user, registered and built-in
+  skills of the same name. Skills written during a turn are offered from the
+  next turn. `"skill_discovery": {"auto_discover": false}` in
+  `.crumb/agent.json` turns it off.
+- `/skills` shows each skill's source, the skills it hides and the folders
+  it skipped; `/skills show <name>` prints a skill.
+- `@skill:<name>` also finds discovered project and user skills.
+
+### Changed
+
+- Built-in skills without routing words, such as `performance-profile`,
+  `docs-maintainer` and `release-readiness`, are no longer added to every
+  turn once turned on. The agent loads them when they fit, or you name them
+  with `@skill:<name>`.
+- The `skill-authoring` skill creates skills in `.crumb/skills/<name>/` or
+  `~/.crumb/skills/<name>/` following the skill format.
+
 ## 1.9.0 - 2026-12-21
 
 ### Security
