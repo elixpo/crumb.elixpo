@@ -6,7 +6,8 @@
 // The selection handling matches `selectionItem` and `contextBlocks` in
 // context.ts (#558); keep the two in step.
 
-import { ContentBlock } from "./acpClient";
+import * as path from "path";
+import { ContentBlock, SessionUpdate } from "./acpClient";
 
 /** Selections above this size are not sent, as in context.ts. */
 export const MAX_SELECTION_BYTES = 200 * 1024;
@@ -65,6 +66,7 @@ export function rangeInstruction(displayPath: string, span: LineSpan): string {
   return (
     `This request is about ${lines} of ${displayPath}, attached above. ` +
     "If it asks for a change, edit only that range with one file edit and leave the rest of the file as it is. " +
+    "Do not edit any other file: edits to other files are rejected. " +
     "If it is a question, answer it briefly and do not edit any file."
   );
 }
@@ -82,4 +84,60 @@ export function inlinePrompt(request: InlineRequest): ContentBlock[] {
 export function notificationText(answer: string): string {
   const flat = answer.replace(/\s+/g, " ").trim();
   return flat.length > MAX_NOTIFICATION_CHARS ? `${flat.slice(0, MAX_NOTIFICATION_CHARS - 1)}…` : flat;
+}
+
+/** Crumb's own file-editing tools. */
+const EDIT_TOOLS = new Set(["write_file", "edit_file"]);
+
+/**
+ * The files a permission request would edit: its diffs, its locations and
+ * the `path` of an edit tool's input. Empty for requests that are not
+ * edits, such as a shell command.
+ */
+export function editedPaths(call: SessionUpdate): string[] {
+  const blocks = Array.isArray(call.content) ? call.content : [];
+  const diffs = blocks.flatMap((block) => (block.type === "diff" && typeof block.path === "string" ? [block.path] : []));
+  const isEdit = diffs.length > 0 || call.kind === "edit" || EDIT_TOOLS.has(call.title ?? "");
+  if (!isEdit) {
+    return [];
+  }
+  const paths = [...diffs, ...(call.locations ?? []).map((location) => location.path)];
+  const named = (call.rawInput as { path?: unknown } | undefined)?.path;
+  if (typeof named === "string") {
+    paths.push(named);
+  }
+  return paths.filter((candidate) => typeof candidate === "string" && candidate.length > 0);
+}
+
+/**
+ * The paths in `edited` that are not the file `selected`, each once, as
+ * given. Relative paths are resolved against `base` (the workspace folder).
+ * Paths compare case-insensitively where the file system usually is.
+ */
+export function filesOutside(
+  selected: string,
+  edited: readonly string[],
+  base: string | undefined,
+  ignoreCase = process.platform === "win32" || process.platform === "darwin",
+): string[] {
+  const key = (candidate: string): string => {
+    const resolved = path.resolve(base ?? path.dirname(selected), candidate);
+    return ignoreCase ? resolved.toLowerCase() : resolved;
+  };
+  const target = key(selected);
+  const seen = new Set<string>();
+  const outside: string[] = [];
+  for (const candidate of edited) {
+    const resolved = key(candidate);
+    if (resolved !== target && !seen.has(resolved)) {
+      seen.add(resolved);
+      outside.push(candidate);
+    }
+  }
+  return outside;
+}
+
+/** The note shown when edits to other files were rejected. */
+export function untouchedNote(files: readonly string[], selected: string): string {
+  return files.length ? `Left untouched (an inline ask only edits ${selected}): ${files.join(", ")}.` : "";
 }
