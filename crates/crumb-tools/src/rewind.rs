@@ -1194,7 +1194,7 @@ mod tests {
         let report = rewind_to(&fixture.workspace, &fixture.session, 1, false).expect("rewound");
         assert_eq!(read(&fixture, "a.txt"), "original");
         assert!(!fixture.workspace.join("new.txt").exists());
-        assert!(report.overwritten.is_empty());
+        assert_eq!(report.overwritten, Vec::<std::path::PathBuf>::new());
     }
 
     #[test]

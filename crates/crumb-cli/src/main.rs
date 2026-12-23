@@ -447,7 +447,7 @@ fn run_command_line_action() -> Result<bool> {
 
 /// `crumb skill ...`; `false` when the command is something else.
 fn run_skill_cli_command(arguments: &[OsString]) -> Result<bool> {
-    if !arguments.first().is_some_and(|group| group == "skill") {
+    if arguments.first().is_none_or(|group| group != "skill") {
         return Ok(false);
     }
     let arguments = arguments
