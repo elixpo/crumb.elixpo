@@ -4465,7 +4465,7 @@ mod tests {
         let offered = isolated_runtime()
             .load_skill_context_for_turn(&config, workspace.path(), "zzz qqq", &mut tools)
             .expect("discovery offers skills");
-        assert!(offered.selected.is_empty());
+        assert_eq!(offered.selected, Vec::<crumb_harness::SelectedSkill>::new());
         assert_eq!(offered.instructions.len(), 1);
         assert!(offered.instructions[0].starts_with("### Available skills"));
         assert!(!offered.instructions[0].contains("step\nstep"));
@@ -4507,7 +4507,7 @@ mod tests {
             .expect("a discovered skill loads by reference");
 
         assert!(context.instructions[0].starts_with("## Skill: notes\n---"));
-        assert!(context.selected[0].grants.is_empty());
+        assert_eq!(context.selected[0].grants, Vec::<String>::new());
         let off = AgentConfig {
             skill_discovery: crumb_agent::config::SkillDiscoverySettings {
                 auto_discover: false,

@@ -1315,8 +1315,8 @@ mod tests {
         assert_eq!(structured["source"], json!("project"));
         let receipts = tool.skills.take_receipts();
         assert_eq!(receipts.len(), 1);
-        assert!(receipts[0].grants.is_empty());
-        assert!(receipts[0].capabilities.is_empty());
+        assert_eq!(receipts[0].grants, Vec::<String>::new());
+        assert_eq!(receipts[0].capabilities, Vec::<String>::new());
         assert_eq!(receipts[0].provenance.as_deref(), Some("project-local"));
 
         let again = tool.skills.load("release-notes");
@@ -1340,7 +1340,10 @@ mod tests {
         let output = turn.load("release-notes");
         assert!(output.is_error);
         assert!(output.text.contains("byte limit"));
-        assert!(turn.take_receipts().is_empty());
+        assert_eq!(
+            turn.take_receipts(),
+            Vec::<crumb_harness::SelectedSkill>::new()
+        );
     }
 
     #[test]
