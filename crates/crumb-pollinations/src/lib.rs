@@ -20,6 +20,7 @@ use crumb_llm::{
 };
 use futures_util::{Stream, StreamExt};
 use lazy_client::LazyClient;
+use reqwest::header::{HeaderValue, RETRY_AFTER};
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use wire::{
     ChatCompletionRequest, SseDecoder, TextModelsResponse, WireEmbeddingRequest,
@@ -57,6 +58,10 @@ pub struct PollinationsConfig {
     /// after every chunk, so long streamed answers are never cut off.
     pub stream_idle_timeout: Duration,
     pub retry: RetryPolicy,
+    /// Whether HTTP redirects are followed. Providers whose key may only go
+    /// to one origin turn this off, so a redirect is reported as an error
+    /// and never sent anywhere.
+    pub follow_redirects: bool,
 }
 
 impl PollinationsConfig {
@@ -81,6 +86,7 @@ impl PollinationsConfig {
             connect_timeout: Duration::from_secs(10),
             stream_idle_timeout: Duration::from_mins(3),
             retry: RetryPolicy::default(),
+            follow_redirects: true,
         })
     }
 
@@ -95,6 +101,7 @@ impl PollinationsConfig {
             connect_timeout: Duration::from_secs(10),
             stream_idle_timeout: Duration::from_mins(3),
             retry: RetryPolicy::default(),
+            follow_redirects: true,
         }
     }
 
@@ -142,6 +149,7 @@ impl fmt::Debug for PollinationsConfig {
             .field("connect_timeout", &self.connect_timeout)
             .field("stream_idle_timeout", &self.stream_idle_timeout)
             .field("retry", &self.retry)
+            .field("follow_redirects", &self.follow_redirects)
             .finish()
     }
 }
@@ -160,10 +168,16 @@ impl PollinationsProvider {
     /// Returns an invalid-request error if the HTTP client cannot be built.
     pub fn new(config: PollinationsConfig) -> ProviderResult<Self> {
         let (connect, idle) = (config.connect_timeout, config.stream_idle_timeout);
+        let follow_redirects = config.follow_redirects;
         let client = LazyClient::new(move || {
-            Client::builder()
+            let builder = Client::builder()
                 .connect_timeout(connect)
-                .read_timeout(idle)
+                .read_timeout(idle);
+            if follow_redirects {
+                builder
+            } else {
+                builder.redirect(reqwest::redirect::Policy::none())
+            }
         });
         Ok(Self { config, client })
     }
@@ -243,16 +257,26 @@ impl PollinationsProvider {
     ) -> ProviderResult<Response> {
         let attempts = self.config.retry.max_attempts.max(1);
         for attempt in 0..attempts {
-            let result = match build_request().send().await {
-                Ok(response) => checked_response(response),
-                Err(error) => Err(map_reqwest_error(&error)),
+            let (result, retry_after) = match build_request().send().await {
+                Ok(response) => {
+                    let wait = retry_after(response.headers().get(RETRY_AFTER));
+                    (checked_response(response), wait)
+                }
+                Err(error) => (Err(map_reqwest_error(&error)), None),
             };
             match result {
                 Ok(response) => return Ok(response),
                 Err(error) if error.retryable && attempt + 1 < attempts => {
                     let multiplier = 1_u32 << u32::from(attempt.min(16));
-                    tokio::time::sleep(self.config.retry.base_delay.saturating_mul(multiplier))
-                        .await;
+                    let backoff = self.config.retry.base_delay.saturating_mul(multiplier);
+                    // A server that asks for a longer wait than Crumb is
+                    // willing to block for gets its error reported instead.
+                    let wait = match retry_after {
+                        Some(wait) if wait > MAX_RETRY_AFTER => return Err(error),
+                        Some(wait) => wait.max(backoff),
+                        None => backoff,
+                    };
+                    tokio::time::sleep(wait).await;
                 }
                 Err(error) => return Err(error),
             }
@@ -332,6 +356,21 @@ impl ChatStream for PollinationsChatStream {
     }
 }
 
+/// The longest `Retry-After` a retry waits for.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
+
+/// A `Retry-After` header given in seconds. The HTTP-date form is ignored,
+/// and the ordinary backoff applies.
+fn retry_after(value: Option<&HeaderValue>) -> Option<Duration> {
+    value?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .map(Duration::from_secs)
+}
+
 fn checked_response(response: Response) -> ProviderResult<Response> {
     let status = response.status();
     if status.is_success() {
@@ -390,7 +429,7 @@ mod tests {
     use crumb_llm::ProviderErrorKind;
     use reqwest::StatusCode;
 
-    use super::{PollinationsConfig, map_status};
+    use super::{PollinationsConfig, map_status, retry_after};
 
     #[test]
     fn configuration_debug_output_redacts_api_key() {
@@ -399,6 +438,24 @@ mod tests {
 
         assert!(debug.contains("[REDACTED]"));
         assert!(!debug.contains("sk_top_secret"));
+    }
+
+    #[test]
+    fn retry_after_is_read_in_seconds_only() {
+        use reqwest::header::HeaderValue;
+        use std::time::Duration;
+
+        let header = |value: &'static str| HeaderValue::from_static(value);
+        assert_eq!(
+            retry_after(Some(&header("7"))),
+            Some(Duration::from_secs(7))
+        );
+        assert_eq!(retry_after(Some(&header(" 0 "))), Some(Duration::ZERO));
+        assert_eq!(
+            retry_after(Some(&header("Wed, 21 Oct 2026 07:28:00 GMT"))),
+            None
+        );
+        assert_eq!(retry_after(None), None);
     }
 
     #[test]

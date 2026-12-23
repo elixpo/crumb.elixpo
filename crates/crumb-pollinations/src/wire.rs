@@ -262,7 +262,9 @@ struct ChatDelta {
 
 #[derive(Debug, Deserialize)]
 struct ToolCallDelta {
-    index: usize,
+    /// Missing when a relay sends each call whole; the call's place in the
+    /// list stands in for it then.
+    index: Option<usize>,
     id: Option<String>,
     function: Option<FunctionDelta>,
 }
@@ -489,8 +491,11 @@ impl SseDecoder {
             {
                 output.push(ChatEvent::TextDelta(content));
             }
-            for delta in choice.delta.tool_calls {
-                let pending = self.tool_calls.entry(delta.index).or_default();
+            for (position, delta) in choice.delta.tool_calls.into_iter().enumerate() {
+                let pending = self
+                    .tool_calls
+                    .entry(delta.index.unwrap_or(position))
+                    .or_default();
                 if let Some(id) = delta.id {
                     pending.id = Some(id);
                 }
@@ -759,6 +764,71 @@ mod tests {
                     arguments: serde_json::json!({"city":"Pune"}),
                 }),
                 ChatEvent::Finished(FinishReason::ToolCall),
+            ]
+        );
+    }
+
+    #[test]
+    fn decoder_accepts_a_tool_call_sent_whole_in_one_delta() {
+        // Some gateways relay a tool call in one piece instead of fragments.
+        let payload = concat!(
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_9","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a.rs\"}"}}]},"finish_reason":"tool_calls"}]}
+
+"#,
+            "data: [DONE]\n\n"
+        );
+        let mut decoder = SseDecoder::default();
+        let events = decoder.push(payload.as_bytes()).expect("valid tool stream");
+
+        assert_eq!(
+            events,
+            vec![
+                ChatEvent::ToolCall(crumb_llm::ToolCall {
+                    id: "call_9".to_owned(),
+                    name: "read_file".to_owned(),
+                    arguments: serde_json::json!({"path": "a.rs"}),
+                }),
+                ChatEvent::Finished(FinishReason::ToolCall),
+            ]
+        );
+    }
+
+    #[test]
+    fn decoder_accepts_whole_tool_calls_without_an_index() {
+        let payload = concat!(
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"id":"call_a","function":{"name":"one","arguments":"{}"}},{"id":"call_b","function":{"name":"two","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}
+
+"#,
+            "data: [DONE]\n\n"
+        );
+        let mut decoder = SseDecoder::default();
+        let events = decoder.push(payload.as_bytes()).expect("valid tool stream");
+        let names = events
+            .iter()
+            .filter_map(|event| match event {
+                ChatEvent::ToolCall(call) => Some(call.name.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["one", "two"]);
+    }
+
+    #[test]
+    fn decoder_finishes_without_a_usage_chunk() {
+        // Usage is asked for, but a relay may still leave it out.
+        let payload = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let mut decoder = SseDecoder::default();
+        let events = decoder.push(payload.as_bytes()).expect("valid stream");
+
+        assert_eq!(
+            events,
+            vec![
+                ChatEvent::TextDelta("done".to_owned()),
+                ChatEvent::Finished(FinishReason::Stop),
             ]
         );
     }
