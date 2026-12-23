@@ -2162,10 +2162,7 @@ impl AgentRuntime {
             context_token_budget(config, route),
             &workspace,
         );
-        trusted_context.extend(background.context_summary());
-        trusted_context.extend(self.resume_brief.take());
-        trusted_context.extend(crate::permission_mode::turn_context());
-        trusted_context.extend(crate::add_dir::turn_context_for(config));
+        trusted_context.extend(self.turn_notes(&background, config));
         let dispatched_request = if native {
             request
         } else {
@@ -2326,6 +2323,25 @@ impl AgentRuntime {
             }
         }
         Some(notice)
+    }
+
+    /// Notes added to a turn's trusted context after the runtime context:
+    /// background jobs, a pending resume brief, the permission mode and the
+    /// `/add-dir` directories.
+    fn turn_notes(
+        &mut self,
+        background: &crumb_tools::BackgroundJobs,
+        config: &AgentConfig,
+    ) -> Vec<String> {
+        [
+            background.context_summary(),
+            self.resume_brief.take(),
+            crate::permission_mode::turn_context(),
+            crate::add_dir::turn_context_for(config),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
     }
 
     fn load_skill_context_for_turn(

@@ -562,6 +562,7 @@ mod tests {
             pre_tool: vec![hook("sh pre.sh", &[])],
             post_tool: vec![hook("sh post.sh", &[])],
             on_stop: vec![hook("sh stop.sh", &[])],
+            ..HookSettings::default()
         });
         let root = std::fs::canonicalize(root.path()).expect("canonical");
         let write = |name: &str, body: &str| std::fs::write(root.join(name), body).expect("write");

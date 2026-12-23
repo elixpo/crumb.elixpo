@@ -240,7 +240,10 @@ fn writable_with_hidden(
     additional: &[PathBuf],
     hidden: &[PathBuf],
 ) -> Vec<PathBuf> {
-    split_writable_paths_with(workspace, additional, hidden, &|name| std::env::var_os(name)).0
+    split_writable_paths_with(workspace, additional, hidden, &|name| {
+        std::env::var_os(name)
+    })
+    .0
 }
 
 /// Toolchain and temporary paths left out of [`writable_paths`] because they

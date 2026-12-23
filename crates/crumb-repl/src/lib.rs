@@ -716,10 +716,6 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         description: "discover provider models on demand",
     },
     SlashCommand {
-        usage: "/cancel",
-        description: "cancel the active agent turn",
-    },
-    SlashCommand {
         usage: "/doctor",
         description: "diagnose optional AI services",
     },
