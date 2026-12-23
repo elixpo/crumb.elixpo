@@ -471,6 +471,11 @@ fn run_command_line_action() -> Result<bool> {
     if run_jobs_command(&arguments)? {
         return Ok(true);
     }
+    // Before session_file::parse, which rejects every other `session` action.
+    if let Some(command) = rewind::api::parse(&arguments)? {
+        rewind::api::run(&command, &current_process_dir()?, &mut io::stdout().lock())?;
+        return Ok(true);
+    }
     if let Some(command) = session_file::parse(&arguments)? {
         session_file::run(command, &current_process_dir()?, &mut io::stdout().lock())?;
         return Ok(true);
@@ -481,10 +486,6 @@ fn run_command_line_action() -> Result<bool> {
     {
         let id = id.to_str().context("checkpoint identifier must be UTF-8")?;
         export_reviews(&current_process_dir()?, id, &mut io::stdout().lock())?;
-        return Ok(true);
-    }
-    if let Some(command) = rewind::api::parse(&arguments)? {
-        rewind::api::run(&command, &current_process_dir()?, &mut io::stdout().lock())?;
         return Ok(true);
     }
     if run_skill_cli_command(&arguments)? {
