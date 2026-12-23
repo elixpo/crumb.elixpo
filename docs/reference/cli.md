@@ -18,6 +18,7 @@ reason to standard error and exits with a non-zero status.
 | [`crumb mcp serve`](#crumb-mcp-serve) | Serve Crumb's tools over MCP |
 | [`crumb mcp add`, `login`, …](#crumb-mcp-add-login-logout-list-enable-disable-remove) | Add remote MCP servers, sign in, and turn them on or off |
 | [`crumb review export`](#crumb-review-export) | Export edit checkpoints as JSON |
+| [`crumb session export`, `import`](#crumb-session-export-import) | Move a session to another machine as one file |
 | [`crumb completions`](#crumb-completions) | Print a shell completion script |
 | [`crumb jobs`](#crumb-jobs) | List and start background jobs |
 | [`crumb --version`](#crumb---version) | Print the version |
@@ -230,6 +231,41 @@ crumb review export <id>
 
 With no checkpoints, `all` prints `[]`. An unknown id fails with
 `checkpoint <id> does not exist`.
+
+## `crumb session export`, `import`
+
+Moves one agent session between machines, for example from a chat.elixpo
+sandbox to your terminal. Run both in the project folder.
+
+```bash
+crumb session export <id> [-o <file>|-] [--force]
+crumb session import <file> [--keep-id]
+```
+
+`export` writes `crumb-session-<id>.json` in the current folder, or the file
+given with `-o`, readable only by you. It refuses to replace an existing file
+unless you pass `--force`. `-o -` prints the file instead. The file holds the
+redacted conversation, the session journal, the task list, the label, the model,
+and the git branch and commit. Secrets are redacted again on the way out, the
+folder's absolute path becomes `.` and your home folder becomes `~`. Keys,
+tokens, settings, attachments and background jobs are left out.
+
+`import` checks the format and version, refuses files over 32 MiB, and adds the
+session to the current folder under a new id. With `--keep-id` it keeps the
+file's id, and fails if a session with that id exists. It never replaces a
+session. It prints the new id:
+
+```text
+◆ Imported crumb-session-crumb-4121-1766400000000.json as session crumb-9930-1766486400000
+  Continue with: crumb --resume crumb-9930-1766486400000
+  Inside Crumb: /session resume crumb-9930-1766486400000
+```
+
+The file is treated as data. Importing it cannot change permissions, settings,
+hooks or tools; the session takes this folder's mode setting, not the file's.
+The conversation does become the agent's context when you resume, so only
+import files you trust as you would a pasted conversation. The format is in
+[Session files](session-file.md).
 
 ## `crumb completions`
 

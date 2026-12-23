@@ -68,6 +68,16 @@ Without the new flags, `crumb exec` behaves as before.
   sandbox, shell tools are refused with a clear tool error unless the mode
   is `full-access` or `--allow-unconfined` is given.
 
+### Sessions
+
+- `crumb session export <id>` saves one session to an owner-only JSON file,
+  and `crumb session import <file>` adds it to the current folder under a
+  new id, ready for `crumb --resume`. The file holds the redacted
+  conversation, journal, task list, model and git position, never keys,
+  tokens or settings, and writes the workspace and home folders as `.` and
+  `~`. An import cannot change permissions, settings, hooks or tools. The format is version 1 and stays
+  a draft until chat.elixpo confirms it; see `docs/reference/session-file.md`.
+
 ## 1.9.0 - 2026-12-21
 
 ### Security

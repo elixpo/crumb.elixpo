@@ -138,6 +138,7 @@ mod queue_command;
 mod rewind;
 mod running;
 mod running_panel;
+mod session_file;
 mod session_resume;
 mod sessions_view;
 mod shell_command;
@@ -295,6 +296,10 @@ Usage:
   crumb mcp list|add|login|logout|remove
                                 Manage remote MCP servers and their sign-ins
   crumb review export <id|all>  Export edit checkpoints for review
+  crumb session export <id> [-o <file>] [--force]
+                                Save a session to one file
+  crumb session import <file> [--keep-id]
+                                Add a session from a file to this folder
   crumb completions <shell>     Print a completion script (bash, zsh, fish, powershell)
   crumb jobs list|tick|run <id> Manage scheduled jobs
   crumb --version, -V           Print the version
@@ -379,6 +384,7 @@ const COMMAND_USAGE: &[(&str, &str)] = &[
     ("jobs", "usage: crumb jobs list|tick|run <id>"),
     ("mcp", mcp_command::USAGE),
     ("review", "usage: crumb review export <id|all>"),
+    ("session", session_file::USAGE),
 ];
 
 /// Explains a command line `crumb` could not run: a known command with a
@@ -393,6 +399,31 @@ fn command_line_error(arguments: &[std::ffi::OsString]) -> String {
         Some((_, usage)) => (*usage).to_owned(),
         None => format!("unknown command \"{first}\"; run \"crumb --help\" to see the commands."),
     }
+}
+
+/// `crumb jobs list|tick|run <id>`; `false` when the command is something else.
+fn run_jobs_command(arguments: &[std::ffi::OsString]) -> Result<bool> {
+    if let [group, action, id] = arguments
+        && group == "jobs"
+        && action == "run"
+    {
+        let id = id.to_str().context("job identifier must be UTF-8")?;
+        run_job_worker(&current_process_dir()?, id, &mut io::stdout().lock())?;
+        return Ok(true);
+    }
+    if matches!(arguments, [group, action] if group == "jobs" && action == "tick") {
+        launch_due_jobs(&current_process_dir()?, &mut io::stdout().lock())?;
+        return Ok(true);
+    }
+    if matches!(arguments, [group, action] if group == "jobs" && action == "list") {
+        serde_json::to_writer(
+            &mut io::stdout().lock(),
+            &JobStore::new(current_process_dir()?).list()?,
+        )?;
+        writeln!(io::stdout().lock())?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 fn run_command_line_action() -> Result<bool> {
@@ -428,24 +459,11 @@ fn run_command_line_action() -> Result<bool> {
         write_completion(CompletionShell::parse(shell)?, &mut io::stdout().lock())?;
         return Ok(true);
     }
-    if let [group, action, id] = arguments.as_slice()
-        && group == "jobs"
-        && action == "run"
-    {
-        let id = id.to_str().context("job identifier must be UTF-8")?;
-        run_job_worker(&current_process_dir()?, id, &mut io::stdout().lock())?;
+    if run_jobs_command(&arguments)? {
         return Ok(true);
     }
-    if matches!(arguments.as_slice(), [group, action] if group == "jobs" && action == "tick") {
-        launch_due_jobs(&current_process_dir()?, &mut io::stdout().lock())?;
-        return Ok(true);
-    }
-    if matches!(arguments.as_slice(), [group, action] if group == "jobs" && action == "list") {
-        serde_json::to_writer(
-            &mut io::stdout().lock(),
-            &JobStore::new(current_process_dir()?).list()?,
-        )?;
-        writeln!(io::stdout().lock())?;
+    if let Some(command) = session_file::parse(&arguments)? {
+        session_file::run(command, &current_process_dir()?, &mut io::stdout().lock())?;
         return Ok(true);
     }
     if let [group, action, id] = arguments.as_slice()
@@ -17691,6 +17709,8 @@ mod tests {
             "crumb acp",
             "crumb mcp serve",
             "crumb review export",
+            "crumb session export",
+            "crumb session import",
             "crumb completions",
             "crumb jobs",
             "--version",

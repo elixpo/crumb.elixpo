@@ -3865,7 +3865,7 @@ fn resolve_composition(workspace: &Path, configured: Option<&Path>) -> Result<Pa
         .with_context(|| format!("failed to resolve Cordis config `{}`", candidate.display()))
 }
 
-fn new_session_id() -> Result<SessionId> {
+pub(crate) fn new_session_id() -> Result<SessionId> {
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .context("system clock is before the Unix epoch")?
