@@ -45,6 +45,7 @@ jobs:
         with:
           pollinations-api-key: ${{ secrets.POLLINATIONS_API_KEY }}
           trigger-label: crumb
+          crumb-version: v1.9.0     # pin for reproducible runs; latest by default
           # approvals: always-ask   # default: Crumb reads and answers only
           # max-steps: 30           # needs a Crumb release newer than v1.9.0
           # allow-edits: true       # also set contents: write above

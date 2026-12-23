@@ -4,7 +4,8 @@
 # GitHub build-provenance attestation from elixpo/crumb.elixpo.
 #
 # Environment: CRUMB_VERSION (a tag such as v1.9.0, or latest),
-# VERIFY_ATTESTATION (true/false), GH_TOKEN (for `gh attestation verify`).
+# VERIFY_ATTESTATION (true/false), GH_TOKEN (for `gh api` when resolving
+# latest, and `gh attestation verify`).
 set -euo pipefail
 
 repository=elixpo/crumb.elixpo
@@ -37,11 +38,29 @@ case "${RUNNER_ARCH:-$(uname -m)}" in
 esac
 
 asset="crumb-${platform}-${architecture}.tar.gz"
+
+# `latest` is resolved here from the releases API so an Action pin never needs
+# a version bump. Only published (non-draft) releases that already carry this
+# runner's archive and checksum count, so a release whose assets are still
+# uploading is passed over. The newest full release wins; if there is none,
+# the newest prerelease is used, because /releases/latest ignores prereleases
+# and would find nothing while releases ship only as prereleases.
 if [ "$version" = latest ]; then
-  base="https://github.com/${repository}/releases/latest/download"
-else
-  base="https://github.com/${repository}/releases/download/${version}"
+  version=$(gh api "repos/${repository}/releases?per_page=30" --jq "
+    [ .[] | select(.draft | not)
+      | select([.assets[].name] | index(\"$asset\") and index(\"$asset.sha256\")) ]
+    | map(select(.prerelease | not)) + map(select(.prerelease))
+    | first | .tag_name // empty")
+  case "$version" in
+    v[0-9]*.[0-9]*.[0-9]*) ;;
+    *)
+      echo "::error::no published Crumb release has $asset; set crumb-version to a release tag"
+      exit 1
+      ;;
+  esac
+  echo "crumb-version latest resolved to $version"
 fi
+base="https://github.com/${repository}/releases/download/${version}"
 
 work="${RUNNER_TEMP:-/tmp}/crumb-install"
 bin="${RUNNER_TEMP:-/tmp}/crumb-bin"

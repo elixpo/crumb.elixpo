@@ -52,9 +52,9 @@ inputs:
     required: false
     default: ''
   crumb-version:
-    description: Crumb release tag to install, for example v1.9.0, or latest.
+    description: Crumb release tag to install, for example v1.9.0, or latest (the newest published release, resolved at run time). Pin a tag for reproducible runs.
     required: false
-    default: v1.9.0
+    default: latest
   verify-attestation:
     description: Check the release archive's GitHub build-provenance attestation as well as its SHA-256.
     required: false

@@ -8,6 +8,7 @@ A composite Action that answers issue and pull request comments mentioning
 - uses: elixpo/crumb.elixpo/integrations/github-action@<sha>
   with:
     pollinations-api-key: ${{ secrets.POLLINATIONS_API_KEY }}
+    crumb-version: v1.9.0  # optional; latest by default, pin for reproducible runs
 ```
 
 Setup, inputs and the security model are in

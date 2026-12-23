@@ -43,7 +43,7 @@ uses `crumb`). The issue body is the request.
 | `allow-edits` | `false` | Let Crumb edit files and open a draft pull request. |
 | `model` | Crumb's default | `<provider>/<model>`, for example `pollinations/openai`. |
 | `max-steps` | Crumb's default (60) | Upper limit on model steps for one answer. Needs a Crumb release newer than v1.9.0. |
-| `crumb-version` | `v1.9.0` | The release to install, or `latest`. |
+| `crumb-version` | `latest` | The release tag to install, such as `v1.9.0`. `latest` is the newest published release with an archive for the runner (a prerelease only if there is no full release). Pin a tag for reproducible runs and move it on purpose. |
 | `verify-attestation` | `true` | Check the release's build-provenance attestation as well as its SHA-256. |
 | `checkout-pr-head` | `true` | On pull requests, check out the pull request's head commit first. |
 | `dry-run` | `false` | Check the trigger, install Crumb and print the request, without calling the model or posting. |
