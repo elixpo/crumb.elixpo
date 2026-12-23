@@ -105,6 +105,7 @@ mod agent_runtime;
 mod agent_tool;
 mod bundled_skills;
 mod cache_command;
+mod cache_timer;
 mod choice_dialog;
 mod clear_command;
 mod compaction;
@@ -2436,6 +2437,7 @@ impl FullscreenTranscript {
         runtime: Option<&AgentRuntime>,
     ) -> Result<()> {
         status_line::refresh_soon(runtime.and_then(AgentRuntime::active_session_id));
+        cache_timer::set_deadline(runtime.and_then(AgentRuntime::cache_warm_until));
         refresh_context_footer(
             self.renderer,
             platform,
@@ -3302,6 +3304,7 @@ fn initialize_transcript(
     let state = Arc::new(Mutex::new(state));
     if fullscreen {
         attach_status_line_redraw(renderer, &state, header_rows);
+        cache_timer::start_ticker(renderer, &state, header_rows);
     }
     Ok((header_rows, state))
 }
@@ -3359,7 +3362,8 @@ fn context_footer_items(
     };
     let width = size().map_or(100, |(columns, _)| columns);
     let git = GitSegment::discover(cwd);
-    let items = footer_items(&startup, git.as_ref(), width);
+    let mut items = footer_items(&startup, git.as_ref(), width);
+    cache_timer::decorate(&mut items, std::time::Instant::now());
     status_line::footer_items(
         items,
         config.status_line.command.as_deref(),

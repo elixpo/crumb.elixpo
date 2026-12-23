@@ -119,13 +119,10 @@ fn describe(config: &AgentConfig) -> Vec<String> {
     for (role, route) in routes {
         let provider = config.providers.get(&route.provider);
         let retention = provider.and_then(|provider| provider.cache_retention);
-        let effect = match provider.map(|provider| provider.protocol) {
-            None => "provider is not configured",
-            Some(ProviderProtocol::OpenAiCompletions) => lifetime_text(prompt_cache_lifetime(
-                &route.model,
-                retention.unwrap_or(CacheRetention::Short),
-            )),
-            Some(_) => "passed to the provider as configured",
+        let effect = match (provider, route_lifetime(config, route)) {
+            (None, _) => "provider is not configured",
+            (Some(_), Some(lifetime)) => lifetime_text(lifetime),
+            (Some(_), None) => "passed to the provider as configured",
         };
         lines.push(format!(
             "  {role:<6} {}/{} · {} · {effect}",
@@ -136,6 +133,22 @@ fn describe(config: &AgentConfig) -> Vec<String> {
     }
     lines.push(format!("  {USAGE}"));
     lines
+}
+
+/// What a native agent turn on `route` gets from the prompt cache. `None`
+/// when the provider is missing or uses a protocol whose caching Crumb does
+/// not shape.
+pub(crate) fn route_lifetime(
+    config: &AgentConfig,
+    route: &ModelRoute,
+) -> Option<PromptCacheLifetime> {
+    let provider = config.providers.get(&route.provider)?;
+    (provider.protocol == ProviderProtocol::OpenAiCompletions).then(|| {
+        prompt_cache_lifetime(
+            &route.model,
+            provider.cache_retention.unwrap_or(CacheRetention::Short),
+        )
+    })
 }
 
 const fn lifetime_text(lifetime: PromptCacheLifetime) -> &'static str {
