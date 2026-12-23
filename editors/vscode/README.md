@@ -23,6 +23,13 @@ send it and Shift+Enter for a new line.
   appear as collapsible blocks.
 - **Stop**, or Esc in the message box, stops the current turn.
 - **New Session** (the `+` in the view title) starts a fresh conversation.
+- Once a session starts, the composer footer shows the pickers Crumb offers:
+  the permission mode (default, accept edits, plan), the model or model pack,
+  and the reasoning effort when the model has levels. Model and effort are
+  saved to the workspace's Crumb config, so the terminal uses them too.
+  Shift+Tab in the message box, or **Crumb: Cycle Mode**, moves to the next
+  mode. These need a Crumb with session modes in `crumb acp` (after 1.9);
+  older versions offer none and the footer stays empty.
 - **Crumb: Show Log** shows what `crumb acp` wrote to stderr.
 - File references in replies and tool output, such as `src/main.rs`,
   `src/main.rs:42` or `src/main.rs:42:7`, are links. Click one to open the

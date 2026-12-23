@@ -13,6 +13,7 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
     vscode.commands.registerCommand("crumb.newSession", () => chat.newSession()),
     vscode.commands.registerCommand("crumb.cancel", () => chat.cancel()),
+    vscode.commands.registerCommand("crumb.cycleMode", () => chat.cycleMode()),
     vscode.commands.registerCommand("crumb.signIn", () => chat.signIn()),
     vscode.commands.registerCommand("crumb.showLog", () => log.show()),
     vscode.commands.registerCommand("crumb.addSelection", () => addSelection(chat)),

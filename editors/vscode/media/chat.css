@@ -154,6 +154,33 @@ details.thought .markdown {
   gap: 6px;
 }
 
+#pickers {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 0;
+  margin-right: auto;
+}
+
+#pickers[hidden] {
+  display: none;
+}
+
+select.picker {
+  max-width: 12em;
+  font-family: inherit;
+  font-size: 0.9em;
+  color: var(--vscode-dropdown-foreground);
+  background: var(--vscode-dropdown-background);
+  border: 1px solid var(--vscode-dropdown-border, transparent);
+  border-radius: 2px;
+  padding: 2px 4px;
+}
+
+select.picker:focus {
+  outline: 1px solid var(--vscode-focusBorder);
+}
+
 button {
   font-family: inherit;
   padding: 4px 12px;
