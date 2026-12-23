@@ -27,7 +27,9 @@ export default function ExecPage() {
       [<code key="5">text_corrected</code>, <code>text</code>, 'A corrected version of the answer that already streamed.'],
       [<code key="6">tool_started</code>, <><code>id</code>, <code>name</code>, <code>detail</code></>, <>The agent started using a tool. <code>id</code> tells parallel calls apart; <code>detail</code> is a short label such as the path or command, or <code>null</code>.</>],
       [<code key="7">progress</code>, <><code>label</code>, <code>id</code></>, <>A progress update. <code>id</code> is present when it belongs to a tool call.</>],
-      [<code key="8">approval_required</code>, <code>name</code>, 'An action needs approval under the current approval mode.'],
+      [<code key="7b">sandbox</code>, <><code>available</code>, <code>mechanism</code>, <code>policy</code></>, <>Sent right after <code>started</code>. Whether agent commands can be confined here, how (<code>landlock</code>, <code>seatbelt</code> or <code>none</code>), and the rule that applies. See <a href="#sandbox">Sandbox</a>.</>],
+      [<code key="8">approval_required</code>, <><code>name</code>, and with <code>--input-format</code>: <code>id</code>, <code>tool_id</code>, <code>risk</code>, <code>title</code>, <code>detail</code></>, <>An action needs approval. With <code>--input-format stream-json</code>, answer it on stdin by <code>id</code>; see <a href="#stdin">Answer on stdin</a>.</>],
+      [<code key="8b">question</code>, <><code>id</code>, <code>prompt</code>, <code>kind</code>, <code>allow_other</code>, <code>options</code></>, <>The agent asks the person something (<code>ask_user</code>). Only with <code>--input-format stream-json</code>.</>],
       [<code key="9">sources</code>, <><code>id</code>, <code>sources</code></>, <>The pages a <code>web_search</code> or <code>web_fetch</code> call used, as <code>{'[{ title, url }]'}</code>. Sent before that call&apos;s <code>tool_finished</code>.</>],
       [<code key="10">tool_finished</code>, <><code>id</code>, <code>name</code>, <code>success</code>, <code>detail</code></>, <>A tool finished. <code>detail</code> is an optional summary of at most 240 characters, such as <code>exit 1</code>, <code>12 lines</code> or <code>+3 -1</code>. It never contains tool output.</>],
       [<code key="11">tool_output</code>, <><code>id</code>, <code>name</code>, <code>bytes</code></>, 'A tool produced output. Only the size is included, never the contents.'],
@@ -50,6 +52,39 @@ export default function ExecPage() {
     <p>There is nobody to click &ldquo;approve&rdquo; in CI, so choose the approval mode up front. The model can&apos;t change it.</p>
     <Code>{'crumb exec --approvals sensitive-only "update the changelog for this release"'}</Code>
     <Callout type="warning"><code>--approvals full-access</code> lets the agent act without asking. Use it only in a disposable environment, such as a CI container.</Callout>
+
+    <h2 id="limits">Limits</h2>
+    <p>Cap a turn with <code>--max-steps &lt;n&gt;</code> (model steps), <code>--max-seconds &lt;n&gt;</code> (wall time) or <code>--max-output-tokens &lt;n&gt;</code>. Reaching one ends the turn with <code>outcome: limit</code>, <code>finish_reason: limit</code> and the answer written so far, and the command still succeeds.</p>
+    <Code>{'crumb exec --stream-json --max-seconds 600 --max-steps 30 -- "find the flaky test"'}</Code>
+
+    <h2 id="stdin">Answer on stdin</h2>
+    <p>A program that launches Crumb for a person, such as a website, can pass <code>--input-format stream-json</code> with <code>--stream-json</code>. Crumb then sends each approval and question as an event and reads the answer from stdin, one JSON object per line. Without the flag nothing is read from stdin.</p>
+    <Code title="Crumb writes">{`{"type":"approval_required","id":"approval-1","tool_id":"call_1","name":"run_shell","risk":"process_execution","title":"Run a command","detail":"npm test"}
+{"type":"question","id":"question-1","prompt":"Which database?","kind":"single","allow_other":true,"options":[{"label":"Postgres"},{"label":"SQLite"}]}`}</Code>
+    <Code title="The launcher writes">{`{"type":"approval","id":"approval-1","decision":"allow_once"}
+{"type":"approval","id":"approval-1","decision":"allow_session"}
+{"type":"approval","id":"approval-1","decision":"deny"}
+{"type":"answer","id":"question-1","answer":"Postgres"}
+{"type":"cancel"}`}</Code>
+    <OptionTable head={['Situation', 'Effect']} rows={[
+      [<code key="1">allow_once</code>, 'Allows this call. An identical repeat in the same turn is not asked again.'],
+      [<code key="2">allow_session</code>, 'Allows this call and later calls of the same tool until this process exits. Never saved. Posting as the person and messaging other agents are still asked every time.'],
+      [<code key="3">answer</code>, 'A string matching an option selects it, another string is a typed answer, an array selects several, anything else dismisses the question.'],
+      [<code key="4">cancel</code>, <>Stops the turn. <code>result</code> is still the last line, with <code>outcome: cancelled</code>.</>],
+      ['No answer in time', <>Denied (the question is dismissed) after <code>--approval-timeout</code> seconds, 300 by default.</>],
+      ['stdin closed', 'Everything waiting, and everything after, is denied.'],
+      ['A malformed line', 'Everything waiting is denied.'],
+      ['An id that is not waiting', 'Ignored. It grants nothing.'],
+    ]} />
+    <p>stdin can only answer what Crumb asked. It cannot change the approval mode: with <code>--approvals always-ask</code> every call is asked, one at a time.</p>
+
+    <h2 id="hosted">Hosted mode</h2>
+    <p><code>--state-dir &lt;dir&gt;</code> (or <code>CRUMB_STATE_DIR</code>) is for running Crumb in a throwaway sandbox. Crumb then keeps all its state in two folders: the workspace&apos;s <code>.crumb/</code> and the state folder, which replaces <code>~/.crumb</code>. Copy both to the same paths on a new machine and <code>--resume</code> continues the session.</p>
+    <p>In hosted mode Crumb never opens the keyring (credentials come from the environment), never opens a browser or asks to sign in, never writes to the home folder, and ignores the workspace&apos;s own approval settings, so only <code>--approvals</code> decides.</p>
+
+    <h2 id="sandbox">Sandbox</h2>
+    <p>Crumb confines agent commands with Landlock on Linux and Seatbelt on macOS. Inside a container this may not be available, so <code>--stream-json</code> reports it in the <code>sandbox</code> event. Its <code>policy</code> is <code>confined</code>, <code>full_access</code>, <code>off</code>, <code>unconfined</code> or <code>shell_refused</code>.</p>
+    <Callout type="warning">In hosted mode with no OS sandbox, shell tools fail with a clear error (<code>shell_refused</code>) unless the approval mode is <code>full-access</code> or the launcher passes <code>--allow-unconfined</code> because the machine itself is the sandbox.</Callout>
 
     <h2 id="models">Choose a model</h2>
     <p><code>--model &lt;provider&gt;/&lt;model&gt;</code> picks a configured model for one run without changing <code>.crumb/agent.json</code>. To use any OpenAI-compatible endpoint, see the <Link href="/docs/reference/environment#exec-endpoint">exec endpoint variables</Link>.</p>
