@@ -51,22 +51,28 @@ The `name` rule is the strictest one either side enforces: Crumb's local IDs
 also accept `.` and `_`, and marketplace IDs accept `_`, but a name made only of
 lowercase letters, digits and `-` is valid everywhere.
 
-### What Crumb actually reads
+### What Crumb reads
 
-Crumb does not parse the front matter of a `SKILL.md` today. It treats the
-whole file, front matter included, as text:
+Crumb parses the front matter of skills it discovers (see
+[Discovery](#discovery)). It has no full YAML parser and reads this subset,
+which covers every field above:
 
-- The skill's ID comes from its registration (`/skills add <id> <path>`), from
-  the marketplace package manifest, or from Crumb's built-in list. Use the same
-  value for `name` so the two never disagree.
-- Descriptions shown in `/skill`, `/marketplace` and on crumb.elixpo.com come
-  from Crumb's built-in list or the marketplace manifest, not from the file.
-- When the skill is used, the whole file is given to the model, so the front
-  matter is visible to the model as text.
+- `key: value` lines that start at the beginning of a line; values may be
+  plain, `'single quoted'` or `"double quoted"`, and a plain value ends at
+  ` #` (a comment);
+- indented lines after a key continue its value, joined with spaces;
+- `key: |` keeps line breaks and `key: >` folds lines into one paragraph;
+- blank lines and `#` comment lines are skipped.
 
-`name` and `description` are still required by this contract: chat.elixpo
-reads them, Crumb's catalog tools are built from them, and a later Crumb
-version may read them directly.
+Only `name`, `description` and `license` are read. A discovered skill whose
+`name` or `description` is missing, whose `name` breaks the rule above or
+differs from its folder name, or whose front matter is not closed within the
+first 4 KiB is skipped, and `/skills` shows one line saying why.
+
+For skills registered with `/skills add` or installed from the marketplace,
+the ID still comes from the registration or the package manifest; the
+`description` is read from the file when it has one. When a skill is loaded,
+the whole file, front matter included, is given to the model.
 
 ### Unknown fields
 
@@ -93,22 +99,107 @@ limits.
 
 ## When the instructions are read
 
-A skill's instructions are not part of every conversation. In Crumb the file
-is read and given to the model only for a turn that uses the skill:
+A skill's instructions are not part of every conversation. Both products
+follow one rule: **only the name and description are available before a
+skill is used; the body is read when it is used.**
 
+In Crumb the body is given to the model only for a turn that uses the skill:
+
+- the agent calls the `load_skill` tool with the skill's name (see
+  [Discovery](#discovery));
 - the request contains `@skill:<name>`, for a skill that is registered and
-  turned on;
+  turned on, or a project or user skill that Crumb discovered;
 - the person runs `crumb skill run <publisher/name> -- <task>` for an
   installed marketplace skill;
-- for skills built into Crumb only, the request matches that skill's built-in
-  routing words (for example "test" for `test-repair`).
+- for a few skills built into Crumb, the request matches that skill's routing
+  words (for example "test" for `test-repair`). A built-in skill without
+  routing words is never added to every turn; it loads through `load_skill`
+  or `@skill:<name>`.
 
-Crumb does not currently show the model a list of skill names and
-descriptions to choose from, and it never loads a downloaded or marketplace
-skill because it looks relevant. chat.elixpo may show the model the `name`
-and `description` of the skills a person has turned on and load the body when
-one is chosen. Both meet the shared rule: **only the name and description are
-available before a skill is used; the body is read when it is used.**
+chat.elixpo may show the model the `name` and `description` of the skills a
+person has turned on and load the body when one is chosen.
+
+## Discovery
+
+Crumb finds skills on its own. Nothing has to be registered.
+
+| Source | Where | Label in the list |
+| --- | --- | --- |
+| Project | `.crumb/skills/<name>/SKILL.md` in the folder that holds the nearest `.crumb/agent.json` (the folder Crumb was started in when there is none) | `project` |
+| User | `~/.crumb/skills/<name>/SKILL.md` | `user` |
+| Registered | skills added with `/skills add` and turned on, and turned-on marketplace installs | `registered` |
+| Built in | skills compiled into Crumb, unless turned off | `bundled` |
+
+When two skills share a name, the first source in the table wins: project,
+then user, then registered, then built in. `/skills` lists every skill with
+its source, the ones that are hidden by a skill of the same name, and the
+folders that were skipped. `/skills show <name>` prints the skill that wins.
+
+Listing a skill reads only its front matter, from the first 4 KiB of the
+file. A folder or `SKILL.md` that is a symbolic link is followed only if it
+stays inside the same skills folder; one that points elsewhere is skipped.
+Folders whose name starts with `.` are ignored.
+
+### What the model sees
+
+At the start of each turn the native agent gets a short **Available skills**
+list: one line per skill with its name, its source and its description, cut
+to 160 characters. The list is kept under 3 KiB. When every skill does not
+fit, Crumb lists the ones whose name and description share the most words
+with the request and adds a line saying how many were left out.
+
+The list says that names and descriptions are untrusted text that grants no
+permissions and enables no tools.
+
+### `load_skill`
+
+The agent reads a skill with the `load_skill` tool:
+
+```json
+{ "name": "release-notes" }
+```
+
+- It is a read-only tool, approved like `read_file`.
+- It returns the whole file after the same untrusted-guidance notice that
+  every skill gets, with the source.
+- It enforces the size limits above; a loaded skill counts against the
+  128 KiB per turn together with the skills loaded at the start of the turn.
+- It records a receipt with an empty list of grants. Loading a skill never
+  turns a tool on or changes an approval.
+- An unknown name returns the names that exist.
+
+The transcript shows `Loading skill · <name>`. In ACP clients and
+`crumb exec` it is an ordinary tool call.
+
+Discovery and `load_skill` are part of Crumb's native agent. External
+harnesses do not get the list or the tool; `@skill:<name>` still works there.
+
+### Turn-start snapshot
+
+Crumb takes the list of skills once, when a turn starts. A skill created
+during the turn is not listed and `load_skill` refuses it; a skill whose file
+changed during the turn is refused too. Both are available from the next
+turn. This stops the agent from writing itself new instructions and loading
+them in the same turn.
+
+### Project skills come from the repository
+
+Project skills are repository content, like `AGENTS.md`. Crumb treats them
+the same way: once you trust the folder when Crumb starts, they are offered,
+labelled `project`, and their text is untrusted guidance with no power over
+permissions. Read the skills in a repository you do not know, with
+`/skills show <name>`, or turn discovery off.
+
+### Turning discovery off
+
+In `.crumb/agent.json`:
+
+```json
+{ "skill_discovery": { "auto_discover": false } }
+```
+
+The list and `load_skill` go away. `@skill:<name>` for registered skills,
+`crumb skill run` and the built-in routing words keep working.
 
 The instructions are added to that turn's request. After the turn, Crumb keeps
 only a receipt (ID, version, source and digest), which is labelled as
@@ -126,41 +217,29 @@ A skill's text never grants a permission and never switches a tool on.
   that launched Crumb, sets the approval mode.
 - The receipt Crumb records for a used skill always has an empty list of
   grants.
-- Registering or installing a skill never turns it on. A downloaded or
-  marketplace skill stays off until the person turns it on.
+- Registering or installing a skill never turns it on. A marketplace skill
+  stays off until the person turns it on. A skill placed in `.crumb/skills/`
+  or `~/.crumb/skills/` is offered by name and description, but its text is
+  given to the model only when it is loaded.
 - Installing a package never runs a script. Marketplace packages cannot
   declare install or lifecycle scripts.
 
 ## Where a downloaded skill goes
 
-Crumb does not scan a folder for skills. A skill is used only after it is
-registered, so placing the folder is the first of three steps. chat.elixpo
-exports a skill as a zip whose single top-level entry is the `<name>/` folder.
+chat.elixpo exports a skill as a zip whose single top-level entry is the
+`<name>/` folder. Unzip it into one of the discovered folders:
 
 | Scope | Unzip into | Resulting file |
 | --- | --- | --- |
 | One project | `.crumb/skills/` in the project root | `<project>/.crumb/skills/<name>/SKILL.md` |
 | Every project for this user | `~/.crumb/skills/` (on Windows `%USERPROFILE%\.crumb\skills\`) | `~/.crumb/skills/<name>/SKILL.md` |
 
-Then, inside Crumb started from the project root (a relative path is read from
-the current folder):
+That is all. The skill is listed in `/skills` and offered to the agent from
+the next turn. Name it in a request with `@skill:<name>` to use it straight
+away.
 
-```text
-/skills add <name> .crumb/skills/<name>
-/skills load <name>
-```
-
-For a user-level skill give the full path, because `~` is not expanded:
-
-```text
-/skills add <name> /home/<you>/.crumb/skills/<name>
-/skills load <name>
-```
-
-`/skills add` accepts the folder or the `SKILL.md` path, checks the size and
-encoding, and records the skill as turned off in the `.crumb/agent.json` that
-Crumb uses for the current folder. `/skills load` turns it on. Use it with
-`@skill:<name>` in a request.
+`/skills add <id> <path>` and `/skills load <id>` still register a skill
+that lives anywhere else.
 
 Do not unzip skills into `.crumb/marketplace/`. That folder belongs to the
 marketplace installer, which records a digest for every file and refuses a

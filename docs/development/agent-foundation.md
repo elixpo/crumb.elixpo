@@ -113,6 +113,21 @@ to some tools (empty or `"*"` means all), and `timeout_secs` defaults to 30.
 Any other exit status, a timeout or a hook that cannot start lets the call
 proceed. Hooks can only block or annotate: they never approve a call or widen
 permissions.
+## Skill discovery
+
+`crates/crumb-cli/src/skill_discovery.rs` finds skills in
+`.crumb/skills/<name>/SKILL.md` (project), `~/.crumb/skills/<name>/SKILL.md`
+(user), the turned-on registered and marketplace skills, and the built-in
+ones, in that order of precedence. At the start of each native turn it gives
+the model an Available skills list of names and descriptions (under 3 KiB)
+and registers the read-only `load_skill` tool. The set is a turn-start
+snapshot: files created or changed during the turn wait for the next one.
+Loaded bodies get the untrusted-guidance notice, count against the 128 KiB
+per-turn skill limit and leave receipts with no grants. Built-in skills
+without routing words are never added to every turn.
+`"skill_discovery": {"auto_discover": false}` turns discovery off. The format
+and rules are in [`docs/reference/skill-format.md`](../reference/skill-format.md).
+
 ## Status line
 
 `status_line.command` in `.crumb/agent.json` replaces the fullscreen footer's
