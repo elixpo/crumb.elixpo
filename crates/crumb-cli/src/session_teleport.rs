@@ -1,6 +1,7 @@
 //! Moving a session between Crumb's surfaces.
 //!
-//! `crumb --teleport <source>` imports a session file through
+//! `crumb --teleport <source>` imports a session file (or, given a
+//! chat.elixpo session id, fetches one with the chat.elixpo sign-in) through
 //! [`session_file::import_session`], so the session gets a new id and the
 //! file's mode is never used, and the caller then continues it like
 //! `crumb --resume <id>`. `crumb session open --vscode <id>` and
@@ -21,10 +22,13 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use crumb_agent::SessionId;
+use crumb_auth::SecretString;
 
+use crate::chat_elixpo;
 use crate::session_file::{self, MAX_FILE_BYTES, SessionFile, WorkspaceInfo};
 
-pub(crate) const TELEPORT_USAGE: &str = "usage: crumb --teleport <file | - | https://…>";
+pub(crate) const TELEPORT_USAGE: &str =
+    "usage: crumb --teleport <chat session id | file | - | https://…>";
 
 /// The VS Code extension's `publisher.name` from `editors/vscode/package.json`.
 /// VS Code hands `vscode://<publisher>.<name>/…` links to that extension.
@@ -109,16 +113,15 @@ pub(crate) fn parse_source(text: &str) -> Result<TeleportSource> {
     Ok(TeleportSource::Url(url.into()))
 }
 
-/// The credentials teleport sends when it downloads a session.
-///
-/// HOOK for chat.elixpo sign-in: this returns `None` until Crumb can sign in
-/// to chat.elixpo with a device code (see
-/// `docs/development/teleport-contract.md`). Until then teleport sends no
-/// credentials to any host. When it returns a token, the download sends it
-/// as `Authorization: Bearer <token>`; it must never be printed or saved.
-#[allow(clippy::unnecessary_wraps)]
-pub(crate) fn teleport_auth() -> Option<String> {
-    None
+/// The credentials teleport sends when it downloads `url`: the chat.elixpo
+/// token, and only when `url` is on the chat.elixpo origin (see
+/// `docs/development/teleport-contract.md`). Every other host gets no
+/// credentials. The download sends it as `Authorization: Bearer <token>`; it
+/// is never printed or saved.
+pub(crate) fn teleport_auth(url: &url::Url) -> Option<SecretString> {
+    let origin = chat_elixpo::ChatOrigin::production();
+    let store = chat_elixpo::TokenStore::default_store().ok()?;
+    chat_elixpo::token_for_url(&origin, &store, url)
 }
 
 /// Reads at most `cap` bytes, refusing anything longer.
@@ -147,17 +150,26 @@ fn too_large(cap: u64) -> String {
 }
 
 /// Downloads a session file over HTTPS. Redirects are followed only to
-/// other `https://` links, at most five times.
+/// other `https://` links, at most five times. A download that carries the
+/// chat.elixpo token follows redirects only within the chat.elixpo origin.
 fn download(url: &str) -> Result<Vec<u8>> {
+    let parsed = url::Url::parse(url).context("the teleport link is not a valid URL")?;
+    let token = teleport_auth(&parsed);
+    let guard = token.is_some().then(chat_elixpo::ChatOrigin::production);
     let client = reqwest::blocking::Client::builder()
         .https_only(true)
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(60))
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
             if attempt.previous().len() >= MAX_REDIRECTS {
                 attempt.error("too many redirects")
             } else if attempt.url().scheme() != "https" {
                 attempt.error("redirect away from https")
+            } else if guard
+                .as_ref()
+                .is_some_and(|origin| !origin.allows(attempt.url()))
+            {
+                attempt.error("redirect away from chat.elixpo")
             } else {
                 attempt.follow()
             }
@@ -165,10 +177,10 @@ fn download(url: &str) -> Result<Vec<u8>> {
         .build()
         .context("failed to prepare the download")?;
     let mut request = client
-        .get(url)
+        .get(parsed)
         .header(reqwest::header::ACCEPT, "application/json");
-    if let Some(token) = teleport_auth() {
-        request = request.bearer_auth(token);
+    if let Some(token) = &token {
+        request = request.bearer_auth(token.expose());
     }
     // Errors drop the URL, whose query could hold a signed token.
     let response = request
@@ -188,18 +200,10 @@ fn download(url: &str) -> Result<Vec<u8>> {
 /// Reads and checks the session file a source names.
 fn load(source: &TeleportSource, cwd: &Path, stdin: &mut dyn BufRead) -> Result<SessionFile> {
     match source {
-        TeleportSource::File(path) => {
-            let full = cwd.join(path);
-            if !full.exists() && SessionId::new(path.display().to_string()).is_ok() {
-                bail!(
-                    "there is no file named {}. Fetching a chat.elixpo session by its id needs \
-                     sign-in to chat.elixpo, which Crumb does not have yet; download the session \
-                     file from the website and pass the file or its https:// link",
-                    path.display()
-                );
-            }
-            session_file::read_session_file(&full)
-        }
+        TeleportSource::File(path) => match chat_elixpo::chat_session_id(source, cwd) {
+            Some(id) => session_file::parse_session_file(&chat_elixpo::fetch_export_by_id(&id)?),
+            None => session_file::read_session_file(&cwd.join(path)),
+        },
         TeleportSource::Stdin => {
             session_file::parse_session_file(&read_capped(stdin, MAX_FILE_BYTES)?)
         }
@@ -245,10 +249,13 @@ pub(crate) fn teleport(
         fs::canonicalize(cwd).with_context(|| format!("failed to resolve `{}`", cwd.display()))?;
     let id = imported.id;
     let folder = crate::agent_runtime::session_root(&workspace).join(id.as_str());
+    let described = chat_elixpo::chat_session_id(source, cwd).map_or_else(
+        || source.describe(),
+        |id| format!("chat.elixpo session {id}"),
+    );
     writeln!(
         writer,
-        "◆ Teleported {} into session {}",
-        source.describe(),
+        "◆ Teleported {described} into session {}",
         id.as_str()
     )?;
     writeln!(writer, "  Saved in {}", folder.display())?;
@@ -261,6 +268,20 @@ pub(crate) fn teleport(
         "  {turns} conversation turns, {} tasks",
         file.tasks.len()
     )?;
+    if let Some(summary) = file
+        .conversation
+        .as_ref()
+        .and_then(|saved| saved.summary.as_deref())
+        .map(summary_lines)
+        .filter(|lines| !lines.is_empty())
+    {
+        // The summary says what the file leaves out, such as changes that
+        // exist only on the website, so it is always shown.
+        writeln!(writer, "  Summary from the session:")?;
+        for line in summary {
+            writeln!(writer, "    {line}")?;
+        }
+    }
     if imported.skipped_events > 0 {
         writeln!(
             writer,
@@ -288,6 +309,23 @@ pub(crate) fn teleport(
     report_branch(check, &workspace, input, interactive, writer)?;
     writeln!(writer, "  Later: crumb --resume {}", id.as_str())?;
     Ok(id)
+}
+
+/// The session summary as lines safe to print: no control or
+/// direction-changing characters, at most 20 lines of 300 characters.
+fn summary_lines(summary: &str) -> Vec<String> {
+    const MAX_LINES: usize = 20;
+    let mut lines = summary
+        .lines()
+        .map(chat_elixpo::clean)
+        .map(|line| line.trim().to_owned())
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>();
+    if lines.len() > MAX_LINES {
+        lines.truncate(MAX_LINES);
+        lines.push("…".to_owned());
+    }
+    lines
 }
 
 /// How the folder's git position compares with the session file's.
@@ -585,6 +623,61 @@ mod tests {
         assert!(output.contains("this folder's own mode applies"));
         // The file's mode is reported, never applied.
         assert!(!workspace.path().join(".crumb").join("agent.json").exists());
+    }
+
+    #[test]
+    fn the_session_summary_is_shown_cleaned() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut file: serde_json::Value = serde_json::from_str(&fixture()).expect("fixture");
+        file["conversation"]["summary"] = serde_json::Value::from(
+            "Changes to a.js were not pushed; they exist only on the website.\n\u{1b}[31mred\u{202e}txt",
+        );
+        let mut output = Vec::new();
+        teleport(
+            &TeleportSource::Stdin,
+            workspace.path(),
+            &mut Cursor::new(file.to_string().into_bytes()),
+            false,
+            &mut output,
+        )
+        .expect("teleports");
+        let output = String::from_utf8(output).expect("utf-8");
+        assert!(output.contains("Summary from the session:"));
+        assert!(output.contains("    Changes to a.js were not pushed"));
+        assert!(output.contains("    [31mredtxt"), "{output}");
+        assert!(!output.contains('\u{1b}') && !output.contains('\u{202e}'));
+    }
+
+    #[test]
+    fn a_chat_session_id_is_told_apart_from_a_file() {
+        use crate::chat_elixpo::chat_session_id;
+
+        let workspace = tempfile::tempdir().expect("workspace");
+        fs::write(workspace.path().join("notes"), "{}").expect("file");
+        let id = |text: &str| {
+            chat_session_id(&TeleportSource::File(PathBuf::from(text)), workspace.path())
+        };
+        assert_eq!(id("web-42_x").as_deref(), Some("web-42_x"));
+        assert_eq!(
+            id(&"a".repeat(64)).as_deref(),
+            Some("a".repeat(64).as_str())
+        );
+        // A file of that name wins, and anything an id cannot be is a path.
+        for path in ["notes", "s.json", "./web-42", "dir/web-42", "web 42", ""] {
+            assert_eq!(id(path), None, "{path} was read as an id");
+        }
+        assert_eq!(id(&"a".repeat(65)), None);
+        assert_eq!(
+            chat_session_id(&TeleportSource::Stdin, workspace.path()),
+            None
+        );
+        assert_eq!(
+            chat_session_id(
+                &TeleportSource::Url("https://chat.elixpo.com/s/1".to_owned()),
+                workspace.path()
+            ),
+            None
+        );
     }
 
     #[test]
