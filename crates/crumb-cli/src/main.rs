@@ -109,6 +109,7 @@ mod completion;
 mod composer_artifacts;
 mod config_guard;
 mod context;
+mod copy_command;
 mod custom_agents;
 mod custom_commands;
 mod device_auth;
@@ -1656,6 +1657,25 @@ fn handle_peer_reserved(command: &str, context: &mut InputContext<'_>) -> Result
     }
 }
 
+/// Reserved commands that need nothing from the REPL beyond the input
+/// context, each owned by its own module.
+fn is_standalone_command(command: &str) -> bool {
+    command == "/terminal-setup"
+        || command == "/vim"
+        || command.starts_with("/vim ")
+        || copy_command::parse(command).is_some()
+}
+
+fn run_standalone_command(command: &str, context: &mut InputContext<'_>) -> Result<()> {
+    if command == "/terminal-setup" {
+        terminal_setup::run(context.writer)
+    } else if command == "/vim" || command.starts_with("/vim ") {
+        vim_mode::run_command(command, context.writer)
+    } else {
+        copy_command::run(command, context)
+    }
+}
+
 fn handle_repl_event(
     event: InputEvent,
     context: &mut InputContext<'_>,
@@ -1678,15 +1698,10 @@ fn handle_repl_event(
         {
             init_command::run(&command, context).map(|()| None)
         }
-        InputEvent::BuiltIn(BuiltInCommand::Reserved(command)) if command == "/terminal-setup" => {
-            terminal_setup::run(context.writer)?;
-            Ok(None)
-        }
         InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
-            if command == "/vim" || command.starts_with("/vim ") =>
+            if is_standalone_command(&command) =>
         {
-            vim_mode::run_command(&command, context.writer)?;
-            Ok(None)
+            run_standalone_command(&command, context).map(|()| None)
         }
         InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
             if command == "/agents" || command.starts_with("/agents ") =>
@@ -7557,6 +7572,7 @@ const HELP_GROUPS: &[(&str, &[&str])] = &[
             "/resume",
             "/cancel",
             "/cost",
+            "/copy",
         ],
     ),
     (

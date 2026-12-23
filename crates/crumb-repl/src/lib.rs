@@ -656,6 +656,14 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         description: "show session usage",
     },
     SlashCommand {
+        usage: "/copy",
+        description: "copy the last answer to the clipboard",
+    },
+    SlashCommand {
+        usage: "/copy code",
+        description: "copy the last code block of the last answer (add N for the Nth)",
+    },
+    SlashCommand {
         usage: "/platform",
         description: "show the native platform",
     },
