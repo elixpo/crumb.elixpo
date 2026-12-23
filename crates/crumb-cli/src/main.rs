@@ -132,6 +132,7 @@ mod shell_completion;
 mod status_line;
 mod steering_line;
 mod terminal_setup;
+mod unsandboxed_scripts;
 mod vim_mode;
 
 use agent_runtime::{
@@ -1273,9 +1274,12 @@ fn register_external_mcp_servers(
         .context("max_output_bytes exceeds this platform's address space")?;
     let startup_timeout = Duration::from_secs(config.limits.max_harness_initialize_seconds);
     let request_timeout = Duration::from_secs(config.limits.max_wall_time_seconds);
+    // A local server whose script changed during a turn waits for the user.
+    let (startable, held) =
+        unsandboxed_scripts::startable_mcp_servers(&config.mcp_servers, workspace);
     let mut diagnostics = register_stdio_servers(
         host,
-        &config.mcp_servers,
+        &startable,
         workspace,
         StdioMcpLimits {
             startup_timeout,
@@ -1285,6 +1289,7 @@ fn register_external_mcp_servers(
             max_tools: 256,
         },
     );
+    diagnostics.extend(held);
     diagnostics.extend(register_streamable_http_servers(
         host,
         &config.mcp_servers,
@@ -3522,8 +3527,12 @@ fn configured_optimization_pipeline(config: &AgentConfig) -> OptimizationPipelin
     let mut optimizers = config
         .optimizers
         .iter()
-        .filter_map(|configured| RtkOptimizer::from_config(configured, timeout))
-        .map(|optimizer| Box::new(optimizer) as Box<dyn TokenOptimizer>)
+        .filter_map(|configured| {
+            let optimizer = RtkOptimizer::from_config(configured, timeout)?;
+            let watched =
+                unsandboxed_scripts::WatchedOptimizer::new(Box::new(optimizer), configured);
+            Some(Box::new(watched) as Box<dyn TokenOptimizer>)
+        })
         .collect::<Vec<_>>();
     if should_auto_enable_rtk(config)
         && let Ok(optimizer) = RtkOptimizer::new(PathBuf::from("rtk"), Vec::new(), timeout)
@@ -11435,7 +11444,7 @@ fn reload_protected_config(writer: &mut dyn Write) -> Result<()> {
     }
     writeln!(
         writer,
-        "◆ Applied project settings changed during an agent turn"
+        "◆ Applied project settings and scripts changed during an agent turn"
     )?;
     for path in applied {
         writeln!(writer, "  {}", path.display())?;
@@ -11930,10 +11939,29 @@ fn enforce_graphify_pin(workspace: &Path, config: &mut AgentConfig) {
         return;
     };
     let compatible = settings.enabled
-        && GraphifyAdapter::new(settings).is_ok_and(|adapter| adapter.status().compatible);
+        && graphify_adapter(&settings, workspace).is_ok_and(|adapter| adapter.status().compatible);
     if !compatible {
         server.enabled = false;
     }
+}
+
+/// The Graphify adapter for `settings`, refused while a file its command
+/// runs changed during an agent turn and waits for the user.
+fn graphify_adapter(
+    settings: &crumb_graph::GraphSettings,
+    workspace: &Path,
+) -> Result<GraphifyAdapter> {
+    let changed = unsandboxed_scripts::changed_files(
+        unsandboxed_scripts::Launch::Program {
+            program: &settings.command,
+            arguments: &[],
+        },
+        workspace,
+    );
+    if !changed.is_empty() {
+        bail!(unsandboxed_scripts::refusal("the graph command", &changed));
+    }
+    GraphifyAdapter::new(settings.clone())
 }
 
 fn show_graph(command: &str, cwd: &Path, writer: &mut dyn Write) -> Result<()> {
@@ -12012,7 +12040,7 @@ fn build_graph(
     settings: &crumb_graph::GraphSettings,
     writer: &mut dyn Write,
 ) -> Result<()> {
-    let adapter = GraphifyAdapter::new(settings.clone())?;
+    let adapter = graphify_adapter(settings, cwd)?;
     writeln!(writer, "◆ Building local project graph · Graphify")?;
     let graph_path = adapter.build(cwd, Duration::from_secs(600), || false)?;
     let status = ProjectGraph::load(cwd, &graph_path, GraphLimits::default())?.status();
@@ -12034,7 +12062,7 @@ fn enable_graph(
     settings: &mut crumb_graph::GraphSettings,
     writer: &mut dyn Write,
 ) -> Result<()> {
-    let adapter = GraphifyAdapter::new(settings.clone())?;
+    let adapter = graphify_adapter(settings, cwd)?;
     let status = adapter.status();
     if !status.available {
         bail!(
@@ -12072,7 +12100,7 @@ fn show_graph_status(
     settings: &crumb_graph::GraphSettings,
     writer: &mut dyn Write,
 ) -> Result<()> {
-    let adapter = GraphifyAdapter::new(settings.clone())?;
+    let adapter = graphify_adapter(settings, cwd)?;
     let adapter_status = adapter.status();
     writeln!(writer, "◆ Local project graph")?;
     writeln!(

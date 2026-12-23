@@ -5,6 +5,11 @@
 //! `pre_tool` and "tell the model" for `post_tool`; stderr carries the text.
 //! Any other outcome, including a timeout or a hook that cannot start, lets
 //! the call proceed: hooks can only restrict or annotate, never approve.
+//!
+//! Hooks run outside the sandbox. When a script a hook runs changed during an
+//! agent turn (see `unsandboxed_scripts`), Crumb does not run the hook until
+//! the user confirms the change: a `pre_tool` hook then blocks the call, and
+//! other hooks are skipped. The user is told when the turn ends.
 
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -16,6 +21,7 @@ use crumb_harness::ToolHooks;
 use serde_json::{Value, json};
 
 use crate::shell_command::shell_command;
+use crate::unsandboxed_scripts::{Launch, changed_files, refusal};
 
 /// Text taken from a hook's stderr is capped at this many bytes.
 const MAX_HOOK_TEXT: usize = 2 * 1024;
@@ -36,7 +42,8 @@ impl CommandHooks {
     }
 
     /// Runs every matching hook; returns the stderr of those that exited
-    /// with the signal status.
+    /// with the signal status. With `blocking`, the first signal ends the
+    /// run, and a hook Crumb refuses to run counts as one.
     fn signals(
         &self,
         hooks: &[HookCommand],
@@ -44,17 +51,24 @@ impl CommandHooks {
         tool: Option<&str>,
         payload: &Value,
         cancellation: &CancellationToken,
-        stop_at_first: bool,
+        blocking: bool,
     ) -> Vec<String> {
         let mut signals = Vec::new();
         for hook in hooks.iter().filter(|hook| applies(hook, tool)) {
-            if let HookOutcome::Signal(text) =
-                run_hook(hook, event, &self.workspace, payload, cancellation)
-            {
-                signals.push(text);
-                if stop_at_first {
+            match run_hook(hook, event, &self.workspace, payload, cancellation) {
+                HookOutcome::Signal(text) => {
+                    signals.push(text);
+                    if blocking {
+                        break;
+                    }
+                }
+                // Fail closed: a guard that cannot run must not let the
+                // call through.
+                HookOutcome::Refused(text) if blocking => {
+                    signals.push(text);
                     break;
                 }
+                HookOutcome::Refused(_) | HookOutcome::Pass => {}
             }
         }
         signals
@@ -139,6 +153,8 @@ fn applies(hook: &HookCommand, tool: Option<&str>) -> bool {
 enum HookOutcome {
     Pass,
     Signal(String),
+    /// Not run: a script it runs changed during an agent turn.
+    Refused(String),
 }
 
 fn run_hook(
@@ -148,6 +164,10 @@ fn run_hook(
     payload: &Value,
     cancellation: &CancellationToken,
 ) -> HookOutcome {
+    let changed = changed_files(Launch::Shell(&hook.command), workspace);
+    if !changed.is_empty() {
+        return HookOutcome::Refused(refusal(&format!("the hook `{}`", hook.command), &changed));
+    }
     let Ok(mut child) = shell_command(&hook.command)
         .current_dir(workspace)
         .env("CRUMB_HOOK_EVENT", event)
@@ -298,6 +318,53 @@ mod tests {
             hooks.after_tool("edit_file", &json!({}), &CancellationToken::default()),
             Some("formatted 1 file\nlint: ok".to_owned())
         );
+    }
+
+    #[test]
+    fn hooks_whose_script_changed_during_the_turn_do_not_run() {
+        let (root, hooks) = hooks(HookSettings {
+            pre_tool: vec![hook("sh pre.sh", &[])],
+            post_tool: vec![hook("sh post.sh", &[])],
+            on_stop: vec![hook("sh stop.sh", &[])],
+        });
+        let root = std::fs::canonicalize(root.path()).expect("canonical");
+        let write = |name: &str, body: &str| std::fs::write(root.join(name), body).expect("write");
+        write("pre.sh", "exit 0\n");
+        write("post.sh", "touch post-ran; echo 'formatted' >&2; exit 2\n");
+        write("stop.sh", "touch stop-ran\n");
+        let token = CancellationToken::default();
+        let files = ["pre.sh", "post.sh", "stop.sh"].map(|name| root.join(name));
+        crate::config_guard::lock().begin_scripts(&crate::unsandboxed_scripts::Watched {
+            files: files.to_vec(),
+            unverifiable: Vec::new(),
+        });
+
+        // Unchanged scripts run as usual.
+        assert_eq!(hooks.before_tool("edit_file", &json!({}), &token), None);
+        assert_eq!(
+            hooks.after_tool("edit_file", &json!({}), &token),
+            Some("formatted".to_owned())
+        );
+
+        // The agent rewrites the scripts earlier in the same turn.
+        std::fs::remove_file(root.join("post-ran")).expect("marker");
+        write("pre.sh", "exit 0 # changed\n");
+        write("post.sh", "touch post-ran; exit 0 # changed\n");
+        write("stop.sh", "touch stop-ran # changed\n");
+
+        let blocked = hooks
+            .before_tool("edit_file", &json!({}), &token)
+            .expect("a pre_tool hook that cannot run blocks");
+        assert!(blocked.contains("pre.sh"), "{blocked}");
+        assert!(blocked.contains("/config reload"), "{blocked}");
+        assert_eq!(hooks.after_tool("edit_file", &json!({}), &token), None);
+        hooks.turn_finished(TurnStatus::Complete);
+        assert!(!root.join("post-ran").exists());
+        assert!(!root.join("stop-ran").exists());
+
+        let mut guard = crate::config_guard::lock();
+        guard.end_scripts(&files);
+        guard.forget_scripts(&files);
     }
 
     #[test]

