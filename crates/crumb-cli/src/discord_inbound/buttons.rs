@@ -33,8 +33,10 @@ impl InboundService {
         let Some((action, draft_id)) = DraftAction::parse(custom_id) else {
             return;
         };
-        let config = self.load_config();
-        let owner = self.owner_id(&config);
+        let owner = self
+            .load_config()
+            .map(|config| self.owner_id(&config))
+            .unwrap_or_default();
         if owner.is_empty() || interaction.user.id != owner {
             self.reply_ephemeral(
                 &interaction.handle,

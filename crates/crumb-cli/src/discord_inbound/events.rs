@@ -19,6 +19,21 @@ pub enum InboundEvent {
     Message(InboundMessage),
     /// `INTERACTION_CREATE`: a slash command, button press or modal submit.
     Interaction(Interaction),
+    /// `THREAD_CREATE` in a server.
+    ThreadCreated(ThreadInfo),
+}
+
+/// A `THREAD_CREATE` payload, trimmed.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ThreadInfo {
+    pub id: String,
+    pub guild_id: String,
+    /// The channel the thread belongs to.
+    pub parent_id: String,
+    /// Who created it.
+    pub owner_id: String,
+    /// False when the bot only learns of an older thread (joined or synced).
+    pub newly_created: bool,
 }
 
 /// The author of a message or interaction.
@@ -105,6 +120,13 @@ pub fn parse_dispatch(event: &str, data: &Value) -> Option<InboundEvent> {
         }),
         "MESSAGE_CREATE" => parse_message(data).map(InboundEvent::Message),
         "INTERACTION_CREATE" => parse_interaction(data).map(InboundEvent::Interaction),
+        "THREAD_CREATE" => Some(InboundEvent::ThreadCreated(ThreadInfo {
+            id: string_at(data, &["id"])?,
+            guild_id: string_at(data, &["guild_id"])?,
+            parent_id: string_at(data, &["parent_id"])?,
+            owner_id: string_at(data, &["owner_id"]).unwrap_or_default(),
+            newly_created: data.get("newly_created").and_then(Value::as_bool) == Some(true),
+        })),
         _ => None,
     }
 }
@@ -304,5 +326,14 @@ mod tests {
             Some(InboundEvent::Ready { .. })
         ));
         assert!(parse_dispatch("TYPING_START", &json!({})).is_none());
+        let Some(InboundEvent::ThreadCreated(thread)) = parse_dispatch(
+            "THREAD_CREATE",
+            &json!({"id": "1", "guild_id": "2", "parent_id": "3", "owner_id": "4",
+                    "newly_created": true, "type": 11}),
+        ) else {
+            panic!("expected a thread");
+        };
+        assert!(thread.newly_created);
+        assert_eq!(thread.parent_id, "3");
     }
 }

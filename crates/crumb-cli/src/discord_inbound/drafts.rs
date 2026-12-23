@@ -2,7 +2,9 @@
 //!
 //! State lives in `.crumb/discord-drafts.json` (mode 0600 on Unix) so the
 //! interactive shell can list and approve drafts that `crumb discord serve`
-//! created in another process. A draft keeps the reply text and Discord ids
+//! created in another process; every change holds a lock file
+//! (`discord-drafts.json.lock`) so two processes never overwrite each
+//! other. A draft keeps the reply text and Discord ids
 //! only; the messages that triggered it are not stored. Drafts are removed
 //! once approved, rejected or expired.
 
@@ -16,7 +18,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::allowlist::AutoPostLimits;
+use crate::discord::config::AutoPostLimits;
+use crate::discord::file_lock::FileLock;
 use super::fencing::sanitize_reply;
 use super::ports::SentMessage;
 
@@ -223,6 +226,8 @@ impl DraftStore {
             .lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // `crumb discord serve` and the shell's job may share this file.
+        let _file = FileLock::acquire(&self.path)?;
         let mut state = self.read()?;
         state.drafts.retain(|draft| draft.expires_at > now);
         let result = change(&mut state);

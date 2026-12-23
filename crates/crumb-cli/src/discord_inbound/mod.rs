@@ -15,7 +15,6 @@
 //! [`terminal::discord_subcommand`].
 
 pub mod access;
-pub mod allowlist;
 pub mod app_commands;
 mod buttons;
 mod delivery;
@@ -23,18 +22,21 @@ pub mod drafts;
 pub mod events;
 pub mod fencing;
 pub mod ports;
+mod rules;
 pub mod runner;
 pub mod terminal;
 
-use std::sync::mpsc::{TrySendError, sync_channel};
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use serde_json::json;
 
 use access::{Caller, addresses_bot, classify, strip_bot_mention};
-use allowlist::{InboundConfig, InboundConfigSource};
 use app_commands::{SlashCommand, parse_command};
 use drafts::{Draft, DraftStore, channel_post, content_hash};
 use events::{
@@ -42,12 +44,21 @@ use events::{
 };
 use fencing::TurnTask;
 use ports::{
-    Clock, ContextReader, DraftChannel, InboundSource, PostAudit, PostRecord, SentMessage,
+    Clock, ContextReader, DraftChannel, InboundConfigSource, InboundSource, Next, PostAudit,
+    PostRecord, RouteDecision, RouteKind, RouteOutcome, RouteRequest, SentMessage,
 };
 use runner::TurnRunner;
 
+use crate::discord::config::DiscordConfig;
+use crate::discord_rules::evaluate::{Dispatch, RuleEngine};
+
 /// Turns waiting for the worker; further triggers get a "busy" answer.
 const MAX_QUEUED_TURNS: usize = 8;
+/// How often due digests are looked for.
+const DIGEST_INTERVAL: Duration = Duration::from_mins(1);
+/// One route reply per person per hour at most, so a stranger cannot make
+/// the bot spam a channel.
+const ROUTE_REPLY_COOLDOWN_SECONDS: u64 = 3600;
 
 /// Interaction callback types used here.
 pub(crate) mod callback {
@@ -74,6 +85,9 @@ pub struct BotIdentity {
     pub owner: String,
 }
 
+/// Shows a notice to the owner at the terminal (or in the `serve` log).
+pub type Notify = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// What the service is built from.
 pub struct InboundParts {
     pub channel: Arc<dyn DraftChannel>,
@@ -82,6 +96,11 @@ pub struct InboundParts {
     pub audit: Arc<dyn PostAudit>,
     pub clock: Arc<dyn Clock>,
     pub store: DraftStore,
+    /// Decides about people the owner's Crumb does not serve.
+    pub router: Arc<dyn RouteDecision>,
+    pub notify: Notify,
+    /// The digest ledger, `.crumb/discord/digests.json`.
+    pub ledger: PathBuf,
 }
 
 /// Why a turn runs and where its answer goes.
@@ -98,13 +117,25 @@ pub enum Origin {
 pub struct TurnJob {
     pub guild_id: Option<String>,
     pub channel_id: String,
+    /// The allowed channel the trigger belongs to: `channel_id`, or the
+    /// parent channel of a thread. Auto-posting follows its setting.
+    pub home_channel: String,
     pub asker: Author,
     pub caller: Caller,
     pub task: TurnTask,
     pub origin: Origin,
 }
 
-/// Inbound turns for one bot.
+/// Work for the turn worker.
+#[derive(Clone, Debug)]
+pub enum Work {
+    /// A mention, DM or slash command.
+    Turn(TurnJob),
+    /// What a rule or a digest asks for.
+    Rule(Dispatch),
+}
+
+/// Inbound turns and rules for one bot.
 pub struct InboundService {
     channel: Arc<dyn DraftChannel>,
     reader: Arc<dyn ContextReader>,
@@ -112,12 +143,25 @@ pub struct InboundService {
     audit: Arc<dyn PostAudit>,
     clock: Arc<dyn Clock>,
     store: DraftStore,
+    router: Arc<dyn RouteDecision>,
+    notify: Notify,
+    ledger: PathBuf,
     identity: Mutex<BotIdentity>,
+    rules: Mutex<RuleEngine>,
+    /// When each person last got a route reply.
+    route_replies: Mutex<HashMap<String, u64>>,
+    /// The last config error shown, so it is shown once.
+    config_error: Mutex<Option<String>>,
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl InboundService {
     #[must_use]
     pub fn new(parts: InboundParts, identity: BotIdentity) -> Self {
+        let rules = RuleEngine::new(&crate::discord_rules::parse::RuleSet::default(), "");
         Self {
             channel: parts.channel,
             reader: parts.reader,
@@ -125,90 +169,140 @@ impl InboundService {
             audit: parts.audit,
             clock: parts.clock,
             store: parts.store,
+            router: parts.router,
+            notify: parts.notify,
+            ledger: parts.ledger,
             identity: Mutex::new(identity),
+            rules: Mutex::new(rules),
+            route_replies: Mutex::new(HashMap::new()),
+            config_error: Mutex::new(None),
         }
     }
 
     fn identity(&self) -> BotIdentity {
-        self.identity
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        locked(&self.identity).clone()
     }
 
-    /// The config, or an empty allowlist (owner only) when it is unreadable.
-    fn load_config(&self) -> InboundConfig {
-        self.config.load().unwrap_or_default()
+    /// The config, or `None` when there is none or it is invalid: then the
+    /// bot does nothing. An invalid file is reported once.
+    fn load_config(&self) -> Option<DiscordConfig> {
+        match self.config.load() {
+            Ok(config) => {
+                *locked(&self.config_error) = None;
+                config
+            }
+            Err(error) => {
+                let message = format!("Discord: the bot is idle: {error:#}");
+                let mut shown = locked(&self.config_error);
+                if shown.as_deref() != Some(message.as_str()) {
+                    (self.notify)(&message);
+                    *shown = Some(message);
+                }
+                None
+            }
+        }
     }
 
     /// The effective owner: the config override, else the discovered owner.
-    fn owner_id(&self, config: &InboundConfig) -> String {
-        config
-            .owner_id
-            .clone()
-            .filter(|id| !id.trim().is_empty())
-            .unwrap_or_else(|| self.identity().owner)
+    fn owner_id(&self, config: &DiscordConfig) -> String {
+        config.owner(&self.identity().owner)
+    }
+
+    fn now(&self) -> u64 {
+        self.clock.now_unix()
+    }
+
+    /// The allowed channel `channel_id` belongs to in `guild_id`: itself, or
+    /// the parent of a thread. `None` when neither is allowed.
+    fn home_channel(&self, config: &DiscordConfig, guild_id: &str, channel_id: &str) -> Option<String> {
+        if config.channel_allowed(guild_id, channel_id) {
+            return Some(channel_id.to_owned());
+        }
+        self.reader
+            .parent_of(channel_id)
+            .filter(|parent| config.channel_allowed(guild_id, parent))
     }
 
     /// Handles one event on the Gateway thread. Interactions are
-    /// acknowledged here, within Discord's 3 seconds; a returned job is the
+    /// acknowledged here, within Discord's 3 seconds; returned work is the
     /// slow part, for the turn worker.
-    pub fn handle_event(&self, event: InboundEvent) -> Option<TurnJob> {
+    pub fn handle_event(&self, event: InboundEvent) -> Vec<Work> {
         match event {
             InboundEvent::Ready {
                 bot_user_id,
                 application_id,
             } => {
-                let mut identity = self
-                    .identity
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut identity = locked(&self.identity);
                 identity.bot_user_id = bot_user_id;
                 identity.application_id = application_id;
-                None
+                Vec::new()
             }
             InboundEvent::Message(message) => self.on_message(message),
+            InboundEvent::ThreadCreated(thread) => self.on_thread_created(&thread),
             InboundEvent::Interaction(interaction) => match &interaction.kind {
-                InteractionKind::Command { name, options } => {
-                    self.on_command(&interaction, name, options)
-                }
+                InteractionKind::Command { name, options } => self
+                    .on_command(&interaction, name, options)
+                    .map(Work::Turn)
+                    .into_iter()
+                    .collect(),
                 InteractionKind::Button { .. } | InteractionKind::ModalSubmit { .. } => {
                     self.on_draft_interaction(&interaction);
-                    None
+                    Vec::new()
                 }
-                InteractionKind::Other => None,
+                InteractionKind::Other => Vec::new(),
             },
         }
     }
 
-    fn on_message(&self, message: InboundMessage) -> Option<TurnJob> {
+    fn on_message(&self, message: InboundMessage) -> Vec<Work> {
         let bot = self.identity().bot_user_id;
-        if !addresses_bot(&message, &bot) {
-            return None;
+        if message.webhook_id.is_some() || bot.is_empty() {
+            return Vec::new();
         }
-        let config = self.load_config();
+        let Some(config) = self.load_config() else {
+            return Vec::new();
+        };
         let owner = self.owner_id(&config);
-        let caller = classify(
-            &config,
-            &owner,
-            &bot,
-            &message.author,
-            message.guild_id.as_deref(),
-        );
-        let request = strip_bot_mention(&message.content, &bot);
-        if !caller.is_allowed() || request.is_empty() {
-            return None;
+        let guild = message.guild_id.as_deref();
+        let caller = classify(&config, &owner, &bot, &message.author, guild);
+        if matches!(caller, Caller::Unlisted | Caller::Automated) {
+            return Vec::new();
         }
-        Some(TurnJob {
+        let home = match guild {
+            Some(guild) => match self.home_channel(&config, guild, &message.channel_id) {
+                Some(home) => home,
+                None => return Vec::new(),
+            },
+            None => message.channel_id.clone(),
+        };
+        if caller.is_allowed() && guild.is_some() {
+            let evaluation = self.evaluate_message(&config, &home, &message, &bot);
+            if evaluation.matched {
+                return evaluation.dispatches.into_iter().map(Work::Rule).collect();
+            }
+        }
+        if !addresses_bot(&message, &bot) {
+            return Vec::new();
+        }
+        if caller == Caller::Denied {
+            self.route_message(&message);
+            return Vec::new();
+        }
+        let request = strip_bot_mention(&message.content, &bot);
+        if request.is_empty() {
+            return Vec::new();
+        }
+        vec![Work::Turn(TurnJob {
             guild_id: message.guild_id,
             channel_id: message.channel_id,
+            home_channel: home,
             asker: message.author,
             caller,
             task: TurnTask::Answer { request },
             origin: Origin::Message {
                 message_id: message.id,
             },
-        })
+        })]
     }
 
     fn on_command(
@@ -217,21 +311,32 @@ impl InboundService {
         name: &str,
         options: &[(String, String)],
     ) -> Option<TurnJob> {
-        let config = self.load_config();
+        let config = self.load_config()?;
         let owner = self.owner_id(&config);
         let bot = self.identity().bot_user_id;
         let guild = interaction.guild_id.as_deref();
         let caller = classify(&config, &owner, &bot, &interaction.user, guild);
-        if caller == Caller::Automated {
-            return None;
+        let channel_id = interaction.channel_id.clone()?;
+        match caller {
+            Caller::Automated => return None,
+            Caller::Unlisted => {
+                self.reply_ephemeral(&interaction.handle, "Crumb is not enabled in this server.");
+                return None;
+            }
+            Caller::Denied => {
+                self.route_command(interaction, name, &channel_id);
+                return None;
+            }
+            Caller::Owner | Caller::Member => {}
         }
-        if !caller.is_allowed() {
-            self.reply_ephemeral(
-                &interaction.handle,
-                "Only the bot owner and people they allow can use Crumb here.",
-            );
+        let home = match guild {
+            Some(guild) => self.home_channel(&config, guild, &channel_id),
+            None => Some(channel_id.clone()),
+        };
+        let Some(home) = home else {
+            self.reply_ephemeral(&interaction.handle, "Crumb is not enabled in this channel.");
             return None;
-        }
+        };
         let command = match parse_command(name, options) {
             Ok(Some(command)) => command,
             Ok(None) => return None,
@@ -240,7 +345,6 @@ impl InboundService {
                 return None;
             }
         };
-        let channel_id = interaction.channel_id.clone()?;
         let defer = json!({
             "type": callback::DEFERRED_MESSAGE,
             "data": {"flags": callback::EPHEMERAL}
@@ -255,6 +359,7 @@ impl InboundService {
         Some(TurnJob {
             guild_id: interaction.guild_id.clone(),
             channel_id,
+            home_channel: home,
             asker: interaction.user.clone(),
             caller,
             task,
@@ -262,6 +367,68 @@ impl InboundService {
                 interaction: interaction.handle.clone(),
             },
         })
+    }
+
+    /// Whether `user_id` may get a route reply now; records it when so.
+    fn route_reply_due(&self, user_id: &str) -> bool {
+        let now = self.now();
+        let mut replies = locked(&self.route_replies);
+        let due = replies
+            .get(user_id)
+            .is_none_or(|last| now.saturating_sub(*last) >= ROUTE_REPLY_COOLDOWN_SECONDS);
+        if due {
+            replies.insert(user_id.to_owned(), now);
+        }
+        due
+    }
+
+    /// A mention or DM from someone the owner does not serve: asks the route
+    /// hook, and replies (at most once an hour per person) when it says so.
+    fn route_message(&self, message: &InboundMessage) {
+        let request = RouteRequest {
+            guild_id: message.guild_id.clone(),
+            channel_id: message.channel_id.clone(),
+            author: message.author.clone(),
+            kind: RouteKind::Message {
+                message_id: message.id.clone(),
+                content: message.content.clone(),
+            },
+        };
+        let RouteOutcome::Reply(text) = self.router.route(&request) else {
+            return;
+        };
+        if !self.route_reply_due(&message.author.id) {
+            return;
+        }
+        let target = PostTarget {
+            guild_id: message.guild_id.as_deref(),
+            channel_id: &message.channel_id,
+            reply_to: Some(&message.id),
+        };
+        let _ = post_reply(
+            self.channel.as_ref(),
+            self.audit.as_ref(),
+            &target,
+            &text,
+            "route-reply",
+            self.now(),
+        );
+    }
+
+    /// `/ask` or `/summarize` from someone the owner does not serve.
+    fn route_command(&self, interaction: &Interaction, name: &str, channel_id: &str) {
+        let request = RouteRequest {
+            guild_id: interaction.guild_id.clone(),
+            channel_id: channel_id.to_owned(),
+            author: interaction.user.clone(),
+            kind: RouteKind::Command {
+                name: name.to_owned(),
+            },
+        };
+        match self.router.route(&request) {
+            RouteOutcome::Reply(text) => self.reply_ephemeral(&interaction.handle, &text),
+            RouteOutcome::Handled | RouteOutcome::Ignore => {}
+        }
     }
 
     /// Answers an interaction at once with a message only the presser sees.
@@ -284,6 +451,29 @@ impl InboundService {
                 interaction,
                 &json!({"content": "Crumb is busy with other questions. Try again in a minute."}),
             );
+        }
+    }
+
+    /// Hands `work` to the worker, or reports that it is busy.
+    fn enqueue(&self, jobs: &SyncSender<Work>, work: Work) {
+        if let Err(TrySendError::Full(work) | TrySendError::Disconnected(work)) =
+            jobs.try_send(work)
+        {
+            match work {
+                Work::Turn(job) => self.report_busy(&job),
+                Work::Rule(dispatch) => (self.notify)(&format!(
+                    "Discord: rule \"{}\" was skipped because Crumb is busy",
+                    dispatch.rule
+                )),
+            }
+        }
+    }
+
+    /// Runs one piece of work on the worker thread.
+    pub fn complete(&self, work: &Work, runner: &mut dyn TurnRunner) {
+        match work {
+            Work::Turn(job) => self.complete_turn(job, runner),
+            Work::Rule(dispatch) => self.complete_rule(dispatch, runner),
         }
     }
 
@@ -343,8 +533,9 @@ pub fn post_reply(
 
 /// Runs the service until `source` ends: events are handled on the calling
 /// thread and turns on one worker thread, so a slow turn never delays an
-/// acknowledgement. The interactive shell runs this inside its background
-/// job; `crumb discord serve` runs it in the foreground.
+/// acknowledgement. About once a minute, due digests are queued too. The
+/// interactive shell runs this inside its background job; `crumb discord
+/// serve` runs it in the foreground.
 ///
 /// # Errors
 ///
@@ -354,23 +545,33 @@ pub fn serve(
     source: &mut dyn InboundSource,
     runner: impl TurnRunner + Send + 'static,
 ) -> Result<()> {
-    let (jobs, queue) = sync_channel::<TurnJob>(MAX_QUEUED_TURNS);
+    let (jobs, queue) = sync_channel::<Work>(MAX_QUEUED_TURNS);
     let worker_service = Arc::clone(service);
     let worker = thread::Builder::new()
         .name("crumb-discord-turns".to_owned())
         .spawn(move || {
             let mut runner = runner;
-            for job in queue {
-                worker_service.complete_turn(&job, &mut runner);
+            for work in queue {
+                worker_service.complete(&work, &mut runner);
             }
         })
         .context("failed to start the Discord turn worker")?;
-    while let Some(event) = source.next_event() {
-        if let Some(job) = service.handle_event(event)
-            && let Err(TrySendError::Full(job) | TrySendError::Disconnected(job)) =
-                jobs.try_send(job)
-        {
-            service.report_busy(&job);
+    let mut next_digests = Instant::now() + DIGEST_INTERVAL;
+    loop {
+        match source.next_event(DIGEST_INTERVAL) {
+            Next::Event(event) => {
+                for work in service.handle_event(event) {
+                    service.enqueue(&jobs, work);
+                }
+            }
+            Next::Idle => {}
+            Next::Closed => break,
+        }
+        if Instant::now() >= next_digests {
+            next_digests = Instant::now() + DIGEST_INTERVAL;
+            for dispatch in service.due_digests() {
+                service.enqueue(&jobs, Work::Rule(dispatch));
+            }
         }
     }
     drop(jobs);

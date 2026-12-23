@@ -1,18 +1,19 @@
 //! The slow half of a trigger, on the turn worker: read context, run the
 //! turn, then auto-post or hand the owner a draft.
 
+use anyhow::{Result, bail};
 use serde_json::json;
 
 use super::access::Caller;
-use super::allowlist::InboundConfig;
 use super::drafts::{Draft, MAX_DRAFT_CHARS, new_draft_id, review_message};
 use super::fencing::{
     MAX_CONTEXT_MESSAGES, MAX_SUMMARY_MESSAGES, PromptScene, TurnTask, build_prompt, clean_name,
     sanitize_reply, sanitize_untrusted,
 };
 use super::ports::ContextMessage;
-use super::runner::{ToolPolicy, TurnRequest, TurnRunner};
+use super::runner::{TurnRequest, TurnRunner};
 use super::{InboundService, Origin, PostTarget, TurnJob, post_reply};
+use crate::discord::config::DiscordConfig;
 
 /// Longest session label `/sessions` accepts.
 const MAX_LABEL_CHARS: usize = 80;
@@ -21,7 +22,10 @@ impl InboundService {
     /// Runs the turn for `job` and delivers its answer. Failures stay quiet
     /// for mentions; a slash-command invoker is told the turn failed.
     pub fn complete_turn(&self, job: &TurnJob, runner: &mut dyn TurnRunner) {
-        let config = self.load_config();
+        let Some(config) = self.load_config() else {
+            self.tell_invoker(job, "Crumb is not set up for Discord here right now.");
+            return;
+        };
         let context = self.read_context(job);
         let scene = PromptScene {
             guild_id: job.guild_id.as_deref(),
@@ -33,7 +37,8 @@ impl InboundService {
             session_key: job.channel_id.clone(),
             session_label: self.session_label(job),
             prompt: build_prompt(&scene, &job.task, &context),
-            tools: ToolPolicy::DiscordReadOnly,
+            connectors: config.connectors.clone(),
+            personal_context: config.include_personal_memory,
         };
         let reply = match runner.run(&request) {
             Ok(reply) => sanitize_reply(&reply, MAX_DRAFT_CHARS),
@@ -95,14 +100,14 @@ impl InboundService {
 
     /// Posts directly when the channel allows auto-posting and its limits
     /// have room. `false` means: make a draft instead.
-    fn try_auto_post(&self, job: &TurnJob, config: &InboundConfig, reply: &str) -> bool {
+    fn try_auto_post(&self, job: &TurnJob, config: &DiscordConfig, reply: &str) -> bool {
         let now = self.clock.now_unix();
-        let Some(limits) = config.auto_post(job.guild_id.as_deref(), &job.channel_id) else {
+        let Some(limits) = config.auto_post(job.guild_id.as_deref(), &job.home_channel) else {
             return false;
         };
         if !self
             .store
-            .claim_auto_post(&job.channel_id, limits, now)
+            .claim_auto_post(&job.home_channel, limits, now)
             .unwrap_or(false)
         {
             return false;
@@ -128,7 +133,7 @@ impl InboundService {
         posted
     }
 
-    fn deliver_draft(&self, job: &TurnJob, config: &InboundConfig, reply: String) {
+    fn deliver_draft(&self, job: &TurnJob, config: &DiscordConfig, reply: String) {
         let now = self.clock.now_unix();
         let draft = Draft {
             id: new_draft_id(now),
@@ -146,24 +151,44 @@ impl InboundService {
             self.tell_invoker(job, "Crumb could not save the draft.");
             return;
         }
-        let review = review_message(&draft);
         // The owner's own slash command: the private (ephemeral) reply is
         // the review, buttons included.
         if let (Caller::Owner, Origin::Slash { interaction }) = (job.caller, &job.origin) {
-            let _ = self.channel.edit_original_response(interaction, &review);
+            let _ = self
+                .channel
+                .edit_original_response(interaction, &review_message(&draft));
             return;
         }
-        let owner = self.owner_id(config);
-        if !owner.is_empty()
-            && let Ok(sent) = self.channel.send_direct_message(&owner, &review)
-        {
-            let _ = self.store.set_review_message(&draft.id, sent, now);
-        }
         // Without a DM the draft still waits in `/discord drafts`.
+        let _ = self.send_review(&draft, config);
         self.tell_invoker(
             job,
             "Thanks. The bot owner reviews answers before they are posted.",
         );
+    }
+
+    /// Saves a draft and sends the owner its review DM with the buttons.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the draft cannot be saved or the DM fails; a
+    /// saved draft still waits in `/discord drafts`.
+    pub(super) fn send_draft(&self, draft: &Draft, config: &DiscordConfig) -> Result<()> {
+        self.store.insert(draft.clone(), self.clock.now_unix())?;
+        self.send_review(draft, config)
+    }
+
+    /// DMs the owner a saved draft with its buttons.
+    fn send_review(&self, draft: &Draft, config: &DiscordConfig) -> Result<()> {
+        let owner = self.owner_id(config);
+        if owner.is_empty() {
+            bail!("the bot owner is unknown; set owner_id in .crumb/discord.json");
+        }
+        let sent = self
+            .channel
+            .send_direct_message(&owner, &review_message(draft))?;
+        self.store
+            .set_review_message(&draft.id, sent, self.clock.now_unix())
     }
 
     /// Edits the deferred reply of a slash command; mentions get nothing.

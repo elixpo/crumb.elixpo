@@ -90,7 +90,10 @@ pub(crate) enum Task {
 /// Why a matching rule did not fire.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Held {
-    Cooldown { until: DateTime<Utc> },
+    Cooldown {
+        #[allow(dead_code, reason = "kept for tests and debugging output")]
+        until: DateTime<Utc>,
+    },
     DailyCap,
 }
 
@@ -137,6 +140,22 @@ impl RuleEngine {
             bot_user: bot_user.to_owned(),
             last_fired: HashMap::new(),
             fired_today: HashMap::new(),
+        }
+    }
+
+    /// Takes the rules of a freshly loaded config and the bot's own user id.
+    /// Cooldowns and daily counts of rules that keep their id survive, so a
+    /// config edit does not reset them.
+    pub(crate) fn set_rules(&mut self, set: &RuleSet, bot_user: &str) {
+        if self.rules != set.rules {
+            self.rules.clone_from(&set.rules);
+            let ids: std::collections::HashSet<&str> =
+                self.rules.iter().map(|rule| rule.id.as_str()).collect();
+            self.last_fired.retain(|(rule, _), _| ids.contains(rule.as_str()));
+            self.fired_today.retain(|rule, _| ids.contains(rule.as_str()));
+        }
+        if self.bot_user != bot_user {
+            bot_user.clone_into(&mut self.bot_user);
         }
     }
 
