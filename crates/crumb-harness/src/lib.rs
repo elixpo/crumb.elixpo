@@ -783,6 +783,27 @@ pub trait ToolHooks: Send + Sync {
 
     /// Runs once a turn has ended, whatever its status.
     fn turn_finished(&self, status: TurnStatus);
+
+    /// Runs once a `spawn_agents` helper has finished. It only observes: the
+    /// helper's report is already decided.
+    fn sub_agent_stopped(&self, _report: &SubAgentReport) {}
+}
+
+/// How one `spawn_agents` helper ended, for [`ToolHooks::sub_agent_stopped`].
+/// Carries no prompt or answer text.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SubAgentReport {
+    /// The helper's display name, such as `Koi`.
+    pub name: String,
+    /// The custom agent type it ran as, if the model picked one.
+    pub role: Option<String>,
+    /// `done`, `failed` or `cancelled`.
+    pub status: &'static str,
+    /// Whether it could edit files.
+    pub write: bool,
+    /// Input plus output tokens across its turn.
+    pub tokens: u64,
+    pub duration: Duration,
 }
 
 /// Checks the workspace after a turn changed it, before the turn finishes.

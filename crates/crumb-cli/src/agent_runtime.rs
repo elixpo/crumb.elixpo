@@ -50,6 +50,8 @@ struct TurnApprovals {
     approved: Mutex<BTreeSet<(String, String)>>,
     /// When the turn started; long turns notify before asking.
     started: std::time::Instant,
+    /// Told when Crumb notifies that an approval is waiting.
+    hooks: Option<Arc<crate::hooks::CommandHooks>>,
 }
 
 struct TurnResources {
@@ -102,7 +104,11 @@ impl ApprovalBroker for TurnApprovals {
             return ApprovalDecision::AllowOnce;
         }
         if self.started.elapsed() >= crate::notify::NOTIFY_AFTER {
-            crate::notify::notify("Crumb needs your approval");
+            crate::notify::raise(
+                "approval_required",
+                "Crumb needs your approval",
+                self.hooks.as_deref(),
+            );
         }
         let decision = self.interactive.decide(request, arguments, cancellation);
         if remember && decision == ApprovalDecision::AllowOnce {
@@ -128,11 +134,8 @@ fn with_turn_checks(
     ) {
         harness = harness.with_verifier(verifier);
     }
-    if !config.hooks.is_empty() {
-        harness = harness.with_hooks(Arc::new(crate::hooks::CommandHooks::new(
-            config.hooks.clone(),
-            workspace.to_path_buf(),
-        )));
+    if let Some(hooks) = crate::hooks::tool_hooks(config, workspace) {
+        harness = harness.with_hooks(hooks);
     }
     harness
 }
@@ -174,6 +177,7 @@ fn turn_approvals(
             interactive,
             approved: Mutex::new(BTreeSet::new()),
             started: std::time::Instant::now(),
+            hooks: crate::hooks::for_config(config, workspace),
         }),
         None => Arc::new(configured),
     };
@@ -2122,6 +2126,8 @@ impl AgentRuntime {
         {
             return;
         }
+        // Automatic compaction always goes ahead; the hooks only observe it.
+        let _ = self.run_pre_compact_hooks(config, workspace, None, true);
         // The turn has finished already: a display failure must not undo it.
         let _ = on_activity(HarnessActivity::Progress {
             label: "Summarising earlier turns".to_owned(),
@@ -2159,6 +2165,30 @@ impl AgentRuntime {
             self.context_tokens_estimate = self.context_tokens_estimate.min(reset);
         }
         Some(notice)
+    }
+
+    /// Runs the `pre_compact` hooks before a compaction. `Some(reason)`
+    /// cancels a manual `/compact`; for automatic compaction it is always
+    /// `None`.
+    pub(crate) fn run_pre_compact_hooks(
+        &self,
+        config: &AgentConfig,
+        workspace: &Path,
+        focus: Option<&str>,
+        automatic: bool,
+    ) -> Option<String> {
+        if config.hooks.pre_compact.is_empty() {
+            return None;
+        }
+        crate::hooks::for_config(config, workspace)?.before_compact(
+            &crate::hooks::CompactionEvent {
+                automatic,
+                focus,
+                session_id: self.active_session_id(),
+                turns: self.conversation_turns(),
+                context_tokens: self.context_tokens_estimate,
+            },
+        )
     }
 
     /// Completed turns the native conversation holds verbatim.
@@ -2391,6 +2421,7 @@ impl AgentRuntime {
                 project_instructions: project_instructions.clone(),
                 write_tools_for: Some(helper_tool_factory(config)),
                 custom_agents: crate::custom_agents::load(&workspace),
+                hooks: crate::hooks::tool_hooks(config, &workspace),
             },
         )?;
         let harness = with_turn_checks(

@@ -1,10 +1,13 @@
-//! Runs user-configured hook commands around agent tool calls.
+//! Runs user-configured hook commands around agent tool calls, compaction,
+//! notifications and helper agents.
 //!
 //! Each hook gets a JSON event on stdin and the `CRUMB_HOOK_EVENT` and
 //! `CRUMB_WORKSPACE` environment variables. Exit status 2 means "block" for
-//! `pre_tool` and "tell the model" for `post_tool`; stderr carries the text.
-//! Any other outcome, including a timeout or a hook that cannot start, lets
-//! the call proceed: hooks can only restrict or annotate, never approve.
+//! `pre_tool`, "tell the model" for `post_tool` and "cancel" for a manual
+//! `pre_compact`; stderr carries the text. Any other outcome, including a
+//! timeout or a hook that cannot start, lets the call proceed: hooks can only
+//! restrict or annotate, never approve. `on_stop`, `notification` and
+//! `sub_agent_stop` hooks only observe.
 //!
 //! Hooks run outside the sandbox. When a script a hook runs changed during an
 //! agent turn (see `unsandboxed_scripts`), Crumb does not run the hook until
@@ -12,12 +15,13 @@
 //! other hooks are skipped. The user is told when the turn ends.
 
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crumb_agent::{CancellationToken, HookCommand, HookSettings, TurnStatus};
-use crumb_harness::ToolHooks;
+use crumb_agent::{AgentConfig, CancellationToken, HookCommand, HookSettings, TurnStatus};
+use crumb_harness::{SubAgentReport, ToolHooks};
 use serde_json::{Value, json};
 
 use crate::shell_command::shell_command;
@@ -31,6 +35,35 @@ const HOOK_SIGNAL_STATUS: i32 = 2;
 pub(crate) struct CommandHooks {
     settings: HookSettings,
     workspace: PathBuf,
+}
+
+/// The hooks configured for `workspace`, or `None` when there are none.
+pub(crate) fn for_config(config: &AgentConfig, workspace: &Path) -> Option<Arc<CommandHooks>> {
+    (!config.hooks.is_empty()).then(|| {
+        Arc::new(CommandHooks::new(
+            config.hooks.clone(),
+            workspace.to_path_buf(),
+        ))
+    })
+}
+
+/// The configured hooks as the harness takes them.
+pub(crate) fn tool_hooks(config: &AgentConfig, workspace: &Path) -> Option<Arc<dyn ToolHooks>> {
+    let hooks: Arc<dyn ToolHooks> = for_config(config, workspace)?;
+    Some(hooks)
+}
+
+/// What a `pre_compact` hook is told about the compaction about to run.
+pub(crate) struct CompactionEvent<'a> {
+    /// `true` when the context limit triggered it, rather than `/compact`.
+    pub(crate) automatic: bool,
+    /// The text after `/compact`, if any.
+    pub(crate) focus: Option<&'a str>,
+    pub(crate) session_id: Option<&'a str>,
+    /// Completed turns held verbatim before compaction.
+    pub(crate) turns: usize,
+    /// Estimated tokens in the context before compaction.
+    pub(crate) context_tokens: u64,
 }
 
 impl CommandHooks {
@@ -82,6 +115,89 @@ impl CommandHooks {
             "workspace": self.workspace,
         })
     }
+
+    fn compaction_payload(&self, compaction: &CompactionEvent<'_>) -> Value {
+        json!({
+            "event": "pre_compact",
+            "trigger": if compaction.automatic { "auto" } else { "manual" },
+            "focus": compaction.focus,
+            "session_id": compaction.session_id,
+            "turns": compaction.turns,
+            "context_tokens": compaction.context_tokens,
+            "workspace": self.workspace,
+        })
+    }
+
+    fn notification_payload(&self, kind: &str, body: &str) -> Value {
+        json!({
+            "event": "notification",
+            "kind": kind,
+            "title": "Crumb",
+            "body": body,
+            "workspace": self.workspace,
+        })
+    }
+
+    fn sub_agent_payload(&self, report: &SubAgentReport) -> Value {
+        json!({
+            "event": "sub_agent_stop",
+            "name": report.name,
+            "role": report.role,
+            "status": report.status,
+            "write": report.write,
+            "tokens": report.tokens,
+            "duration_ms": u64::try_from(report.duration.as_millis()).unwrap_or(u64::MAX),
+            "workspace": self.workspace,
+        })
+    }
+
+    /// Runs the `pre_compact` hooks. Returns the first objection to a manual
+    /// compaction; automatic compaction is never blocked, so its hooks only
+    /// observe.
+    pub(crate) fn before_compact(&self, compaction: &CompactionEvent<'_>) -> Option<String> {
+        let payload = self.compaction_payload(compaction);
+        let objection = self
+            .signals(
+                &self.settings.pre_compact,
+                "pre_compact",
+                None,
+                &payload,
+                &CancellationToken::default(),
+                !compaction.automatic,
+            )
+            .into_iter()
+            .next();
+        objection.filter(|_| !compaction.automatic)
+    }
+
+    /// Runs the `notification` hooks on a background thread, so a slow hook
+    /// never holds up the turn or the prompt. Their outcome is ignored.
+    pub(crate) fn notification(
+        &self,
+        kind: &str,
+        body: &str,
+    ) -> Option<std::thread::JoinHandle<()>> {
+        if self.settings.notification.is_empty() {
+            return None;
+        }
+        let payload = self.notification_payload(kind, body);
+        let hooks = self.settings.notification.clone();
+        let workspace = self.workspace.clone();
+        std::thread::Builder::new()
+            .name("crumb-notification-hook".to_owned())
+            .spawn(move || {
+                for hook in &hooks {
+                    let _ = run_hook(
+                        hook,
+                        "notification",
+                        &workspace,
+                        &payload,
+                        &CancellationToken::default(),
+                    );
+                }
+            })
+            .ok()
+    }
 }
 
 impl ToolHooks for CommandHooks {
@@ -132,6 +248,19 @@ impl ToolHooks for CommandHooks {
         let _ = self.signals(
             &self.settings.on_stop,
             "on_stop",
+            None,
+            &payload,
+            &CancellationToken::default(),
+            false,
+        );
+    }
+
+    fn sub_agent_stopped(&self, report: &SubAgentReport) {
+        let payload = self.sub_agent_payload(report);
+        // The helper has finished; its report stands whatever the hook says.
+        let _ = self.signals(
+            &self.settings.sub_agent_stop,
+            "sub_agent_stop",
             None,
             &payload,
             &CancellationToken::default(),
@@ -226,6 +355,113 @@ fn cap(text: &str) -> String {
         end -= 1;
     }
     format!("{}…", &text[..end])
+}
+
+#[cfg(test)]
+mod payload_tests {
+    use super::*;
+
+    fn hooks() -> CommandHooks {
+        CommandHooks::new(HookSettings::default(), PathBuf::from("/project"))
+    }
+
+    fn keys(payload: &Value) -> Vec<&str> {
+        let mut keys: Vec<&str> = payload
+            .as_object()
+            .expect("object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        keys
+    }
+
+    #[test]
+    fn pre_compact_payload_names_the_trigger_and_sizes() {
+        let payload = hooks().compaction_payload(&CompactionEvent {
+            automatic: false,
+            focus: Some("the parser work"),
+            session_id: Some("session-1"),
+            turns: 7,
+            context_tokens: 91_000,
+        });
+
+        assert_eq!(
+            keys(&payload),
+            [
+                "context_tokens",
+                "event",
+                "focus",
+                "session_id",
+                "trigger",
+                "turns",
+                "workspace"
+            ]
+        );
+        assert_eq!(payload["event"], "pre_compact");
+        assert_eq!(payload["trigger"], "manual");
+        assert_eq!(payload["focus"], "the parser work");
+        assert_eq!(payload["turns"], 7);
+        assert_eq!(payload["context_tokens"], 91_000);
+
+        let automatic = hooks().compaction_payload(&CompactionEvent {
+            automatic: true,
+            focus: None,
+            session_id: None,
+            turns: 9,
+            context_tokens: 120_000,
+        });
+        assert_eq!(automatic["trigger"], "auto");
+        assert!(automatic["focus"].is_null());
+    }
+
+    #[test]
+    fn notification_payload_carries_title_and_body() {
+        let payload =
+            hooks().notification_payload("approval_required", "Crumb needs your approval");
+
+        assert_eq!(
+            keys(&payload),
+            ["body", "event", "kind", "title", "workspace"]
+        );
+        assert_eq!(payload["event"], "notification");
+        assert_eq!(payload["kind"], "approval_required");
+        assert_eq!(payload["title"], "Crumb");
+        assert_eq!(payload["body"], "Crumb needs your approval");
+    }
+
+    #[test]
+    fn sub_agent_stop_payload_has_role_status_and_usage_but_no_text() {
+        let payload = hooks().sub_agent_payload(&SubAgentReport {
+            name: "Koi".to_owned(),
+            role: Some("reviewer".to_owned()),
+            status: "failed",
+            write: true,
+            tokens: 4_200,
+            duration: Duration::from_millis(1_500),
+        });
+
+        assert_eq!(
+            keys(&payload),
+            [
+                "duration_ms",
+                "event",
+                "name",
+                "role",
+                "status",
+                "tokens",
+                "workspace",
+                "write"
+            ]
+        );
+        assert_eq!(payload["event"], "sub_agent_stop");
+        assert_eq!(payload["name"], "Koi");
+        assert_eq!(payload["role"], "reviewer");
+        assert_eq!(payload["status"], "failed");
+        assert_eq!(payload["write"], true);
+        assert_eq!(payload["tokens"], 4_200);
+        assert_eq!(payload["duration_ms"], 1_500);
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -382,6 +618,85 @@ mod tests {
         .expect("json");
         assert_eq!(event["event"], "on_stop");
         assert_eq!(event["status"], "complete");
+    }
+
+    fn saved_event(root: &tempfile::TempDir, name: &str) -> Value {
+        serde_json::from_slice(&std::fs::read(root.path().join(name)).expect("event written"))
+            .expect("json")
+    }
+
+    fn compaction(automatic: bool) -> CompactionEvent<'static> {
+        CompactionEvent {
+            automatic,
+            focus: Some("keep the API notes"),
+            session_id: Some("session-1"),
+            turns: 6,
+            context_tokens: 50_000,
+        }
+    }
+
+    #[test]
+    fn pre_compact_cancels_manual_compaction_but_not_automatic() {
+        let (root, hooks) = hooks(HookSettings {
+            pre_compact: vec![hook(
+                "cat > compact.json; echo 'save the plan first' >&2; exit 2",
+                &[],
+            )],
+            ..HookSettings::default()
+        });
+
+        assert_eq!(
+            hooks.before_compact(&compaction(false)),
+            Some("save the plan first".to_owned())
+        );
+        assert_eq!(saved_event(&root, "compact.json")["trigger"], "manual");
+
+        assert_eq!(hooks.before_compact(&compaction(true)), None);
+        let event = saved_event(&root, "compact.json");
+        assert_eq!(event["trigger"], "auto");
+        assert_eq!(event["focus"], "keep the API notes");
+    }
+
+    #[test]
+    fn notification_hooks_run_in_the_background() {
+        let (root, hooks) = hooks(HookSettings {
+            notification: vec![hook("cat > note.json; sleep 2; exit 2", &[])],
+            ..HookSettings::default()
+        });
+        let started = Instant::now();
+
+        let handle = hooks
+            .notification("turn_finished", "Crumb finished the task")
+            .expect("hook thread");
+
+        assert!(started.elapsed() < Duration::from_secs(1));
+        handle.join().expect("hook thread finishes");
+        let event = saved_event(&root, "note.json");
+        assert_eq!(event["event"], "notification");
+        assert_eq!(event["body"], "Crumb finished the task");
+    }
+
+    #[test]
+    fn sub_agent_stop_hooks_get_the_helper_report() {
+        let (root, hooks) = hooks(HookSettings {
+            sub_agent_stop: vec![hook("cat > helper.json; exit 2", &["ignored"])],
+            ..HookSettings::default()
+        });
+
+        hooks.sub_agent_stopped(&SubAgentReport {
+            name: "Nyx".to_owned(),
+            role: None,
+            status: "done",
+            write: false,
+            tokens: 900,
+            duration: Duration::from_secs(3),
+        });
+
+        let event = saved_event(&root, "helper.json");
+        assert_eq!(event["event"], "sub_agent_stop");
+        assert_eq!(event["name"], "Nyx");
+        assert_eq!(event["status"], "done");
+        assert!(event["role"].is_null());
     }
 }
 

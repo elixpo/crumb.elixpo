@@ -4530,7 +4530,7 @@ fn execute_agent_sequence(
         };
         active_runtime = returned_runtime;
         live_context_tokens = active_runtime.token_usage().0;
-        notify::turn_finished(turn_started, result.is_ok());
+        notify::turn_finished(turn_started, result.is_ok(), config, workspace);
         let quiet = terminal.interactive && steering.is_empty();
         suggest_next_reply(&result, interruption, quiet, &persisted_request, config);
         match finish_agent_turn(
