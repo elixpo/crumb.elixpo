@@ -11,6 +11,7 @@ Start here if you are new: [Newcomer guide](NEWCOMERS.md).
 ## Guides
 
 - [Custom slash commands](guides/custom-commands.md): reusable prompt templates as `/` commands.
+- [Use Crumb in your editor](guides/editors.md): `crumb acp` in Zed, JetBrains IDEs, Neovim and Emacs.
 
 ## Development
 
