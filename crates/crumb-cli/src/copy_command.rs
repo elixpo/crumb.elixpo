@@ -270,7 +270,10 @@ mod tests {
 
     #[test]
     fn no_blocks_in_plain_text() {
-        assert!(code_blocks("no code here\n``not a fence``").is_empty());
+        assert_eq!(
+            code_blocks("no code here\n``not a fence``"),
+            Vec::<String>::new()
+        );
     }
 
     #[test]
