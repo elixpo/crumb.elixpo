@@ -14,12 +14,13 @@ reason to standard error and exits with a non-zero status.
 | [`crumb exec`](#crumb-exec) | Run one agent request and exit |
 | [`crumb skill`](#crumb-skill) | List, search, install and run skills |
 | [`crumb auth`](#crumb-auth) | Sign in, check or sign out |
+| [`crumb chat`](#crumb-chat) | Use your chat.elixpo plan: sign in, models, sessions |
 | [`crumb acp`](#crumb-acp) | Serve editors over the Agent Client Protocol |
 | [`crumb mcp serve`](#crumb-mcp-serve) | Serve Crumb's tools over MCP |
 | [`crumb mcp add`, `login`, …](#crumb-mcp-add-login-logout-list-enable-disable-remove) | Add remote MCP servers, sign in, and turn them on or off |
 | [`crumb review export`](#crumb-review-export) | Export edit checkpoints as JSON |
 | [`crumb session export`, `import`](#crumb-session-export-import) | Move a session to another machine as one file |
-| [`crumb --teleport`](#crumb---teleport) | Import a session file, from a file, standard input or an HTTPS link, and continue it |
+| [`crumb --teleport`](#crumb---teleport) | Continue a chat.elixpo session by id, or import a session file from a file, standard input or an HTTPS link |
 | [`crumb session open --vscode`](#crumb-session-open---vscode) | Open a session in VS Code |
 | [`crumb completions`](#crumb-completions) | Print a shell completion script |
 | [`crumb jobs`](#crumb-jobs) | List and start background jobs |
@@ -147,6 +148,36 @@ reports what is connected, for example `Not signed in.` `logout` removes the
 sign-in and the Pollinations connection from this computer. See
 [Authentication](authentication.md).
 
+## `crumb chat`
+
+```bash
+crumb chat login [--device-name <name>]
+crumb chat status
+crumb chat models
+crumb chat sessions
+crumb chat logout
+```
+
+Uses your chat.elixpo plan in Crumb. See
+[Use your chat.elixpo plan in Crumb](../guides/chat-elixpo.md).
+
+- `login` signs in with a device code: it prints a link and a code, offers
+  to open the link, and waits until you approve on
+  `https://chat.elixpo.com/device`. The terminal is labelled "Crumb on
+  <OS>", or `--device-name` (at most 60 characters). The token goes to the
+  OS keyring, or to `~/.crumb/chat-elixpo/token` (owner-only) without one.
+  It then reads your plan and the model list.
+- `status` shows your name, plan and credits, and where the token is kept.
+- `models` refreshes and lists the `chat/` models, with each one's context
+  window and whether it uses tools. Choose one with `/model use chat/<id>`;
+  Pollinations stays the default.
+- `sessions` lists your code sessions on chat.elixpo, for `crumb --teleport`.
+- `logout` ends the token on chat.elixpo and deletes it here, even when
+  chat.elixpo cannot be reached.
+
+The token is sent only to `https://chat.elixpo.com`, never logged, and never
+visible to the model or to agent commands.
+
 ## `crumb acp`
 
 Runs Crumb as an [Agent Client Protocol](https://agentclientprotocol.com) agent
@@ -271,23 +302,40 @@ import files you trust as you would a pasted conversation. The format is in
 
 ## `crumb --teleport`
 
-Imports a session file into the current folder and continues it straight
-away, as `crumb session import <file>` followed by `crumb --resume <new id>`
+Imports a session into the current folder and continues it straight away,
+as `crumb session import <file>` followed by `crumb --resume <new id>`
 would.
 
 ```bash
+crumb --teleport s1a2b3
 crumb --teleport crumb-session-crumb-4121-1766400000000.json
 crumb --teleport - < session.json
 crumb --teleport https://example.com/shared/session.json
 ```
 
-The source is a file path, `-` for standard input, or an `https://` link. Any
-other scheme, including `http://` and `file://`, is refused, as is a link with
-a user name or password in it. A download follows at most five redirects, and
-only to other `https://` links. Every source is limited to 32 MiB. No
-credentials are sent: fetching a session from chat.elixpo by its id needs
-sign-in to chat.elixpo, which is not available yet (see the
-[draft contract](../development/teleport-contract.md)).
+The source is a chat.elixpo session id, a file path, `-` for standard input,
+or an `https://` link. A source of 1-64 letters, digits, `-` or `_` that is
+not a file in the current folder is a chat.elixpo session id: Crumb fetches
+it with your `crumb chat login` sign-in (see `crumb chat sessions`). A file
+of the same name wins.
+
+Any other scheme, including `http://` and `file://`, is refused, as is a link
+with a user name or password in it. A download follows at most five
+redirects, and only to other `https://` links. Every source is limited to
+32 MiB. Only a link on `https://chat.elixpo.com` gets the chat.elixpo
+sign-in, and then redirects are followed only within that origin; every
+other host gets no credentials. See the
+[contract](../development/teleport-contract.md).
+
+| chat.elixpo answer | Crumb says |
+|---|---|
+| 401 | The sign-in expired or was revoked; it is deleted, run `crumb chat login` |
+| 404 | The session was not found, or it is not yours |
+| 409 | A turn is still running on the web; wait for it or stop it there |
+| 429 | 30 moves every 10 minutes; try again in the time `Retry-After` gives |
+
+After the import Crumb shows the session's summary, which says when turns
+were left out or changes exist only on the website.
 
 The import is the same as `crumb session import`: the session gets a new id,
 the file cannot change permissions, settings, hooks or tools, and the file's

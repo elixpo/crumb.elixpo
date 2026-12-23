@@ -224,6 +224,10 @@ pub(crate) fn native_chat_provider(
             provider_config.protocol
         );
     }
+    // chat.elixpo's own provider brings its own token, for its origin only.
+    if let Some(provider) = crate::chat_elixpo::native_provider(name, provider_config)? {
+        return Ok(provider);
+    }
     let configured = provider_config
         .credential
         .as_ref()
@@ -252,6 +256,16 @@ pub(crate) fn native_chat_provider(
             PollinationsConfig::new,
         )?
         .with_base_url(base_url)?;
+    apply_client_settings(&mut client, provider_config);
+    Ok(Arc::new(PollinationsProvider::new(client)?))
+}
+
+/// Applies a provider's request timeout, stream idle timeout and retry
+/// policy to its chat client.
+pub(crate) fn apply_client_settings(
+    client: &mut PollinationsConfig,
+    provider_config: &crumb_agent::ProviderConfig,
+) {
     if let Some(timeout_ms) = provider_config.timeout_ms {
         client.request_timeout = Duration::from_millis(timeout_ms);
     }
@@ -270,7 +284,6 @@ pub(crate) fn native_chat_provider(
     if retry.base_delay_ms > 0 {
         client.retry.base_delay = Duration::from_millis(retry.base_delay_ms);
     }
-    Ok(Arc::new(PollinationsProvider::new(client)?))
 }
 
 fn is_loopback_endpoint(base_url: &str) -> bool {
@@ -2619,7 +2632,7 @@ impl AgentRuntime {
         let provider_config = config
             .providers
             .get(&route.provider)
-            .context("native Harness provider is not configured")?;
+            .with_context(|| crate::chat_elixpo::missing_provider(&route.provider))?;
         let provider = native_chat_provider(&route.provider, provider_config)?;
         let max_output_tokens = configured_max_output_tokens(config, route);
         let team_limits = ParallelAgentLimits::default();

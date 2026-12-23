@@ -58,6 +58,7 @@ export const DOCS_GROUPS: DocsGroup[] = [
     pages: [
       { href: '/docs/authentication', title: 'Signing in', description: 'The website, your terminal and Pollinations: three separate sign-ins.', keywords: 'login auth device', art: 'key' },
       { href: '/docs/pollinations', title: 'Connect Pollinations', description: 'Give the agent its AI models without copying a key.', keywords: 'models provider oauth', art: 'plug' },
+      { href: '/docs/chat-elixpo', title: 'Use your chat.elixpo plan', description: 'Sign in to chat.elixpo, use its models and credits, and continue its sessions here.', keywords: 'chat elixpo plan credits teleport device login models sessions', art: 'key' },
     ],
   },
   {

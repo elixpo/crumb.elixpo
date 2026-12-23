@@ -84,6 +84,26 @@ Without the new flags, `crumb exec` behaves as before.
 - `crumb session open --vscode <id>` and `/session vscode [id]` open a
   session in the VS Code extension through a `vscode://` link.
 
+### chat.elixpo
+
+- `crumb chat login` signs in to chat.elixpo with a device code, so Crumb
+  can use the models of your chat.elixpo plan and charge your credits.
+  `crumb chat status`, `models`, `sessions` and `logout` show the plan and
+  credits, refresh the model list, list your code sessions and sign out.
+  The token is kept in the OS keyring (or an owner-only file in
+  `~/.crumb/chat-elixpo`), sent only to `https://chat.elixpo.com`, and hidden
+  from agent commands.
+- A `chat/` provider appears in `/model` once you are signed in. It is never
+  the default; Pollinations stays the default. Running out of credits, a
+  model that needs a higher plan, a key's spending limit, a request over
+  4 MiB, a failed upstream provider and rate limits each get their own
+  message. An expired sign-in is deleted; an error inside an answer's
+  stream fails the answer and never signs out.
+- `crumb --teleport <chat session id>` fetches a chat.elixpo session and
+  continues it here, and shows the session summary after every import.
+- Pollinations-compatible providers now wait for `Retry-After` before
+  retrying a 429, and accept tool calls streamed whole.
+
 ## 1.9.0 - 2026-12-21
 
 ### Security

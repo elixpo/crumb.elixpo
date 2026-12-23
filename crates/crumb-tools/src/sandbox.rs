@@ -59,6 +59,7 @@ const HIDDEN_IN_HOME: &[&str] = &[
     ".password-store",
     ".local/share/keyrings",
     ".crumb/mcp-oauth",
+    ".crumb/chat-elixpo",
     ".crumb/pollinations.key",
 ];
 

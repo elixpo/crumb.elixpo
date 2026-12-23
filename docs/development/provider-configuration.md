@@ -89,6 +89,15 @@ The agent loop depends on tool calling, so choose a local model that supports
 it. A local model's answers are generated on this machine; connected providers
 such as Pollinations remain remote services.
 
+After `crumb chat login`, Crumb adds a `chat` provider for the models of the
+person's chat.elixpo plan. It is built when the config is read, from the
+catalogue cached in `~/.crumb/chat-elixpo/models.json`, and is never written
+to `.crumb/agent.json` or made the default. It names no credential: the
+native runtime fetches the chat.elixpo token itself and sends it only to
+`https://chat.elixpo.com`. A provider the person named `chat` themselves, or
+one with another base URL, is left alone. See
+[the contract](teleport-contract.md).
+
 For process Harnesses, Crumb projects only the selected provider dictionary.
 Credential and secret-header values are resolved at the child boundary, while
 the restart fingerprint contains only non-secret configuration. The generic

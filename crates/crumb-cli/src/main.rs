@@ -105,6 +105,7 @@ mod agent_tool;
 mod bundled_skills;
 mod cache_command;
 mod cache_timer;
+mod chat_elixpo;
 mod choice_dialog;
 mod clear_command;
 mod compaction;
@@ -290,13 +291,15 @@ Usage:
                                 List a session's rewind checkpoints (JSON)
   crumb session rewind <session-id> <checkpoint-id> [--force] [--dry-run]
                                 Undo Crumb's file edits back to a checkpoint
-  crumb --teleport <file|-|https-url>
-                                Import a session file and continue it
+  crumb --teleport <chat-session-id|file|-|https-url>
+                                Import a session and continue it
   crumb exec [options] <request>
                                 Run one agent request and exit
   crumb skill <operation>       List, install and run skills
   crumb auth login|status|logout
                                 Sign in to your crumb.elixpo account
+  crumb chat login|status|models|sessions|logout
+                                Use your chat.elixpo plan in Crumb
   crumb acp                     Run as an Agent Client Protocol agent (for editors)
   crumb mcp serve               Run Crumb as an MCP server (stdio)
   crumb mcp list|add|login|logout|remove
@@ -386,6 +389,7 @@ const COMMAND_USAGE: &[(&str, &str)] = &[
     ("--resume", "usage: crumb --resume <session-id>"),
     ("--teleport", session_teleport::TELEPORT_USAGE),
     ("auth", "usage: crumb auth login|status|logout"),
+    ("chat", chat_elixpo::USAGE),
     (
         "completions",
         "usage: crumb completions <bash|zsh|fish|powershell>",
@@ -478,6 +482,10 @@ fn run_command_line_action() -> Result<bool> {
     }
     if let Some(command) = session_file::parse(&arguments)? {
         session_file::run(command, &current_process_dir()?, &mut io::stdout().lock())?;
+        return Ok(true);
+    }
+    if let Some(command) = chat_elixpo::parse(&arguments)? {
+        chat_elixpo::run(&command, &mut io::stdout().lock())?;
         return Ok(true);
     }
     if let [group, action, id] = arguments.as_slice()
@@ -4521,6 +4529,7 @@ fn read_agent_config_with(cwd: &Path, read: ConfigReader<'_>) -> Result<AgentCon
     };
     bundled_skills::apply_defaults(&mut config);
     apply_builtin_model_packs(&mut config);
+    chat_elixpo::apply_provider(&mut config);
     if let Some(HarnessConfig::Process {
         command, cordis, ..
     }) = &mut config.harness
@@ -11471,7 +11480,12 @@ where
         |config| {
             bundled_skills::apply_defaults(config);
             apply_builtin_model_packs(config);
-            mutate(config)
+            // `chat/` is offered while editing, so `/model use chat/<id>`
+            // works, but it is never written to the file.
+            let chat = chat_elixpo::apply_provider(config);
+            mutate(config)?;
+            chat_elixpo::strip_provider(config, chat);
+            Ok(())
         },
     )
 }
@@ -12142,7 +12156,10 @@ fn show_models(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
             writer,
             "  {provider_id:<18} {} models{}",
             provider.models.len(),
-            if provider.models.is_empty() {
+            if provider_id == chat_elixpo::PROVIDER_ID && !provider.models.is_empty() {
+                " · chat.elixpo plan, remote (connected) · refresh with `crumb chat models`"
+                    .to_owned()
+            } else if provider.models.is_empty() {
                 format!(" · run `/config provider discover {provider_id}`")
             } else {
                 String::new()
@@ -17720,6 +17737,7 @@ mod tests {
             "crumb exec",
             "crumb skill",
             "crumb auth",
+            "crumb chat login",
             "crumb acp",
             "crumb mcp serve",
             "crumb review export",
