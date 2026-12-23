@@ -109,6 +109,7 @@ mod compaction;
 mod completion;
 mod composer_artifacts;
 mod config_guard;
+mod connectors_command;
 mod context;
 mod context_breakdown;
 mod copy_command;
@@ -345,6 +346,9 @@ Usage:
   crumb provider add <server> [--url <url>] [--model <model>] [--yes]
                                 Set up a model that runs on this machine
                                 (ollama, lmstudio, llamacpp or vllm)
+  crumb connectors detect [--open] [--json]
+                                Find coding agents on this machine and show
+                                the Crumb setup for each; nothing is uploaded
   crumb review export <id|all>  Export edit checkpoints for review
   crumb session export <id> [-o <file>] [--force]
                                 Save a session to one file
@@ -563,6 +567,10 @@ fn run_command_line_action() -> Result<bool> {
     }
     if let Some(command) = research::parse(&arguments)? {
         research::run(&command, &current_process_dir()?, &mut io::stdout().lock())?;
+        return Ok(true);
+    }
+    if let Some(command) = connectors_command::parse(&arguments)? {
+        connectors_command::run(command, &mut io::stdout().lock())?;
         return Ok(true);
     }
     if let [group, action, id] = arguments.as_slice()
@@ -17580,6 +17588,7 @@ mod tests {
             "crumb memory migrate",
             "crumb memory import",
             "crumb provider add",
+            "crumb connectors detect",
             "crumb review export",
             "crumb session export",
             "crumb session import",

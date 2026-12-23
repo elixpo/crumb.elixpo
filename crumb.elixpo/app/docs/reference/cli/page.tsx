@@ -2,7 +2,7 @@ import Link from 'next/link'
 import { pageMetadata } from '@/lib/seo'
 import { Code, OptionTable } from '../../DocsKit'
 
-export const metadata = pageMetadata({ title: 'CLI reference', description: 'Every crumb subcommand and flag: interactive mode, exec, skill, auth, chat, acp, mcp serve, review, session, completions and jobs.', path: '/docs/reference/cli', keywords: ['crumb --help', 'crumb exec flags', 'crumb subcommands'] })
+export const metadata = pageMetadata({ title: 'CLI reference', description: 'Every crumb subcommand and flag: interactive mode, exec, skill, auth, chat, acp, mcp serve, connectors detect, review, session, completions and jobs.', path: '/docs/reference/cli', keywords: ['crumb --help', 'crumb exec flags', 'crumb subcommands'] })
 
 export default function CliReferencePage() {
   return <article>
@@ -24,6 +24,7 @@ export default function CliReferencePage() {
       [<code key="6">crumb acp</code>, <>Run as an Agent Client Protocol agent for editors. See <Link key="l" href="/docs/editors">Editor integration</Link>.</>],
       [<code key="7">crumb mcp serve</code>, <>Run Crumb itself as an MCP server over stdio. See <Link key="l" href="/docs/mcp">MCP servers</Link>.</>],
       [<code key="7b">crumb provider add &lt;server&gt; [--url &lt;url&gt;] [--model &lt;model&gt;] [--yes]</code>, <>Set up a model that runs on this machine: <code>ollama</code>, <code>lmstudio</code>, <code>llamacpp</code> or <code>vllm</code>. See <Link key="l" href="/docs/local-models">Local models</Link>.</>],
+      [<code key="c">crumb connectors detect [--open] [--json]</code>, <>Find the coding agents on this machine and print the Crumb setup for each. Nothing is read or uploaded; <code>--open</code> passes only the agent names to the connectors page. See <Link key="l" href="/docs/other-agents">Use Crumb with other agents</Link>.</>],
       [<code key="8">crumb review export &lt;id|all&gt;</code>, 'Export edit checkpoints so you can review what the agent changed.'],
       [<code key="8a">crumb session export &lt;id&gt; [-o &lt;file&gt;] [--force]</code>, <>Save one session, with secrets redacted, to an owner-only JSON file (<code>crumb-session-&lt;id&gt;.json</code> by default). See <a key="l" href="#session-files">Session files</a>.</>],
       [<code key="8b">crumb session import &lt;file&gt; [--keep-id]</code>, <>Add a session from such a file to the current folder under a new id, then continue it with <code>crumb --resume &lt;id&gt;</code>.</>],

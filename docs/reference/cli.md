@@ -22,6 +22,7 @@ reason to standard error and exits with a non-zero status.
 | [`crumb memory migrate`](#crumb-memory-migrate) | Move old `MEMORY.md` files into the memory store |
 | [`crumb memory import`](#crumb-memory-import) | Propose memories from `CLAUDE.md`, `AGENTS.md`, Cursor and Windsurf rules |
 | [`crumb provider add`](#crumb-provider-add) | Set up a model that runs on this machine |
+| [`crumb connectors detect`](#crumb-connectors-detect) | Recommend Crumb setup for the coding agents on this machine |
 | [`crumb review export`](#crumb-review-export) | Export edit checkpoints as JSON |
 | [`crumb session export`, `import`](#crumb-session-export-import) | Move a session to another machine as one file |
 | [`crumb --teleport`](#crumb---teleport) | Continue a chat.elixpo session by id, or import a session file from a file, standard input or an HTTPS link |
@@ -322,6 +323,30 @@ It looks for the server at its default local address, lists its models,
 warns about models without tool calling or with less than 16k tokens of
 context, and writes `.crumb/agent.json`. It asks before replacing the current
 text model unless `--yes` is given. See [Local models](../guides/local-models.md).
+
+## `crumb connectors detect`
+
+Finds the coding agents installed on this machine (Claude Code, Codex, Gemini
+CLI, OpenCode, Cursor CLI, Aider and Zed) and prints the Crumb setup
+recommended for each: Crumb's memory as an MCP server (coming in v2.5), running
+Crumb's turns through the agent, or using Crumb in an ACP editor.
+
+```bash
+crumb connectors detect [--open] [--json]
+```
+
+Detection looks for each agent's executable on `PATH` and for its config
+folder (such as `~/.claude` or `~/.codex`). It does not run the executables,
+read any file, or send anything over the network.
+
+| Flag | What it does |
+|---|---|
+| `--open` | Opens [the connectors page](https://crumb.elixpo.com/connect#your-agents) with the detected agents at the top. Only their ids go into the link, after `#` (for example `#detected=claude,codex`); browsers never send that part to the server. |
+| `--json` | Prints the detected agents and their recommendations as JSON. |
+
+The recommendations come from `crumb.elixpo/lib/agent-recommendations.json`,
+which the connectors page uses too. See
+[Use Crumb with other agents](https://crumb.elixpo.com/docs/other-agents).
 
 ## `crumb review export`
 
