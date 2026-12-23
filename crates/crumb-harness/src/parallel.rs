@@ -233,15 +233,15 @@ fn run_team(
             notes.push(warning);
         }
         let isolated = isolation.workdir(index).is_some();
-        let helper = config.registry.clone().map(|registry| {
-            let id = registry.begin(
-                &assignment.name,
-                &assignment.logo,
-                &assignment.task,
-                request.write,
-            );
-            (registry, id)
-        });
+        // Stops this helper alone; a cancelled parent turn cancels it too.
+        let stop = CancellationToken::default();
+        let helper = begin_helper(
+            config.registry.as_ref(),
+            &assignment,
+            request.write,
+            (team.as_str(), index),
+            &stop,
+        );
         let worker = WorkerSpec {
             team: team.clone(),
             objective: request.objective.clone(),
@@ -254,20 +254,21 @@ fn run_team(
             task: assignment.task,
             provider,
             tools: child_tools,
-            approvals: Arc::clone(&approvals),
+            approvals: tracked_approvals(&approvals, helper.as_ref()),
             write: request.write,
             isolated,
             helper,
             config,
-            cancellation: cancellation.clone(),
+            cancellation: stop.clone(),
             activity: activity_tx.clone(),
         };
-        workers.push(Some(
+        workers.push(Some((
             thread::Builder::new()
                 .name(format!("crumb-{}", worker.name.to_ascii_lowercase()))
                 .spawn(move || run_worker(worker))
                 .context("failed to start parallel agent")?,
-        ));
+            stop,
+        )));
     }
     drop(activity_tx);
 
@@ -342,10 +343,72 @@ fn apply_agent_type(
     (narrowed, warning)
 }
 
+/// A running helper's thread and the token that stops it alone.
+type Worker = (thread::JoinHandle<Result<Finding>>, CancellationToken);
+
+/// Registers one helper on the agent map with its session id and stop token.
+fn begin_helper(
+    registry: Option<&TeamRegistry>,
+    assignment: &AgentAssignment,
+    write: bool,
+    (team, index): (&str, usize),
+    stop: &CancellationToken,
+) -> Option<(TeamRegistry, u64)> {
+    let registry = registry?.clone();
+    let id = registry.begin(&assignment.name, &assignment.logo, &assignment.task, write);
+    registry.attach(id, helper_session_id(team, index), stop.clone());
+    Some((registry, id))
+}
+
+/// A helper's durable session id. Display names are user-facing Unicode, so
+/// the id is generated independently of them.
+fn helper_session_id(team: &str, index: usize) -> String {
+    format!("agent-{team}-{}", index + 1)
+}
+
+/// Marks a helper as waiting while the user decides on one of its actions,
+/// so the agent map can point at the pending approval.
+struct TrackedApprovals {
+    inner: Arc<dyn ApprovalBroker>,
+    registry: TeamRegistry,
+    id: u64,
+}
+
+impl ApprovalBroker for TrackedApprovals {
+    fn decide(
+        &self,
+        request: &crumb_agent::ApprovalRequest,
+        arguments: &Value,
+        cancellation: &CancellationToken,
+    ) -> crumb_agent::ApprovalDecision {
+        let tool = request.tool.clone();
+        self.registry
+            .update(self.id, |helper| helper.awaiting_approval = Some(tool));
+        let decision = self.inner.decide(request, arguments, cancellation);
+        self.registry
+            .update(self.id, |helper| helper.awaiting_approval = None);
+        decision
+    }
+}
+
+fn tracked_approvals(
+    approvals: &Arc<dyn ApprovalBroker>,
+    helper: Option<&(TeamRegistry, u64)>,
+) -> Arc<dyn ApprovalBroker> {
+    match helper {
+        Some((registry, id)) => Arc::new(TrackedApprovals {
+            inner: Arc::clone(approvals),
+            registry: registry.clone(),
+            id: *id,
+        }),
+        None => Arc::clone(approvals),
+    }
+}
+
 /// Waits for the helpers, merging each one's worktree as soon as it finishes,
 /// and returns their findings in roster order.
 fn collect_findings(
-    mut workers: Vec<Option<thread::JoinHandle<Result<Finding>>>>,
+    mut workers: Vec<Option<Worker>>,
     activity_rx: &mpsc::Receiver<String>,
     isolation: &mut HelperIsolation,
     journal_root: &Path,
@@ -359,9 +422,16 @@ fn collect_findings(
     loop {
         // Each helper is merged as soon as it finishes, so the parent and
         // later helpers' reports see its changes on the go.
+        if cancellation.is_cancelled() {
+            for (_, stop) in workers.iter().flatten() {
+                stop.cancel();
+            }
+        }
         for (index, slot) in workers.iter_mut().enumerate() {
-            if slot.as_ref().is_some_and(thread::JoinHandle::is_finished)
-                && let Some(handle) = slot.take()
+            if slot
+                .as_ref()
+                .is_some_and(|(handle, _)| handle.is_finished())
+                && let Some((handle, _)) = slot.take()
             {
                 let mut finding = handle
                     .join()
@@ -610,10 +680,7 @@ fn run_worker(worker: WorkerSpec) -> Result<Finding> {
     } = worker;
     let started = std::time::Instant::now();
     publish_activity(&activity, format!("{logo} {name} · Inspecting assignment"));
-    // Display identities are user-facing Unicode. Durable identifiers are
-    // generated independently so spaces, emoji, and punctuation cannot make
-    // a valid display name fail SessionId validation.
-    let session_id = SessionId::new(format!("agent-{team}-{}", index + 1))?;
+    let session_id = SessionId::new(helper_session_id(&team, index))?;
     let journal = SessionJournal::open(&config.journal_root, &session_id)?;
     let mut session = AgentSession::start(
         session_id.clone(),
@@ -661,6 +728,10 @@ fn run_worker(worker: WorkerSpec) -> Result<Finding> {
                 false,
             )
         }
+        Err(_) if cancellation.is_cancelled() => {
+            publish_activity(&activity, format!("{logo} {name} · Stopped"));
+            ("stopped before it finished".to_owned(), true)
+        }
         Err(error) => {
             publish_activity(&activity, format!("{logo} {name} · Failed safely"));
             (format!("analysis failed: {error}"), true)
@@ -674,7 +745,7 @@ fn run_worker(worker: WorkerSpec) -> Result<Finding> {
         tokens: events.tokens,
         duration: started.elapsed(),
     };
-    finish_helper(helper.as_ref(), config.hooks.as_deref(), &report);
+    finish_helper(helper.as_ref(), config.hooks.as_deref(), &report, &text);
     Ok(Finding {
         name,
         logo,
@@ -720,14 +791,16 @@ fn helper_role_text(write: bool, isolated: bool) -> &'static str {
     }
 }
 
-/// Marks a helper finished on the agent map and tells the `sub_agent_stop`
-/// hooks how it ended.
+/// Records a helper's report and marks it finished on the agent map, and
+/// tells the `sub_agent_stop` hooks how it ended.
 fn finish_helper(
     helper: Option<&(TeamRegistry, u64)>,
     hooks: Option<&dyn ToolHooks>,
     report: &SubAgentReport,
+    text: &str,
 ) {
     if let Some((registry, id)) = helper {
+        registry.record_report(*id, text);
         registry.finish(*id, report.status != "done");
     }
     if let Some(hooks) = hooks {
@@ -993,7 +1066,7 @@ impl EventSink for TeamEvents {
         };
         if let Some(label) = label {
             if let Some((registry, id)) = &self.helper {
-                registry.update(*id, |helper| helper.activity.clone_from(&label));
+                registry.record_activity(*id, &label);
             }
             publish_activity(&self.activity, format!("{} · {label}", self.name));
         }

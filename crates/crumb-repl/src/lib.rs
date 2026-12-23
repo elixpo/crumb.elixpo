@@ -176,8 +176,12 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         description: "toggle Vim editing in the composer (/vim on, /vim off)",
     },
     SlashCommand {
+        usage: "/running",
+        description: "everything Crumb is running: helpers, background commands, jobs",
+    },
+    SlashCommand {
         usage: "/agents",
-        description: "show the agent map: helpers and background jobs",
+        description: "open the running view (as text outside a terminal: the agent map)",
     },
     SlashCommand {
         usage: "/agents ",
@@ -401,7 +405,7 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     },
     SlashCommand {
         usage: "/jobs",
-        description: "list local agent jobs",
+        description: "open the running view (/jobs list prints local agent jobs)",
     },
     SlashCommand {
         usage: "/jobs inspect ",
