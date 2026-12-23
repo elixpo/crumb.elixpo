@@ -40,7 +40,10 @@
     "terminal"
   ],
   "main": "./out/extension.js",
-  "activationEvents": [],
+  "activationEvents": [
+    "onUri",
+    "workspaceContains:.crumb/sessions/crumb"
+  ],
   "capabilities": {
     "untrustedWorkspaces": {
       "supported": false,
@@ -178,6 +181,12 @@
         "command": "crumb.askSelection",
         "title": "Ask about Selection",
         "category": "Crumb"
+      },
+      {
+        "command": "crumb.continueInTerminal",
+        "title": "Continue in Terminal",
+        "category": "Crumb",
+        "icon": "$(terminal)"
       }
     ],
     "keybindings": [
@@ -269,6 +278,11 @@
           "command": "crumb.running.refresh",
           "when": "view == crumb.running",
           "group": "navigation"
+        },
+        {
+          "command": "crumb.continueInTerminal",
+          "when": "view == crumb.chat",
+          "group": "navigation@3"
         }
       ],
       "editor/context": [

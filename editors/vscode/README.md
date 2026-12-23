@@ -59,6 +59,16 @@ as VSCodium, Cursor and Windsurf.
   showing them. A session started in the terminal can be resumed here, and a
   session from the editor continues in the terminal with
   `crumb --resume <session-id>` or the `/sessions` picker.
+- **Continue in Terminal** (the terminal button in the view title, or
+  **Crumb: Continue in Terminal**) closes the session here and opens an
+  integrated terminal in the session's folder running
+  `crumb --resume <session-id>`.
+- In the terminal, `crumb session open --vscode <session-id>` or
+  `/session vscode` opens a session here through a link such as
+  `vscode://elixpo.crumb/session?id=<session-id>&cwd=<folder>`. The
+  extension checks that the id is a Crumb session id and that the folder holds
+  that session. If the folder is not open in this window, it asks before it
+  opens it, here or in a new window, and then continues the session there.
 - When a turn ends while the Crumb view is hidden, a notification says so;
   **Show** opens the chat.
 - When Crumb works from a plan, its tasks show above the message box with
@@ -204,6 +214,7 @@ not sent.
 | Crumb: Refresh Checkpoints | Reload the Checkpoints view. |
 | Crumb: Refresh Running | Reload the Running view. |
 | Crumb: Ask about Selection | Ask Crumb to change or explain the selected code. |
+| Crumb: Continue in Terminal | Close the session here and continue it with `crumb --resume`. |
 
 ## Settings
 
