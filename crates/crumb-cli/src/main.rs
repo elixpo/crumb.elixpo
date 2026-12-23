@@ -128,6 +128,7 @@ mod session_resume;
 mod sessions_view;
 mod shell_command;
 mod shell_completion;
+mod skill_discovery;
 mod status_line;
 mod steering_line;
 mod terminal_setup;
@@ -7131,6 +7132,7 @@ fn visible_tool_activity(name: &str, detail: Option<&str>) -> String {
         ("send_peer_message", None) => "Sending to peer".to_owned(),
         ("share_peer_file", Some(peer)) => format!("Sharing file with peer · {peer}"),
         ("share_peer_file", None) => "Sharing file with peer".to_owned(),
+        ("load_skill", Some(name)) => format!("Loading skill · {name}"),
         (_, Some(detail)) => format!("{} · {detail}", tool_activity_label(name)),
         (_, None) => tool_activity_label(name),
     }
@@ -7167,6 +7169,8 @@ fn finished_tool_activity(
         ("send_peer_message", false) => "Peer message failed",
         ("share_peer_file", true) => "Shared file with peer",
         ("share_peer_file", false) => "Peer file share failed",
+        ("load_skill", true) => "Loaded skill",
+        ("load_skill", false) => "Skill load failed",
         (_, true) => "Tool completed",
         (_, false) => "Tool failed",
     };
@@ -7594,34 +7598,48 @@ fn show_context(runtime: Option<&AgentRuntime>, writer: &mut dyn Write) -> Resul
 
 fn show_skills(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
     let config = read_agent_config(cwd)?;
-    writeln!(writer, "◆ Agent skills")?;
-    for skill in &config.skills {
+    let found = skill_discovery::discover(&config, cwd, skill_discovery::home_dir().as_deref());
+    skill_discovery::write_listing(&found, config.skill_discovery.auto_discover, writer)?;
+    for skill in config.skills.iter().filter(|skill| !skill.enabled) {
         writeln!(
             writer,
-            "  {}  {}",
-            if skill.enabled {
-                "● loaded  "
-            } else {
-                "○ unloaded"
-            },
-            skill.id
+            "  ○ unloaded  {} · `/skills load {}` turns it on",
+            skill.id, skill.id
         )?;
-    }
-    for skill in bundled_skills::ALL
-        .iter()
-        .filter(|bundled| !config.skills.iter().any(|skill| skill.id == bundled.id))
-    {
-        writeln!(writer, "  ◌ bundled  {} · {}", skill.id, skill.description)?;
     }
     writeln!(
         writer,
-        "  `/skill search|inspect|install|enable|disable|run|remove|doctor`"
+        "  `/skills show <name>` prints a skill · `/skill search|inspect|install|enable|disable|run|remove|doctor`"
     )?;
     writeln!(
         writer,
         "  Legacy local registration remains under `/skills`."
     )?;
     Ok(())
+}
+
+/// `/skills <action>`: show a skill, or the legacy local registration.
+fn handle_skills_command(command: &str, cwd: &Path, writer: &mut dyn Write) -> Result<()> {
+    let action = command.split_whitespace().nth(1).unwrap_or_default();
+    match action {
+        "show" => {
+            let name = command
+                .split_whitespace()
+                .nth(2)
+                .context("usage: /skills show <name>")?;
+            let config = read_agent_config(cwd)?;
+            let home = skill_discovery::home_dir();
+            let found = skill_discovery::discover(&config, cwd, home.as_deref());
+            skill_discovery::write_skill(&found, name, writer)
+        }
+        "load" => set_skill_enabled(command, cwd, true, writer),
+        "unload" => set_skill_enabled(command, cwd, false, writer),
+        "add" => register_local_skill(command, cwd, writer),
+        "remove" => unregister_local_skill(command, cwd, writer),
+        _ => Err(anyhow!(
+            "usage: /skills [show <name> | add <id> <path> | load <id> | unload <id> | remove <id>]"
+        )),
+    }
 }
 
 fn handle_skill_command(command: &str, cwd: &Path, writer: &mut dyn Write) -> Result<()> {
@@ -8216,18 +8234,7 @@ fn show_reserved(
         command if command == "/permissions" || command.starts_with("/permissions ") => {
             configure_permissions(command, cwd, writer)?;
         }
-        command if command == "/skills load" || command.starts_with("/skills load ") => {
-            set_skill_enabled(command, cwd, true, writer)?;
-        }
-        command if command == "/skills unload" || command.starts_with("/skills unload ") => {
-            set_skill_enabled(command, cwd, false, writer)?;
-        }
-        command if command == "/skills add" || command.starts_with("/skills add ") => {
-            register_local_skill(command, cwd, writer)?;
-        }
-        command if command == "/skills remove" || command.starts_with("/skills remove ") => {
-            unregister_local_skill(command, cwd, writer)?;
-        }
+        command if command.starts_with("/skills ") => handle_skills_command(command, cwd, writer)?,
         command if command == "/config provider" || command.starts_with("/config provider ") => {
             configure_provider(command, cwd, writer)?;
         }
@@ -9151,6 +9158,11 @@ fn show_agent_tools(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
             configured_pollinations_runtime_key(&config).is_some(),
         ),
         ("ask_user", "asks you", true),
+        (
+            skill_discovery::LOAD_SKILL,
+            "reads a skill",
+            config.skill_discovery.auto_discover,
+        ),
     ] {
         let explicitly_granted = matches!(
             name,
@@ -9162,6 +9174,7 @@ fn show_agent_tools(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
                 | "update_tasks"
                 | "check_background"
                 | "ask_user"
+                | "load_skill"
         ) || config.permissions.allow_network_tools.contains(name)
             || config.permissions.allow_workspace_tools.contains(name)
             || config.permissions.allow_execution_tools.contains(name);
