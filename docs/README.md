@@ -11,6 +11,7 @@ Start here if you are new: [Newcomer guide](NEWCOMERS.md).
 ## Guides
 
 - [Custom slash commands](guides/custom-commands.md): reusable prompt templates as `/` commands.
+- [Use your chat.elixpo plan in Crumb](guides/chat-elixpo.md): sign in, `chat/` models, credits, teleport and privacy.
 
 ## Development
 
@@ -28,7 +29,7 @@ Start here if you are new: [Newcomer guide](NEWCOMERS.md).
 - [Terminal-configurable providers](development/provider-configuration.md): providers configured from the terminal, with OpenRouter as a preset.
 - [Release process](development/release-process.md): release staging for the native CLI.
 - [Rewind](development/rewind.md): per-turn checkpoints behind `/rewind` and Esc Esc.
-- [Teleport contract](development/teleport-contract.md): draft API for fetching a chat.elixpo session with `crumb --teleport`.
+- [Teleport and sign-in contract](development/teleport-contract.md): the confirmed chat.elixpo API for sign-in, `chat/` models and `crumb --teleport <id>`.
 - [Terminal input and accessibility](development/terminal-input.md): native programs stay in their PTY, with Reedline for the prompt.
 - [Token optimization](development/token-optimization.md): trimming output sent to an agent while shell output stays exact.
 

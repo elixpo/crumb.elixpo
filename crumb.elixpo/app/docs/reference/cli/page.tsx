@@ -2,7 +2,7 @@ import Link from 'next/link'
 import { pageMetadata } from '@/lib/seo'
 import { Code, OptionTable } from '../../DocsKit'
 
-export const metadata = pageMetadata({ title: 'CLI reference', description: 'Every crumb subcommand and flag: interactive mode, exec, skill, auth, acp, mcp serve, review, session, completions and jobs.', path: '/docs/reference/cli', keywords: ['crumb --help', 'crumb exec flags', 'crumb subcommands'] })
+export const metadata = pageMetadata({ title: 'CLI reference', description: 'Every crumb subcommand and flag: interactive mode, exec, skill, auth, chat, acp, mcp serve, review, session, completions and jobs.', path: '/docs/reference/cli', keywords: ['crumb --help', 'crumb exec flags', 'crumb subcommands'] })
 
 export default function CliReferencePage() {
   return <article>
@@ -20,12 +20,13 @@ export default function CliReferencePage() {
       [<code key="3">crumb exec [options] &lt;request&gt;</code>, <>Run one agent request and exit. See <Link key="l" href="/docs/exec">Headless mode</Link>.</>],
       [<code key="4">crumb skill &lt;operation&gt;</code>, <>List, install and run skills. See <Link key="l" href="/docs/skills">Skills</Link>.</>],
       [<code key="5">crumb auth login|status|logout</code>, <>Sign in to your crumb.elixpo account so the agent can use Pollinations. See <Link key="l" href="/docs/authentication">Signing in</Link>.</>],
+      [<code key="5a">crumb chat login|status|models|sessions|logout</code>, <>Use your chat.elixpo plan: sign in with a device code, see your plan and credits, list the <code>chat/</code> models and your code sessions, or sign out. See <Link key="l" href="/docs/chat-elixpo">Use your chat.elixpo plan</Link>.</>],
       [<code key="6">crumb acp</code>, <>Run as an Agent Client Protocol agent for editors. See <Link key="l" href="/docs/editors">Editor integration</Link>.</>],
       [<code key="7">crumb mcp serve</code>, <>Run Crumb itself as an MCP server over stdio. See <Link key="l" href="/docs/mcp">MCP servers</Link>.</>],
       [<code key="8">crumb review export &lt;id|all&gt;</code>, 'Export edit checkpoints so you can review what the agent changed.'],
       [<code key="8a">crumb session export &lt;id&gt; [-o &lt;file&gt;] [--force]</code>, <>Save one session, with secrets redacted, to an owner-only JSON file (<code>crumb-session-&lt;id&gt;.json</code> by default). See <a key="l" href="#session-files">Session files</a>.</>],
       [<code key="8b">crumb session import &lt;file&gt; [--keep-id]</code>, <>Add a session from such a file to the current folder under a new id, then continue it with <code>crumb --resume &lt;id&gt;</code>.</>],
-      [<code key="8c">crumb --teleport &lt;file | - | https://…&gt;</code>, <>Import a session file and continue it at once. See <a key="l" href="#session-files">Session files</a>.</>],
+      [<code key="8c">crumb --teleport &lt;chat session id | file | - | https://…&gt;</code>, <>Continue a chat.elixpo session by its id, or import a session file and continue it at once. See <a key="l" href="#session-files">Session files</a>.</>],
       [<code key="8d">crumb session open --vscode &lt;id&gt;</code>, 'Open a session in the Crumb extension for VS Code.'],
       [<code key="9">crumb completions &lt;shell&gt;</code>, <>Print a completion script for <code>bash</code>, <code>zsh</code>, <code>fish</code> or <code>powershell</code>.</>],
       [<code key="10">crumb jobs list|tick|run &lt;id&gt;</code>, 'Manage scheduled jobs.'],
@@ -46,7 +47,7 @@ export default function CliReferencePage() {
     <p>A session file moves one conversation to another machine, for example from a chat.elixpo sandbox to your terminal. Run both commands in the project folder.</p>
     <Code>{'crumb session export crumb-4121-1766400000000\ncrumb session import crumb-session-crumb-4121-1766400000000.json'}</Code>
     <p>The export holds the redacted conversation, the session journal, the task list, the model, and the git branch and commit. It leaves out keys, tokens, settings and the folder's absolute path. Import never replaces an existing session, and the file cannot change permissions, settings, hooks or tools. It refuses files over 32 MiB. <code>-o -</code> prints the file instead of writing it.</p>
-    <p><code>crumb --teleport</code> does the import and continues the session straight away. It reads a file, standard input (<code>-</code>) or an <code>https://</code> link; other schemes are refused and no credentials are sent. When the session was on another git branch, Crumb asks before it fetches and switches to it.</p>
+    <p><code>crumb --teleport</code> does the import and continues the session straight away. It takes a chat.elixpo session id (after <code>crumb chat login</code>; a file of the same name wins), a file, standard input (<code>-</code>) or an <code>https://</code> link; other schemes are refused. Only chat.elixpo gets your chat.elixpo sign-in; other hosts get no credentials. After the import, Crumb shows the session&apos;s summary. When the session was on another git branch, Crumb asks before it fetches and switches to it.</p>
     <Code>{'crumb --teleport crumb-session-crumb-4121-1766400000000.json\ncrumb session open --vscode crumb-4121-1766400000000'}</Code>
 
     <h2 id="completions">Shell completions</h2>
