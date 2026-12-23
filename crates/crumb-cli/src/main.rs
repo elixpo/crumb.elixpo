@@ -259,6 +259,10 @@ Your terminal, with an AI agent built in.
 Usage:
   crumb                         Start the interactive terminal
   crumb --resume <session-id>   Resume a saved session
+  crumb session checkpoints <session-id>
+                                List a session's rewind checkpoints (JSON)
+  crumb session rewind <session-id> <checkpoint-id> [--force] [--dry-run]
+                                Undo Crumb's file edits back to a checkpoint
   crumb exec [options] <request>
                                 Run one agent request and exit
   crumb skill <operation>       List, install and run skills
@@ -421,32 +425,11 @@ fn run_command_line_action() -> Result<bool> {
         export_reviews(&current_process_dir()?, id, &mut io::stdout().lock())?;
         return Ok(true);
     }
-    if arguments.first().is_some_and(|group| group == "skill") {
-        let arguments = arguments
-            .iter()
-            .skip(1)
-            .map(|argument| {
-                argument
-                    .to_str()
-                    .context("skill arguments must be valid UTF-8")
-            })
-            .collect::<Result<Vec<_>>>()?;
-        if arguments.first().is_some_and(|action| *action == "run") {
-            let (selector, request) = parse_cli_skill_run(&arguments)?;
-            run_skill_job(
-                &current_process_dir()?,
-                selector,
-                &request,
-                &mut io::stdout().lock(),
-            )?;
-            return Ok(true);
-        }
-        let command = if arguments.is_empty() {
-            "/skill".to_owned()
-        } else {
-            format!("/skill {}", arguments.join(" "))
-        };
-        handle_skill_command(&command, &current_process_dir()?, &mut io::stdout().lock())?;
+    if let Some(command) = rewind::api::parse(&arguments)? {
+        rewind::api::run(&command, &current_process_dir()?, &mut io::stdout().lock())?;
+        return Ok(true);
+    }
+    if run_skill_cli_command(&arguments)? {
         return Ok(true);
     }
     let action = match arguments.as_slice() {
@@ -459,6 +442,39 @@ fn run_command_line_action() -> Result<bool> {
         }
     };
     handle_auth(action, &mut io::stdout().lock())?;
+    Ok(true)
+}
+
+/// `crumb skill ...`; `false` when the command is something else.
+fn run_skill_cli_command(arguments: &[OsString]) -> Result<bool> {
+    if !arguments.first().is_some_and(|group| group == "skill") {
+        return Ok(false);
+    }
+    let arguments = arguments
+        .iter()
+        .skip(1)
+        .map(|argument| {
+            argument
+                .to_str()
+                .context("skill arguments must be valid UTF-8")
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if arguments.first().is_some_and(|action| *action == "run") {
+        let (selector, request) = parse_cli_skill_run(&arguments)?;
+        run_skill_job(
+            &current_process_dir()?,
+            selector,
+            &request,
+            &mut io::stdout().lock(),
+        )?;
+        return Ok(true);
+    }
+    let command = if arguments.is_empty() {
+        "/skill".to_owned()
+    } else {
+        format!("/skill {}", arguments.join(" "))
+    };
+    handle_skill_command(&command, &current_process_dir()?, &mut io::stdout().lock())?;
     Ok(true)
 }
 
@@ -626,6 +642,7 @@ fn run_agent_exec(cwd: &Path, exec: &ExecRequest, writer: &mut dyn Write) -> Res
             .resume(cwd, session)
             .with_context(|| format!("session `{session}` could not be resumed"))?;
     }
+    let checkpoint_after = rewind::api::latest_turn(cwd, exec.resume.as_deref());
     let cancellation = CancellationToken::default();
     let mut progress = ExecProgress::new(output);
     let result =
@@ -655,6 +672,7 @@ fn run_agent_exec(cwd: &Path, exec: &ExecRequest, writer: &mut dyn Write) -> Res
             writeln!(writer)?;
         }
         ExecOutput::StreamJson => {
+            write_checkpoint_event(writer, cwd, &result.session_id, checkpoint_after)?;
             summary["type"] = serde_json::Value::from("result");
             write_stream_event(writer, &summary)?;
         }
@@ -714,6 +732,22 @@ fn apply_exec_overrides(
         config.permissions.mode = mode;
     }
     Ok(())
+}
+
+/// The `checkpoint` line of `crumb exec --stream-json`, written before
+/// `result` when the turn changed files with Crumb's write tools:
+/// `{"type":"checkpoint","id":"t-00000003","turn":3,"files":["src/a.rs"]}`.
+/// `after` is the session's newest turn before this one.
+fn write_checkpoint_event(
+    writer: &mut dyn Write,
+    cwd: &Path,
+    session: &str,
+    after: u64,
+) -> io::Result<()> {
+    match rewind::api::checkpoint_event(cwd, session, after) {
+        Some(event) => write_stream_event(writer, &event),
+        None => Ok(()),
+    }
 }
 
 /// One line of `crumb exec --stream-json`.

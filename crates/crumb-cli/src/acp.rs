@@ -29,6 +29,8 @@ use serde_json::{Map, Value, json};
 
 use crate::agent_runtime::{AgentRuntime, AgentTurnTask};
 
+mod rewind;
+
 /// The ACP major version this agent speaks.
 pub(crate) const PROTOCOL_VERSION: u64 = 1;
 
@@ -236,7 +238,7 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
 
     fn request(&mut self, method: &str, params: &Value) -> Result<Value, (i64, String)> {
         match method {
-            "initialize" => Ok(initialize_result(params)),
+            "initialize" => Ok(rewind::advertise(initialize_result(params))),
             "authenticate" => authenticate(params),
             "session/new" => {
                 let cwd = cwd_param(params)?;
@@ -279,6 +281,11 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
                     }
                     info
                 }).collect::<Vec<_>>()}))
+            }
+            extension if rewind::handles(extension) => {
+                rewind::request(extension, params, |session| {
+                    self.backend.session_cwd(session)
+                })
             }
             other => Err((METHOD_NOT_FOUND, format!("method not found: {other}"))),
         }
@@ -1823,5 +1830,68 @@ mod tests {
         });
         assert_eq!(changed[0]["toolCallId"], "call-1");
         assert_eq!(changed[0]["locations"], json!([{"path": path}]));
+    }
+
+    #[test]
+    fn editors_list_preview_and_rewind_checkpoints() {
+        let fixture = crate::rewind::api::tests::fixture();
+        let read = || std::fs::read_to_string(fixture.workspace.join("a.txt")).unwrap();
+        let editor = Editor::start(FakeBackend {
+            cwd: Some(fixture.workspace.clone()),
+            ..FakeBackend::default()
+        });
+        editor.request(0, "initialize", json!({"protocolVersion": 1}));
+        let result = editor.next()["result"].clone();
+        assert_eq!(
+            result["agentCapabilities"]["_meta"]["com.elixpo.crumb/rewind"],
+            true
+        );
+        editor.request(1, "_crumb/checkpoints", json!({"sessionId": "s1"}));
+        let listed = editor.next()["result"].clone();
+        assert_eq!(listed["checkpoints"][0]["id"], "t-00000001");
+        assert_eq!(listed["checkpoints"][1]["files"][1]["path"], "new.txt");
+
+        // The user edits a file Crumb changed: the preview shows it and a
+        // plain rewind is refused without touching anything.
+        std::fs::write(fixture.workspace.join("a.txt"), "mine\n").unwrap();
+        let target = json!({"sessionId": "s1", "checkpointId": "t-00000001"});
+        editor.request(2, "_crumb/rewind/preview", target.clone());
+        let preview = editor.next()["result"].clone();
+        assert_eq!(preview["conflicts"], true);
+        assert_eq!(preview["files"][0]["action"], "conflict");
+        assert_eq!(preview["files"][0]["current"], "mine\n");
+        editor.request(3, "_crumb/rewind", target);
+        assert_eq!(editor.next()["error"]["code"], rewind::CONFLICT);
+        assert_eq!(read(), "mine\n");
+        assert!(fixture.workspace.join("new.txt").exists());
+
+        editor.request(
+            4,
+            "_crumb/rewind",
+            json!({"sessionId": "s1", "checkpointId": "t-00000001", "force": "yes"}),
+        );
+        assert_eq!(editor.next()["error"]["code"], INVALID_PARAMS);
+        editor.request(5, "_crumb/rewind", json!({"sessionId": "s1"}));
+        assert_eq!(editor.next()["error"]["code"], INVALID_PARAMS);
+        editor.request(
+            6,
+            "_crumb/rewind",
+            json!({"sessionId": "s1", "checkpointId": "t-00000001", "force": true}),
+        );
+        let done = editor.next()["result"].clone();
+        editor.close();
+        assert_eq!(done["overwritten"], json!(["a.txt"]));
+        assert_eq!(done["removed"], json!(["new.txt"]));
+        assert_eq!(read(), "original\n");
+        assert!(!fixture.workspace.join("new.txt").exists());
+    }
+
+    #[test]
+    fn rewind_needs_a_session_open_on_the_connection() {
+        let editor = Editor::start(FakeBackend::default());
+        editor.request(0, "_crumb/checkpoints", json!({"sessionId": "s1"}));
+        let reply = editor.next();
+        editor.close();
+        assert_eq!(reply["error"]["code"], INVALID_PARAMS);
     }
 }

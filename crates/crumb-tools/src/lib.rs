@@ -35,9 +35,10 @@ pub use github::{GitHubIssueLimits, register_github_issue_tool};
 pub use github_read::{GITHUB, register_github_read_tool};
 pub use github_write::{GITHUB_WRITE, github_write_preview, register_github_write_tool};
 pub use rewind::{
-    BeforeState, FileCheckpoint, REWIND_MAX_FILE_BYTES, RestoreReport, TurnCheckpoints,
-    TurnManifest, detach_conversation, files_to_restore, first_affected_turn, list_turns,
-    restore_code,
+    BeforeState, FileCheckpoint, FilePreview, PreviewAction, REWIND_MAX_FILE_BYTES, RestoreReport,
+    RewindPreview, TurnCheckpoints, TurnManifest, checkpoint_id, detach_conversation,
+    files_to_restore, first_affected_turn, list_turns, parse_checkpoint_id, preview_rewind,
+    restore_code, rewind_to,
 };
 pub use sandbox::{
     ReadGrants, SANDBOX_EXEC_ARG, SEATBELT_EXEC, SandboxExec, hidden_paths, parse_sandbox_exec,
