@@ -364,6 +364,33 @@ fn command_line_error(arguments: &[std::ffi::OsString]) -> String {
     }
 }
 
+/// Runs `crumb skill ...`; `arguments` excludes the leading `skill`.
+fn run_skill_cli(arguments: &[std::ffi::OsString]) -> Result<()> {
+    let arguments = arguments
+        .iter()
+        .map(|argument| {
+            argument
+                .to_str()
+                .context("skill arguments must be valid UTF-8")
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if arguments.first().is_some_and(|action| *action == "run") {
+        let (selector, request) = parse_cli_skill_run(&arguments)?;
+        return run_skill_job(
+            &current_process_dir()?,
+            selector,
+            &request,
+            &mut io::stdout().lock(),
+        );
+    }
+    let command = if arguments.is_empty() {
+        "/skill".to_owned()
+    } else {
+        format!("/skill {}", arguments.join(" "))
+    };
+    handle_skill_command(&command, &current_process_dir()?, &mut io::stdout().lock())
+}
+
 fn run_command_line_action() -> Result<bool> {
     let arguments = std::env::args_os().skip(1).collect::<Vec<_>>();
     if is_version_request(&arguments) {
@@ -430,31 +457,7 @@ fn run_command_line_action() -> Result<bool> {
         return Ok(true);
     }
     if arguments.first().is_some_and(|group| group == "skill") {
-        let arguments = arguments
-            .iter()
-            .skip(1)
-            .map(|argument| {
-                argument
-                    .to_str()
-                    .context("skill arguments must be valid UTF-8")
-            })
-            .collect::<Result<Vec<_>>>()?;
-        if arguments.first().is_some_and(|action| *action == "run") {
-            let (selector, request) = parse_cli_skill_run(&arguments)?;
-            run_skill_job(
-                &current_process_dir()?,
-                selector,
-                &request,
-                &mut io::stdout().lock(),
-            )?;
-            return Ok(true);
-        }
-        let command = if arguments.is_empty() {
-            "/skill".to_owned()
-        } else {
-            format!("/skill {}", arguments.join(" "))
-        };
-        handle_skill_command(&command, &current_process_dir()?, &mut io::stdout().lock())?;
+        run_skill_cli(&arguments[1..])?;
         return Ok(true);
     }
     let action = match arguments.as_slice() {
