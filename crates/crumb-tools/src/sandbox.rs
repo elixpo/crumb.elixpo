@@ -765,12 +765,14 @@ mod tests {
         }
         // The fake home lives in a temporary folder, so that folder (`/tmp`
         // on Linux) contains the fake `PATH` and is rightly dropped. No
-        // toolchain cache may be.
-        let real_home = std::fs::canonicalize(&home).expect("home");
+        // toolchain cache may be. The temporary folder is compared resolved:
+        // macOS reports `/var/...` for `/private/var/...`, and Windows a
+        // short `RUNNER~1` name for the long one.
         assert!(
-            dropped
-                .iter()
-                .all(|path| home.starts_with(path) || real_home.starts_with(path)),
+            dropped.iter().all(|path| {
+                let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+                home.starts_with(&real)
+            }),
             "{dropped:?}"
         );
     }
