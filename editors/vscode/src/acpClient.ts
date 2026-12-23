@@ -117,6 +117,7 @@ export interface InitializeResult {
   protocolVersion: number;
   agentCapabilities?: { loadSession?: boolean; _meta?: Record<string, unknown> };
   agentInfo?: { name?: string; title?: string; version?: string };
+  agentCapabilities?: { _meta?: Record<string, unknown> };
   authMethods?: AuthMethod[];
 }
 
@@ -133,6 +134,8 @@ export interface AgentHandlers {
   requestPermission(request: PermissionRequest): Promise<PermissionAnswer>;
   log(line: string): void;
   exited(reason: string): void;
+  /** Crumb's own `_`-prefixed notifications, such as `_crumb/discord/drafts_changed`. */
+  extensionNotification?(method: string, params: unknown): void;
 }
 
 export class AgentError extends Error {
@@ -269,6 +272,14 @@ export class AgentConnection {
     return this.request(method, params);
   }
 
+  /** Calls one of Crumb's `_`-prefixed extension methods. */
+  extensionRequest(method: string, params: unknown): Promise<unknown> {
+    if (!method.startsWith("_")) {
+      return Promise.reject(new AgentError(`not an extension method: ${method}`, 0));
+    }
+    return this.request(method, params);
+  }
+
   dispose(): void {
     if (!this.closed) {
       this.child.kill();
@@ -332,6 +343,8 @@ export class AgentConnection {
       } else if (message.method === "session/update") {
         const params = message.params as { sessionId: string; update: SessionUpdate };
         this.handlers.update(params.sessionId, params.update);
+      } else if (message.method.startsWith("_")) {
+        this.handlers.extensionNotification?.(message.method, message.params);
       }
       return;
     }

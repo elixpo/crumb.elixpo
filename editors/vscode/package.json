@@ -47,6 +47,11 @@
           "id": "crumb.checkpoints",
           "name": "Checkpoints",
           "when": "crumb.rewindAvailable"
+        },
+        {
+          "id": "crumb.running",
+          "name": "Running",
+          "when": "crumb.running"
         }
       ]
     },
@@ -122,6 +127,30 @@
         "title": "Rewind to Here",
         "category": "Crumb",
         "icon": "$(discard)"
+      },
+      {
+        "command": "crumb.running.refresh",
+        "title": "Refresh Running",
+        "category": "Crumb",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "crumb.running.stop",
+        "title": "Stop",
+        "category": "Crumb",
+        "icon": "$(debug-stop)"
+      },
+      {
+        "command": "crumb.running.openOutput",
+        "title": "Open Output",
+        "category": "Crumb",
+        "icon": "$(output)"
+      },
+      {
+        "command": "crumb.running.revealApproval",
+        "title": "Show Pending Approval",
+        "category": "Crumb",
+        "icon": "$(bell-dot)"
       }
     ],
     "keybindings": [
@@ -165,6 +194,22 @@
         {
           "command": "crumb.refreshCheckpoints",
           "when": "crumb.rewindAvailable"
+        },
+        {
+          "command": "crumb.running.refresh",
+          "when": "crumb.running"
+        },
+        {
+          "command": "crumb.running.stop",
+          "when": "false"
+        },
+        {
+          "command": "crumb.running.openOutput",
+          "when": "false"
+        },
+        {
+          "command": "crumb.running.revealApproval",
+          "when": "false"
         }
       ],
       "view/title": [
@@ -181,6 +226,11 @@
         {
           "command": "crumb.refreshCheckpoints",
           "when": "view == crumb.checkpoints",
+          "group": "navigation"
+        },
+        {
+          "command": "crumb.running.refresh",
+          "when": "view == crumb.running",
           "group": "navigation"
         }
       ],
@@ -220,6 +270,21 @@
           "command": "crumb.rewindToCheckpoint",
           "when": "view == crumb.checkpoints && viewItem == checkpoint",
           "group": "rewind"
+        },
+        {
+          "command": "crumb.running.revealApproval",
+          "when": "view == crumb.running && viewItem == runningItem.approval",
+          "group": "inline@1"
+        },
+        {
+          "command": "crumb.running.openOutput",
+          "when": "view == crumb.running",
+          "group": "inline@2"
+        },
+        {
+          "command": "crumb.running.stop",
+          "when": "view == crumb.running && viewItem =~ /^runningItem\\.(active|approval)$/",
+          "group": "inline@3"
         }
       ]
     },

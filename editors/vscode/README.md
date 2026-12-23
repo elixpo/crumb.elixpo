@@ -115,6 +115,21 @@ writes files. After an edit runs, its tool block in the chat has a
 Crumb leaves the diff out for binary, very large or sensitive files. The
 card then lists the file without **Review diff**.
 
+## Running
+
+When Crumb supports it (`crumb acp` advertises `com.elixpo.crumb/running`),
+a **Running** view under the chat lists what the agent has running: helper
+agents, background commands and local agent jobs, with each one's status,
+current step, time and tokens. It updates as they change.
+
+- Click an item, or its output button, to open its transcript or output as
+  a read-only document.
+- The stop button stops it after you confirm.
+- An item waiting for your approval has a bell button that brings the chat
+  forward, where the approval is.
+- The status bar counts what is running. When the Crumb views are hidden,
+  a notification says when something needs approval or finishes.
+
 ## Settings
 
 | Setting | Default | Meaning |

@@ -2,6 +2,7 @@ import * as vscode from "vscode";
 import { ChatViewProvider } from "./chatView";
 import { activeEditor, fileItem, selectionItem } from "./context";
 import { CheckpointsView } from "./checkpointsView";
+import { RunningView } from "./runningView";
 
 export function activate(context: vscode.ExtensionContext): void {
   const log = vscode.window.createOutputChannel("Crumb");
@@ -22,6 +23,7 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand("crumb.addFile", (uri?: vscode.Uri, uris?: vscode.Uri[]) => addFiles(chat, uri, uris)),
     vscode.commands.registerCommand("crumb.showTasks", () => chat.showTasks()),
     new CheckpointsView(chat, log),
+    new RunningView(chat, log).register(),
   );
 }
 
