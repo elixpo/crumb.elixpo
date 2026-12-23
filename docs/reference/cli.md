@@ -40,7 +40,11 @@ calls a model, so it needs a provider.
 ```bash
 crumb exec [--json | --stream-json] [--resume <session-id>] \
   [--model <provider>/<model>] \
-  [--approvals always-ask|sensitive-only|full-access] [--] <request>
+  [--approvals always-ask|sensitive-only|full-access] \
+  [--max-steps <n>] [--max-seconds <n>] [--max-output-tokens <n>] \
+  [--input-format stream-json] [--approval-timeout <secs>] \
+  [--state-dir <dir>] [--allow-unconfined] \
+  [--trust-workspace-config] [--allow-remote-mcp] [--] <request>
 ```
 
 ```bash
@@ -57,6 +61,36 @@ line. See
 event types and for pointing a turn at another endpoint, and
 [Environment variables](environment.md) for `CRUMB_EXEC_BASE_URL` and related
 settings.
+
+| Option | Meaning |
+|---|---|
+| `--max-steps <n>` | At most `n` model steps; the last one sums up without tools. |
+| `--max-seconds <n>` | Stop after `n` seconds. |
+| `--max-output-tokens <n>` | Stop after about `n` output tokens. |
+| `--input-format stream-json` | With `--stream-json`: answer approvals and questions, or cancel, on stdin. |
+| `--approval-timeout <secs>` | Deny an approval (dismiss a question) left unanswered this long. Default 300. |
+| `--state-dir <dir>` | Hosted mode: keep state only in the workspace's `.crumb/` and `dir`, with no keyring and no writes to the home folder. `CRUMB_STATE_DIR` does the same. |
+| `--allow-unconfined` | Hosted mode: run shell tools even without an OS sandbox. |
+| `--trust-workspace-config` | Hosted mode: run the hooks, MCP servers, checks, status line, harness and optimizers, and use the providers and model routes, that the workspace's config names. Without it they are skipped and listed in `notice` events, every model request goes to the launcher's `exec/` provider, and only `CRUMB_EXEC_API_KEY` is read as a credential. |
+| `--allow-remote-mcp` | Hosted mode: keep the workspace's remote (HTTP) MCP servers. |
+
+A turn stopped by `--max-seconds` or `--max-output-tokens` ends with
+`outcome: limit` and the answer so far, like `--max-steps`.
+
+With `--stream-json`, a `sandbox` event follows `started`:
+`{"type":"sandbox","available":bool,"mechanism":"landlock"|"seatbelt"|"none","policy":"confined"|"full_access"|"off"|"unconfined"|"shell_refused"}`.
+In hosted mode with no OS sandbox, shell tools are refused (`shell_refused`)
+unless the mode is `full-access` or `--allow-unconfined` is given.
+
+With `--input-format stream-json`, Crumb writes
+`{"type":"approval_required","id","tool_id","name","risk","title","detail"}`
+and `{"type":"question","id","prompt","kind","allow_other","options"}`, and
+reads `{"type":"approval","id","decision":"allow_once"|"allow_session"|"deny"}`,
+`{"type":"answer","id","answer"}` and `{"type":"cancel"}`. A timeout, a
+closed stdin or a malformed line denies; an answer for an id that is not
+waiting grants nothing. `allow_session` lasts only for this process. See
+[Hosted `crumb exec`](../development/hosted-mode.md) for the full protocol and
+the folder rules.
 
 ## `crumb skill`
 

@@ -238,18 +238,26 @@ impl MemorySet {
     ///
     /// Returns an error when a user home directory cannot be resolved.
     pub fn discover(workspace: &Path) -> Result<Self> {
-        let project_root = workspace
-            .ancestors()
-            .find(|directory| directory.join(".crumb/agent.json").is_file())
-            .unwrap_or(workspace);
         let home = BaseDirs::new()
             .context("home directory is unavailable")?
             .home_dir()
             .to_path_buf();
-        Ok(Self {
+        Ok(Self::discover_with_home(workspace, &home))
+    }
+
+    /// Like [`MemorySet::discover`], with the user's memory under `home`
+    /// instead of the home directory. Hosted `crumb exec` passes its state
+    /// folder here.
+    #[must_use]
+    pub fn discover_with_home(workspace: &Path, home: &Path) -> Self {
+        let project_root = workspace
+            .ancestors()
+            .find(|directory| directory.join(".crumb/agent.json").is_file())
+            .unwrap_or(workspace);
+        Self {
             user: MemoryStore::new(home.join(".crumb/memory/MEMORY.md"), MemoryScope::User),
             project: MemoryStore::new(project_root.join(".crumb/MEMORY.md"), MemoryScope::Project),
-        })
+        }
     }
 
     /// Returns bounded approved memory ready for insertion ahead of a request.

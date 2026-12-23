@@ -325,6 +325,10 @@ fn trusted_origin(value: &str, label: &str) -> Result<Url> {
 /// warnings and the like) must not reach Crumb's screen, so its standard
 /// streams are discarded, and the launcher is reaped in the background.
 pub(crate) fn open_browser(url: &str) -> bool {
+    // A hosted run has no one at a browser, and must never start one.
+    if crate::hosted::active() {
+        return false;
+    }
     #[cfg(target_os = "linux")]
     let mut command = Command::new("xdg-open");
     #[cfg(target_os = "linux")]

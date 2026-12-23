@@ -30,6 +30,44 @@ Crumb in a sandbox and reads this stream.
   short `error` when it is safe to show. `--json` output also gains
   `outcome`.
 
+### Hosted mode
+
+For running `crumb exec` for a person inside a throwaway sandbox (#580).
+Without the new flags, `crumb exec` behaves as before.
+
+- `--input-format stream-json` (with `--stream-json`) reads approvals,
+  question answers and `cancel` from stdin. Crumb writes
+  `approval_required` with `id`, `tool_id`, `name`, `risk`, `title` and a
+  redacted `detail`, and `question` for the `ask_user` tool, which is only
+  offered with this flag. The launcher answers `allow_once`,
+  `allow_session` (this process only, never saved) or `deny`. No answer
+  within `--approval-timeout` (default 300 seconds), a closed stdin or a
+  malformed line denies; an answer for an id that is not waiting grants
+  nothing. stdin cannot change the approval mode.
+- `--max-steps`, `--max-seconds` and `--max-output-tokens` end the turn
+  with `outcome: limit` and the answer so far.
+- `--state-dir <dir>` or `CRUMB_STATE_DIR` turns on hosted mode: state
+  lives only in the workspace's `.crumb/` and that folder, the keyring is
+  never opened, nothing is written to the home folder, no browser is
+  opened, and the workspace config cannot widen the launcher's
+  `--approvals`. Copying both folders to a new machine is enough for
+  `--resume`.
+- Hosted mode does not start the programs the workspace's config names
+  (hooks, status line, post-edit check, external harness, MCP servers,
+  optimizers), since they run outside the sandbox and the repository may be
+  anyone's. A `notice` event (`code: workspace_commands_ignored`) lists
+  them. `--trust-workspace-config` runs them; `--allow-remote-mcp` keeps
+  only remote MCP servers.
+- Hosted mode also sends every model request to the launcher's `exec/`
+  provider and reads no credential but `CRUMB_EXEC_API_KEY`: the
+  workspace's providers, model routes and packs are ignored and listed in
+  a `workspace_providers_ignored` notice, and `web_search` is not offered.
+  `--trust-workspace-config` uses them.
+- `--stream-json` writes a new `sandbox` event after `started`, with
+  `available`, `mechanism` and `policy`. In hosted mode without an OS
+  sandbox, shell tools are refused with a clear tool error unless the mode
+  is `full-access` or `--allow-unconfined` is given.
+
 ## 1.9.0 - 2026-12-21
 
 ### Security

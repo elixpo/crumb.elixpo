@@ -30,7 +30,7 @@ use crumb_harness_dsh::{
 };
 use crumb_instance::InstanceStore;
 use crumb_llm::ImageInput;
-use crumb_memory::{MemorySet, RetrievalPolicy};
+use crumb_memory::RetrievalPolicy;
 use crumb_pollinations::{PollinationsConfig, PollinationsProvider};
 use crumb_profile::{ProfileDocument, ProfileSelectionStore, ProfileStore};
 use crumb_tools::register_current_time_tool;
@@ -58,6 +58,14 @@ struct TurnApprovals {
 struct TurnResources {
     tools: ToolHost,
     approvals: Arc<dyn ApprovalBroker>,
+}
+
+/// How [`AgentRuntime::spawn_turn_with`] starts a turn.
+pub struct TurnSpawn {
+    /// Cancels the turn; shared with the caller.
+    pub cancellation: CancellationToken,
+    /// Offer approval prompts and `ask_user` through the task's inboxes.
+    pub interactive: bool,
 }
 
 struct TurnInteraction {
@@ -135,7 +143,8 @@ fn with_turn_checks(
     ) {
         harness = harness.with_verifier(verifier);
     }
-    if let Some(hooks) = crate::hooks::tool_hooks(config, workspace) {
+    let hooks = crate::hosted::with_shell_guard(crate::hooks::tool_hooks(config, workspace));
+    if let Some(hooks) = hooks {
         harness = harness.with_hooks(hooks);
     }
     harness
@@ -917,7 +926,7 @@ pub fn apply_selected_profile(
     workspace: &Path,
 ) -> Result<ProfileApplication> {
     let selection = ProfileSelectionStore::for_project(project_root(workspace));
-    let profiles = ProfileStore::discover()?;
+    let profiles = crate::hosted::profile_store()?;
     apply_profile_selection(config, &profiles, &selection)
 }
 
@@ -1965,11 +1974,39 @@ impl AgentRuntime {
     ///
     /// Returns an error for a zero channel capacity or worker spawn failure.
     pub fn spawn_turn(
+        self,
+        request: String,
+        config: AgentConfig,
+        workspace: PathBuf,
+        activity_capacity: usize,
+    ) -> Result<AgentTurnTask> {
+        self.spawn_turn_with(
+            request,
+            config,
+            workspace,
+            activity_capacity,
+            TurnSpawn {
+                cancellation: CancellationToken::default(),
+                interactive: true,
+            },
+        )
+    }
+
+    /// Like [`AgentRuntime::spawn_turn`], with the caller's cancellation
+    /// token. Without `interactive`, the turn has no approval prompt and no
+    /// `ask_user`, exactly as [`AgentRuntime::run_local_job_with_events`]
+    /// runs it; the task's approval and question inboxes then stay empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a zero channel capacity or worker spawn failure.
+    pub fn spawn_turn_with(
         mut self,
         request: String,
         config: AgentConfig,
         workspace: PathBuf,
         activity_capacity: usize,
+        spawn: TurnSpawn,
     ) -> Result<AgentTurnTask> {
         if activity_capacity == 0 {
             bail!("agent activity channel capacity must be positive");
@@ -1983,7 +2020,18 @@ impl AgentRuntime {
         let (activity_sender, activities) = sync_channel(activity_capacity);
         let (interactive, approval_inbox) = approval_channel(NonZeroUsize::MIN);
         let (questions, question_inbox) = crumb_agent::question_channel();
-        let cancellation = CancellationToken::default();
+        let interaction = if spawn.interactive {
+            TurnInteraction {
+                interactive: Some(interactive),
+                questions: Some(questions),
+            }
+        } else {
+            TurnInteraction {
+                interactive: None,
+                questions: None,
+            }
+        };
+        let cancellation = spawn.cancellation;
         let worker_cancellation = cancellation.clone();
         let worker = thread::Builder::new()
             .name("crumb-agent-turn".to_owned())
@@ -1993,10 +2041,7 @@ impl AgentRuntime {
                     &request,
                     &config,
                     &workspace,
-                    TurnInteraction {
-                        interactive: Some(interactive),
-                        questions: Some(questions),
-                    },
+                    interaction,
                     &worker_cancellation,
                     |activity| {
                         activity_sender
@@ -3327,7 +3372,7 @@ fn attach_approved_memory(
     workspace: &Path,
     profile: Option<&ProfileDocument>,
 ) -> MemoryAttachment {
-    let Ok(memory) = MemorySet::discover(workspace) else {
+    let Ok(memory) = crate::hosted::memory_set(workspace) else {
         return MemoryAttachment {
             request: request.to_owned(),
             context: None,
