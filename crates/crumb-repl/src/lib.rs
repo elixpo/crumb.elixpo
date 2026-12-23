@@ -628,6 +628,10 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         description: "inspect live configuration",
     },
     SlashCommand {
+        usage: "/config reload",
+        description: "apply project settings changed during an agent turn",
+    },
+    SlashCommand {
         usage: "/config provider ",
         description: "configure Harness providers and models",
     },
