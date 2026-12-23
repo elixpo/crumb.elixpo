@@ -26,6 +26,13 @@ send it and Shift+Enter for a new line.
 - Crumb asks before it edits files or runs commands. For now the question
   opens as a dialog; approval cards in the chat come next.
 - **Crumb: Show Log** shows what `crumb acp` wrote to stderr.
+- **Checkpoints** lists each turn where Crumb edited files in the current
+  session, newest first. **Rewind to Here** opens a diff of what would
+  change, then asks before putting those files back as they were before
+  that turn. If you changed one of them since, Crumb says so and only
+  replaces your change after a second confirmation, keeping a copy in the
+  session folder. The conversation is not changed. The view appears when
+  your `crumb` supports rewind (it advertises `com.elixpo.crumb/rewind`).
 
 ## Settings
 

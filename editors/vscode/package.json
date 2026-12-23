@@ -42,6 +42,11 @@
           "type": "webview",
           "id": "crumb.chat",
           "name": "Chat"
+        },
+        {
+          "id": "crumb.checkpoints",
+          "name": "Checkpoints",
+          "when": "crumb.rewindAvailable"
         }
       ]
     },
@@ -67,6 +72,18 @@
         "command": "crumb.showLog",
         "title": "Show Log",
         "category": "Crumb"
+      },
+      {
+        "command": "crumb.refreshCheckpoints",
+        "title": "Refresh Checkpoints",
+        "category": "Crumb",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "crumb.rewindToCheckpoint",
+        "title": "Rewind to Here",
+        "category": "Crumb",
+        "icon": "$(discard)"
       }
     ],
     "menus": {
@@ -75,6 +92,33 @@
           "command": "crumb.newSession",
           "when": "view == crumb.chat",
           "group": "navigation"
+        },
+        {
+          "command": "crumb.refreshCheckpoints",
+          "when": "view == crumb.checkpoints",
+          "group": "navigation"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "crumb.rewindToCheckpoint",
+          "when": "view == crumb.checkpoints && viewItem == checkpoint",
+          "group": "inline"
+        },
+        {
+          "command": "crumb.rewindToCheckpoint",
+          "when": "view == crumb.checkpoints && viewItem == checkpoint",
+          "group": "rewind"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "crumb.rewindToCheckpoint",
+          "when": "false"
+        },
+        {
+          "command": "crumb.refreshCheckpoints",
+          "when": "crumb.rewindAvailable"
         }
       ]
     },

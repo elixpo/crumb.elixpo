@@ -2,6 +2,7 @@
 
 import * as os from "os";
 import * as vscode from "vscode";
+import { CurrentSession, SessionSource } from "./checkpointsView";
 import {
   AgentConnection,
   PermissionAnswer,
@@ -33,7 +34,7 @@ const MAX_TOOL_OUTPUT = 20_000;
 /** Messages held while the view is not showing yet. */
 const MAX_QUEUED = 5_000;
 
-export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disposable {
+export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disposable, SessionSource {
   static readonly viewType = "crumb.chat";
 
   private view?: vscode.WebviewView;
@@ -43,6 +44,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   private starting?: Promise<AgentConnection>;
   private sessionId?: string;
   private busy = false;
+  /** `agentCapabilities._meta` of the running crumb. */
+  private agentMeta: Record<string, unknown> = {};
+  private readonly sessionChanged = new vscode.EventEmitter<void>();
+  /** Fires when the session starts, ends a turn, or goes away. */
+  readonly onDidChangeSession = this.sessionChanged.event;
 
   constructor(
     private readonly context: vscode.ExtensionContext,
@@ -71,6 +77,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     const previous = this.sessionId;
     this.sessionId = undefined;
     this.post({ type: "reset" });
+    this.sessionChanged.fire();
     if (previous && this.connection && !this.connection.isClosed) {
       this.connection.closeSession(previous).catch((error: unknown) => this.log.appendLine(describe(error)));
     }
@@ -94,6 +101,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   dispose(): void {
     this.connection?.dispose();
     this.connection = undefined;
+    this.sessionChanged.dispose();
+  }
+
+  currentSession(): CurrentSession | undefined {
+    if (!this.connection || this.connection.isClosed || !this.sessionId) {
+      return undefined;
+    }
+    return { agent: this.connection, sessionId: this.sessionId, meta: this.agentMeta, busy: this.busy };
   }
 
   private receive(message: FromWebview): void {
@@ -148,6 +163,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       this.post({ type: "notice", level: "error", text: withHint(describe(error)) });
     } finally {
       this.setBusy(false);
+      this.sessionChanged.fire();
     }
   }
 
@@ -177,6 +193,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     try {
       const version = String(this.context.extension.packageJSON.version ?? "0.0.0");
       const info = await connection.initialize(version);
+      this.agentMeta = info.agentCapabilities?._meta ?? {};
       this.log.appendLine(`Connected to ${info.agentInfo?.title ?? "Crumb"} ${info.agentInfo?.version ?? ""}`.trim());
       return connection;
     } catch (error) {
@@ -192,6 +209,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     }
     this.connection = undefined;
     this.sessionId = undefined;
+    this.sessionChanged.fire();
     // A failed start is reported by the prompt that tried it.
     if (this.busy) {
       return;

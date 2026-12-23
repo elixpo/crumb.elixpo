@@ -62,6 +62,7 @@ export interface InitializeResult {
   protocolVersion: number;
   agentInfo?: { name?: string; title?: string; version?: string };
   authMethods?: AuthMethod[];
+  agentCapabilities?: { _meta?: Record<string, unknown> };
 }
 
 export interface AgentHandlers {
@@ -171,6 +172,11 @@ export class AgentConnection {
 
   async closeSession(sessionId: string): Promise<void> {
     await this.request("session/close", { sessionId });
+  }
+
+  /** A Crumb extension request, such as `_crumb/checkpoints`. */
+  extension(method: `_${string}`, params: unknown): Promise<unknown> {
+    return this.request(method, params);
   }
 
   dispose(): void {
