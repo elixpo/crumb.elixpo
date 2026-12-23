@@ -22,7 +22,10 @@ release, behavior and interfaces may change without compatibility guarantees.
 - A built-in `research-loop` skill, off by default, that every loop turn uses.
 - The agent sandbox can block outgoing network connections
   (`__sandbox-exec --no-network`: Landlock on Linux 6.7+, Seatbelt on macOS).
-  Research loops use it unless their spec sets `network: true`.
+  Research loops use it unless their spec sets `network: true`. The loop
+  reports whether network-off is actually enforced on the machine (older
+  Linux kernels cannot block it) and warns in its status and summary when it
+  is not; `require_network_off: true` makes it refuse to start instead.
 
 ## 1.9.0 - 2026-12-21
 

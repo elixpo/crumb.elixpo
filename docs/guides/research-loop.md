@@ -57,6 +57,7 @@ by hand before you start, so `--offline` finds every dependency.
 | `stop_after_no_improvement` | Stop after this many experiments in a row without improvement. | none |
 | `branch` | The branch the loop works on. It is created from the current commit if it does not exist. `main`, `master`, `trunk` and `develop` are refused. | `research/<date>` |
 | `network` | Whether the experiment command may open network connections. | `false` |
+| `require_network_off` | With `true`, the loop refuses to start when this machine cannot block the network for the experiment command, instead of running it with a warning. Needs `network: false`. | `false` |
 
 ### Front matter format
 
@@ -167,7 +168,15 @@ writes are limited to the repository, temporary folders and toolchain caches,
 and credential stores are hidden. Network off blocks outgoing TCP on Linux 6.7
 and later (Landlock) and all network use on macOS (Seatbelt). On older Linux
 kernels and on Windows the network cannot be blocked, and where the sandbox is
-not available the command runs unconfined; `crumb research status` notes this.
+not available the command runs unconfined.
+
+The loop checks this when it starts and never claims more than the machine
+enforces. The start message and `crumb research status` show one `network`
+line: `off, enforced: …` when the sandbox blocks it, or
+`off requested but NOT enforced: …` with the reason when it cannot. In the
+second case the status notes and `summary.md` carry a warning, and the
+experiment command can still reach the network. Set
+`require_network_off: true` to make the loop refuse to start instead.
 Localhost TCP counts as network on Linux, so a command that talks to a local
 server needs `network: true`.
 

@@ -285,6 +285,44 @@ pub fn parse_sandbox_exec(
     })
 }
 
+/// Whether an agent command's request to run with the network off is
+/// actually enforced. Never report network-off as enforced unless the
+/// operating system is blocking it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NetworkEnforcement {
+    /// The OS sandbox blocks the command's outgoing connections: on Linux,
+    /// Landlock (ABI 4, Linux 6.7 or later) blocks outgoing TCP; on macOS,
+    /// Seatbelt (`sandbox-exec`) denies all network use.
+    Enforced,
+    /// The network was asked to be off, but this system cannot block it:
+    /// the command can still use the network.
+    NotSupported,
+    /// The command may use the network; nothing was asked to be blocked.
+    NotRequested,
+}
+
+impl NetworkEnforcement {
+    /// The result where nothing could be enforced.
+    #[must_use]
+    pub const fn unenforced(network: bool) -> Self {
+        if network {
+            Self::NotRequested
+        } else {
+            Self::NotSupported
+        }
+    }
+}
+
+/// What a sandbox restriction enforced.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Restriction {
+    /// Whether the file rules (writes and hidden credential paths) are
+    /// enforced.
+    pub files: bool,
+    /// Whether the network rule is enforced.
+    pub network: NetworkEnforcement,
+}
+
 /// Restricts the calling thread, and every thread or process it starts
 /// afterwards, to writing only below `writable` and to reading everything
 /// except `hidden`. Returns whether a restriction was enforced (`false` on
@@ -294,12 +332,13 @@ pub fn parse_sandbox_exec(
 ///
 /// Returns an error when Landlock is available but the ruleset fails.
 pub fn restrict_current_thread(writable: &[PathBuf], hidden: &[PathBuf]) -> Result<bool, String> {
-    restrict_current_thread_with(writable, hidden, true)
+    restrict_current_thread_with(writable, hidden, true).map(|restriction| restriction.files)
 }
 
 /// Like [`restrict_current_thread`]; `network: false` also blocks outgoing
-/// TCP connections. That needs Landlock ABI 4 (Linux 6.7); older kernels
-/// enforce only the file rules, and the result is `Ok(true)` all the same.
+/// TCP connections. That needs Landlock ABI 4 (Linux 6.7); on older kernels
+/// only the file rules are enforced, and the result says so with
+/// [`NetworkEnforcement::NotSupported`].
 ///
 /// # Errors
 ///
@@ -309,9 +348,9 @@ pub fn restrict_current_thread_with(
     writable: &[PathBuf],
     hidden: &[PathBuf],
     network: bool,
-) -> Result<bool, String> {
+) -> Result<Restriction, String> {
     use landlock::{
-        ABI, Access, AccessFs, AccessNet, Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetStatus,
+        ABI, Access, AccessFs, AccessNet, Ruleset, RulesetAttr, RulesetCreatedAttr,
         path_beneath_rules,
     };
 
@@ -321,6 +360,8 @@ pub fn restrict_current_thread_with(
         .handle_access(AccessFs::from_all(abi))
         .and_then(|ruleset| {
             // Handling a right without granting it denies it everywhere.
+            // On kernels older than ABI 4 this is dropped (best effort);
+            // `landlock_restriction` reports that.
             if network {
                 Ok(ruleset)
             } else {
@@ -339,7 +380,36 @@ pub fn restrict_current_thread_with(
         })
         .and_then(landlock::RulesetCreated::restrict_self)
         .map_err(|error| error.to_string())?;
-    Ok(status.ruleset != RulesetStatus::NotEnforced)
+    Ok(landlock_restriction(
+        network,
+        &status.ruleset,
+        status.landlock,
+    ))
+}
+
+/// What a Landlock ruleset enforced, from its status and the ABI the running
+/// kernel supports. Outgoing TCP rules need ABI 4; the crate drops them on
+/// older kernels without an error, so the ABI decides.
+#[cfg(target_os = "linux")]
+fn landlock_restriction(
+    network: bool,
+    ruleset: &landlock::RulesetStatus,
+    landlock: landlock::LandlockStatus,
+) -> Restriction {
+    let files = *ruleset != landlock::RulesetStatus::NotEnforced;
+    let network_rules = matches!(
+        landlock,
+        landlock::LandlockStatus::Available { effective_abi, .. }
+            if effective_abi >= landlock::ABI::V4
+    );
+    let network = if network {
+        NetworkEnforcement::NotRequested
+    } else if files && network_rules {
+        NetworkEnforcement::Enforced
+    } else {
+        NetworkEnforcement::NotSupported
+    };
+    Restriction { files, network }
 }
 
 /// On non-Linux targets, thread-level Landlock confinement is not used.
@@ -351,9 +421,43 @@ pub fn restrict_current_thread_with(
 pub fn restrict_current_thread_with(
     _writable: &[PathBuf],
     _hidden: &[PathBuf],
-    _network: bool,
-) -> Result<bool, String> {
-    Ok(false)
+    network: bool,
+) -> Result<Restriction, String> {
+    Ok(Restriction {
+        files: false,
+        network: NetworkEnforcement::unenforced(network),
+    })
+}
+
+/// Whether this system can block outgoing network connections for an agent
+/// command started through the sandbox with the network off. On Linux,
+/// probes Landlock on a short-lived thread (ABI 4, Linux 6.7 or later, is
+/// needed); on macOS, `sandbox-exec` must work; elsewhere it is never
+/// supported. Never [`NetworkEnforcement::NotRequested`].
+#[must_use]
+pub fn network_block_support() -> NetworkEnforcement {
+    #[cfg(target_os = "macos")]
+    {
+        if sandbox_available() {
+            NetworkEnforcement::Enforced
+        } else {
+            NetworkEnforcement::NotSupported
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        std::thread::Builder::new()
+            .name("crumb-network-probe".to_owned())
+            .spawn(|| {
+                restrict_current_thread_with(&[], &[], false)
+                    .map_or(NetworkEnforcement::NotSupported, |restriction| {
+                        restriction.network
+                    })
+            })
+            .ok()
+            .and_then(|probe| probe.join().ok())
+            .unwrap_or(NetworkEnforcement::NotSupported)
+    }
 }
 
 fn escape_seatbelt_string(value: &str) -> String {
@@ -532,6 +636,84 @@ mod tests {
         assert!(inside, "the workspace stays writable");
         assert!(!elsewhere, "writes elsewhere are blocked");
         assert!(readable, "reading stays allowed");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn network_enforcement_follows_the_landlock_abi() {
+        use landlock::{ABI, LandlockStatus, RulesetStatus};
+
+        let available = |abi| LandlockStatus::Available {
+            effective_abi: abi,
+            kernel_abi: None,
+        };
+        let enforced =
+            |network, ruleset, landlock| landlock_restriction(network, &ruleset, landlock).network;
+        // Network asked off on a 6.7+ kernel: blocked.
+        assert_eq!(
+            enforced(false, RulesetStatus::FullyEnforced, available(ABI::V5)),
+            NetworkEnforcement::Enforced
+        );
+        assert_eq!(
+            enforced(false, RulesetStatus::PartiallyEnforced, available(ABI::V4)),
+            NetworkEnforcement::Enforced
+        );
+        // Older kernels apply the file rules only.
+        let old =
+            landlock_restriction(false, &RulesetStatus::PartiallyEnforced, available(ABI::V3));
+        assert_eq!(
+            old,
+            Restriction {
+                files: true,
+                network: NetworkEnforcement::NotSupported
+            }
+        );
+        // No Landlock at all.
+        assert_eq!(
+            landlock_restriction(
+                false,
+                &RulesetStatus::NotEnforced,
+                LandlockStatus::NotImplemented
+            ),
+            Restriction {
+                files: false,
+                network: NetworkEnforcement::NotSupported
+            }
+        );
+        assert_eq!(
+            enforced(
+                false,
+                RulesetStatus::NotEnforced,
+                LandlockStatus::NotEnabled
+            ),
+            NetworkEnforcement::NotSupported
+        );
+        // Network on: nothing to enforce, whatever the kernel.
+        assert_eq!(
+            enforced(true, RulesetStatus::FullyEnforced, available(ABI::V5)),
+            NetworkEnforcement::NotRequested
+        );
+        assert_eq!(
+            enforced(
+                true,
+                RulesetStatus::NotEnforced,
+                LandlockStatus::NotImplemented
+            ),
+            NetworkEnforcement::NotRequested
+        );
+    }
+
+    #[test]
+    fn the_network_probe_never_says_not_requested() {
+        assert_ne!(network_block_support(), NetworkEnforcement::NotRequested);
+        assert_eq!(
+            NetworkEnforcement::unenforced(false),
+            NetworkEnforcement::NotSupported
+        );
+        assert_eq!(
+            NetworkEnforcement::unenforced(true),
+            NetworkEnforcement::NotRequested
+        );
     }
 
     /// A home folder with a key folder, a token file, a config folder holding

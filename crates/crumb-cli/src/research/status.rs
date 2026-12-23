@@ -33,6 +33,10 @@ pub(crate) struct ResearchStatus {
     pub best: Option<f64>,
     pub finished: bool,
     pub stop_reason: Option<String>,
+    /// Whether the experiment command's network rule is enforced on this
+    /// machine, as `crumb research status` shows it.
+    #[serde(default)]
+    pub network: String,
     /// Things the user should know, such as a spec edited during the run.
     pub notes: Vec<String>,
 }

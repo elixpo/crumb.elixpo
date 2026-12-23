@@ -202,8 +202,19 @@ fn sandbox_exec(arguments: Vec<std::ffi::OsString>) -> Result<()> {
         return Err(error).context("failed to start the sandboxed command");
     }
     #[cfg(not(target_os = "macos"))]
-    crumb_tools::restrict_current_thread_with(&exec.writable, &exec.hidden, exec.network)
-        .map_err(|error| anyhow::anyhow!("could not apply the agent command sandbox: {error}"))?;
+    {
+        let restriction =
+            crumb_tools::restrict_current_thread_with(&exec.writable, &exec.hidden, exec.network)
+                .map_err(|error| {
+                anyhow::anyhow!("could not apply the agent command sandbox: {error}")
+            })?;
+        if restriction.network == crumb_tools::NetworkEnforcement::NotSupported {
+            // Never run a network-off command as if it were offline.
+            eprintln!(
+                "crumb: network-off is not enforced on this system (Linux needs Landlock ABI 4, kernel 6.7 or later); this command can still use the network"
+            );
+        }
+    }
     let mut command = std::process::Command::new(&exec.program);
     command.args(&exec.arguments);
     #[cfg(unix)]

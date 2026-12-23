@@ -61,6 +61,7 @@ export default function ResearchLoopPage() {
       [<code key="8">stop_after_no_improvement</code>, 'Stop after this many experiments in a row without improvement.', 'none'],
       [<code key="9">branch</code>, <>The branch the loop works on. <code>main</code> and <code>master</code> are refused.</>, <code key="d">research/&lt;date&gt;</code>],
       [<code key="10">network</code>, 'Whether the experiment command may use the network.', 'false'],
+      [<code key="11">require_network_off</code>, <>With <code>true</code>, refuse to start when this machine cannot block the network, instead of running with a warning. Needs <code>network: false</code>.</>, 'false'],
     ]} />
     <p>The front matter is a small subset of YAML: <code>key: value</code> lines, quoted or plain values, lists as <code>[a, b]</code> or indented <code>- item</code> lines, and <code>#</code> comments. An unknown or repeated field is an error. Put the metric regex in single quotes.</p>
 
@@ -88,7 +89,7 @@ crumb research stop                        # finish after the current step`}</Co
       <li>Every other shell command, network or MCP tool, helper agent and outward write is denied.</li>
       <li>The spec is read once. Edits to it during a run are ignored and noted.</li>
     </ul>
-    <Callout type="note">Network off blocks outgoing TCP on Linux 6.7 and later and all network use on macOS. On older kernels and on Windows it cannot be blocked; <code>crumb research status</code> says so.</Callout>
+    <Callout type="note">Network off blocks outgoing TCP on Linux 6.7 and later and all network use on macOS. On older kernels and on Windows it cannot be blocked: the start message, <code>crumb research status</code> and <code>summary.md</code> say it is not enforced, and <code>require_network_off: true</code> makes the loop refuse to start instead.</Callout>
 
     <h2 id="autoresearch">Running karpathy/autoresearch with Crumb</h2>
     <p>Set it up once with the network on, as its README describes:</p>

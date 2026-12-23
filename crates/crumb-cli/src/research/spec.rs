@@ -46,6 +46,7 @@ const KEYS: &[&str] = &[
     "stop_after_no_improvement",
     "branch",
     "network",
+    "require_network_off",
 ];
 
 /// Whether a lower or a higher metric is better.
@@ -92,6 +93,9 @@ pub(crate) struct ResearchSpec {
     pub branch: String,
     /// Whether the experiment command may use the network.
     pub network: bool,
+    /// Refuse to start when this machine cannot block the network for the
+    /// experiment command (instead of running it with a warning).
+    pub require_network_off: bool,
     /// The body: the human's instructions to the agent.
     pub instructions: String,
 }
@@ -153,11 +157,11 @@ impl ResearchSpec {
         let branch =
             optional_scalar(&fields, "branch")?.unwrap_or_else(|| format!("research/{today}"));
         validate_branch(&branch)?;
-        let network = match optional_scalar(&fields, "network")?.as_deref() {
-            None | Some("false" | "no" | "off") => false,
-            Some("true" | "yes" | "on") => true,
-            Some(other) => bail!("`network` must be true or false, not `{other}`"),
-        };
+        let network = optional_flag(&fields, "network")?;
+        let require_network_off = optional_flag(&fields, "require_network_off")?;
+        if require_network_off && network {
+            bail!("`require_network_off: true` needs `network: false`");
+        }
         Ok(Self {
             editable,
             run,
@@ -170,6 +174,7 @@ impl ResearchSpec {
             stop_after_no_improvement: optional_count(&fields, "stop_after_no_improvement")?,
             branch,
             network,
+            require_network_off,
             instructions: body.trim().to_owned(),
         })
     }
@@ -184,6 +189,15 @@ impl ResearchSpec {
             .filter(|number| number.is_finite())
             .last()
     }
+}
+
+/// An optional `true`/`false` field; missing means false.
+fn optional_flag(fields: &BTreeMap<String, Value>, key: &str) -> Result<bool> {
+    Ok(match optional_scalar(fields, key)?.as_deref() {
+        None | Some("false" | "no" | "off") => false,
+        Some("true" | "yes" | "on") => true,
+        Some(other) => bail!("`{key}` must be true or false, not `{other}`"),
+    })
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -398,6 +412,7 @@ max_experiments: 40
 max_hours: 7.5
 stop_after_no_improvement: 12
 network: false
+require_network_off: true
 ---
 
 Try one idea at a time.
@@ -417,6 +432,7 @@ Try one idea at a time.
         assert_eq!(spec.stop_after_no_improvement, Some(12));
         assert_eq!(spec.branch, "research/2026-12-23");
         assert!(!spec.network);
+        assert!(spec.require_network_off);
         assert_eq!(spec.instructions, "Try one idea at a time.");
     }
 
@@ -435,6 +451,7 @@ Try one idea at a time.
         assert_eq!(spec.branch, "research/speed");
         assert_eq!(spec.metric_name, "time");
         assert!(spec.network);
+        assert!(!spec.require_network_off);
         assert_eq!(spec.instructions, "");
     }
 
@@ -512,6 +529,16 @@ Try one idea at a time.
                 "bad network",
                 format!("---\n{base}network: maybe\n---\n"),
                 "true or false",
+            ),
+            (
+                "bad require_network_off",
+                format!("---\n{base}require_network_off: maybe\n---\n"),
+                "`require_network_off` must be true or false",
+            ),
+            (
+                "network required off but allowed",
+                format!("---\n{base}network: true\nrequire_network_off: true\n---\n"),
+                "needs `network: false`",
             ),
         ];
         for (name, text, expected) in cases {

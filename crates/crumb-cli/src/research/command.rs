@@ -11,6 +11,7 @@ use anyhow::{Context, Result, bail};
 use crumb_agent::{
     AgentConfig, CancellationToken, HarnessConfig, JobSchedule, JobState, JobStore, NewJob,
 };
+use crumb_tools::NetworkEnforcement;
 
 use super::policy::ResearchPolicy;
 use super::run_loop::{LoopSetup, TurnRunner, results_folder, run_loop};
@@ -143,6 +144,7 @@ struct Prepared {
     spec: ResearchSpec,
     spec_bytes: Vec<u8>,
     config: AgentConfig,
+    confinement: Confinement,
 }
 
 fn prepare(cwd: &Path, spec: &Path) -> Result<Prepared> {
@@ -174,12 +176,19 @@ fn prepare(cwd: &Path, spec: &Path) -> Result<Prepared> {
     {
         bail!("{message}");
     }
+    let launcher = ResearchPolicy::new(&spec)?
+        .experiment_shell(&config)
+        .sandbox
+        .is_some();
+    let confinement = Confinement::probe(launcher, spec.network);
+    check_network_requirement(spec.require_network_off, confinement.network)?;
     Ok(Prepared {
         workspace,
         spec_path,
         spec,
         spec_bytes,
         config,
+        confinement,
     })
 }
 
@@ -226,11 +235,18 @@ fn run_prepared(cwd: &Path, spec: &Path, job: Option<&str>, writer: &mut dyn Wri
             ..ResearchStatus::default()
         },
     );
+    let confinement = prepared.confinement;
     status_file.update(|status| {
-        for note in sandbox_notes(shell.sandbox.is_some(), prepared.spec.network) {
+        status.network = network_text(confinement.network, std::env::consts::OS);
+        for note in confinement.notes(std::env::consts::OS) {
             status.note(note);
         }
     })?;
+    writeln!(
+        writer,
+        "◆ network {}",
+        network_text(confinement.network, std::env::consts::OS)
+    )?;
     let cancellation = CancellationToken::default();
     let mut turns = AgentTurns {
         workspace: workspace.to_path_buf(),
@@ -275,24 +291,116 @@ fn run_prepared(cwd: &Path, spec: &Path, job: Option<&str>, writer: &mut dyn Wri
     Ok(())
 }
 
-/// What the user should know about how the experiment command is confined.
-fn sandbox_notes(sandboxed: bool, network: bool) -> Vec<String> {
-    let mut notes = Vec::new();
-    if !sandboxed {
-        notes.push(
-            "The OS sandbox is not available here, so the experiment command ran unconfined."
-                .to_owned(),
-        );
-        if !network {
-            notes.push("Network access could not be blocked without the sandbox.".to_owned());
+/// How the experiment command is confined on this machine, found when the
+/// loop starts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Confinement {
+    /// Whether the OS sandbox confines the command's file access.
+    files: bool,
+    /// Whether the spec's network rule is enforced.
+    network: NetworkEnforcement,
+}
+
+impl Confinement {
+    /// Probes this machine. `launcher` is whether the experiment command is
+    /// started through Crumb's sandbox launcher at all.
+    fn probe(launcher: bool, network: bool) -> Self {
+        Self::from_probes(
+            launcher,
+            network,
+            crumb_tools::sandbox_available,
+            crumb_tools::network_block_support,
+        )
+    }
+
+    /// [`Self::probe`] with the probes passed in, so tests do not depend
+    /// on the kernel they run on.
+    fn from_probes(
+        launcher: bool,
+        network: bool,
+        sandbox: impl FnOnce() -> bool,
+        network_block: impl FnOnce() -> NetworkEnforcement,
+    ) -> Self {
+        let files = launcher && sandbox();
+        let network = if network {
+            NetworkEnforcement::NotRequested
+        } else if files {
+            match network_block() {
+                // The probe never asks for the network, so this cannot
+                // happen; never let it read as enforced.
+                NetworkEnforcement::NotRequested => NetworkEnforcement::NotSupported,
+                found => found,
+            }
+        } else {
+            // Without the sandbox nothing blocks the network.
+            NetworkEnforcement::NotSupported
+        };
+        Self { files, network }
+    }
+
+    /// What the user should know about how the experiment command is
+    /// confined; kept in the status notes and in `summary.md`.
+    fn notes(self, os: &str) -> Vec<String> {
+        let mut notes = Vec::new();
+        if !self.files {
+            notes.push(
+                "The OS sandbox is not available here, so the experiment command runs unconfined."
+                    .to_owned(),
+            );
         }
-    } else if !network && cfg!(target_os = "linux") {
-        notes.push(
-            "Network is off: outgoing TCP is blocked on Linux 6.7 and later; older kernels confine only file writes."
-                .to_owned(),
+        match self.network {
+            NetworkEnforcement::Enforced => {
+                notes.push(format!("Network {}.", network_text(self.network, os)));
+            }
+            NetworkEnforcement::NotSupported => notes.push(format!(
+                "Warning: the spec turns the network off, but that is NOT enforced on this machine ({}), so the experiment command could use the network. Set `require_network_off: true` in the spec to refuse to start instead.",
+                not_enforced_reason(os)
+            )),
+            NetworkEnforcement::NotRequested => {}
+        }
+        notes
+    }
+}
+
+/// The network rule as `crumb research status` shows it.
+fn network_text(network: NetworkEnforcement, os: &str) -> String {
+    match network {
+        NetworkEnforcement::Enforced if os == "macos" => {
+            "off, enforced: Seatbelt (sandbox-exec) denies all network use".to_owned()
+        }
+        NetworkEnforcement::Enforced => {
+            "off, enforced: Landlock blocks outgoing TCP connections (UDP is not blocked)"
+                .to_owned()
+        }
+        NetworkEnforcement::NotSupported => format!(
+            "off requested but NOT enforced: {}; the experiment command can still use the network",
+            not_enforced_reason(os)
+        ),
+        NetworkEnforcement::NotRequested => "on (the spec sets `network: true`)".to_owned(),
+    }
+}
+
+/// Why this machine cannot block the network for agent commands.
+fn not_enforced_reason(os: &str) -> &'static str {
+    match os {
+        "linux" => {
+            "blocking it needs the agent sandbox with Landlock ABI 4 (Linux 6.7 or later), which this kernel does not offer"
+        }
+        "macos" => "sandbox-exec is unavailable, so agent commands run unconfined",
+        _ => "this platform has no agent command sandbox",
+    }
+}
+
+/// Refuses to start when the spec requires the network off and this
+/// machine cannot block it.
+fn check_network_requirement(required: bool, network: NetworkEnforcement) -> Result<()> {
+    if required && network != NetworkEnforcement::Enforced {
+        bail!(
+            "the spec sets `require_network_off: true`, but network-off cannot be enforced on this machine: {}. Run the loop on a machine that can block the network, or remove `require_network_off` to run with a warning",
+            not_enforced_reason(std::env::consts::OS)
         );
     }
-    notes
+    Ok(())
 }
 
 /// Agent turns for the loop: a fresh runtime per experiment, with the
@@ -388,9 +496,10 @@ fn launch_background(cwd: &Path, spec: &Path, writer: &mut dyn Write) -> Result<
     }));
     writeln!(
         writer,
-        "◆ Research loop started in the background as job {job_id}\n  branch {} · log {}\n  crumb research status · crumb research stop · /jobs",
+        "◆ Research loop started in the background as job {job_id}\n  branch {} · log {}\n  network {}\n  crumb research status · crumb research stop · /jobs",
         prepared.spec.branch,
-        log_path.display()
+        log_path.display(),
+        network_text(prepared.confinement.network, std::env::consts::OS)
     )?;
     Ok(())
 }
@@ -422,6 +531,9 @@ fn show_status(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
     )?;
     if let Some(job) = &status.job_id {
         writeln!(writer, "  job       {job}")?;
+    }
+    if !status.network.is_empty() {
+        writeln!(writer, "  network   {}", status.network)?;
     }
     if let Some(reason) = &status.stop_reason {
         writeln!(writer, "  stopped   {reason}")?;
@@ -464,7 +576,9 @@ mod tests {
     use std::ffi::OsString;
     use std::path::PathBuf;
 
-    use super::{ResearchCommand, parse, sandbox_notes};
+    use crumb_tools::NetworkEnforcement;
+
+    use super::{Confinement, ResearchCommand, check_network_requirement, network_text, parse};
 
     fn parsed(words: &[&str]) -> anyhow::Result<Option<ResearchCommand>> {
         parse(&words.iter().map(OsString::from).collect::<Vec<_>>())
@@ -520,10 +634,109 @@ mod tests {
         }
     }
 
+    fn confinement(launcher: bool, network: bool, kernel: NetworkEnforcement) -> Confinement {
+        Confinement::from_probes(launcher, network, || true, || kernel)
+    }
+
     #[test]
-    fn sandbox_notes_are_honest() {
-        assert_eq!(sandbox_notes(false, false).len(), 2);
-        assert_eq!(sandbox_notes(false, true).len(), 1);
-        assert_eq!(sandbox_notes(true, true), Vec::<String>::new());
+    fn network_off_is_enforced_only_when_the_sandbox_blocks_it() {
+        use NetworkEnforcement::{Enforced, NotRequested, NotSupported};
+
+        assert_eq!(confinement(true, false, Enforced).network, Enforced);
+        // An old kernel: file rules only.
+        let old = confinement(true, false, NotSupported);
+        assert!(old.files);
+        assert_eq!(old.network, NotSupported);
+        // No launcher, or no working sandbox: nothing is blocked, whatever
+        // the network probe says.
+        assert_eq!(confinement(false, false, Enforced).network, NotSupported);
+        let no_sandbox = Confinement::from_probes(true, false, || false, || Enforced);
+        assert!(!no_sandbox.files);
+        assert_eq!(no_sandbox.network, NotSupported);
+        // A probe that wrongly says "not requested" never reads as enforced.
+        assert_eq!(confinement(true, false, NotRequested).network, NotSupported);
+        // Network on: nothing to enforce.
+        assert_eq!(confinement(true, true, Enforced).network, NotRequested);
+        assert_eq!(confinement(false, true, NotSupported).network, NotRequested);
+    }
+
+    #[test]
+    fn the_status_says_exactly_whether_network_off_is_enforced() {
+        use NetworkEnforcement::{Enforced, NotRequested, NotSupported};
+
+        assert_eq!(
+            network_text(Enforced, "linux"),
+            "off, enforced: Landlock blocks outgoing TCP connections (UDP is not blocked)"
+        );
+        assert_eq!(
+            network_text(Enforced, "macos"),
+            "off, enforced: Seatbelt (sandbox-exec) denies all network use"
+        );
+        let linux = network_text(NotSupported, "linux");
+        assert!(
+            linux.starts_with("off requested but NOT enforced: "),
+            "{linux}"
+        );
+        assert!(
+            linux.contains("Landlock ABI 4 (Linux 6.7 or later)"),
+            "{linux}"
+        );
+        assert!(linux.ends_with("the experiment command can still use the network"));
+        assert!(network_text(NotSupported, "macos").contains("sandbox-exec is unavailable"));
+        assert!(network_text(NotSupported, "windows").contains("no agent command sandbox"));
+        assert_eq!(
+            network_text(NotRequested, "linux"),
+            "on (the spec sets `network: true`)"
+        );
+    }
+
+    #[test]
+    fn the_notes_warn_when_network_off_is_not_enforced() {
+        use NetworkEnforcement::{Enforced, NotRequested, NotSupported};
+
+        let warning = confinement(true, false, NotSupported).notes("linux");
+        assert_eq!(warning.len(), 1);
+        assert!(warning[0].starts_with("Warning: "), "{warning:?}");
+        assert!(warning[0].contains("NOT enforced"), "{warning:?}");
+        assert!(
+            warning[0].contains("require_network_off: true"),
+            "{warning:?}"
+        );
+        let enforced = confinement(true, false, Enforced).notes("linux");
+        assert_eq!(
+            enforced,
+            [
+                "Network off, enforced: Landlock blocks outgoing TCP connections (UDP is not blocked)."
+            ]
+        );
+        let unconfined = confinement(false, false, Enforced).notes("linux");
+        assert_eq!(unconfined.len(), 2);
+        assert!(unconfined[0].contains("unconfined"));
+        assert!(unconfined[1].contains("NOT enforced"));
+        assert!(
+            confinement(true, true, NotRequested)
+                .notes("linux")
+                .is_empty()
+        );
+        assert_eq!(confinement(false, true, Enforced).notes("linux").len(), 1);
+    }
+
+    #[test]
+    fn require_network_off_refuses_to_start_without_enforcement() {
+        use NetworkEnforcement::{Enforced, NotSupported};
+
+        let refused =
+            check_network_requirement(true, confinement(true, false, NotSupported).network)
+                .expect_err("refuses")
+                .to_string();
+        assert!(refused.contains("require_network_off: true"), "{refused}");
+        assert!(refused.contains("cannot be enforced"), "{refused}");
+        assert!(
+            check_network_requirement(true, confinement(false, false, Enforced).network).is_err()
+        );
+        check_network_requirement(true, confinement(true, false, Enforced).network)
+            .expect("enforced starts");
+        // Without the field, an unenforced network only warns.
+        check_network_requirement(false, NotSupported).expect("warns only");
     }
 }
