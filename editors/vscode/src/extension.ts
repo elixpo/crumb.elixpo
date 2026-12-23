@@ -3,12 +3,15 @@ import { ChatViewProvider } from "./chatView";
 import { activeEditor, fileItem, selectionItem } from "./context";
 import { CheckpointsView } from "./checkpointsView";
 import { RunningView } from "./runningView";
+import { InlineAsk } from "./inlineAsk";
 
 export function activate(context: vscode.ExtensionContext): void {
   const log = vscode.window.createOutputChannel("Crumb");
   const chat = new ChatViewProvider(context, log);
+  const inlineAsk = new InlineAsk(chat);
   context.subscriptions.push(
     log,
+    inlineAsk,
     chat,
     vscode.window.registerWebviewViewProvider(ChatViewProvider.viewType, chat, {
       webviewOptions: { retainContextWhenHidden: true },
@@ -24,6 +27,7 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand("crumb.showTasks", () => chat.showTasks()),
     new CheckpointsView(chat, log),
     new RunningView(chat, log).register(),
+    vscode.commands.registerCommand("crumb.askSelection", () => inlineAsk.start()),
   );
 }
 

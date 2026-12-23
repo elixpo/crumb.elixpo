@@ -151,6 +151,42 @@ current step, time and tokens. It updates as they change.
 - The status bar counts what is running. When the Crumb views are hidden,
   a notification says when something needs approval or finishes.
 
+## Ask about a selection
+
+Select code in an editor and run **Crumb: Ask about Selection**
+(Ctrl+Shift+Alt+K, or Cmd+Shift+Alt+K on macOS), or right-click and choose
+**Crumb → Ask about Selection**. An input box opens at the top of the
+window (VS Code has no stable API for an input inside the editor). Type
+what you want, such as "add error handling" or "why does this loop twice?",
+and press Enter.
+
+- Crumb gets your text, the selected lines as context (a `file://…#L10-20`
+  resource), and an instruction to change only that range, or to answer
+  without editing if you asked a question.
+- The ask runs in a **session of its own** on the same `crumb acp` process
+  as the chat. It does not add to the chat's conversation, and the session
+  is closed when the turn ends. Crumb runs one turn at a time, so the
+  command waits for the chat to be idle, and the chat waits for the ask.
+- When Crumb proposes an edit, the diff editor opens with the current file
+  on the left and the proposed text on the right, whether or not the chat
+  is open. **Accept Edit** in its title bar answers Crumb's approval with
+  allow once; **Reject Edit** answers deny. These are the same commands
+  and the same approval flow as [Reviewing edits](#reviewing-edits).
+- If Crumb answers with text only, a notification shows the answer with
+  **Show in Chat**, which copies it into the chat view for reading. It is
+  still not part of the chat's session.
+- Requests other than file edits (a command, for example) appear as a
+  card in the chat, as usual.
+
+To cancel, press Esc in the input box while Crumb works, press **Cancel**
+on the progress notification, or close the diff editor. Each sends
+`session/cancel`, and a waiting approval is answered as cancelled.
+
+Nothing changes without your approval. Crumb applies an accepted edit
+through its normal edit tool; the extension never writes the file. Files
+that are not on disk, and secret files such as `.env` files and keys, are
+not sent.
+
 ## Commands
 
 | Command | What it does |
@@ -167,6 +203,7 @@ current step, time and tokens. It updates as they change.
 | Crumb: Accept Edit / Reject Edit | Answer an edit request from its diff editor. |
 | Crumb: Refresh Checkpoints | Reload the Checkpoints view. |
 | Crumb: Refresh Running | Reload the Running view. |
+| Crumb: Ask about Selection | Ask Crumb to change or explain the selected code. |
 
 ## Settings
 
