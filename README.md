@@ -176,7 +176,10 @@ to `settings.json`:
 
 Crumb's text, reasoning and tool calls (with their output) stream into the
 editor, approvals appear there as permission prompts, and sessions can be
-listed and resumed. Add `--approvals always-ask|sensitive-only|full-access`
+listed, resumed and loaded. Loading a session replays its saved conversation
+(your requests and Crumb's replies, already redacted) into the editor; tool
+calls are not replayed. The same session continues in the terminal with
+`crumb --resume <session-id>`. Add `--approvals always-ask|sensitive-only|full-access`
 to `args` to override the workspace's approval policy. Crumb speaks ACP v1;
 image and audio prompts, and MCP servers offered by the editor, are not
 supported yet.
