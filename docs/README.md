@@ -11,6 +11,7 @@ Start here if you are new: [Newcomer guide](NEWCOMERS.md).
 ## Guides
 
 - [Custom slash commands](guides/custom-commands.md): reusable prompt templates as `/` commands.
+- [Share Crumb memory with other agents](guides/memory-mcp.md): `crumb memory serve` for Claude Code, Codex and other MCP clients.
 
 ## Development
 

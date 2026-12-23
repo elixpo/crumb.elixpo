@@ -115,6 +115,7 @@ mod hooks;
 mod init_command;
 mod mcp_command;
 mod mcp_panel;
+mod memory_serve;
 mod next_reply;
 mod next_reply_model;
 mod notify;
@@ -268,6 +269,8 @@ Usage:
   crumb mcp serve               Run Crumb as an MCP server (stdio)
   crumb mcp list|add|login|logout|remove
                                 Manage remote MCP servers and their sign-ins
+  crumb memory serve [--scope read|propose]
+                                Serve Crumb memory to other agents over MCP (stdio)
   crumb review export <id|all>  Export edit checkpoints for review
   crumb completions <shell>     Print a completion script (bash, zsh, fish, powershell)
   crumb jobs list|tick|run <id> Manage scheduled jobs
@@ -343,6 +346,7 @@ const COMMAND_USAGE: &[(&str, &str)] = &[
     ),
     ("jobs", "usage: crumb jobs list|tick|run <id>"),
     ("mcp", mcp_command::USAGE),
+    ("memory", memory_serve::USAGE),
     ("review", "usage: crumb review export <id|all>"),
 ];
 
@@ -360,6 +364,25 @@ fn command_line_error(arguments: &[std::ffi::OsString]) -> String {
     }
 }
 
+/// Runs the commands that serve a protocol on standard input and output:
+/// `crumb acp`, `crumb mcp serve` and `crumb memory serve`. Returns `false`
+/// for any other command line.
+fn run_server_command(arguments: &[OsString]) -> Result<bool> {
+    if let Some(command) = parse_acp_command(arguments)? {
+        acp::serve(command.approvals)?;
+        return Ok(true);
+    }
+    if matches!(arguments, [group, action] if group == "mcp" && action == "serve") {
+        serve_mcp()?;
+        return Ok(true);
+    }
+    if let Some(command) = memory_serve::parse(arguments)? {
+        memory_serve::run(&command, &current_process_dir()?)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 fn run_command_line_action() -> Result<bool> {
     let arguments = std::env::args_os().skip(1).collect::<Vec<_>>();
     if is_version_request(&arguments) {
@@ -374,12 +397,7 @@ fn run_command_line_action() -> Result<bool> {
         run_exec_command(&exec)?;
         return Ok(true);
     }
-    if let Some(command) = parse_acp_command(&arguments)? {
-        acp::serve(command.approvals)?;
-        return Ok(true);
-    }
-    if matches!(arguments.as_slice(), [group, action] if group == "mcp" && action == "serve") {
-        serve_mcp()?;
+    if run_server_command(&arguments)? {
         return Ok(true);
     }
     if let Some(command) = mcp_command::parse(&arguments)? {
@@ -16774,6 +16792,7 @@ mod tests {
             "crumb auth",
             "crumb acp",
             "crumb mcp serve",
+            "crumb memory serve",
             "crumb review export",
             "crumb completions",
             "crumb jobs",
