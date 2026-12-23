@@ -735,7 +735,7 @@ mod tests {
         write(root, ".crumb/sessions/crumb/session.jsonl", "more state");
         write(root, ".crumb/MEMORY.md", "remembered");
         write(root, ".crumb/checkpoints/other.json", "{}");
-        assert!(guard.end_turn(root).is_empty());
+        assert_eq!(guard.end_turn(root), Vec::<PathBuf>::new());
     }
 
     #[test]
@@ -764,7 +764,7 @@ mod tests {
 
         assert_eq!(guard.accept().expect("applied").len(), 1);
         assert_eq!(agent_json(&guard, root).as_deref(), Some("during"));
-        assert!(guard.pending().is_empty());
+        assert_eq!(guard.pending(), Vec::<PathBuf>::new());
     }
 
     #[test]
@@ -786,7 +786,7 @@ mod tests {
         write(root, ".crumb/agent.json", "first");
         let mut guard = interactive();
         guard.begin_turn(root);
-        assert!(guard.end_turn(root).is_empty());
+        assert_eq!(guard.end_turn(root), Vec::<PathBuf>::new());
         write(root, ".crumb/agent.json", "edited by the user");
         assert_eq!(
             agent_json(&guard, root).as_deref(),
@@ -797,7 +797,7 @@ mod tests {
             agent_json(&guard, root).as_deref(),
             Some("edited by the user")
         );
-        assert!(guard.end_turn(root).is_empty());
+        assert_eq!(guard.end_turn(root), Vec::<PathBuf>::new());
         assert!(guard.take_notice().is_none());
     }
 
@@ -858,7 +858,7 @@ mod tests {
         fs::write(&path, "saved by crumb").expect("write");
         guard.record_write(&path, b"saved by crumb");
         assert_eq!(agent_json(&guard, root).as_deref(), Some("saved by crumb"));
-        assert!(guard.end_turn(root).is_empty());
+        assert_eq!(guard.end_turn(root), Vec::<PathBuf>::new());
     }
 
     #[test]
