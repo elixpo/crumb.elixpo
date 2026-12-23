@@ -25,7 +25,8 @@ export default function ChatElixpoPage() {
 
     <h2 id="credits">Credits</h2>
     <p>Each request is charged to your chat.elixpo credits, the daily ones first. When they run out, Crumb says so and names your plan; daily credits renew each day. Some models need a higher plan, and Crumb tells you when you pick one. chat.elixpo may shorten the longest answer a request can get to what your credits cover.</p>
-    <p>chat.elixpo allows 120 requests a minute per sign-in; Crumb waits and retries when it is told to slow down. One request can be at most 4 MiB. If a long session goes over, run <code>/compact</code> or start a new session.</p>
+    <p>Some keys issued for sandboxes have their own spending limit; Crumb says when it is reached. If the model provider behind chat.elixpo fails, Crumb says so and you can try again; it does not sign you out.</p>
+    <p>chat.elixpo allows 120 requests a minute per sign-in; Crumb waits and retries when it is told to slow down, for up to a minute. One request can be at most 4 MiB. If a long session goes over, run <code>/compact</code> or start a new session.</p>
 
     <h2 id="teleport">Continue a chat.elixpo session</h2>
     <p>List your code sessions, then continue one in the folder where you want to work, usually a checkout of the same repository:</p>
@@ -36,7 +37,7 @@ export default function ChatElixpoPage() {
     <OptionTable head={['Message', 'What to do']} rows={[
       ['not found, or it is not yours', <>Check the id with <code key="1">crumb chat sessions</code>.</>],
       ['a turn is still running on the web', 'Wait for it to finish, or stop it on chat.elixpo.'],
-      ['chat.elixpo allows 30 every 10 minutes', 'Wait the time Crumb shows.'],
+      ['chat.elixpo allows 30 every 10 minutes', 'Wait the time Crumb shows, up to 10 minutes. Crumb does not wait for you.'],
       ['needs sign-in to chat.elixpo', <>Run <code key="1">crumb chat login</code>.</>],
     ]} />
 

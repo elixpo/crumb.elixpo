@@ -32,8 +32,10 @@ release, behavior and interfaces may change without compatibility guarantees.
   from agent commands.
 - A `chat/` provider appears in `/model` once you are signed in. It is never
   the default; Pollinations stays the default. Running out of credits, a
-  model that needs a higher plan, a request over 4 MiB and rate limits each
-  get their own message; an expired sign-in is deleted.
+  model that needs a higher plan, a key's spending limit, a request over
+  4 MiB, a failed upstream provider and rate limits each get their own
+  message. An expired sign-in is deleted; an error inside an answer's
+  stream fails the answer and never signs out.
 - `crumb --teleport <chat session id>` fetches a chat.elixpo session and
   continues it here, and shows the session summary after every import.
 - Pollinations-compatible providers now wait for `Retry-After` before

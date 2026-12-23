@@ -71,8 +71,12 @@ each day. Some models need a higher plan, and Crumb tells you when you pick
 one. chat.elixpo may shorten the longest answer a request can get to what
 your credits cover.
 
+Some keys issued for sandboxes have their own spending limit; Crumb says
+when it is reached. If the model provider behind chat.elixpo fails, Crumb
+says so and you can simply try again; it does not sign you out.
+
 chat.elixpo allows 120 requests a minute per sign-in. Crumb waits and retries
-when it is told to slow down. A single request can be at most 4 MiB; if a
+when it is told to slow down, for up to a minute. A single request can be at most 4 MiB; if a
 long session goes over, run `/compact` or start a new session.
 
 ## Continue a chat.elixpo session
@@ -109,7 +113,7 @@ wins. You can still pass a session file or an `https://` link:
 |---|---|
 | not found, or it is not yours | Check the id with `crumb chat sessions` |
 | a turn is still running on the web | Wait for it to finish, or stop it on chat.elixpo |
-| chat.elixpo allows 30 every 10 minutes | Wait the time Crumb shows |
+| chat.elixpo allows 30 every 10 minutes | Wait the time Crumb shows (up to 10 minutes); Crumb does not wait for you |
 | needs sign-in to chat.elixpo | Run `crumb chat login` |
 
 ## Sign out

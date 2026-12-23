@@ -69,10 +69,21 @@ credits cover, which Crumb accepts. A streamed tool call may arrive whole in
 one delta rather than in pieces, and usage may be missing; Crumb handles
 both. The request body is at most 4 MiB.
 
+After a 200, the gateway relays the provider's SSE bytes unchanged, so an
+error in the middle of a stream is the provider's own, usually
+`data: {"error": {...}}` with any code. Crumb treats an `error` object in the
+stream, or a stream that ends without `[DONE]`, as a failed answer, never as
+a sign-out, whatever the code says. (Pollinations' own streams are read as
+before.)
+
 ## Errors
 
 Every route but `/device/token` answers errors as
-`{"error": {"code": "…", "message": "…"}}`. Crumb prints `message` only after
+`{"error": {"code": "…", "message": "…", "type": "…"}}`. Before a stream
+starts, provider failures arrive as `upstream_error` with 502 or the
+provider's own 5xx; the provider's 400, 413 and 422 pass through. So a 401 is
+always about the Crumb token, and a 402 is always one of `out_of_credits`,
+`upgrade_required` or `credit_limit`. Crumb prints `message` only after
 removing control and direction-changing characters, and never more than 300
 characters of it.
 
@@ -82,10 +93,12 @@ characters of it.
 | 401 | Token missing, too old or signed out | Deletes the token: "your chat.elixpo sign-in has expired or was revoked; run `crumb chat login` again" |
 | 402 `out_of_credits` | Too few credits, or credits held for running calls | "You are out of chat.elixpo credits on the <plan> plan …" |
 | 402 `upgrade_required` | The model needs a higher plan | "This chat.elixpo model needs a higher plan than <plan> …" |
+| 402 `credit_limit` | A sandbox key's spending limit is reached | "This key's spending limit is reached …" |
 | 404 | No such session, also when it belongs to someone else | "chat session <id> was not found, or it is not yours" |
 | 409 | A turn is running in the session | "a turn is still running on the web …; wait for it to finish or stop it there" |
 | 413 | A chat request over 4 MiB | "This request is too large for chat.elixpo (4 MiB at most). Run /compact or start a new session" |
-| 429 | Over 120 chat requests a minute, or over 30 exports in 10 minutes; `Retry-After` in seconds | Chat: waits for `Retry-After` (up to 60 s) and retries with backoff, then "rate limiting". Export: "chat.elixpo allows 30 every 10 minutes. Try again in <wait>." |
+| 429 | Over 120 chat requests a minute, or over 30 exports in 10 minutes; `Retry-After` in seconds, up to 600 for exports | Chat: waits for `Retry-After` up to 60 s and retries with backoff, and reports anything longer as "rate limiting". Export: never waits; "chat.elixpo allows 30 every 10 minutes. Try again in <N minutes>." |
+| 502, other 5xx `upstream_error` | The model provider behind chat.elixpo failed | Retried with backoff, then "chat.elixpo's model provider failed; try again in a moment"; never a sign-out |
 
 ## Web to terminal: the export
 
@@ -102,8 +115,8 @@ Accept: application/json
   treats it as untrusted, as any imported file: new id, mode ignored, no
   settings or permissions applied, at most 32 MiB.
 - **What it holds**: the requests and answer text with known keys removed;
-  for a GitHub session, `workspace.git_branch`, `git_commit` and
-  `git_remote` (the pushed ones after a push); `conversation.action_facts`
+  for a GitHub session, `workspace.git_branch`, `git_commit` and the
+  optional `git_remote` (the pushed ones after a push); `conversation.action_facts`
   lists changed files. Tool output and keys are never in it.
 - **Long sessions**: over 3.5 MiB, the oldest turns are left out and
   `conversation.summary` says so. Export never answers 413; Crumb keeps a
