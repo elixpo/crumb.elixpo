@@ -1434,10 +1434,16 @@ fn shell_tool_config(config: &AgentConfig, max_output_bytes: usize) -> AgentShel
 /// Crumb's own executable, used to start sandboxed agent commands. Linux uses
 /// Landlock and macOS uses Seatbelt (`sandbox-exec`); full access and
 /// `permissions.sandbox = false` run commands unconfined.
+///
+/// Also used for the checks after edits. While the sandbox is wanted, the
+/// toolchain cache folders and lock files it may write are created first.
 fn sandbox_launcher(config: &AgentConfig) -> Option<PathBuf> {
     let wanted = cfg!(any(target_os = "linux", target_os = "macos"))
         && config.permissions.sandbox
         && config.permissions.mode != ApprovalMode::FullAccess;
+    if wanted {
+        crumb_tools::prepare_toolchain_caches();
+    }
     wanted.then(std::env::current_exe).and_then(Result::ok)
 }
 
@@ -9228,6 +9234,18 @@ fn show_permissions(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
         joined_or_none(&config.permissions.allow_mcp_tools)
     )?;
     writeln!(writer, "  sandbox    {}", sandbox_status(&config))?;
+    let dropped = crumb_tools::dropped_writable_paths(cwd);
+    if !dropped.is_empty() {
+        let dropped = dropped
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        writeln!(
+            writer,
+            "             kept read-only because they overlap a folder on PATH: {dropped}"
+        )?;
+    }
     writeln!(
         writer,
         "  secrets    token variables (*_TOKEN, *_API_KEY, …) are never passed to agent commands"

@@ -40,13 +40,14 @@ pub use rewind::{
     restore_code,
 };
 pub use sandbox::{
-    ReadGrants, SANDBOX_EXEC_ARG, SEATBELT_EXEC, SandboxExec, hidden_paths, parse_sandbox_exec,
-    read_grants, read_only_paths, restrict_current_thread, sandbox_available, seatbelt_profile,
+    ReadGrants, SANDBOX_EXEC_ARG, SEATBELT_EXEC, SandboxExec, dropped_writable_paths, hidden_paths,
+    looks_blocked, parse_sandbox_exec, prepare_toolchain_caches, read_grants, read_only_paths,
+    restrict_current_thread, sandbox_available, sandboxed_command, seatbelt_profile,
     writable_paths,
 };
 pub use shell::{
     AgentShellConfig, RUN_SHELL_OUTSIDE_SANDBOX, register_shell_tool,
-    register_shell_tool_with_optimizer,
+    register_shell_tool_with_optimizer, remove_credential_variables,
 };
 pub use stack_detection::{
     DetectedStack, LanguageDetection, StackConfidence, StackDetectionLimits,

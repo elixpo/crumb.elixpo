@@ -86,6 +86,19 @@ Configure it in `.crumb/agent.json`:
 ```
 
 `command` replaces the detected check; `"after_edit": false` turns it off.
+
+While the command sandbox is on, the check runs inside it, the same way as
+agent shell commands (`crumb __sandbox-exec`, the same writable paths, the
+same read-only `.crumb` folder and hidden credential stores), with credential
+variables removed from its environment. A check runs project code the model
+can change: `cargo check` runs build scripts and proc-macros, `tsc` comes from
+`node_modules`, and `checks.command` often starts `make` or a package script.
+This applies to `checks.command` too, even though the user wrote it. A check
+that fails because the sandbox refused a write gets a note that names the
+command and asks the user to run it in their own shell; Crumb never retries a
+check outside the sandbox. With the sandbox off (full access,
+`"permissions": {"sandbox": false}`, other platforms), checks run directly as
+before.
 ## Hooks
 
 Hooks run user commands around native agent tool calls, configured in
@@ -190,10 +203,40 @@ credential stores from `sandbox::hidden_paths` (`~/.ssh`, `~/.gnupg`,
 Landlock has no deny rules, so `sandbox::read_grants` turns this into an
 allowlist: each directory leading to a hidden path gets only `ReadDir`, and
 its other entries get full read access, compared after resolving links.
-Writing is limited to the workspace, the temporary directories, `/dev`, and toolchain
-caches (`~/.cargo`, `~/.rustup`, `~/.cache`, `~/.npm`, `~/go`, plus
-`CARGO_HOME`, `RUSTUP_HOME`, `GOPATH`, `GOCACHE` and `XDG_CACHE_HOME`). A
-failed command whose error looks like a refused write gets a note pointing the
+Writing is limited to the workspace, the temporary directories, `/dev`, and
+the toolchain caches builds write (`sandbox::writable_paths`):
+
+- Cargo (`CARGO_HOME` or `~/.cargo`): the `registry` and `git` folders, and
+  the files `.package-cache`, `.package-cache-mutate` and `.global-cache`.
+  Cargo locks and tracks its cache through these files directly in its home.
+  Landlock can grant an existing file without its folder, so Crumb creates
+  them empty when they are missing (as Cargo would), together with `registry`
+  and `git`, before it starts sandboxed commands.
+- Go: the module cache (`GOMODCACHE` or `GOPATH/pkg/mod`) and `GOCACHE`.
+- `~/.cache` and `XDG_CACHE_HOME`.
+- npm (`npm_config_cache` or `~/.npm`): `_cacache` and `_logs`.
+
+No toolchain `bin` or install folder is writable: not `~/.cargo/bin`, Cargo's
+home itself (`config.toml`, `env`), `~/.rustup`, `GOPATH/bin`, npm's `_npx`
+or global prefix, or `~/.local/bin`. Programs there run outside the sandbox
+later (from hooks, Crumb itself and the user's shell). As a second guard, a
+path that is, contains or lies inside a folder on `PATH` is dropped, compared
+after resolving links; `/permissions` lists the dropped paths. The workspace
+is kept even then, because Crumb's file tools write it from their own process
+anyway.
+
+As a result, installing programs from a sandboxed command fails on purpose:
+`cargo install`, `npm install -g`, `go install`, `rustup toolchain install`,
+and a `rust-toolchain.toml` that names a toolchain that is not installed yet.
+Run such installs in your own shell. SQLite cannot create its journal file
+next to `.global-cache` from the sandbox, so Cargo may be unable to record
+when cached crates were last used; Cargo treats that as non-fatal.
+
+Cache folders stay shared with builds outside the sandbox, so a sandboxed
+command can still change cached sources and build outputs there (for example
+unpacked crates in `~/.cargo/registry/src`). That is a known limit.
+
+A failed command whose error looks like a refused write gets a note pointing the
 model at `run_shell_outside_sandbox`: the same shell without the sandbox,
 registered only while the sandbox is on, with the `SystemMutation` risk class.
 No policy allows it on its own, so every call shows the user an approval prompt

@@ -121,7 +121,11 @@ fn with_turn_checks(
     config: &AgentConfig,
     workspace: &Path,
 ) -> NativeHarness {
-    if let Some(verifier) = crate::post_edit_check::verifier_for(workspace, &config.checks) {
+    if let Some(verifier) = crate::post_edit_check::verifier_for(
+        workspace,
+        &config.checks,
+        crate::sandbox_launcher(config),
+    ) {
         harness = harness.with_verifier(verifier);
     }
     if !config.hooks.is_empty() {

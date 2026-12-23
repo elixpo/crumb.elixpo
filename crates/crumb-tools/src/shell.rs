@@ -368,7 +368,7 @@ fn run_shell(
         output.text.push('\n');
         output.text.push_str(STOPPED_LEFTOVERS_NOTE);
     }
-    if sandboxed && output.is_error && looks_blocked(&stderr_text) {
+    if sandboxed && output.is_error && crate::sandbox::looks_blocked(&stderr_text) {
         output.text.push('\n');
         output.text.push_str(crate::sandbox::SANDBOX_HINT);
     }
@@ -386,22 +386,29 @@ fn run_shell(
 /// unless the user chose full access, and never a credential variable.
 pub(crate) fn apply_agent_environment(process: &mut Command, config: &AgentShellConfig) {
     if config.inherit_environment {
-        let inherited = std::env::vars_os().map(|(name, _)| name);
-        let explicit = process
-            .get_envs()
-            .filter(|(_, value)| value.is_some())
-            .map(|(name, _)| name.to_owned())
-            .collect::<Vec<_>>();
-        for name in inherited.chain(explicit) {
-            if name.to_str().is_none_or(is_credential_variable) {
-                process.env_remove(name);
-            }
-        }
+        remove_credential_variables(process);
     } else {
         process.env_clear();
     }
     if let Some(path) = &config.path {
         process.env("PATH", path);
+    }
+}
+
+/// Removes the variables that look like credentials
+/// (`*_TOKEN`, `*_API_KEY`, …) from what `process` inherits and from what was
+/// set on it, keeping the rest of the environment.
+pub fn remove_credential_variables(process: &mut Command) {
+    let inherited = std::env::vars_os().map(|(name, _)| name);
+    let explicit = process
+        .get_envs()
+        .filter(|(_, value)| value.is_some())
+        .map(|(name, _)| name.to_owned())
+        .collect::<Vec<_>>();
+    for name in inherited.chain(explicit) {
+        if name.to_str().is_none_or(is_credential_variable) {
+            process.env_remove(name);
+        }
     }
 }
 
@@ -441,31 +448,12 @@ pub(crate) fn shell_command(config: &AgentShellConfig, workspace: &Path, command
         .cloned()
         .chain(std::iter::once(OsString::from(command)));
     if let Some(launcher) = &config.sandbox {
-        let mut process = Command::new(launcher);
-        process.args(crate::sandbox::wrapped_arguments(
-            &crate::sandbox::writable_paths(workspace),
-            &crate::sandbox::read_only_paths(workspace),
-            &crate::sandbox::hidden_paths(),
-            &config.program,
-            arguments,
-        ));
-        process
+        crate::sandbox::sandboxed_command(launcher, workspace, &config.program, arguments)
     } else {
         let mut process = Command::new(&config.program);
         process.args(arguments);
         process
     }
-}
-
-/// Whether a failure looks like a write the sandbox refused.
-fn looks_blocked(stderr: &str) -> bool {
-    [
-        "Permission denied",
-        "Read-only file system",
-        "Operation not permitted",
-    ]
-    .iter()
-    .any(|message| stderr.contains(message))
 }
 
 fn finish_shell_output(
