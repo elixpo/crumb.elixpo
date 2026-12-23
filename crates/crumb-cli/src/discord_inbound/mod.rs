@@ -1,4 +1,4 @@
-//! Inbound Discord turns (#572, milestone 3).
+//! Inbound Discord turns, rules and digests (#572).
 //!
 //! A mention of the bot, a DM, `/ask` or `/summarize` from the owner or an
 //! allowlisted member becomes a Crumb turn with read-only tools. The reply
