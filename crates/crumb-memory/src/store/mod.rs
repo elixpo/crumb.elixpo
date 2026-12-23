@@ -60,7 +60,7 @@ pub use entry::{
     Provenance, Surface, Writer, ensure_no_secrets, is_valid_entry_id, validate_entry,
 };
 pub use index::{IndexEntry, MemoryIndex};
-pub use migrate::{LegacySource, MigrationReport};
+pub use migrate::{LegacySource, MigrationReport, split_content};
 pub use project::{ProjectId, normalize_remote_url};
 pub use review::{
     AUTO_ACCEPT_TYPES, AUTO_APPROVER, MemorySettings, ProposalOutcome, auto_accepts,

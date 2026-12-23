@@ -374,6 +374,76 @@ fn missing_legacy_sources_are_retried_later() {
 }
 
 #[test]
+fn migration_marker_is_set_per_source_and_dry_run_writes_nothing() {
+    let directory = tempdir().expect("tempdir");
+    let user_path = directory.path().join("home/.crumb/memory/MEMORY.md");
+    let project_path = directory.path().join("workspace/.crumb/MEMORY.md");
+    let set = MemorySet {
+        user: MemoryStore::new(&user_path, MemoryScope::User),
+        project: MemoryStore::new(&project_path, MemoryScope::Project),
+    };
+    set.project
+        .remember_approved("The release branch is cut on Fridays")
+        .expect("remember");
+    let random = ["aB3dE5fG7h", "J9kL1mN3pQ5rS7tU"].concat();
+    set.project
+        .remember_approved(&format!("Old note {random}"))
+        .expect("old store accepts it");
+    let before = fs::read(&project_path).expect("project bytes");
+    let store = EntryStore::new(directory.path().join("home/.crumb/memory"));
+    let [user_source, project_source] = LegacySource::for_memory_set(&set, &project());
+
+    let plan = store.plan_legacy_migration(&[user_source.clone(), project_source.clone()]);
+    assert_eq!(plan.imported, 1);
+    assert_eq!(plan.refused, 1);
+    assert_eq!(plan.sources_missing, 1);
+    assert!(!store.root().join("migrations.json").exists());
+    assert!(!store.root().join("projects").exists());
+    assert!(!store.legacy_migrated(&project_source));
+
+    let report = store.migrate_memory_set(&set, &project()).expect("migrate");
+    assert_eq!((report.imported, report.refused), (1, 1));
+    assert!(store.legacy_migrated(&project_source));
+    assert!(!store.legacy_migrated(&user_source));
+    assert_eq!(fs::read(&project_path).expect("project"), before);
+    let log = fs::read_to_string(store.root().join("migrations.json")).expect("log");
+    assert!(!log.contains(&random));
+
+    let again = store.plan_legacy_migration(&[project_source]);
+    assert_eq!(again.sources_already_done, 1);
+    assert_eq!(again.imported, 0);
+}
+
+#[test]
+fn write_failures_leave_the_source_unmarked_for_a_retry() {
+    let directory = tempdir().expect("tempdir");
+    let project_path = directory.path().join("workspace/.crumb/MEMORY.md");
+    let set = MemorySet {
+        user: MemoryStore::new(directory.path().join("absent/MEMORY.md"), MemoryScope::User),
+        project: MemoryStore::new(&project_path, MemoryScope::Project),
+    };
+    set.project
+        .remember_approved("Builds run on the self-hosted runner")
+        .expect("remember");
+    let store = EntryStore::new(directory.path().join("memory"));
+    fs::create_dir_all(store.root().join("projects")).expect("projects dir");
+    // A file where the project area's directory should be makes every
+    // entry write fail.
+    fs::write(
+        store.root().join("projects").join(project().as_str()),
+        b"not a directory",
+    )
+    .expect("blocker");
+    let [_, project_source] = LegacySource::for_memory_set(&set, &project());
+
+    let report = store.migrate_memory_set(&set, &project()).expect("migrate");
+    assert_eq!(report.write_failures, 1);
+    assert_eq!(report.sources_failed, 1);
+    assert_eq!(report.refused, 0);
+    assert!(!store.legacy_migrated(&project_source));
+}
+
+#[test]
 fn remote_urls_normalise_across_spellings() {
     let expected = Some("github.com/elixpo/crumb.elixpo".to_owned());
     for url in [
