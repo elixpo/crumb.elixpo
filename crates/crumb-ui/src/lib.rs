@@ -1198,6 +1198,17 @@ impl Renderer {
             .collect()
     }
 
+    /// One row of the queued follow-ups shown just above the composer,
+    /// cut to the terminal width.
+    #[must_use]
+    pub fn queued_follow_up_row(&self, text: &str, terminal_width: u16) -> String {
+        let text = fit_terminal_text(text, usize::from(terminal_width.saturating_sub(5)));
+        if self.settings.output == OutputMode::ScreenReader {
+            return format!("Queued: {text}");
+        }
+        format!("  {} {}", self.paint("◇", "36"), self.paint(&text, "2"))
+    }
+
     /// Renders a turn notice, such as a queued follow-up or a pause, on the
     /// same rail as the turn's tool activity.
     #[must_use]
@@ -3471,6 +3482,34 @@ mod tests {
             branding: BrandingMode::Disabled,
         });
         assert_eq!(reader.command_output(output), output);
+    }
+
+    #[test]
+    fn queued_follow_up_rows_fit_the_terminal() {
+        let plain = Renderer::new(UiSettings {
+            color: false,
+            output: OutputMode::Plain,
+            motion: MotionMode::Reduced,
+            branding: BrandingMode::Disabled,
+        });
+        assert_eq!(
+            plain.queued_follow_up_row("1 ▸ run the tests", 80),
+            "  ◇ 1 ▸ run the tests"
+        );
+        let narrow = plain.queued_follow_up_row(&"x".repeat(100), 30);
+        assert_eq!(narrow.chars().count(), 29);
+        assert!(narrow.ends_with('…'));
+
+        let reader = Renderer::new(UiSettings {
+            color: false,
+            output: OutputMode::ScreenReader,
+            motion: MotionMode::Reduced,
+            branding: BrandingMode::Disabled,
+        });
+        assert_eq!(
+            reader.queued_follow_up_row("1 ▸ run the tests", 80),
+            "Queued: 1 ▸ run the tests"
+        );
     }
 
     #[test]
