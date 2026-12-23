@@ -243,7 +243,7 @@ mod tests {
         composition.reply = 5;
 
         assert_eq!(composition.deferred_tools, "load_tools".len() + 4 + 2);
-        assert!(composition.tool_schemas.is_empty());
+        assert_eq!(composition.tool_schemas, Vec::<(String, usize)>::new());
         assert_eq!(composition.total_bytes(), 4 + 2 + 16 + 5);
     }
 }

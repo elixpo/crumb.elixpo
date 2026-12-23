@@ -159,11 +159,11 @@ fn source_bytes(last: &LastRequest) -> Vec<(Source, usize)> {
 /// (it keeps the session's peak until compaction), the difference is its own
 /// row; when it is smaller, the rows are scaled down to it.
 pub(crate) fn rows(last: &LastRequest, meter: u64) -> Vec<(Source, u64)> {
-    let estimates = source_bytes(last)
+    let per_source = source_bytes(last)
         .into_iter()
         .map(|(source, bytes)| (source, estimate_tokens(bytes)))
         .collect::<Vec<_>>();
-    let estimated = estimates
+    let estimated = per_source
         .iter()
         .fold(0_u64, |total, (_, tokens)| total.saturating_add(*tokens));
     let request = if last.reported_tokens > 0 {
@@ -175,7 +175,7 @@ pub(crate) fn rows(last: &LastRequest, meter: u64) -> Vec<(Source, u64)> {
     let mut rows = if estimated == 0 {
         Vec::new()
     } else {
-        scale(&estimates, estimated, target)
+        scale(&per_source, estimated, target)
     };
     let attributed = rows
         .iter()
@@ -186,15 +186,15 @@ pub(crate) fn rows(last: &LastRequest, meter: u64) -> Vec<(Source, u64)> {
     rows
 }
 
-/// Scales `estimates` (summing to `estimated`) to sum to exactly `target`,
+/// Scales `per_source` (summing to `total`) to sum to exactly `target`,
 /// giving leftover tokens to the largest remainders.
-fn scale(estimates: &[(Source, u64)], estimated: u64, target: u64) -> Vec<(Source, u64)> {
-    let estimated = u128::from(estimated);
-    let mut scaled = estimates
+fn scale(per_source: &[(Source, u64)], total: u64, target: u64) -> Vec<(Source, u64)> {
+    let total = u128::from(total);
+    let mut scaled = per_source
         .iter()
         .map(|(source, tokens)| {
             let exact = u128::from(*tokens) * u128::from(target);
-            (*source, exact / estimated, exact % estimated)
+            (*source, exact / total, exact % total)
         })
         .collect::<Vec<_>>();
     let floor_sum = scaled.iter().map(|(_, tokens, _)| *tokens).sum::<u128>();
@@ -500,10 +500,9 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["@file:src/main.rs", "@folder:docs"]
         );
-        assert!(
-            LastRequest::new(RequestComposition::default(), "## @file:x\nsecret", 0)
-                .references
-                .is_empty()
+        assert_eq!(
+            LastRequest::new(RequestComposition::default(), "## @file:x\nsecret", 0).references,
+            Vec::<(String, usize)>::new()
         );
     }
 
