@@ -142,6 +142,55 @@ pub(crate) fn cap_output_tokens(config: &mut AgentConfig, limit: u64) {
     }
 }
 
+/// The answer so far and the turn's token use, kept while a `crumb exec`
+/// turn runs, so a turn stopped at a limit can still report them.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct TurnTally {
+    /// The answer's text so far.
+    pub(crate) partial_text: String,
+    /// Tokens the provider reported so far this turn.
+    pub(crate) input_tokens: u64,
+    pub(crate) output_tokens: u64,
+    /// Characters of model output since the provider last reported usage.
+    unreported_chars: usize,
+    /// Set when the driver stopped the turn at `--max-seconds` or
+    /// `--max-output-tokens`.
+    pub(crate) limit_reached: bool,
+}
+
+impl TurnTally {
+    pub(crate) fn track(&mut self, event: &HarnessActivity) {
+        match event {
+            HarnessActivity::ResponseDelta { text } => {
+                self.partial_text.push_str(text);
+                self.unreported_chars = self.unreported_chars.saturating_add(text.len());
+            }
+            HarnessActivity::ReasoningDelta { text } => {
+                self.unreported_chars = self.unreported_chars.saturating_add(text.len());
+            }
+            // The draft is being rewritten against tool results.
+            HarnessActivity::ResponseRevised => self.partial_text.clear(),
+            HarnessActivity::ResponseCorrected { text } => self.partial_text.clone_from(text),
+            HarnessActivity::Usage {
+                input_tokens,
+                output_tokens,
+            } => {
+                self.input_tokens = self.input_tokens.saturating_add(*input_tokens);
+                self.output_tokens = self.output_tokens.saturating_add(*output_tokens);
+                self.unreported_chars = 0;
+            }
+            _ => {}
+        }
+    }
+
+    /// Output tokens so far: what the provider reported, plus about one
+    /// token per four characters written since its last report.
+    pub(crate) fn output_tokens_estimate(&self) -> u64 {
+        let unreported = u64::try_from(self.unreported_chars / 4).unwrap_or(u64::MAX);
+        self.output_tokens.saturating_add(unreported)
+    }
+}
+
 /// One stdin message from the launcher.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum InputMessage {
@@ -303,7 +352,7 @@ pub(crate) fn report_limit(
     progress: &mut ExecProgress,
     writer: &mut dyn Write,
 ) -> Result<()> {
-    let response = crumb_ui::visible_agent_text(&progress.partial_text);
+    let response = crumb_ui::visible_agent_text(&progress.tally.partial_text);
     if progress.streamed {
         progress.end_line(writer)?;
         return Ok(());
@@ -314,9 +363,9 @@ pub(crate) fn report_limit(
         "finish_reason": "limit",
         "outcome": ExecOutcome::Limit.as_str(),
         "usage": {
-            "input_tokens": progress.input_tokens,
+            "input_tokens": progress.tally.input_tokens,
             "cached_input_tokens": 0,
-            "output_tokens": progress.output_tokens,
+            "output_tokens": progress.tally.output_tokens,
             "context_tokens": 0,
         }
     });
@@ -616,7 +665,7 @@ impl Driver {
     /// Stops the turn once it reaches `--max-seconds` or
     /// `--max-output-tokens`, keeping the text written so far.
     pub(crate) fn check_limits(&mut self, progress: &mut ExecProgress) {
-        if progress.limit_reached {
+        if progress.tally.limit_reached {
             return;
         }
         let over_time = self
@@ -624,9 +673,9 @@ impl Driver {
             .is_some_and(|deadline| Instant::now() >= deadline);
         let over_tokens = self
             .max_output_tokens
-            .is_some_and(|limit| progress.output_tokens_estimate() >= limit);
+            .is_some_and(|limit| progress.tally.output_tokens_estimate() >= limit);
         if over_time || over_tokens {
-            progress.limit_reached = true;
+            progress.tally.limit_reached = true;
             self.cancellation.cancel();
             self.deny_all();
         }

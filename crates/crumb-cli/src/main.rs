@@ -684,7 +684,7 @@ fn report_exec_turn(
         Ok(result) => result,
         // A turn stopped at --max-seconds or --max-output-tokens keeps its
         // text so far and still succeeds.
-        Err(_) if progress.limit_reached => {
+        Err(_) if progress.tally.limit_reached => {
             return exec_hosted::report_limit(output, &mut progress, writer);
         }
         Err(error) => {
@@ -1093,16 +1093,8 @@ struct ExecProgress {
     session_id: Option<String>,
     /// How often each artifact path has been written this turn.
     artifact_versions: BTreeMap<String, u32>,
-    /// The answer's text so far, kept for a turn stopped at a limit.
-    partial_text: String,
-    /// Tokens the provider reported so far this turn.
-    input_tokens: u64,
-    output_tokens: u64,
-    /// Characters of model output since the provider last reported usage.
-    unreported_chars: usize,
-    /// Set when the driver stopped the turn at `--max-seconds` or
-    /// `--max-output-tokens`.
-    limit_reached: bool,
+    /// The answer so far and the turn's token use, for the limit flags.
+    tally: exec_hosted::TurnTally,
 }
 
 /// Where `crumb exec` may show live output.
@@ -1125,44 +1117,8 @@ impl ExecProgress {
             mid_line: false,
             session_id: None,
             artifact_versions: BTreeMap::new(),
-            partial_text: String::new(),
-            input_tokens: 0,
-            output_tokens: 0,
-            unreported_chars: 0,
-            limit_reached: false,
+            tally: exec_hosted::TurnTally::default(),
         }
-    }
-
-    /// Keeps the answer so far and the turn's token use, for limits.
-    fn track(&mut self, event: &HarnessActivity) {
-        match event {
-            HarnessActivity::ResponseDelta { text } => {
-                self.partial_text.push_str(text);
-                self.unreported_chars = self.unreported_chars.saturating_add(text.len());
-            }
-            HarnessActivity::ReasoningDelta { text } => {
-                self.unreported_chars = self.unreported_chars.saturating_add(text.len());
-            }
-            // The draft is being rewritten against tool results.
-            HarnessActivity::ResponseRevised => self.partial_text.clear(),
-            HarnessActivity::ResponseCorrected { text } => self.partial_text.clone_from(text),
-            HarnessActivity::Usage {
-                input_tokens,
-                output_tokens,
-            } => {
-                self.input_tokens = self.input_tokens.saturating_add(*input_tokens);
-                self.output_tokens = self.output_tokens.saturating_add(*output_tokens);
-                self.unreported_chars = 0;
-            }
-            _ => {}
-        }
-    }
-
-    /// Output tokens so far: what the provider reported, plus about one
-    /// token per four characters written since its last report.
-    fn output_tokens_estimate(&self) -> u64 {
-        let unreported = u64::try_from(self.unreported_chars / 4).unwrap_or(u64::MAX);
-        self.output_tokens.saturating_add(unreported)
     }
 
     /// Writes `started` with the session and model, before any other event.
@@ -1237,7 +1193,7 @@ impl ExecProgress {
     }
 
     fn handle(&mut self, event: &HarnessActivity, writer: &mut dyn Write) -> io::Result<()> {
-        self.track(event);
+        self.tally.track(event);
         if self.stream_json {
             return self.write_stream(event, writer);
         }
@@ -1848,7 +1804,9 @@ fn shell_tool_config(config: &AgentConfig, max_output_bytes: usize) -> AgentShel
         program: disposable.program,
         arguments: disposable.arguments,
         path: disposable.path,
-        command_rewriter: Some(PathBuf::from("rtk")),
+        // The rewriter keeps its own files in the home folder, which hosted
+        // mode never writes to.
+        command_rewriter: (!hosted::active()).then(|| PathBuf::from("rtk")),
         inherit_environment: config.permissions.mode == ApprovalMode::FullAccess,
         sandbox: sandbox_launcher(config),
         max_output_bytes: disposable.max_output_bytes,
