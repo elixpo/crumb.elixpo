@@ -6,8 +6,6 @@
 //! changes one. What each model actually gets is decided by the provider
 //! crate, which knows which models accept cache markers and a longer `ttl`.
 
-use std::io::Write;
-
 use anyhow::{Context, Result, anyhow};
 use crumb_agent::{AgentConfig, CacheRetention, ModelRoute, ProviderProtocol};
 use crumb_pollinations::{PromptCacheLifetime, prompt_cache_lifetime};
