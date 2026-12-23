@@ -15,6 +15,7 @@ Start here if you are new: [Newcomer guide](NEWCOMERS.md).
 - [Use Crumb in your editor](guides/editors.md): `crumb acp` in Zed, JetBrains IDEs, Neovim and Emacs.
 - [Crumb builds Crumb](guides/dogfooding.md): develop this repository with Crumb on your own machine.
 - [Use your chat.elixpo plan in Crumb](guides/chat-elixpo.md): sign in, `chat/` models, credits, teleport and privacy.
+- [Share Crumb memory with other agents](guides/memory-mcp.md): `crumb memory serve` for Claude Code, Codex and other MCP clients.
 
 ## Development
 

@@ -18,6 +18,7 @@ reason to standard error and exits with a non-zero status.
 | [`crumb acp`](#crumb-acp) | Serve editors over the Agent Client Protocol |
 | [`crumb mcp serve`](#crumb-mcp-serve) | Serve Crumb's tools over MCP |
 | [`crumb mcp add`, `login`, …](#crumb-mcp-add-login-logout-list-enable-disable-remove) | Add remote MCP servers, sign in, and turn them on or off |
+| [`crumb memory serve`](#crumb-memory-serve) | Serve Crumb memory to other agents over MCP |
 | [`crumb review export`](#crumb-review-export) | Export edit checkpoints as JSON |
 | [`crumb session export`, `import`](#crumb-session-export-import) | Move a session to another machine as one file |
 | [`crumb --teleport`](#crumb---teleport) | Continue a chat.elixpo session by id, or import a session file from a file, standard input or an HTTPS link |
@@ -201,6 +202,19 @@ crumb mcp serve
 
 A client normally starts this itself. See
 [Crumb MCP boundary](../development/mcp-boundary.md).
+
+## `crumb memory serve`
+
+Runs an MCP server on standard input and output that gives other agents, such
+as Claude Code or Codex, your approved Crumb memory for the current project.
+With `--scope propose` they can also suggest entries, which wait for you in
+`/memory review`. No client can accept, edit or delete memory.
+
+```bash
+crumb memory serve [--scope read|propose] [--project <path>] [--client <name>]
+```
+
+See [Share Crumb memory with other agents](../guides/memory-mcp.md).
 
 ## `crumb mcp add`, `login`, `logout`, `list`, `enable`, `disable`, `remove`
 
