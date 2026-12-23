@@ -4,12 +4,11 @@ import * as os from "os";
 import * as vscode from "vscode";
 import {
   AgentConnection,
-  PermissionAnswer,
-  PermissionRequest,
   SessionUpdate,
   TextContent,
   ToolCallContent,
 } from "./acpClient";
+import { ApprovalFromWebview, ApprovalToWebview, Approvals } from "./approvals";
 
 /** Messages the extension posts to the webview. */
 type ToWebview =
@@ -19,14 +18,16 @@ type ToWebview =
   | { type: "turnEnd"; stopReason: string }
   | { type: "notice"; level: "info" | "error"; text: string }
   | { type: "busy"; busy: boolean }
-  | { type: "reset" };
+  | { type: "reset" }
+  | ApprovalToWebview;
 
 /** Messages the webview posts to the extension. */
 type FromWebview =
   | { type: "ready" }
   | { type: "prompt"; text: string }
   | { type: "cancel" }
-  | { type: "newSession" };
+  | { type: "newSession" }
+  | ApprovalFromWebview;
 
 /** Tool output kept for the view; the agent's own context is not limited. */
 const MAX_TOOL_OUTPUT = 20_000;
@@ -43,6 +44,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   private starting?: Promise<AgentConnection>;
   private sessionId?: string;
   private busy = false;
+  private readonly approvals = new Approvals({
+    post: (message) => this.post(message),
+    visible: () => this.view?.visible === true,
+    show: () => void vscode.commands.executeCommand(`${ChatViewProvider.viewType}.focus`),
+  });
 
   constructor(
     private readonly context: vscode.ExtensionContext,
@@ -59,6 +65,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     view.onDidDispose(() => {
       this.view = undefined;
       this.ready = false;
+      this.approvals.cancelAll();
     });
   }
 
@@ -70,6 +77,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     }
     const previous = this.sessionId;
     this.sessionId = undefined;
+    this.approvals.reset();
     this.post({ type: "reset" });
     if (previous && this.connection && !this.connection.isClosed) {
       this.connection.closeSession(previous).catch((error: unknown) => this.log.appendLine(describe(error)));
@@ -77,6 +85,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   }
 
   cancel(): void {
+    // Crumb drops its waiting approvals on cancel; close their cards too.
+    this.approvals.cancelAll();
     if (this.busy && this.sessionId && this.connection && !this.connection.isClosed) {
       this.connection.cancel(this.sessionId);
     }
@@ -92,6 +102,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   }
 
   dispose(): void {
+    this.approvals.dispose();
     this.connection?.dispose();
     this.connection = undefined;
   }
@@ -113,6 +124,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         break;
       case "newSession":
         this.newSession();
+        break;
+      case "approve":
+      case "reviewDiff":
+      case "viewDiff":
+        this.approvals.receive(message);
         break;
     }
   }
@@ -147,6 +163,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     } catch (error) {
       this.post({ type: "notice", level: "error", text: withHint(describe(error)) });
     } finally {
+      this.approvals.cancelAll();
       this.setBusy(false);
     }
   }
@@ -169,7 +186,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     this.log.appendLine(`Starting ${command} acp`);
     const connection: AgentConnection = new AgentConnection(command, workspaceFolder(), {
       update: (sessionId, update) => this.update(sessionId, update),
-      requestPermission: (request) => askPermission(request),
+      requestPermission: (request) =>
+        request.sessionId === this.sessionId ? this.approvals.ask(request) : Promise.resolve(undefined),
       log: (line) => this.log.appendLine(line),
       exited: (reason) => this.exited(connection, reason),
     });
@@ -192,6 +210,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     }
     this.connection = undefined;
     this.sessionId = undefined;
+    this.approvals.cancelAll();
     // A failed start is reported by the prompt that tried it.
     if (this.busy) {
       return;
@@ -232,6 +251,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
           output: content ? toolOutput(content) : undefined,
           files: files.length ? [...new Set(files)] : undefined,
         });
+        this.approvals.toolUpdate(update);
         break;
       }
       default:
@@ -244,6 +264,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     const nonce = makeNonce();
     const script = webview.asWebviewUri(vscode.Uri.joinPath(media, "chat.js"));
     const style = webview.asWebviewUri(vscode.Uri.joinPath(media, "chat.css"));
+    const approvalScript = webview.asWebviewUri(vscode.Uri.joinPath(media, "approvals.js"));
+    const approvalStyle = webview.asWebviewUri(vscode.Uri.joinPath(media, "approvals.css"));
     const csp = [
       "default-src 'none'",
       `style-src ${webview.cspSource}`,
@@ -257,6 +279,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
 <meta http-equiv="Content-Security-Policy" content="${csp}">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <link rel="stylesheet" href="${style}">
+<link rel="stylesheet" href="${approvalStyle}">
 <title>Crumb</title>
 </head>
 <body>
@@ -269,32 +292,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
 </div>
 </form>
 <script nonce="${nonce}" src="${script}"></script>
+<script nonce="${nonce}" src="${approvalScript}"></script>
 </body>
 </html>`;
   }
-}
-
-/** A basic approval prompt until the chat shows approval cards. */
-async function askPermission(request: PermissionRequest): Promise<PermissionAnswer> {
-  const call = request.toolCall;
-  const detail = permissionDetail(call);
-  const names = request.options.map((option) => option.name);
-  const picked = await vscode.window.showWarningMessage(
-    `Crumb wants to run ${call.title ?? "a tool"}.`,
-    { modal: true, detail },
-    ...names,
-  );
-  return request.options.find((option) => option.name === picked)?.optionId;
-}
-
-function permissionDetail(call: SessionUpdate): string | undefined {
-  const input = call.rawInput as { command?: unknown } | undefined;
-  if (input && typeof input.command === "string") {
-    return input.command;
-  }
-  const content = Array.isArray(call.content) ? call.content : [];
-  const files = content.flatMap((block) => (block.type === "diff" && block.path ? [block.path] : []));
-  return files.length ? `Changes ${files.join(", ")}` : undefined;
 }
 
 function toolOutput(content: ToolCallContent[]): string {

@@ -23,9 +23,44 @@ send it and Shift+Enter for a new line.
   appear as collapsible blocks.
 - **Stop**, or Esc in the message box, stops the current turn.
 - **New Session** (the `+` in the view title) starts a fresh conversation.
-- Crumb asks before it edits files or runs commands. For now the question
-  opens as a dialog; approval cards in the chat come next.
 - **Crumb: Show Log** shows what `crumb acp` wrote to stderr.
+
+## Approvals
+
+Crumb asks before it edits files or runs commands. Each request appears as
+a card in the chat with the tool's name, its kind, and the command it runs
+or the files it changes. The buttons use the terminal's wording:
+
+- **Allow once** (`y`) runs this call only.
+- **Always allow** (`a`) runs it and saves the permission for this project
+  in Crumb's own settings. Crumb offers it only for tools it can remember.
+- **Deny** (`n` or Esc) rejects the call.
+
+The card never takes keyboard focus by itself, so typing in the message
+box cannot answer it. Click a button, or click the card (or Tab to it) to
+use the keys. Once answered, it shows the outcome, for example "Tool
+allowed once". Stopping the turn, starting a new session or closing the
+view expires any card that is still waiting ("Request expired"), and Crumb
+treats that as a denial.
+If the chat is hidden when a request arrives, a notification with a
+**Show** button opens it.
+
+### Reviewing edits
+
+For a file edit, the card has **Review diff** next to each file. It opens
+VS Code's diff editor with the current file on the left and Crumb's
+proposed text on the right. Both sides are read-only and kept in memory;
+nothing is written to disk until you approve. The diff editor's title bar
+has **Accept Edit** (allow once) and **Reject Edit** (deny), which answer
+the same request as the card. The diff editors close when the request is
+answered.
+
+Crumb applies the edit itself after you approve it; the extension never
+writes files. After an edit runs, its tool block in the chat has a
+**View diff** link that shows the file before and after the change.
+
+Crumb leaves the diff out for binary, very large or sensitive files. The
+card then lists the file without **Review diff**.
 
 ## Settings
 
