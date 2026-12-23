@@ -151,11 +151,17 @@ impl SessionMemory {
         provenance
     }
 
-    /// The line shown after a turn that proposed memory, once.
+    /// The line shown after a turn that proposed memory, once. It also
+    /// carries the one-time notice of the old `MEMORY.md` migration.
     pub(crate) fn take_notice(&self) -> Option<String> {
         let proposed = self.proposed.swap(0, Ordering::Relaxed);
         let accepted = self.auto_accepted.swap(0, Ordering::Relaxed);
-        notice_text(proposed, accepted)
+        let parts = [
+            crate::memory_migration::take_turn_notice(),
+            notice_text(proposed, accepted),
+        ];
+        let parts = parts.into_iter().flatten().collect::<Vec<_>>();
+        (!parts.is_empty()).then(|| parts.join(" · "))
     }
 
     fn record(&self, outcome: &ProposalOutcome) {

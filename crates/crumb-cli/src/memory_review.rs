@@ -11,8 +11,9 @@
 //!   change the user's settings. No tool can change them.
 //!
 //! The older `/memory show project|user` and `/memory forget <scope> <id>`
-//! forms keep working on the legacy stores: this module only takes a
-//! command whose single argument is an entry id.
+//! forms are handled by [`crate::memory_commands`], also on the unified
+//! store: this module only takes a command whose single argument is an
+//! entry id.
 
 use std::io::Write;
 
@@ -50,14 +51,23 @@ pub(crate) fn handles(command: &str) -> bool {
 pub(crate) fn handle_command(command: &str, context: &mut InputContext<'_>) -> Result<()> {
     let store = EntryStore::discover()?;
     let project = ProjectId::for_workspace(context.cwd);
+    // The one-time move of the old MEMORY.md files, before the first
+    // memory command. It never fails the command.
+    let notice = crate::memory_migration::MemoryPlace::discover(context.cwd)
+        .ok()
+        .and_then(|place| crate::memory_migration::migrate_for_command(&place))
+        .map(|notice| format!("◇ {notice}"));
     let rest = command.strip_prefix("/memory ").unwrap_or_default().trim();
     if rest == "review" && context.interactive && !context.renderer.is_screen_reader() {
         let messages = run_review_panel(&store, &project, context)?;
         repaint(context)?;
-        for message in messages {
+        for message in notice.into_iter().chain(messages) {
             writeln!(context.writer, "{message}")?;
         }
         return Ok(());
+    }
+    if let Some(notice) = notice {
+        writeln!(context.writer, "{notice}")?;
     }
     run_text_command(rest, &store, &project, context.writer)
 }
@@ -139,7 +149,7 @@ fn pending_proposal(store: &EntryStore, project: &ProjectId, id: &str) -> Result
     Ok(proposal)
 }
 
-fn visible(store: &EntryStore, project: &ProjectId, id: &str) -> Result<Entry> {
+pub(crate) fn visible(store: &EntryStore, project: &ProjectId, id: &str) -> Result<Entry> {
     store
         .read_visible(Some(project), id)?
         .with_context(|| format!("memory entry `{id}` is not in this project or global memory"))
@@ -231,7 +241,7 @@ fn show_entry(
     Ok(())
 }
 
-fn write_broken(broken: &[String], writer: &mut dyn Write) -> Result<()> {
+pub(crate) fn write_broken(broken: &[String], writer: &mut dyn Write) -> Result<()> {
     if !broken.is_empty() {
         writeln!(
             writer,
@@ -305,7 +315,7 @@ fn distill_setting(arguments: &str, store: &EntryStore, writer: &mut dyn Write) 
 }
 
 /// `m_9ac3d2000000 · decision · project · summary`, with taint marked.
-fn entry_line(entry: &Entry) -> String {
+pub(crate) fn entry_line(entry: &Entry) -> String {
     format!(
         "{} · {} · {}{} · {}",
         entry.id,

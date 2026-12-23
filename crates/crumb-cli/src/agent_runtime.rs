@@ -3101,12 +3101,19 @@ fn profile_persona_context(profile: &ProfileDocument) -> String {
     context
 }
 
+/// Attaches the pre-v2.5 `MEMORY.md` records to a turn.
+///
+/// The first memory read of a process runs the one-time migration into the
+/// unified store (its notice is shown after the turn). Scopes whose old file
+/// was migrated are left out here, because the store serves them; a scope
+/// whose migration failed keeps working the old way.
 fn attach_approved_memory(
     request: &str,
     retrieval_query: &str,
     workspace: &Path,
     profile: Option<&ProfileDocument>,
 ) -> MemoryAttachment {
+    let place = crate::memory_migration::MemoryPlace::discover(workspace).ok();
     let Ok(memory) = MemorySet::discover(workspace) else {
         return MemoryAttachment {
             request: request.to_owned(),
@@ -3120,8 +3127,19 @@ fn attach_approved_memory(
         policy.include_project = profile.memory.include_project;
         profile.memory.tags.iter().map(String::as_str).collect()
     });
-    let Ok(retrieval) = memory.retrieve_for_request_with_policy(retrieval_query, &tags, policy)
-    else {
+    let has_old_scopes = place.as_ref().is_none_or(|place| {
+        crate::memory_migration::migrate_for_turn(place);
+        crate::memory_migration::skip_migrated_scopes(&mut policy, place)
+    });
+    // A fully migrated workspace attaches no old block at all.
+    let retrieval = has_old_scopes
+        .then(|| {
+            memory
+                .retrieve_for_request_with_policy(retrieval_query, &tags, policy)
+                .ok()
+        })
+        .flatten();
+    let Some(retrieval) = retrieval else {
         return MemoryAttachment {
             request: request.to_owned(),
             context: None,

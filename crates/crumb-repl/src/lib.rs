@@ -517,19 +517,15 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     },
     SlashCommand {
         usage: "/memory show ",
-        description: "show approved project or user memory",
+        description: "show a memory by id, or the project or global list",
     },
     SlashCommand {
         usage: "/memory remember ",
-        description: "explicitly persist a memory",
+        description: "save a memory (project in a repo, or say global)",
     },
     SlashCommand {
         usage: "/memory forget ",
-        description: "remove a memory by display index",
-    },
-    SlashCommand {
-        usage: "/memory compact ",
-        description: "deduplicate approved memory",
+        description: "move a memory to the trash by id",
     },
     SlashCommand {
         usage: "/memory review",
