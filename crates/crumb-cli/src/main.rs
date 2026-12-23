@@ -110,6 +110,7 @@ mod completion;
 mod composer_artifacts;
 mod config_guard;
 mod context;
+mod context_breakdown;
 mod copy_command;
 mod custom_agents;
 mod custom_commands;
@@ -7509,7 +7510,7 @@ fn handle_builtin(
         BuiltInCommand::PollinationsConnectors(enabled) => {
             configure_pollinations_connectors(cwd, enabled, writer)?;
         }
-        BuiltInCommand::Context => show_context(agent_runtime.as_ref(), writer)?,
+        BuiltInCommand::Context => show_context(agent_runtime.as_ref(), cwd, writer)?,
         BuiltInCommand::Exit => {
             shutdown_session(session.take())?;
             return Ok(Some(ReplOutcome::Exit));
@@ -7693,7 +7694,22 @@ fn show_reference_help(writer: &mut dyn Write) -> Result<()> {
     Ok(())
 }
 
-fn show_context(runtime: Option<&AgentRuntime>, writer: &mut dyn Write) -> Result<()> {
+fn show_context(runtime: Option<&AgentRuntime>, cwd: &Path, writer: &mut dyn Write) -> Result<()> {
+    let config = read_agent_config(cwd).unwrap_or_default();
+    let footer = FooterUsage::of(runtime);
+    let usage = context_breakdown::Usage {
+        last: runtime.and_then(AgentRuntime::last_request),
+        meter: footer.context_tokens,
+        budget: context_token_budget(&config, selected_text_route(&config)),
+        cached_percent: footer.cached_percent,
+    };
+    // Narrower than the terminal: the full-screen transcript has side gutters.
+    let width = usize::from(size().map_or(80, |(columns, _)| columns))
+        .saturating_sub(usize::from(FULLSCREEN_SIDE_GUTTER) * 2);
+    for line in context_breakdown::render(&usage, width) {
+        writeln!(writer, "{line}")?;
+    }
+    writeln!(writer)?;
     show_reference_help(writer)?;
     let attachments = runtime
         .map(AgentRuntime::attached_context)
