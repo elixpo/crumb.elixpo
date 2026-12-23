@@ -798,8 +798,8 @@ pub(crate) fn logout(api: &ChatApi, store: &TokenStore, writer: &mut dyn Write) 
         Some(Err(error)) => writeln!(
             writer,
             "◆ Deleted the chat.elixpo token from this computer. chat.elixpo could not end it \
-             ({error}); it stops working after 90 days, or remove it from your chat.elixpo \
-             account."
+             ({error}); remove it in chat.elixpo Settings, under Account, or let it end after \
+             90 days."
         )?,
         None if removed => writeln!(writer, "◆ Deleted the chat.elixpo token.")?,
         None => writeln!(writer, "◇ You were not signed in to chat.elixpo.")?,
