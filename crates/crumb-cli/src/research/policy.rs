@@ -95,7 +95,11 @@ impl ResearchPolicy {
         let mut shell = crate::shell_tool_config(&Self::turn_config(config), max_output_bytes);
         shell.command_rewriter = None;
         shell.inherit_environment = false;
-        shell.network = self.network;
+        // The spec can turn the network off; with it on, the user's
+        // `permissions.network` setting still applies.
+        if !self.network {
+            shell.network = crumb_tools::CommandNetwork::None;
+        }
         shell.timeout = self.timeout;
         shell
     }
@@ -278,7 +282,7 @@ mod tests {
         assert!(turn.permissions.sandbox);
         assert_eq!(turn.mcp_servers.len(), 0);
         let shell = policy().experiment_shell(&config);
-        assert!(!shell.network);
+        assert_eq!(shell.network, crumb_tools::CommandNetwork::None);
         assert!(shell.command_rewriter.is_none());
         assert!(!shell.inherit_environment);
         assert_eq!(shell.timeout, super::super::spec::DEFAULT_TIMEOUT);

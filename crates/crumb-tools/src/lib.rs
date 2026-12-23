@@ -9,6 +9,7 @@ mod disposable;
 mod github;
 mod github_read;
 mod github_write;
+mod network_proxy;
 mod rewind;
 mod sandbox;
 mod shell;
@@ -34,16 +35,20 @@ pub use disposable::{DisposableToolConfig, register_disposable_tool};
 pub use github::{GitHubIssueLimits, register_github_issue_tool};
 pub use github_read::{GITHUB, register_github_read_tool};
 pub use github_write::{GITHUB_WRITE, github_write_preview, register_github_write_tool};
+pub use network_proxy::{
+    CommandNetwork, NetworkProxy, ProxyResolver, Refusal, proxy_environment, session_proxy,
+    session_refusals,
+};
 pub use rewind::{
     BeforeState, FileCheckpoint, REWIND_MAX_FILE_BYTES, RestoreReport, TurnCheckpoints,
     TurnManifest, detach_conversation, files_to_restore, first_affected_turn, list_turns,
     restore_code,
 };
 pub use sandbox::{
-    NetworkEnforcement, ReadGrants, Restriction, SANDBOX_EXEC_ARG, SEATBELT_EXEC, SandboxExec,
-    hidden_paths, network_block_support, parse_sandbox_exec, read_grants, restrict_current_thread,
-    restrict_current_thread_with, sandbox_available, seatbelt_profile, seatbelt_profile_with,
-    writable_paths,
+    NetworkAccess, NetworkEnforcement, ReadGrants, Restriction, SANDBOX_EXEC_ARG, SEATBELT_EXEC,
+    SandboxExec, hidden_paths, landlock_abi, landlock_connect_ports, network_block_support,
+    parse_sandbox_exec, read_grants, restrict_current_thread, restrict_current_thread_with,
+    sandbox_available, seatbelt_profile, seatbelt_profile_with, writable_paths,
 };
 pub use shell::{
     AgentShellConfig, ExperimentRun, RUN_SHELL_OUTSIDE_SANDBOX, register_shell_tool,

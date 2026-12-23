@@ -95,7 +95,7 @@ fn shell(timeout: Duration) -> AgentShellConfig {
         command_rewriter: None,
         inherit_environment: false,
         sandbox: None,
-        network: false,
+        network: crumb_tools::CommandNetwork::None,
         max_output_bytes: 4096,
         timeout,
     }

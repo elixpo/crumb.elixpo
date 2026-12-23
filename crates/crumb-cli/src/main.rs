@@ -115,6 +115,7 @@ mod hooks;
 mod init_command;
 mod mcp_command;
 mod mcp_panel;
+mod network_permissions;
 mod next_reply;
 mod next_reply_model;
 mod notify;
@@ -209,9 +210,14 @@ fn sandbox_exec(arguments: Vec<std::ffi::OsString>) -> Result<()> {
                 anyhow::anyhow!("could not apply the agent command sandbox: {error}")
             })?;
         if restriction.network == crumb_tools::NetworkEnforcement::NotSupported {
-            // Never run a network-off command as if it were offline.
+            // Never run a restricted command as if it were confined.
+            let what = if exec.network == crumb_tools::NetworkAccess::None {
+                "network-off"
+            } else {
+                "the network allowlist (permissions.network)"
+            };
             eprintln!(
-                "crumb: network-off is not enforced on this system (Linux needs Landlock ABI 4, kernel 6.7 or later); this command can still use the network"
+                "crumb: {what} is not enforced on this system (Linux needs Landlock ABI 4, kernel 6.7 or later); this command can still connect to any host"
             );
         }
     }
@@ -1443,7 +1449,7 @@ fn shell_tool_config(config: &AgentConfig, max_output_bytes: usize) -> AgentShel
         command_rewriter: Some(PathBuf::from("rtk")),
         inherit_environment: config.permissions.mode == ApprovalMode::FullAccess,
         sandbox: sandbox_launcher(config),
-        network: true,
+        network: crumb_tools::CommandNetwork::from_permissions(&config.permissions.network),
         max_output_bytes: disposable.max_output_bytes,
         timeout: Duration::from_secs(config.limits.max_shell_command_seconds),
     }
@@ -9227,9 +9233,13 @@ fn configure_permissions(command: &str, cwd: &Path, writer: &mut dyn Write) -> R
         grant_all_permissions(cwd, writer)?;
         return Ok(());
     }
+    if let Some(("network", network)) = arguments.split_first().map(|(first, rest)| (*first, rest))
+    {
+        return network_permissions::configure(network, cwd, writer);
+    }
     let [action, tool] = arguments.as_slice() else {
         bail!(
-            "usage: /permissions [always-ask|sensitive|full-access|allow-network|deny-network|allow-workspace|deny-workspace|allow-execution|deny-execution <tool>]"
+            "usage: /permissions [always-ask|sensitive|full-access|allow-network|deny-network|allow-workspace|deny-workspace|allow-execution|deny-execution <tool>|network …]"
         );
     };
     let (scope, allow) = match *action {
@@ -9380,6 +9390,7 @@ fn show_permissions(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
         joined_or_none(&config.permissions.allow_mcp_tools)
     )?;
     writeln!(writer, "  sandbox    {}", sandbox_status(&config))?;
+    network_permissions::write_status(&config, writer)?;
     writeln!(
         writer,
         "  secrets    token variables (*_TOKEN, *_API_KEY, …) are never passed to agent commands"

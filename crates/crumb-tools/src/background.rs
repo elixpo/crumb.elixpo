@@ -216,13 +216,16 @@ impl BackgroundJobs {
         let log = self.inner.folder.join(format!("job-{id}.log"));
         let output = File::create(&log).context("failed to create the job log")?;
         let shell = &self.inner.shell;
-        let mut process = crate::shell::shell_command(shell, &self.inner.workspace, command);
+        let proxy = crate::shell::command_proxy(shell)?;
+        let mut process =
+            crate::shell::shell_command(shell, &self.inner.workspace, command, proxy.as_deref());
         process
             .current_dir(&self.inner.workspace)
             .stdin(Stdio::null())
             .stdout(output.try_clone().context("failed to share the job log")?)
             .stderr(output);
         crate::shell::apply_agent_environment(&mut process, shell);
+        crate::shell::apply_proxy_environment(&mut process, proxy.as_deref());
         configure_process_group(&mut process);
         let child = process
             .spawn()
@@ -567,7 +570,7 @@ mod tests {
                 command_rewriter: None,
                 inherit_environment: false,
                 sandbox: None,
-                network: true,
+                network: crate::CommandNetwork::Any,
                 max_output_bytes: 4096,
                 timeout: Duration::from_secs(30),
             },
