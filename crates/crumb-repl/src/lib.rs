@@ -244,6 +244,10 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         description: "print a redacted session export",
     },
     SlashCommand {
+        usage: "/session vscode",
+        description: "open the current session, or one by id, in VS Code",
+    },
+    SlashCommand {
         usage: "/session delete ",
         description: "move a session to recoverable trash",
     },

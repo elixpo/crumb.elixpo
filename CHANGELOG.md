@@ -14,6 +14,12 @@ release, behavior and interfaces may change without compatibility guarantees.
   tokens or settings, and writes the workspace and home folders as `.` and
   `~`. An import cannot change permissions, settings, hooks or tools. The format is version 1 and stays
   a draft until chat.elixpo confirms it; see `docs/reference/session-file.md`.
+- `crumb --teleport <file | - | https://…>` imports a session file and
+  continues it at once. Downloads are HTTPS only, capped at 32 MiB, and send
+  no credentials. When the session names another git branch, Crumb offers to
+  fetch and switch to it, and only does so after you answer `y`.
+- `crumb session open --vscode <id>` and `/session vscode [id]` open a
+  session in the VS Code extension through a `vscode://` link.
 
 ## 1.9.0 - 2026-12-21
 

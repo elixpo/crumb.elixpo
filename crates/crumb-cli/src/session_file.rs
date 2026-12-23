@@ -26,15 +26,14 @@ use sha2::{Digest, Sha256};
 
 use crate::session_resume::{MAX_SNAPSHOT_BYTES, redact};
 
-pub(crate) const USAGE: &str =
-    "usage: crumb session export <id> [-o <file>|-] [--force] | import <file> [--keep-id]";
+pub(crate) const USAGE: &str = "usage: crumb session export <id> [-o <file>|-] [--force] | import <file> [--keep-id] | open --vscode <id>";
 
 /// The `format` value every session file carries.
 pub(crate) const FORMAT: &str = "crumb-session";
 /// The only `version` this Crumb writes and reads.
 pub(crate) const VERSION: u64 = 1;
 
-const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
+pub(crate) const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_TURNS: usize = 2_000;
 const MAX_TURN_TEXT_BYTES: usize = 1024 * 1024;
 const MAX_RECORDS: usize = 256;
@@ -57,6 +56,10 @@ pub(crate) enum SessionCommand {
     Import {
         file: PathBuf,
         keep_id: bool,
+    },
+    /// Open the session in the VS Code extension.
+    OpenVscode {
+        id: String,
     },
 }
 
@@ -168,6 +171,9 @@ pub(crate) fn parse(arguments: &[std::ffi::OsString]) -> Result<Option<SessionCo
             file: PathBuf::from(file),
             keep_id: true,
         },
+        ["open", "--vscode", id] => SessionCommand::OpenVscode {
+            id: (*id).to_owned(),
+        },
         _ => bail!("{USAGE}"),
     };
     Ok(Some(command))
@@ -208,6 +214,9 @@ pub(crate) fn run(command: SessionCommand, cwd: &Path, writer: &mut dyn Write) -
                 writer,
                 "  Continue with: crumb --resume {id}\n  Inside Crumb: /session resume {id}"
             )?;
+        }
+        SessionCommand::OpenVscode { id } => {
+            crate::session_teleport::open_in_vscode(cwd, Some(&id), writer)?;
         }
     }
     Ok(())
@@ -688,7 +697,7 @@ fn replace_path_prefix(text: &str, prefix: &str, replacement: &str) -> String {
 }
 
 /// The current branch and commit, when the workspace is a git checkout.
-fn git_head(workspace: &Path) -> (Option<String>, Option<String>) {
+pub(crate) fn git_head(workspace: &Path) -> (Option<String>, Option<String>) {
     let run = |arguments: &[&str]| {
         Command::new("git")
             .arg("-C")
@@ -995,6 +1004,13 @@ mod tests {
                 keep_id: true,
             })
         );
+        assert_eq!(
+            parse(&words("session open --vscode abc")).expect("parses"),
+            Some(SessionCommand::OpenVscode {
+                id: "abc".to_owned()
+            })
+        );
+        assert!(parse(&words("session open abc")).is_err());
         assert!(parse(&words("session export")).is_err());
         assert!(parse(&words("session export abc -o")).is_err());
         assert_eq!(parse(&words("jobs list")).expect("not ours"), None);

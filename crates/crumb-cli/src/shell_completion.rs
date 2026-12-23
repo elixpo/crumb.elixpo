@@ -59,7 +59,7 @@ const BASH: &str = r#"_crumb() {
         auth) COMPREPLY=( $(compgen -W "login status logout" -- "${current}") ) ;;
         mcp) COMPREPLY=( $(compgen -W "serve list add login logout remove" -- "${current}") ) ;;
         review) COMPREPLY=( $(compgen -W "export" -- "${current}") ) ;;
-        session) COMPREPLY=( $(compgen -W "export import" -- "${current}") ) ;;
+        session) COMPREPLY=( $(compgen -W "export import open" -- "${current}") ) ;;
         jobs) COMPREPLY=( $(compgen -W "list run tick" -- "${current}") ) ;;
         completions) COMPREPLY=( $(compgen -W "bash zsh fish powershell" -- "${current}") ) ;;
     esac
@@ -74,7 +74,7 @@ _crumb() {
         'auth:manage crumb.elixpo account access'
         'mcp:serve Crumb over MCP or manage MCP servers'
         'review:export edit checkpoint metadata'
-        'session:export or import an agent session'
+        'session:export, import or open an agent session'
         'jobs:manage local agent jobs'
         'completions:generate a shell completion script'
         'exec'
@@ -91,7 +91,7 @@ _crumb() {
         auth) _values 'action' login status logout ;;
         mcp) _values 'action' serve list add login logout remove ;;
         review) _values 'action' export ;;
-        session) _values 'action' export import ;;
+        session) _values 'action' export import open ;;
         jobs) _values 'action' list run tick ;;
         completions) _values 'shell' bash zsh fish powershell ;;
     esac
@@ -103,7 +103,7 @@ const FISH: &str = r"complete -c crumb -f
 complete -c crumb -n '__fish_use_subcommand' -a auth -d 'Manage crumb.elixpo account access'
 complete -c crumb -n '__fish_use_subcommand' -a mcp -d 'Serve Crumb over MCP or manage MCP servers'
 complete -c crumb -n '__fish_use_subcommand' -a review -d 'Review edit checkpoints'
-complete -c crumb -n '__fish_use_subcommand' -a session -d 'Export or import an agent session'
+complete -c crumb -n '__fish_use_subcommand' -a session -d 'Export, import or open an agent session'
 complete -c crumb -n '__fish_use_subcommand' -a jobs -d 'Manage local agent jobs'
 complete -c crumb -n '__fish_use_subcommand' -a completions -d 'Generate shell completions'
 complete -c crumb -n '__fish_use_subcommand' -a exec
@@ -114,7 +114,7 @@ complete -c crumb -n '__fish_use_subcommand' -l version -d 'Print version'
 complete -c crumb -n '__fish_seen_subcommand_from auth' -a 'login status logout'
 complete -c crumb -n '__fish_seen_subcommand_from mcp' -a 'serve list add login logout remove'
 complete -c crumb -n '__fish_seen_subcommand_from review' -a export
-complete -c crumb -n '__fish_seen_subcommand_from session' -a 'export import'
+complete -c crumb -n '__fish_seen_subcommand_from session' -a 'export import open'
 complete -c crumb -n '__fish_seen_subcommand_from jobs' -a 'list run tick'
 complete -c crumb -n '__fish_seen_subcommand_from completions' -a 'bash zsh fish powershell'
 ";
@@ -131,7 +131,7 @@ const POWERSHELL: &str = r#"Register-ArgumentCompleter -Native -CommandName crum
             'auth' { @('login', 'status', 'logout') }
             'mcp' { @('serve', 'list', 'add', 'login', 'logout', 'remove') }
             'review' { @('export') }
-            'session' { @('export', 'import') }
+            'session' { @('export', 'import', 'open') }
             'jobs' { @('list', 'run', 'tick') }
             'completions' { @('bash', 'zsh', 'fish', 'powershell') }
             default { @() }

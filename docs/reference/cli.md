@@ -19,6 +19,8 @@ reason to standard error and exits with a non-zero status.
 | [`crumb mcp add`, `login`, …](#crumb-mcp-add-login-logout-list-remove) | Add remote MCP servers and sign in to them |
 | [`crumb review export`](#crumb-review-export) | Export edit checkpoints as JSON |
 | [`crumb session export`, `import`](#crumb-session-export-import) | Move a session to another machine as one file |
+| [`crumb --teleport`](#crumb---teleport) | Import a session file, from a file, standard input or an HTTPS link, and continue it |
+| [`crumb session open --vscode`](#crumb-session-open---vscode) | Open a session in VS Code |
 | [`crumb completions`](#crumb-completions) | Print a shell completion script |
 | [`crumb jobs`](#crumb-jobs) | List and start background jobs |
 | [`crumb --version`](#crumb---version) | Print the version |
@@ -204,6 +206,67 @@ hooks or tools; the session takes this folder's mode setting, not the file's.
 The conversation does become the agent's context when you resume, so only
 import files you trust as you would a pasted conversation. The format is in
 [Session files](session-file.md).
+
+## `crumb --teleport`
+
+Imports a session file into the current folder and continues it straight
+away, as `crumb session import <file>` followed by `crumb --resume <new id>`
+would.
+
+```bash
+crumb --teleport crumb-session-crumb-4121-1766400000000.json
+crumb --teleport - < session.json
+crumb --teleport https://example.com/shared/session.json
+```
+
+The source is a file path, `-` for standard input, or an `https://` link. Any
+other scheme, including `http://` and `file://`, is refused, as is a link with
+a user name or password in it. A download follows at most five redirects, and
+only to other `https://` links. Every source is limited to 32 MiB. No
+credentials are sent: fetching a session from chat.elixpo by its id needs
+sign-in to chat.elixpo, which is not available yet (see the
+[draft contract](../development/teleport-contract.md)).
+
+The import is the same as `crumb session import`: the session gets a new id,
+the file cannot change permissions, settings, hooks or tools, and the file's
+mode is reported but never used. Crumb prints the new id and the folder it
+was saved in:
+
+```text
+◆ Teleported session.json into session crumb-9930-1766486400000
+  Saved in /home/me/project/.crumb/sessions/crumb/crumb-9930-1766486400000
+  2 conversation turns, 1 tasks
+  The session was on git branch fix/build at commit c34f28b9d1e0; this folder is on another branch.
+  Fetch origin and switch to fix/build? [y/N]
+```
+
+When the file names a git branch and commit, Crumb compares them with the
+folder. If the folder is on another branch, it asks before it runs
+`git fetch origin <branch>` and `git switch <branch>`; anything but `y` or
+`yes` leaves the folder alone and prints the two commands instead. It never
+asks, and never runs git, when the file came on standard input or standard
+input is not a terminal. A branch name with characters other than letters,
+digits, `-`, `_`, `.` and `/` is ignored.
+
+## `crumb session open --vscode`
+
+Opens a session of the current folder in the Crumb extension for VS Code.
+
+```bash
+crumb session open --vscode <id>
+```
+
+Crumb builds a link and opens it with `code --open-url`, or with the default
+URL opener when `code` is not on your `PATH`, and prints the link either way:
+
+```text
+vscode://elixpo.crumb-vscode/session?id=crumb-9930-1766486400000&cwd=%2Fhome%2Fme%2Fproject
+```
+
+Inside Crumb, `/session vscode` does the same for the current session, and
+`/session vscode <id>` for another one. The extension checks the id and only
+opens the session in a folder that is already open, or after you agree to
+open that folder.
 
 ## `crumb completions`
 
