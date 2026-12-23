@@ -248,7 +248,7 @@ impl PollinationsProvider {
             .send()
             .await
             .map_err(|error| map_reqwest_error(&error))?;
-        checked_response(response)
+        checked_response(response).await
     }
 
     async fn send_with_retry(
@@ -260,7 +260,7 @@ impl PollinationsProvider {
             let (result, retry_after) = match build_request().send().await {
                 Ok(response) => {
                     let wait = retry_after(response.headers().get(RETRY_AFTER));
-                    (checked_response(response), wait)
+                    (checked_response(response).await, wait)
                 }
                 Err(error) => (Err(map_reqwest_error(&error)), None),
             };
@@ -371,13 +371,41 @@ fn retry_after(value: Option<&HeaderValue>) -> Option<Duration> {
         .map(Duration::from_secs)
 }
 
-fn checked_response(response: Response) -> ProviderResult<Response> {
+async fn checked_response(response: Response) -> ProviderResult<Response> {
     let status = response.status();
     if status.is_success() {
-        Ok(response)
-    } else {
-        Err(map_status(status))
+        return Ok(response);
     }
+    let mut error = map_status(status);
+    // An OpenAI-style error code tells apart failures that share a status,
+    // such as running out of credits and needing a higher plan.
+    let body = response.bytes().await.unwrap_or_default();
+    if let Some(code) = error_code(&body) {
+        error.message = format!("{} ({code})", error.message);
+    }
+    Err(error)
+}
+
+/// The `error.code` of `{"error": {"code": …}}` (or `{"error": "…"}`), when
+/// it is a short identifier. Messages are left out: they are the server's
+/// free text.
+fn error_code(body: &[u8]) -> Option<String> {
+    if body.len() > 64 * 1024 {
+        return None;
+    }
+    let value = serde_json::from_slice::<serde_json::Value>(body).ok()?;
+    let error = value.get("error")?;
+    let code = error
+        .get("code")
+        .or_else(|| error.get("type"))
+        .unwrap_or(error)
+        .as_str()?;
+    (!code.is_empty()
+        && code.len() <= 64
+        && code.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | '.')
+        }))
+    .then(|| code.to_owned())
 }
 
 fn map_status(status: StatusCode) -> ProviderError {
@@ -429,7 +457,7 @@ mod tests {
     use crumb_llm::ProviderErrorKind;
     use reqwest::StatusCode;
 
-    use super::{PollinationsConfig, map_status, retry_after};
+    use super::{PollinationsConfig, error_code, map_status, retry_after};
 
     #[test]
     fn configuration_debug_output_redacts_api_key() {
@@ -438,6 +466,22 @@ mod tests {
 
         assert!(debug.contains("[REDACTED]"));
         assert!(!debug.contains("sk_top_secret"));
+    }
+
+    #[test]
+    fn error_codes_are_read_from_openai_style_bodies() {
+        assert_eq!(
+            error_code(br#"{"error":{"code":"upgrade_required","message":"Pick a higher plan"}}"#)
+                .as_deref(),
+            Some("upgrade_required")
+        );
+        assert_eq!(
+            error_code(br#"{"error":"authorization_pending"}"#).as_deref(),
+            Some("authorization_pending")
+        );
+        assert_eq!(error_code(br#"{"error":{"code":"has space"}}"#), None);
+        assert_eq!(error_code(b"<html>bad gateway</html>"), None);
+        assert_eq!(error_code(br#"{"message":"no error field"}"#), None);
     }
 
     #[test]
