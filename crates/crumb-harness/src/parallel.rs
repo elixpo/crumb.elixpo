@@ -1576,7 +1576,7 @@ mod tests {
     #[test]
     fn registered_tool_runs_named_workers_and_journals_each_one() {
         let stops = Arc::new(StopRecorder::default());
-        let hooks: Arc<dyn crate::ToolHooks> = Arc::clone(&stops);
+        let hooks: Arc<dyn crate::ToolHooks> = Arc::<StopRecorder>::clone(&stops);
         let workspace = TempDir::new().expect("workspace");
         let journal_root = workspace.path().join("sessions/agents");
         let provider = MockProvider::new(
