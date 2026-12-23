@@ -201,6 +201,20 @@ fn resolve_credential(reference: &CredentialReference) -> Result<(String, Secret
 }
 
 pub(crate) fn resolve_credential_secret(reference: &CredentialReference) -> Result<SecretString> {
+    // Hosted mode without a trusted workspace: only the launcher's own key,
+    // and only from the environment, so a repository cannot route another
+    // secret anywhere.
+    if crate::hosted::providers_locked() {
+        return match reference {
+            CredentialReference::Environment { name } if name == crate::EXEC_API_KEY_ENV => {
+                environment_secret(name, "credential")
+            }
+            _ => anyhow::bail!(
+                "hosted mode only reads the launcher's {} credential",
+                crate::EXEC_API_KEY_ENV
+            ),
+        };
+    }
     match reference {
         CredentialReference::Environment { name } => resolve_environment_credential(name),
         CredentialReference::Keyring { service, account } => {

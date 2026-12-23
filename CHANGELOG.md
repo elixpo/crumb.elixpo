@@ -58,6 +58,11 @@ Without the new flags, `crumb exec` behaves as before.
   anyone's. A `notice` event (`code: workspace_commands_ignored`) lists
   them. `--trust-workspace-config` runs them; `--allow-remote-mcp` keeps
   only remote MCP servers.
+- Hosted mode also sends every model request to the launcher's `exec/`
+  provider and reads no credential but `CRUMB_EXEC_API_KEY`: the
+  workspace's providers, model routes and packs are ignored and listed in
+  a `workspace_providers_ignored` notice, and `web_search` is not offered.
+  `--trust-workspace-config` uses them.
 - `--stream-json` writes a new `sandbox` event after `started`, with
   `available`, `mechanism` and `policy`. In hosted mode without an OS
   sandbox, shell tools are refused with a clear tool error unless the mode

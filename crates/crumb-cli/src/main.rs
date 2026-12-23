@@ -754,12 +754,11 @@ fn run_exec_turn(
     }
     let mut config = read_agent_config(cwd)?;
     apply_exec_overrides(&mut config, exec, &env)?;
-    let mut ignored = Vec::new();
-    if hosted::active() {
-        hosted::harden_permissions(&mut config, exec.approvals);
-        ignored = hosted::drop_workspace_commands(&mut config, exec.hosting.workspace_trust);
-    }
-    let notice = hosted::ignored_notice(&ignored);
+    let notices = if hosted::active() {
+        hosted_exec_config(&mut config, exec, cwd, &env)?
+    } else {
+        Vec::new()
+    };
     if selected_text_route(&config).is_some_and(|route| route.provider == "pollinations")
         && let Some(message) = pollinations_access_message(&ensure_pollinations(&config))
     {
@@ -776,7 +775,7 @@ fn run_exec_turn(
         let identity = runtime.prepare_turn_identity(cwd, &config, request)?;
         progress.start(&identity, writer)?;
         write_stream_event(writer, &sandbox)?;
-        if let Some(notice) = &notice {
+        for notice in &notices {
             write_stream_event(writer, notice)?;
         }
     }
@@ -798,6 +797,31 @@ fn run_exec_turn(
         progress.session_id = runtime.active_session_id().map(str::to_owned);
     }
     result
+}
+
+/// Applies hosted mode's limits to a turn's config: the launcher's approval
+/// mode, no commands and no providers from the workspace's config unless it
+/// is trusted. Returns the `notice` events that say what was dropped.
+fn hosted_exec_config(
+    config: &mut AgentConfig,
+    exec: &ExecRequest,
+    cwd: &Path,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<Vec<serde_json::Value>> {
+    let trust = exec.hosting.workspace_trust;
+    hosted::harden_permissions(config, exec.approvals);
+    let commands = hosted::drop_workspace_commands(config, trust);
+    let launcher_endpoint = env(EXEC_BASE_URL_ENV).is_some_and(|url| !url.trim().is_empty());
+    let from_workspace = agent_config_location(cwd).0.is_file();
+    let providers =
+        hosted::drop_workspace_providers(config, trust, launcher_endpoint, from_workspace)?;
+    Ok([
+        hosted::ignored_notice(hosted::COMMANDS_IGNORED, &commands),
+        hosted::ignored_notice(hosted::PROVIDERS_IGNORED, &providers),
+    ]
+    .into_iter()
+    .flatten()
+    .collect())
 }
 
 /// How a `crumb exec` turn ended, reported as `outcome` in its result.
@@ -14345,6 +14369,10 @@ fn pollinations_environment_key() -> Option<String> {
 /// `/auth login` connection. The default agent config names no credential, so
 /// this is the lookup every built-in pack uses.
 fn pollinations_runtime_key() -> Option<String> {
+    // Hosted mode without a trusted workspace uses only the launcher's key.
+    if hosted::providers_locked() {
+        return None;
+    }
     pollinations_environment_key()
         .or_else(harness_runtime_key)
         .or_else(|| {

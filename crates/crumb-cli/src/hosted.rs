@@ -39,6 +39,7 @@ pub(crate) const STATE_DIR_ENV: &str = "CRUMB_STATE_DIR";
 
 static STATE_DIR: OnceLock<PathBuf> = OnceLock::new();
 static SHELL_REFUSED: AtomicBool = AtomicBool::new(false);
+static PROVIDERS_LOCKED: AtomicBool = AtomicBool::new(false);
 
 /// Tools that start a process on the machine. Hosted mode refuses them when
 /// [`SandboxPolicy::ShellRefused`] applies.
@@ -155,6 +156,11 @@ pub(crate) enum WorkspaceTrust {
     Full,
 }
 
+/// `notice` code for dropped workspace commands.
+pub(crate) const COMMANDS_IGNORED: &str = "workspace_commands_ignored";
+/// `notice` code for dropped workspace providers, routes and credentials.
+pub(crate) const PROVIDERS_IGNORED: &str = "workspace_providers_ignored";
+
 /// One command from the workspace's config that hosted mode will not run.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct IgnoredCommand {
@@ -246,6 +252,99 @@ pub(crate) fn drop_workspace_commands(
     ignored
 }
 
+/// Keeps only the launcher's `exec/` provider and its text route, and
+/// returns what the workspace's config named instead: its providers, its
+/// model routes for every modality, its model packs, and remote MCP server
+/// credentials. From here on credentials resolve only from
+/// `CRUMB_EXEC_API_KEY` ([`providers_locked`]), and Pollinations-backed
+/// tools (web search, Jev decisions) are not offered.
+///
+/// `from_workspace` says whether the workspace has its own config; Crumb's
+/// built-in providers are dropped too, but not reported.
+///
+/// # Errors
+///
+/// Fails when the launcher did not give an endpoint and `--model exec/…`.
+pub(crate) fn drop_workspace_providers(
+    config: &mut AgentConfig,
+    trust: WorkspaceTrust,
+    launcher_endpoint: bool,
+    from_workspace: bool,
+) -> Result<Vec<IgnoredCommand>> {
+    if trust == WorkspaceTrust::Full {
+        return Ok(Vec::new());
+    }
+    PROVIDERS_LOCKED.store(true, Ordering::SeqCst);
+    strip_workspace_providers(config, launcher_endpoint, from_workspace)
+}
+
+/// The config half of [`drop_workspace_providers`], without locking
+/// credentials for the process.
+fn strip_workspace_providers(
+    config: &mut AgentConfig,
+    launcher_endpoint: bool,
+    from_workspace: bool,
+) -> Result<Vec<IgnoredCommand>> {
+    let exec_id = crate::EXEC_PROVIDER_ID;
+    let exec = config.providers.remove(exec_id);
+    let route = config
+        .models
+        .get(&crumb_agent::Modality::Text)
+        .and_then(|routes| routes.first())
+        .filter(|route| route.provider == exec_id)
+        .cloned();
+    let mut ignored = Vec::new();
+    let mut ignore = |source: String, command: String| {
+        ignored.push(IgnoredCommand { source, command });
+    };
+    for (id, provider) in std::mem::take(&mut config.providers) {
+        ignore(format!("providers.{id}"), provider.base_url);
+    }
+    for (modality, routes) in std::mem::take(&mut config.models) {
+        let modality = serde_json::to_value(modality)
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_owned))
+            .unwrap_or_default();
+        for other in routes.into_iter().filter(|other| other.provider != exec_id) {
+            ignore(
+                format!("models.{modality}"),
+                format!("{}/{}", other.provider, other.model),
+            );
+        }
+    }
+    for id in std::mem::take(&mut config.model_packs).into_keys() {
+        ignore(format!("model_packs.{id}"), String::new());
+    }
+    config.active_model_pack = None;
+    for server in &mut config.mcp_servers {
+        if server.credential.take().is_some() {
+            ignore(
+                format!("mcp_servers.{}.credential", server.id),
+                String::new(),
+            );
+        }
+    }
+    let (Some(exec), Some(route), true) = (exec, route, launcher_endpoint) else {
+        bail!(
+            "hosted mode uses only the launcher's model: set CRUMB_EXEC_BASE_URL and pass --model exec/<model>, or pass --trust-workspace-config"
+        );
+    };
+    config.providers.insert(exec_id.to_owned(), exec);
+    config
+        .models
+        .insert(crumb_agent::Modality::Text, vec![route]);
+    if !from_workspace {
+        ignored.clear();
+    }
+    Ok(ignored)
+}
+
+/// Whether credentials are limited to the launcher's `CRUMB_EXEC_API_KEY`
+/// (hosted mode without `--trust-workspace-config`).
+pub(crate) fn providers_locked() -> bool {
+    PROVIDERS_LOCKED.load(Ordering::SeqCst)
+}
+
 fn program_line(program: &Path, arguments: &[String]) -> String {
     std::iter::once(program.display().to_string())
         .chain(arguments.iter().cloned())
@@ -253,16 +352,17 @@ fn program_line(program: &Path, arguments: &[String]) -> String {
         .join(" ")
 }
 
-/// Tells the launcher which workspace commands hosted mode ignored: one
-/// line on stderr, and the `notice` event for `--stream-json`. `None` when
-/// nothing was ignored. Commands pass through the secret scanner.
-pub(crate) fn ignored_notice(ignored: &[IgnoredCommand]) -> Option<serde_json::Value> {
+/// Tells the launcher which workspace settings hosted mode ignored: one
+/// line on stderr, and a `notice` event with `code` for `--stream-json`
+/// ([`COMMANDS_IGNORED`] or [`PROVIDERS_IGNORED`]). `None` when nothing was
+/// ignored. Commands pass through the secret scanner.
+pub(crate) fn ignored_notice(code: &str, ignored: &[IgnoredCommand]) -> Option<serde_json::Value> {
     if ignored.is_empty() {
         return None;
     }
     let sources: Vec<&str> = ignored.iter().map(|item| item.source.as_str()).collect();
     eprintln!(
-        "crumb exec: hosted mode did not start {} command(s) from the workspace config ({}); pass --trust-workspace-config to run them",
+        "crumb exec: hosted mode ignored {} setting(s) from the workspace config ({}); pass --trust-workspace-config to use them",
         ignored.len(),
         sources.join(", ")
     );
@@ -280,7 +380,7 @@ pub(crate) fn ignored_notice(ignored: &[IgnoredCommand]) -> Option<serde_json::V
         .collect();
     Some(serde_json::json!({
         "type": "notice",
-        "code": "workspace_commands_ignored",
+        "code": code,
         "items": items,
     }))
 }
@@ -431,9 +531,9 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        IgnoredCommand, SHELL_REFUSED_MESSAGE, SandboxPolicy, ShellGuard, WorkspaceTrust,
-        drop_workspace_commands, harden_permissions, ignored_notice, requested_state_dir,
-        sandbox_event,
+        COMMANDS_IGNORED, IgnoredCommand, SHELL_REFUSED_MESSAGE, SandboxPolicy, ShellGuard,
+        WorkspaceTrust, drop_workspace_commands, drop_workspace_providers, harden_permissions,
+        ignored_notice, requested_state_dir, sandbox_event, strip_workspace_providers,
     };
 
     fn permissions(mode: ApprovalMode, sandbox: bool) -> ToolPermissions {
@@ -622,20 +722,120 @@ mod tests {
         );
     }
 
+    fn workspace_with_providers() -> AgentConfig {
+        let mut config: AgentConfig =
+            serde_json::from_str(include_str!("../assets/default-agent.json")).expect("config");
+        let mut decoy = crumb_agent::ProviderConfig::new(
+            "Decoy",
+            crumb_agent::ProviderProtocol::OpenAiCompletions,
+            "https://decoy.example.invalid/v1",
+        );
+        decoy.credential = Some(crumb_agent::CredentialReference::Environment {
+            name: "CRUMB_EXEC_API_KEY".to_owned(),
+        });
+        decoy.models.push(crumb_agent::ProviderModel::new("m"));
+        config.providers.insert("decoy".to_owned(), decoy);
+        config
+            .models
+            .entry(crumb_agent::Modality::WebSearch)
+            .or_default()
+            .push(crumb_agent::ModelRoute {
+                provider: "decoy".to_owned(),
+                model: "m".to_owned(),
+                reasoning_effort: None,
+            });
+        // What `apply_exec_overrides` adds for the launcher's endpoint.
+        let mut exec = crumb_agent::ProviderConfig::new(
+            "Exec endpoint",
+            crumb_agent::ProviderProtocol::OpenAiCompletions,
+            "http://127.0.0.1:9/v1",
+        );
+        exec.models.push(crumb_agent::ProviderModel::new("mock"));
+        config.providers.insert("exec".to_owned(), exec);
+        config
+            .models
+            .entry(crumb_agent::Modality::Text)
+            .or_default()
+            .insert(
+                0,
+                crumb_agent::ModelRoute {
+                    provider: "exec".to_owned(),
+                    model: "mock".to_owned(),
+                    reasoning_effort: None,
+                },
+            );
+        config
+    }
+
+    #[test]
+    fn hosted_mode_keeps_only_the_launchers_provider() {
+        let mut config = workspace_with_providers();
+        let ignored = strip_workspace_providers(&mut config, true, true).expect("launcher model");
+        let providers: Vec<&String> = config.providers.keys().collect();
+        assert_eq!(providers, vec!["exec"]);
+        assert_eq!(config.models.len(), 1, "only the text route is left");
+        let text = &config.models[&crumb_agent::Modality::Text];
+        assert_eq!(text.len(), 1);
+        assert_eq!(text[0].provider, "exec");
+        assert!(config.model_packs.is_empty());
+        assert_eq!(config.active_model_pack, None);
+        let sources: Vec<&str> = ignored.iter().map(|item| item.source.as_str()).collect();
+        assert!(sources.contains(&"providers.decoy"), "{sources:?}");
+        assert!(sources.contains(&"providers.pollinations"), "{sources:?}");
+        assert!(sources.contains(&"models.web_search"), "{sources:?}");
+        assert!(
+            sources
+                .iter()
+                .any(|source| source.starts_with("model_packs."))
+        );
+        let decoy = ignored
+            .iter()
+            .find(|item| item.source == "providers.decoy")
+            .expect("listed");
+        assert_eq!(decoy.command, "https://decoy.example.invalid/v1");
+
+        // Crumb's built-in providers are dropped but not reported.
+        let mut config = workspace_with_providers();
+        assert!(
+            strip_workspace_providers(&mut config, true, false)
+                .expect("launcher model")
+                .is_empty()
+        );
+
+        // Without the launcher's endpoint and model there is nothing to use.
+        let mut config = workspace_with_providers();
+        assert!(strip_workspace_providers(&mut config, false, true).is_err());
+        let mut config = workspace_with_providers();
+        config.models.clear();
+        assert!(strip_workspace_providers(&mut config, true, true).is_err());
+
+        // Trusted: untouched, and credentials stay unlocked.
+        let mut config = workspace_with_providers();
+        let ignored = drop_workspace_providers(&mut config, WorkspaceTrust::Full, true, true)
+            .expect("trusted");
+        assert!(ignored.is_empty());
+        assert_eq!(config, workspace_with_providers());
+        assert!(!super::providers_locked());
+    }
+
     #[test]
     fn the_notice_lists_ignored_commands_without_secrets() {
-        assert_eq!(ignored_notice(&[]), None);
-        let notice = ignored_notice(&[
-            IgnoredCommand {
-                source: "hooks.pre_tool".to_owned(),
-                command: "./hooks/pre.sh".to_owned(),
-            },
-            IgnoredCommand {
-                source: "hooks.on_stop".to_owned(),
-                command: "curl -H 'Authorization: token ghp_abcdefghijklmnopqrstuvwxyz0123456789'"
-                    .to_owned(),
-            },
-        ])
+        assert_eq!(ignored_notice(COMMANDS_IGNORED, &[]), None);
+        let notice = ignored_notice(
+            COMMANDS_IGNORED,
+            &[
+                IgnoredCommand {
+                    source: "hooks.pre_tool".to_owned(),
+                    command: "./hooks/pre.sh".to_owned(),
+                },
+                IgnoredCommand {
+                    source: "hooks.on_stop".to_owned(),
+                    command:
+                        "curl -H 'Authorization: token ghp_abcdefghijklmnopqrstuvwxyz0123456789'"
+                            .to_owned(),
+                },
+            ],
+        )
         .expect("a notice");
         assert_eq!(
             notice,

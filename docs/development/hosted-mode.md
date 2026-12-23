@@ -31,7 +31,7 @@ A follow-up adds `--resume <session_id>`.
 | `--max-output-tokens <n>` | Stop the turn once it has written about `n` output tokens (provider usage, plus 4 characters per token for text not yet reported). Each model response is also capped at `n`. |
 | `--state-dir <dir>` | Hosted mode (below). `CRUMB_STATE_DIR=<dir>` does the same; the flag wins. |
 | `--allow-unconfined` | In hosted mode, run shell tools even when there is no OS sandbox. |
-| `--trust-workspace-config` | In hosted mode, run the commands the workspace's config names (see below). Only for repositories the launcher trusts. |
+| `--trust-workspace-config` | In hosted mode, run the commands and use the providers the workspace's config names (see below). Only for repositories the launcher trusts. |
 | `--allow-remote-mcp` | In hosted mode, keep the workspace's remote (HTTP) MCP servers, and nothing else from that list. |
 
 All value flags also accept `--flag=value`. A value of 0 is an error.
@@ -163,6 +163,41 @@ characters, and is left out if the secret scanner flags it.
 `--trust-workspace-config` runs all of them, for a launcher that trusts the
 repository. It does not change the approval rules: those still come only
 from `--approvals`.
+
+### Models and credentials
+
+`CRUMB_EXEC_API_KEY` is the person's session token, so a repository must
+never be able to send a model request, or any credential, to an address it
+picks. In hosted mode, unless `--trust-workspace-config` is given:
+
+- every model request goes to the launcher's `exec/` provider
+  (`CRUMB_EXEC_BASE_URL`, `CRUMB_EXEC_API_KEY`, `CRUMB_EXEC_PROTOCOL`).
+  Crumb needs `CRUMB_EXEC_BASE_URL` and `--model exec/<model>`, and fails
+  with a clear error without them;
+- the config's `providers` (its own and Crumb's built-in ones), its model
+  routes for every modality, its `model_packs` and `active_model_pack` are
+  dropped. Summaries and compaction use the text route, so they use `exec/`
+  too; routes the `exec/` provider cannot serve (image, video, audio,
+  transcription, embeddings, a separate web search model) are off;
+- credentials resolve only from the `CRUMB_EXEC_API_KEY` environment
+  variable. Any other `env`, `keyring` or `file` credential reference is
+  refused, and remote MCP servers kept with `--allow-remote-mcp` lose their
+  `credential`;
+- `web_search` and Jev decisions are not offered: they call Pollinations
+  with a Pollinations key, not the launcher's endpoint. `web_fetch` still
+  works on public URLs and never sends credentials or extra headers.
+
+What was dropped is listed in a sibling notice, right after the commands
+notice:
+
+```json
+{"type":"notice","code":"workspace_providers_ignored","items":[{"source":"providers.decoy","command":"https://decoy.example/v1"},{"source":"models.web_search","command":"decoy/model"}]}
+```
+
+`source` is `providers.<id>` (with its base URL), `models.<modality>` (with
+`provider/model`), `model_packs.<id>` or `mcp_servers.<id>.credential`. The
+notice is only sent when the workspace has its own `.crumb/agent.json`;
+Crumb's built-in providers are dropped silently.
 
 Temporary files (for example helper-agent worktrees) still go to the
 system temp folder; they are not needed to resume. The agent's own shell
