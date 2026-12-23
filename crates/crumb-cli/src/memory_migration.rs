@@ -21,7 +21,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
 use anyhow::{Result, bail};
-use crumb_memory::store::{EntryStore, LegacySource, MigrationReport, ProjectId};
+use crumb_memory::store::{
+    Entry, EntryScope, EntryStatus, EntryStore, EntryType, LegacySource, MigrationReport, ProjectId,
+};
 use crumb_memory::{MemoryScope, MemorySet, RetrievalPolicy};
 
 pub(crate) const USAGE: &str = "usage: crumb memory migrate [--dry-run]";
@@ -85,6 +87,147 @@ pub(crate) fn skip_migrated_scopes(policy: &mut RetrievalPolicy, place: &MemoryP
     policy.include_user &= !place.memory_migrated(MemoryScope::User);
     policy.include_project &= !place.memory_migrated(MemoryScope::Project);
     policy.include_user || policy.include_project
+}
+
+/// Most store entries rendered inline for a non-native turn, as the old
+/// inline block allowed.
+pub(crate) const INLINE_RECORDS: usize = 24;
+/// Byte budget shared by the old block and the inline store entries.
+pub(crate) const INLINE_BYTES: usize = 16 * 1024;
+/// The top entries that also get their body inline.
+const INLINE_BODIES: usize = 3;
+
+/// Store entries rendered inline, and their ids for the audit.
+#[derive(Debug, Default, Eq, PartialEq)]
+pub(crate) struct InlineMemory {
+    pub(crate) text: String,
+    pub(crate) ids: Vec<String>,
+}
+
+/// Ranks active entries for a request, like #670's turn index: pinned
+/// first, then word overlap with the summary and tags (tags count double),
+/// then type (rule, preference, decision and thread, the rest), then newest.
+///
+/// This is a stand-in until #670 lands; at merge, swap it for the index's
+/// ranking so both paths order memory the same way.
+pub(crate) fn rank_entries(mut entries: Vec<Entry>, request: &str) -> Vec<Entry> {
+    let words = request
+        .split(|character: char| !character.is_alphanumeric())
+        .filter(|word| word.len() > 2)
+        .map(str::to_lowercase)
+        .collect::<BTreeSet<_>>();
+    let overlap = |entry: &Entry| {
+        let summary = entry.summary.to_lowercase();
+        let in_summary = words.iter().filter(|word| summary.contains(*word)).count();
+        let in_tags = words
+            .iter()
+            .filter(|word| entry.tags.iter().any(|tag| tag.eq_ignore_ascii_case(word)))
+            .count();
+        in_summary + 2 * in_tags
+    };
+    let type_rank = |kind: EntryType| match kind {
+        EntryType::Rule => 0,
+        EntryType::Preference => 1,
+        EntryType::Decision | EntryType::Thread => 2,
+        _ => 3,
+    };
+    entries.sort_by(|left, right| {
+        right
+            .pinned
+            .cmp(&left.pinned)
+            .then_with(|| overlap(right).cmp(&overlap(left)))
+            .then_with(|| type_rank(left.entry_type).cmp(&type_rank(right.entry_type)))
+            .then_with(|| right.updated.cmp(&left.updated))
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    entries
+}
+
+/// Renders the store's active entries (global and/or this project) inline,
+/// for harnesses that cannot call `recall_memory`. Entries whose id is in
+/// `skip` (already in the old block) are left out. Stays within `budget`
+/// bytes and [`INLINE_RECORDS`] entries; the top [`INLINE_BODIES`] also get
+/// their body, quoted so it cannot pose as another entry.
+pub(crate) fn inline_store_memory(
+    place: &MemoryPlace,
+    request: &str,
+    (global, project): (bool, bool),
+    skip: &[String],
+    budget: usize,
+) -> Option<InlineMemory> {
+    let mut scopes = Vec::new();
+    if global {
+        scopes.push(EntryScope::Global);
+    }
+    if project {
+        scopes.push(EntryScope::Project(place.project.clone()));
+    }
+    let mut entries = Vec::new();
+    for scope in scopes {
+        let listing = place.store.list(&scope).ok()?;
+        entries.extend(
+            listing
+                .entries
+                .into_iter()
+                .filter(|entry| entry.status == EntryStatus::Active && !skip.contains(&entry.id)),
+        );
+    }
+    let ranked = rank_entries(entries, request);
+    let mut memory = InlineMemory::default();
+    let header = "## Memory store";
+    let mut used = header.len() + 1;
+    for (index, entry) in ranked.iter().enumerate() {
+        let block = inline_block(entry, index < INLINE_BODIES);
+        if memory.ids.len() == INLINE_RECORDS || used + block.len() > budget {
+            let more = format!("- [{} more memory entries omitted]\n", ranked.len() - index);
+            if used + more.len() <= budget {
+                memory.text.push_str(&more);
+            }
+            break;
+        }
+        used += block.len();
+        memory.text.push_str(&block);
+        memory.ids.push(entry.id.clone());
+    }
+    if memory.ids.is_empty() {
+        return None;
+    }
+    memory.text.insert_str(0, &format!("{header}\n"));
+    Some(memory)
+}
+
+/// One entry: `- [memory:<id>; type:<type>; scope:<area>] <summary>`, and
+/// with `body`, its body lines quoted with `> `.
+fn inline_block(entry: &Entry, body: bool) -> String {
+    let clean = |text: &str| {
+        text.chars()
+            .map(|character| {
+                if character.is_control() {
+                    ' '
+                } else {
+                    character
+                }
+            })
+            .collect::<String>()
+    };
+    let scope = match entry.scope {
+        EntryScope::Global => "global",
+        EntryScope::Project(_) => "project",
+    };
+    let mut block = format!(
+        "- [memory:{}; type:{}; scope:{scope}] {}\n",
+        entry.id,
+        entry.entry_type.as_str(),
+        clean(&entry.summary)
+    );
+    if body {
+        for line in entry.body.lines() {
+            block.push_str("  > ");
+            block.push_str(&clean(line));
+            block.push('\n');
+        }
+    }
+    block
 }
 
 /// Runs the migration for `place` and returns the notice to show, if any.
@@ -306,7 +449,6 @@ pub(crate) mod tests {
     use std::fs;
 
     use crumb_memory::MemoryStore;
-    use crumb_memory::store::EntryScope;
     use tempfile::{TempDir, tempdir};
 
     use super::*;
@@ -477,6 +619,47 @@ pub(crate) mod tests {
         let notice = lazy.take_notice().expect("kept notice");
         assert!(notice.starts_with("Moved 1 memory"));
         assert_eq!(lazy.take_notice(), None, "shown once");
+    }
+
+    #[test]
+    fn inline_store_memory_ranks_and_stays_within_budget() {
+        use crumb_memory::store::{EntryDraft, Provenance, Surface};
+        let (_directory, place) = temp_place();
+        for (kind, summary) in [
+            (EntryType::Fact, "The docs site deploys from main"),
+            (EntryType::Rule, "Run cargo fmt before committing"),
+            (EntryType::Fact, "Releases are cut on Fridays"),
+        ] {
+            place
+                .store
+                .create(EntryDraft::new(
+                    kind,
+                    EntryScope::Global,
+                    summary,
+                    "",
+                    Provenance::user(Surface::Terminal),
+                ))
+                .expect("entry");
+        }
+        let all = inline_store_memory(&place, "when are releases cut", (true, true), &[], 4096)
+            .expect("inline");
+        assert_eq!(all.ids.len(), 3);
+        let lines = all.text.lines().collect::<Vec<_>>();
+        assert_eq!(lines[0], "## Memory store");
+        assert!(
+            lines[1].ends_with("Releases are cut on Fridays"),
+            "overlap first"
+        );
+        assert!(
+            lines[2].ends_with("Run cargo fmt before committing"),
+            "then rules"
+        );
+
+        let small = inline_store_memory(&place, "releases", (true, true), &[], 120)
+            .expect("one entry fits");
+        assert_eq!(small.ids.len(), 1);
+        assert!(small.text.len() <= 120);
+        assert!(inline_store_memory(&place, "releases", (false, true), &[], 4096).is_none());
     }
 
     #[test]

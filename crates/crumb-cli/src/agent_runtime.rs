@@ -30,7 +30,7 @@ use crumb_harness_dsh::{
 };
 use crumb_instance::InstanceStore;
 use crumb_llm::ImageInput;
-use crumb_memory::{MemorySet, RetrievalPolicy};
+use crumb_memory::{MemoryRetrieval, MemorySet, RetrievalPolicy};
 use crumb_pollinations::{PollinationsConfig, PollinationsProvider};
 use crumb_profile::{ProfileDocument, ProfileSelectionStore, ProfileStore};
 use crumb_tools::register_current_time_tool;
@@ -2012,6 +2012,7 @@ impl AgentRuntime {
             request,
             &workspace,
             application.profile.as_ref(),
+            native,
         );
         if let Some(audit) = memory.audit {
             self.session
@@ -3101,57 +3102,94 @@ fn profile_persona_context(profile: &ProfileDocument) -> String {
     context
 }
 
-/// Attaches the pre-v2.5 `MEMORY.md` records to a turn.
+/// Attaches approved memory to a turn.
 ///
-/// The first memory read of a process runs the one-time migration into the
-/// unified store (its notice is shown after the turn). Scopes whose old file
-/// was migrated are left out here, because the store serves them; a scope
-/// whose migration failed keeps working the old way.
+/// The first memory read of a process runs the one-time migration of the
+/// old `MEMORY.md` files into the unified store (its notice is shown after
+/// the turn). Scopes whose old file was migrated are left out of the old
+/// block; a scope whose migration failed keeps working the old way.
+///
+/// Native turns get the store through #670's index and `recall_memory`.
+/// Other harnesses cannot call tools of ours, so their turns get the store's
+/// active entries rendered inline instead, within the same budget.
 fn attach_approved_memory(
     request: &str,
     retrieval_query: &str,
     workspace: &Path,
     profile: Option<&ProfileDocument>,
+    native: bool,
 ) -> MemoryAttachment {
     let place = crate::memory_migration::MemoryPlace::discover(workspace).ok();
-    let Ok(memory) = MemorySet::discover(workspace) else {
-        return MemoryAttachment {
-            request: request.to_owned(),
-            context: None,
-            audit: None,
-        };
-    };
+    let legacy = place.as_ref().map_or_else(
+        || MemorySet::discover(workspace).ok(),
+        |place| Some(place.legacy.clone()),
+    );
+    attach_memory_from(
+        (request, retrieval_query),
+        place.as_ref(),
+        legacy.as_ref(),
+        profile,
+        native,
+    )
+}
+
+/// [`attach_approved_memory`] with the store and old files given, so tests
+/// can use temporary ones.
+fn attach_memory_from(
+    (request, retrieval_query): (&str, &str),
+    place: Option<&crate::memory_migration::MemoryPlace>,
+    legacy: Option<&MemorySet>,
+    profile: Option<&ProfileDocument>,
+    native: bool,
+) -> MemoryAttachment {
     let mut policy = RetrievalPolicy::default();
     let tags = profile.map_or_else(Vec::new, |profile| {
         policy.include_user = profile.memory.include_user;
         policy.include_project = profile.memory.include_project;
         profile.memory.tags.iter().map(String::as_str).collect()
     });
-    let has_old_scopes = place.as_ref().is_none_or(|place| {
+    let scopes = (policy.include_user, policy.include_project);
+    let has_old_scopes = place.is_none_or(|place| {
         crate::memory_migration::migrate_for_turn(place);
         crate::memory_migration::skip_migrated_scopes(&mut policy, place)
     });
     // A fully migrated workspace attaches no old block at all.
-    let retrieval = has_old_scopes
-        .then(|| {
-            memory
-                .retrieve_for_request_with_policy(retrieval_query, &tags, policy)
-                .ok()
-        })
-        .flatten();
-    let Some(retrieval) = retrieval else {
-        return MemoryAttachment {
-            request: request.to_owned(),
-            context: None,
-            audit: None,
-        };
-    };
-    let audit = Some(MemoryAudit {
+    let retrieval = legacy.filter(|_| has_old_scopes).and_then(|memory| {
+        memory
+            .retrieve_for_request_with_policy(retrieval_query, &tags, policy)
+            .ok()
+    });
+    let mut audit = retrieval.as_ref().map(|retrieval| MemoryAudit {
         record_ids: retrieval.selected_ids(),
         conflict_topics: retrieval.conflict_topics(),
         omitted: retrieval.omitted,
     });
-    let retrieved_context = retrieval.prompt_context();
+    let mut context = retrieval
+        .as_ref()
+        .and_then(MemoryRetrieval::prompt_context)
+        .unwrap_or_default();
+    if !native && let Some(place) = place {
+        let skip = audit
+            .as_ref()
+            .map_or_else(Vec::new, |audit| audit.record_ids.clone());
+        let budget = crate::memory_migration::INLINE_BYTES.saturating_sub(context.len());
+        if let Some(inline) = crate::memory_migration::inline_store_memory(
+            place,
+            retrieval_query,
+            scopes,
+            &skip,
+            budget,
+        ) {
+            context.push_str(&inline.text);
+            let audit = audit.get_or_insert_with(|| MemoryAudit {
+                record_ids: Vec::new(),
+                conflict_topics: Vec::new(),
+                omitted: 0,
+            });
+            audit.record_ids.extend(inline.ids);
+        }
+    }
+    let retrieved_context = (!context.is_empty()).then_some(context);
     let prepared = retrieved_context.as_deref().map_or_else(
         || request.to_owned(),
         |context| {
@@ -3699,6 +3737,56 @@ mod tests {
             }
         });
         format!("http://{address}/")
+    }
+
+    #[test]
+    fn migrated_memory_is_inline_for_process_harnesses_only() {
+        use crumb_memory::store::{EntryDraft, EntryScope, EntryType, Provenance, Surface};
+        let (_directory, place) = crate::memory_migration::tests::temp_place();
+        place
+            .legacy
+            .project
+            .remember_approved("Releases are cut on Fridays")
+            .expect("old record");
+        crate::memory_migration::migrate_once(&place).expect("moved notice");
+        assert!(place.memory_migrated(crumb_memory::MemoryScope::Project));
+        place
+            .store
+            .create(EntryDraft::new(
+                EntryType::Rule,
+                EntryScope::Global,
+                "Use tabs for indentation",
+                "Tabs everywhere, including Makefiles.",
+                Provenance::user(Surface::Terminal),
+            ))
+            .expect("store entry");
+        let request = "When are releases cut?";
+
+        let process = super::attach_memory_from(
+            (request, request),
+            Some(&place),
+            Some(&place.legacy),
+            None,
+            false,
+        );
+        let context = process.context.expect("inline store memory");
+        assert!(context.contains("Releases are cut on Fridays"));
+        assert!(context.contains("Use tabs for indentation"));
+        assert!(context.contains("  > Tabs everywhere, including Makefiles."));
+        assert_eq!(context.matches("Releases are cut on Fridays").count(), 1);
+        assert!(process.request.contains("not as permission"));
+        assert!(process.request.ends_with(request));
+        assert_eq!(process.audit.expect("audit").record_ids.len(), 2);
+
+        let native = super::attach_memory_from(
+            (request, request),
+            Some(&place),
+            Some(&place.legacy),
+            None,
+            true,
+        );
+        assert_eq!(native.context, None);
+        assert_eq!(native.request, request);
     }
 
     #[test]
