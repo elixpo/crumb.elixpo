@@ -16124,9 +16124,7 @@ fn find_case_insensitive_ranges(plain: &str, query: &str) -> Vec<(usize, usize)>
     ranges
 }
 
-fn consume_escape_sequence(
-    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
-) -> (String, bool) {
+fn consume_escape_sequence(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> (String, bool) {
     let mut seq = String::from('\x1b');
     let mut is_sgr = false;
     match chars.peek().copied() {
@@ -19459,8 +19457,14 @@ mod tests {
     #[test]
     fn transcript_search_handles_unicode_styles_and_wrapped_scroll() {
         // Lowercasing `İ` (2 bytes -> 3 bytes) and `K` (3 bytes -> 1 byte) shifts byte lengths.
-        assert_eq!(super::find_case_insensitive_ranges("İ error", "error"), vec![(3, 8)]);
-        assert_eq!(super::find_case_insensitive_ranges("Kelvin", "kelvin"), vec![(0, 8)]);
+        assert_eq!(
+            super::find_case_insensitive_ranges("İ error", "error"),
+            vec![(3, 8)]
+        );
+        assert_eq!(
+            super::find_case_insensitive_ranges("Kelvin", "kelvin"),
+            vec![(0, 8)]
+        );
         let styled = "\x1b[31mFirst Error here\x1b[0m";
         assert_eq!(
             super::highlight_line_matches(styled, "error", Some((6, 11))),
