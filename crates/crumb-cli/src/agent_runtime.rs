@@ -3270,6 +3270,12 @@ fn referenced_skill_ids(request: &str) -> Result<BTreeSet<String>> {
 /// Adds the project and user skills named by `@skill:<name>` that are not
 /// registered, so a discovered skill can be referenced without `/skills add`.
 /// A registered skill keeps its registration when the names match.
+///
+/// A bundled skill shadowed by a project or user skill of the same name is
+/// replaced by that skill, so keyword routing never loads the bundled text
+/// and `@skill:<name>` loads the skill that discovery and `load_skill` use.
+/// The replacement is not routed by keywords: like every discovered skill,
+/// it is offered in the Available skills list.
 fn with_discovered_references(
     skills: &[SkillConfig],
     discovered: Option<&crate::skill_discovery::TurnSkills>,
@@ -3279,6 +3285,13 @@ fn with_discovered_references(
     let Some(discovered) = discovered else {
         return skills;
     };
+    for skill in &mut skills {
+        if is_bundled_skill(skill)
+            && let Some(path) = discovered.discovered_path(&skill.id)
+        {
+            skill.path = path.to_path_buf();
+        }
+    }
     for id in referenced_skill_ids(request).unwrap_or_default() {
         if skills.iter().any(|skill| skill.id == id) {
             continue;
@@ -4524,6 +4537,60 @@ mod tests {
                 )
                 .is_err()
         );
+    }
+
+    #[test]
+    fn project_skills_shadow_bundled_skills_of_the_same_name() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let directory = workspace.path().join(".crumb/skills/github-workflow");
+        std::fs::create_dir_all(&directory).expect("skill folder");
+        std::fs::write(
+            directory.join("SKILL.md"),
+            "---\nname: github-workflow\ndescription: Our own GitHub steps.\n---\nProject GitHub steps.\n",
+        )
+        .expect("skill file");
+        let config = AgentConfig {
+            skills: vec![SkillConfig {
+                id: "github-workflow".to_owned(),
+                path: crate::bundled_skills::path("github-workflow"),
+                enabled: true,
+            }],
+            harness: Some(crumb_agent::HarnessConfig::Native),
+            ..AgentConfig::default()
+        };
+        let request = "fetch https://github.com/elixpo/crumb.elixpo/issues/148";
+
+        let mut tools = ToolHost::default();
+        let mut runtime = isolated_runtime();
+        let routed = runtime
+            .load_skill_context_for_turn(&config, workspace.path(), request, &mut tools)
+            .expect("a routed request is accepted");
+        assert_eq!(routed.selected.len(), 0);
+        assert_eq!(routed.instructions.len(), 1);
+        let catalog = &routed.instructions[0];
+        assert!(catalog.starts_with("### Available skills"));
+        assert_eq!(catalog.matches("- github-workflow (").count(), 1);
+        assert!(catalog.contains("- github-workflow (project): Our own GitHub steps."));
+        let turn = runtime.turn_skills.as_ref().expect("discovery is on");
+        let loaded = turn.load("github-workflow");
+        assert!(!loaded.is_error);
+        assert!(loaded.text.contains("Source: project skill."));
+        assert!(loaded.text.contains("Project GitHub steps."));
+
+        let named = isolated_runtime()
+            .load_skill_context_for_turn(
+                &config,
+                workspace.path(),
+                "use @skill:github-workflow",
+                &mut ToolHost::default(),
+            )
+            .expect("a shadowed skill loads by reference");
+        assert_eq!(named.selected.len(), 1);
+        assert_eq!(
+            named.selected[0].provenance.as_deref(),
+            Some("configured-local")
+        );
+        assert!(named.instructions[0].contains("Project GitHub steps."));
     }
 
     #[test]

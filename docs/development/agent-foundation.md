@@ -124,7 +124,10 @@ and registers the read-only `load_skill` tool. The set is a turn-start
 snapshot: files created or changed during the turn wait for the next one.
 Loaded bodies get the untrusted-guidance notice, count against the 128 KiB
 per-turn skill limit and leave receipts with no grants. Built-in skills
-without routing words are never added to every turn.
+without routing words are never added to every turn. A project or user
+skill that shadows a built-in one replaces it everywhere: the built-in text
+is not keyword-routed, and `@skill:<name>` and `load_skill` return the
+shadowing skill.
 `"skill_discovery": {"auto_discover": false}` turns discovery off. The format
 and rules are in [`docs/reference/skill-format.md`](../reference/skill-format.md).
 
