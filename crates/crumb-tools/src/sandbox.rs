@@ -2,9 +2,10 @@
 //!
 //! On Linux, agent commands run under a Landlock ruleset. On macOS, agent
 //! commands run under a Seatbelt (`sandbox-exec`) profile. Writes are limited
-//! to the workspace, temporary directories, `/dev` and the usual toolchain
-//! caches, so an agent command cannot change the user's other files (for
-//! example `~/.bashrc`). Everything else stays readable and executable except
+//! to the workspace, temporary directories, `/dev` and the toolchain caches
+//! builds need, so an agent command cannot change the user's other files (for
+//! example `~/.bashrc`). Toolchain `bin` and install folders, and anything on
+//! `PATH`, stay read-only: the programs there run outside the sandbox later. Everything else stays readable and executable except
 //! credential stores such as `~/.ssh`, `~/.gnupg`, `~/.config/gh` and Crumb's
 //! own sign-ins ([`hidden_paths`]).
 //!
@@ -13,7 +14,7 @@
 //! and each of their other entries is granted in full. Hidden paths can
 //! therefore be listed but not opened. Entries are taken when the command
 //! starts, so files created in those directories later are not readable by
-//! that command. Credentials inside a writable cache (such as
+//! that command. Credentials inside a toolchain folder (such as
 //! `~/.cargo/credentials.toml`) stay readable; the command text check asks
 //! before commands that name them.
 //!
@@ -39,7 +40,7 @@ pub const SEATBELT_EXEC: &str = "/usr/bin/sandbox-exec";
 
 /// Appended to failed command output when the sandbox was active, so the
 /// model asks for approval instead of retrying blocked writes.
-pub(crate) const SANDBOX_HINT: &str = "Note: agent commands run in a sandbox that only allows writing inside the workspace, temporary directories and toolchain caches, and cannot read credential stores such as ~/.ssh, ~/.gnupg or ~/.config/gh (so git over SSH and the gh CLI fail there; prefer the github tools). If the user really wants this command to write elsewhere or use those credentials, run it with run_shell_outside_sandbox, which asks the user to approve it; do not retry it with run_shell.";
+pub(crate) const SANDBOX_HINT: &str = "Note: agent commands run in a sandbox that only allows writing inside the workspace, temporary directories and toolchain caches, and cannot read credential stores such as ~/.ssh, ~/.gnupg or ~/.config/gh (so git over SSH and the gh CLI fail there; prefer the github tools). Installing programs (cargo install, npm install -g, go install, rustup toolchain install) fails there on purpose, because installed programs later run outside the sandbox; ask the user to run such installs in their own shell. If the user really wants this command to write elsewhere or use those credentials, run it with run_shell_outside_sandbox, which asks the user to approve it; do not retry it with run_shell.";
 
 /// Credential stores under the home directory hidden from agent commands.
 const HIDDEN_IN_HOME: &[&str] = &[
@@ -157,36 +158,212 @@ fn collect_read_grants(directory: &Path, hidden: &[PathBuf], grants: &mut ReadGr
     }
 }
 
-/// Directories an agent command may write to.
+/// Folders in Cargo's home that builds write: the registry (index, downloaded
+/// crates, unpacked sources) and git checkouts. Never `bin`, and never the
+/// home itself, which holds `bin`, `env` and `config.toml`.
+const CARGO_DIRS: &[&str] = &["registry", "git"];
+
+/// Lock and cache-tracking files Cargo opens directly in its home while it
+/// downloads. Landlock can grant an existing file without its folder, so
+/// these are granted one by one; [`prepare_toolchain_caches`] creates them
+/// empty first, as Cargo itself would.
+const CARGO_LOCK_FILES: &[&str] = &[".package-cache", ".package-cache-mutate", ".global-cache"];
+
+/// Folders in npm's cache that `npm install` writes: the content cache and
+/// the debug logs. Not `_npx`, which holds packages `npx` runs.
+const NPM_DIRS: &[&str] = &["_cacache", "_logs"];
+
+/// Reads one environment variable.
+type Env<'a> = &'a dyn Fn(&str) -> Option<OsString>;
+
+/// Paths an agent command may write to: the workspace, temporary folders,
+/// `/dev`, and the toolchain caches builds need (Cargo's registry, git
+/// checkouts and lock files, Go's module and build caches, the cache folder,
+/// npm's content cache).
+///
+/// No toolchain install folder (`~/.rustup`, `GOPATH/bin`, npm's global
+/// prefix) or `bin` folder is included, because the programs in them run
+/// outside the sandbox later. As a second guard, a path that is, contains or
+/// lies inside a folder on `PATH` is left out ([`dropped_writable_paths`]
+/// lists those). The workspace is kept even then: Crumb's file tools write
+/// it from outside the sandbox anyway.
 #[must_use]
 pub fn writable_paths(workspace: &Path) -> Vec<PathBuf> {
+    split_writable_paths(workspace, &|name| std::env::var_os(name)).0
+}
+
+/// Toolchain and temporary paths left out of [`writable_paths`] because they
+/// overlap a folder on `PATH`.
+#[must_use]
+pub fn dropped_writable_paths(workspace: &Path) -> Vec<PathBuf> {
+    split_writable_paths(workspace, &|name| std::env::var_os(name)).1
+}
+
+/// The writable paths for `workspace`, and the ones dropped for overlapping
+/// a folder on `PATH`, reading the environment through `env`.
+fn split_writable_paths(workspace: &Path, env: Env<'_>) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut paths = vec![
-        workspace.to_path_buf(),
         std::env::temp_dir(),
         PathBuf::from("/tmp"),
         PathBuf::from("/var/tmp"),
         PathBuf::from("/dev"),
     ];
-    for variable in [
-        "CARGO_HOME",
-        "RUSTUP_HOME",
-        "GOPATH",
-        "GOCACHE",
-        "XDG_CACHE_HOME",
-    ] {
-        if let Some(value) = std::env::var_os(variable) {
-            paths.push(PathBuf::from(value));
-        }
-    }
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        for cache in [".cargo", ".rustup", ".cache", ".npm", "go"] {
-            paths.push(home.join(cache));
-        }
-    }
-    paths.retain(|path| path.is_dir());
+    paths.extend(toolchain_cache_paths(env));
+    // Paths that do not exist cannot be granted, and would let a command
+    // create them where Crumb did not intend.
+    paths.retain(|path| path.is_absolute() && path.exists());
     paths.sort();
     paths.dedup();
+    let on_path = env("PATH")
+        .map(|value| {
+            std::env::split_paths(&value)
+                .filter(|path| path.is_absolute())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let (mut kept, dropped) = drop_path_overlaps(paths, &on_path);
+    if workspace.is_dir() {
+        kept.push(workspace.to_path_buf());
+        kept.sort();
+        kept.dedup();
+    }
+    (kept, dropped)
+}
+
+/// Cargo's home: `CARGO_HOME`, or `~/.cargo`.
+fn cargo_home(env: Env<'_>) -> Option<PathBuf> {
+    env("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| env("HOME").map(|home| PathBuf::from(home).join(".cargo")))
+}
+
+/// npm's cache folder: `npm_config_cache`, or `~/.npm`.
+fn npm_cache(env: Env<'_>) -> Option<PathBuf> {
+    env("npm_config_cache")
+        .or_else(|| env("NPM_CONFIG_CACHE"))
+        .map(PathBuf::from)
+        .or_else(|| env("HOME").map(|home| PathBuf::from(home).join(".npm")))
+}
+
+/// Cache folders and lock files builds write, whether or not they exist.
+fn toolchain_cache_paths(env: Env<'_>) -> Vec<PathBuf> {
+    let home = env("HOME").map(PathBuf::from);
+    let mut paths = Vec::new();
+    if let Some(cargo) = cargo_home(env) {
+        paths.extend(
+            CARGO_DIRS
+                .iter()
+                .chain(CARGO_LOCK_FILES)
+                .map(|name| cargo.join(name)),
+        );
+    }
+    // Go: the module cache and the build cache, never `GOPATH/bin`.
+    let gopath = env("GOPATH")
+        .and_then(|value| std::env::split_paths(&value).next())
+        .or_else(|| home.as_ref().map(|home| home.join("go")));
+    paths.extend(
+        env("GOMODCACHE")
+            .map(PathBuf::from)
+            .or_else(|| gopath.map(|gopath| gopath.join("pkg").join("mod"))),
+    );
+    paths.extend(env("GOCACHE").map(PathBuf::from));
+    paths.extend(env("XDG_CACHE_HOME").map(PathBuf::from));
+    paths.extend(home.as_ref().map(|home| home.join(".cache")));
+    if let Some(npm) = npm_cache(env) {
+        paths.extend(NPM_DIRS.iter().map(|name| npm.join(name)));
+    }
     paths
+}
+
+/// Splits `paths` into those that do not overlap any folder in `on_path`
+/// and those that do: equal to one, inside one, or containing one. Paths
+/// are compared as given and after resolving links.
+fn drop_path_overlaps(paths: Vec<PathBuf>, on_path: &[PathBuf]) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let forms = |path: &Path| {
+        let mut forms = vec![path.to_path_buf()];
+        if let Ok(resolved) = std::fs::canonicalize(path)
+            && resolved != path
+        {
+            forms.push(resolved);
+        }
+        forms
+    };
+    let on_path = on_path
+        .iter()
+        .flat_map(|folder| forms(folder.as_path()))
+        .collect::<Vec<_>>();
+    paths.into_iter().partition(|path| {
+        !forms(path).iter().any(|form| {
+            on_path
+                .iter()
+                .any(|folder| form.starts_with(folder) || folder.starts_with(form))
+        })
+    })
+}
+
+/// Creates the folders and empty lock files in Cargo's home and npm's cache
+/// that sandboxed builds write (`registry`, `git`, `.package-cache`,
+/// `.package-cache-mutate`, `.global-cache`, `_cacache`, `_logs`), as Cargo
+/// and npm would themselves. The sandbox can write
+/// these but not the folders around them, so they must exist before a
+/// sandboxed command starts. Homes that do not exist are left alone, and
+/// existing files are not changed. Runs once per process.
+pub fn prepare_toolchain_caches() {
+    static PREPARED: std::sync::Once = std::sync::Once::new();
+    PREPARED.call_once(|| prepare_toolchain_caches_with(&|name| std::env::var_os(name)));
+}
+
+fn prepare_toolchain_caches_with(env: Env<'_>) {
+    if let Some(cargo) = cargo_home(env).filter(|cargo| cargo.is_dir()) {
+        for name in CARGO_DIRS {
+            let _ = std::fs::create_dir_all(cargo.join(name));
+        }
+        for name in CARGO_LOCK_FILES {
+            let _ = std::fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open(cargo.join(name));
+        }
+    }
+    if let Some(npm) = npm_cache(env).filter(|npm| npm.is_dir()) {
+        for name in NPM_DIRS {
+            let _ = std::fs::create_dir_all(npm.join(name));
+        }
+    }
+}
+
+/// Builds the command that runs `program arguments…` inside the agent
+/// command sandbox, started through `launcher` (Crumb's own executable),
+/// with the same writable, read-only and hidden paths as agent shell
+/// commands. The environment is left to the caller.
+#[must_use]
+pub fn sandboxed_command(
+    launcher: &Path,
+    workspace: &Path,
+    program: &Path,
+    arguments: impl IntoIterator<Item = OsString>,
+) -> std::process::Command {
+    let mut command = std::process::Command::new(launcher);
+    command.args(wrapped_arguments(
+        &writable_paths(workspace),
+        &read_only_paths(workspace),
+        &hidden_paths(),
+        program,
+        arguments,
+    ));
+    command
+}
+
+/// Whether a failure looks like a write the sandbox refused.
+#[must_use]
+pub fn looks_blocked(stderr: &str) -> bool {
+    [
+        "Permission denied",
+        "Read-only file system",
+        "Operation not permitted",
+    ]
+    .iter()
+    .any(|message| stderr.contains(message))
 }
 
 /// Paths inside the workspace that agent commands must not change: the
@@ -482,7 +659,248 @@ mod tests {
         let workspace = tempfile::tempdir().expect("workspace");
         let paths = writable_paths(workspace.path());
         assert!(paths.contains(&workspace.path().to_path_buf()));
-        assert!(paths.iter().all(|path| path.is_dir()));
+        assert!(paths.iter().all(|path| path.exists()));
+    }
+
+    /// A home folder with Cargo, rustup, npm, Go and `~/.local/bin` laid out
+    /// as their installers leave them.
+    fn fake_toolchain_home() -> (tempfile::TempDir, PathBuf) {
+        let directory = tempfile::tempdir().expect("home");
+        let home = directory.path().canonicalize().expect("canonical home");
+        for folder in [
+            ".cargo/bin",
+            ".rustup/toolchains/stable/bin",
+            ".rustup/downloads",
+            ".npm/_npx",
+            "go/bin",
+            "go/pkg/mod",
+            ".local/bin",
+            ".cache/pip",
+        ] {
+            std::fs::create_dir_all(home.join(folder)).expect("folder");
+        }
+        std::fs::write(home.join(".cargo/env"), "# env").expect("env");
+        (directory, home)
+    }
+
+    /// An environment with only `HOME` and `PATH` set.
+    fn fake_env(home: &Path, on_path: &[PathBuf]) -> impl Fn(&str) -> Option<OsString> + use<> {
+        let home = home.as_os_str().to_owned();
+        let on_path = std::env::join_paths(on_path).expect("PATH");
+        move |name: &str| match name {
+            "HOME" => Some(home.clone()),
+            "PATH" => Some(on_path.clone()),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn writable_paths_leave_out_toolchain_bin_and_install_folders() {
+        let (_directory, home) = fake_toolchain_home();
+        let workspace = tempfile::tempdir().expect("workspace");
+        let on_path = vec![
+            home.join(".cargo/bin"),
+            home.join(".local/bin"),
+            home.join("go/bin"),
+        ];
+        let env = fake_env(&home, &on_path);
+        prepare_toolchain_caches_with(&env);
+        let (writable, dropped) = split_writable_paths(workspace.path(), &env);
+
+        for expected in [
+            home.join(".cargo/registry"),
+            home.join(".cargo/git"),
+            home.join(".cargo/.package-cache"),
+            home.join(".cargo/.package-cache-mutate"),
+            home.join(".cargo/.global-cache"),
+            home.join("go/pkg/mod"),
+            home.join(".cache"),
+            home.join(".npm/_cacache"),
+            home.join(".npm/_logs"),
+            workspace.path().to_path_buf(),
+        ] {
+            assert!(
+                writable.contains(&expected),
+                "{} is writable",
+                expected.display()
+            );
+        }
+        for path in &writable {
+            assert!(
+                !path.components().any(|part| part.as_os_str() == "bin"),
+                "{} is a bin folder",
+                path.display()
+            );
+            assert!(
+                !path.starts_with(home.join(".rustup")),
+                "{}",
+                path.display()
+            );
+            assert!(
+                !path.starts_with(home.join(".npm/_npx")),
+                "{}",
+                path.display()
+            );
+            for folder in [
+                home.clone(),
+                home.join(".cargo"),
+                home.join(".npm"),
+                home.join("go"),
+            ] {
+                assert_ne!(
+                    path,
+                    &folder,
+                    "{} is a whole toolchain home",
+                    path.display()
+                );
+            }
+            for folder in &on_path {
+                assert!(
+                    !path.starts_with(folder) && !folder.starts_with(path),
+                    "{} overlaps {}",
+                    path.display(),
+                    folder.display()
+                );
+            }
+        }
+        // The fake home lives in a temporary folder, so that folder (`/tmp`
+        // on Linux) contains the fake `PATH` and is rightly dropped. No
+        // toolchain cache may be. The temporary folder is compared resolved:
+        // macOS reports `/var/...` for `/private/var/...`, and Windows a
+        // short `RUNNER~1` name for the long one.
+        assert!(
+            dropped.iter().all(|path| {
+                let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+                home.starts_with(&real)
+            }),
+            "{dropped:?}"
+        );
+    }
+
+    #[test]
+    fn writable_paths_drop_anything_that_overlaps_a_folder_on_path() {
+        let (_directory, home) = fake_toolchain_home();
+        let workspace = tempfile::tempdir().expect("workspace");
+        std::fs::create_dir_all(home.join(".cache/tool/bin")).expect("tool");
+        std::fs::create_dir_all(home.join(".cargo/git")).expect("git");
+        // A link on PATH that leads into a cache is resolved.
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(home.join(".cargo/git"), home.join("linked")).expect("link");
+        let on_path = vec![
+            // Inside a writable cache: the cache is dropped.
+            home.join(".cache/tool/bin"),
+            // Inside the workspace: the workspace stays writable.
+            workspace.path().join("bin"),
+            home.join("linked"),
+        ];
+        let env = fake_env(&home, &on_path);
+        let (writable, dropped) = split_writable_paths(workspace.path(), &env);
+
+        assert!(dropped.contains(&home.join(".cache")), "{dropped:?}");
+        assert!(!writable.contains(&home.join(".cache")));
+        #[cfg(unix)]
+        {
+            assert!(dropped.contains(&home.join(".cargo/git")), "{dropped:?}");
+            assert!(!writable.contains(&home.join(".cargo/git")));
+        }
+        assert!(writable.contains(&workspace.path().to_path_buf()));
+        assert!(writable.contains(&home.join("go/pkg/mod")));
+    }
+
+    #[test]
+    fn preparing_caches_creates_only_missing_entries_in_existing_homes() {
+        let directory = tempfile::tempdir().expect("home");
+        let home = directory.path().to_path_buf();
+        let env = fake_env(&home, &[]);
+        prepare_toolchain_caches_with(&env);
+        assert!(!home.join(".cargo").exists(), "no Cargo home is created");
+        assert!(!home.join(".npm").exists(), "no npm cache is created");
+
+        std::fs::create_dir_all(home.join(".cargo")).expect("cargo");
+        std::fs::write(home.join(".cargo/.global-cache"), "data").expect("tracker");
+        prepare_toolchain_caches_with(&env);
+        assert!(home.join(".cargo/registry").is_dir());
+        assert!(home.join(".cargo/.package-cache").is_file());
+        assert_eq!(
+            std::fs::read_to_string(home.join(".cargo/.global-cache")).expect("tracker"),
+            "data",
+            "existing files are not changed"
+        );
+        assert!(!home.join(".cargo/bin").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn seatbelt_profile_follows_the_narrowed_paths() {
+        let (_directory, home) = fake_toolchain_home();
+        let workspace = tempfile::tempdir().expect("workspace");
+        let env = fake_env(&home, &[home.join(".cargo/bin")]);
+        prepare_toolchain_caches_with(&env);
+        let (writable, _) = split_writable_paths(workspace.path(), &env);
+        let profile = seatbelt_profile(&writable, &[], &[]);
+        let subpath = |path: &Path| format!("(subpath \"{}\")", path.display());
+        assert!(profile.contains(&subpath(&home.join(".cargo/registry"))));
+        assert!(profile.contains(&subpath(&home.join(".cargo/.package-cache"))));
+        for denied in [
+            home.join(".cargo"),
+            home.join(".cargo/bin"),
+            home.join(".rustup"),
+            home.join(".npm"),
+            home.join("go"),
+        ] {
+            assert!(!profile.contains(&subpath(&denied)), "{}", denied.display());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn landlock_keeps_toolchain_bin_folders_read_only() {
+        let (_directory, home) = fake_toolchain_home();
+        let workspace = tempfile::tempdir().expect("workspace");
+        let env = fake_env(&home, &[home.join(".cargo/bin")]);
+        prepare_toolchain_caches_with(&env);
+        let (writable, _) = split_writable_paths(workspace.path(), &env);
+        let result = std::thread::spawn(move || {
+            let enforced = restrict_current_thread(&writable, &[]).expect("ruleset");
+            let write = |relative: &str| std::fs::write(home.join(relative), "x").is_ok();
+            let open_lock = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(home.join(".cargo/.package-cache"))
+                .is_ok();
+            (
+                enforced,
+                [
+                    write(".cargo/registry/index-entry"),
+                    write(".cargo/git/checkout"),
+                    write(".npm/_cacache/content"),
+                    write("go/pkg/mod/module"),
+                    open_lock,
+                ],
+                [
+                    write(".cargo/bin/cargo"),
+                    write(".cargo/config.toml"),
+                    write(".cargo/env"),
+                    write(".rustup/toolchains/stable/bin/rustc"),
+                    write(".npm/_npx/package"),
+                    write("go/bin/tool"),
+                    write(".local/bin/tool"),
+                ],
+            )
+        })
+        .join()
+        .expect("thread");
+        let (enforced, allowed, refused) = result;
+        if !enforced {
+            return;
+        }
+        assert_eq!(allowed, [true; 5], "cache writes and the Cargo lock work");
+        assert_eq!(
+            refused, [false; 7],
+            "bin and install folders stay read-only"
+        );
     }
 
     #[cfg(target_os = "linux")]
