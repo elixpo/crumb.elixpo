@@ -147,8 +147,8 @@ pub(crate) enum Event {
         id: String,
     },
     /// The whole payload of a dispatch the inbound service decodes itself
-    /// (`events::parse_dispatch`): READY, MESSAGE_CREATE, INTERACTION_CREATE
-    /// and THREAD_CREATE. It follows the typed event for the same dispatch.
+    /// (`events::parse_dispatch`): READY, `MESSAGE_CREATE`, `INTERACTION_CREATE`
+    /// and `THREAD_CREATE`. It follows the typed event for the same dispatch.
     Raw(RawDispatch),
 }
 
@@ -244,7 +244,8 @@ pub(crate) struct Session {
     token: BotToken,
     intents: u64,
     seq: Option<u64>,
-    session_id: Option<String>,
+    /// The Gateway `session_id` from READY.
+    id: Option<String>,
     resume_url: Option<String>,
     awaiting_ack: bool,
 }
@@ -266,7 +267,7 @@ impl Session {
             token,
             intents: INTENTS,
             seq: None,
-            session_id: None,
+            id: None,
             resume_url: None,
             awaiting_ack: false,
         }
@@ -274,7 +275,7 @@ impl Session {
 
     /// Whether the next connection can RESUME instead of IDENTIFY.
     pub(crate) fn can_resume(&self) -> bool {
-        self.session_id.is_some() && self.resume_url.is_some()
+        self.id.is_some() && self.resume_url.is_some()
     }
 
     /// The URL for the next connection: the session's resume URL when it
@@ -294,7 +295,7 @@ impl Session {
 
     fn forget(&mut self) {
         self.seq = None;
-        self.session_id = None;
+        self.id = None;
         self.resume_url = None;
     }
 
@@ -309,7 +310,7 @@ impl Session {
     }
 
     fn hello_reply(&self) -> Outgoing {
-        match (&self.session_id, self.can_resume()) {
+        match (&self.id, self.can_resume()) {
             (Some(session_id), true) => Outgoing::new(
                 6,
                 &Payload {
@@ -399,7 +400,7 @@ impl Session {
     fn dispatch(&mut self, name: &str, data: &Value) -> Option<Event> {
         match name {
             "READY" => {
-                self.session_id = string(data, "session_id");
+                self.id = string(data, "session_id");
                 self.resume_url = string(data, "resume_gateway_url");
                 let user = data.get("user").unwrap_or(&Value::Null);
                 Some(Event::Ready {
@@ -616,10 +617,10 @@ pub(crate) async fn drive<T: Transport>(
             }
             continue;
         }
-        let Some(step) = steps.pop_front() else {
+        let Some(next_step) = steps.pop_front() else {
             continue;
         };
-        match step {
+        match next_step {
             Step::Send(frame) => {
                 if !transport.send(frame.text()).await {
                     let end = match session.on_close(None) {
@@ -1147,9 +1148,9 @@ mod tests {
     }
 
     impl Transport for FakeTransport {
-        async fn send(&mut self, text: &str) -> bool {
+        fn send(&mut self, text: &str) -> impl Future<Output = bool> {
             self.sent.push(text.to_owned());
-            true
+            std::future::ready(true)
         }
 
         async fn next(&mut self) -> Incoming {

@@ -139,7 +139,7 @@ pub(crate) fn run(
     stop: watch::Receiver<bool>,
     start: &Path,
     mut on_update: impl FnMut(&Update) + Send,
-    notify: Notify,
+    notify: &Notify,
 ) -> Result<(), String> {
     let bridge = Arc::new(RestBridge::new(token.clone()).map_err(|error| format!("{error:#}"))?);
     let project = Project::find(start);
@@ -150,7 +150,7 @@ pub(crate) fn run(
         start,
         &project.crumb_dir,
         relay_watch,
-        crate::discord_relay::shell::notify_report(Arc::clone(&notify)),
+        crate::discord_relay::shell::notify_report(Arc::clone(notify)),
     )
     .unzip();
     let router: Arc<dyn RouteDecision> = match &link {
@@ -162,7 +162,7 @@ pub(crate) fn run(
         start,
         &project,
         router,
-        Arc::clone(&notify),
+        Arc::clone(notify),
     ));
     let runner_error = Arc::new(Mutex::new(None::<String>));
     let (events, source) = mpsc::channel::<InboundEvent>();
@@ -170,7 +170,7 @@ pub(crate) fn run(
         Arc::clone(&service),
         project.root.clone(),
         source,
-        Arc::clone(&notify),
+        Arc::clone(notify),
         Arc::clone(&runner_error),
     )?;
     let runtime = super::command::runtime().map_err(|error| format!("{error:#}"))?;
@@ -190,7 +190,7 @@ pub(crate) fn run(
                 if let Update::Event(Event::Raw(raw)) = &update {
                     if let Some(event) = parse_dispatch(&raw.name, &raw.data) {
                         if let InboundEvent::Ready { application_id, .. } = &event {
-                            register_commands_once(&bridge, application_id, &notify);
+                            register_commands_once(&bridge, application_id, notify);
                         }
                         let _ = events.send(event);
                     }

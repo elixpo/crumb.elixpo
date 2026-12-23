@@ -533,9 +533,15 @@ mod tests {
     }
 
     impl RotatingAccounts {
+        /// `first` is the token Accounts accepts now; `refresh-N` means N
+        /// rotations already happened, so the next one issued is `refresh-N+1`.
         fn new(first: &str) -> Self {
+            let issued = first
+                .rsplit_once('-')
+                .and_then(|(_, count)| count.parse().ok())
+                .unwrap_or(0);
             Self {
-                valid: std::sync::Mutex::new((first.to_owned(), 0)),
+                valid: std::sync::Mutex::new((first.to_owned(), issued)),
             }
         }
 
@@ -639,7 +645,7 @@ mod tests {
         })
         .expect("retried with the rotated token")
         .expect("signed in");
-        assert_eq!(access.expose(), "access-1");
+        assert_eq!(access.expose(), "access-2");
         assert_eq!(
             store.get().expect("store").expect("saved").expose(),
             "refresh-2"

@@ -283,7 +283,7 @@ fn run_job(token: BotToken, stop: watch::Receiver<bool>) {
             stop,
             &workspace,
             |update| state().apply(update),
-            notify,
+            &notify,
         ),
         Err(error) => Err(error.to_string()),
     };
@@ -314,10 +314,7 @@ fn stop() -> bool {
 
 /// Prefixes the prompt status with a badge while notices wait.
 pub(crate) fn decorate_status(status: &str) -> Cow<'_, str> {
-    let waiting = STATE
-        .try_lock()
-        .map(|state| state.pending.len())
-        .unwrap_or(0);
+    let waiting = STATE.try_lock().map_or(0, |state| state.pending.len());
     if waiting == 0 {
         Cow::Borrowed(status)
     } else {

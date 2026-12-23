@@ -204,10 +204,14 @@ mod tests {
             assert!(!name.contains("token"), "{name}");
             // Windows locks are mandatory: the held `.lock` files are empty
             // and cannot be read, so only the info files are checked.
-            if !name.ends_with(".json") {
+            let path = entry.path();
+            if !path
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("json"))
+            {
                 continue;
             }
-            let body = fs::read_to_string(entry.path()).expect("read");
+            let body = fs::read_to_string(&path).expect("read");
             assert!(!body.contains("token"), "{body}");
         }
     }

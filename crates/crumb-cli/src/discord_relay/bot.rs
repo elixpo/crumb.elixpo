@@ -8,7 +8,7 @@
 //!
 //! - The inbound service (`discord_inbound`) decides who is routed: someone
 //!   who is neither the owner nor in `allowed_users`, mentioning the bot in
-//!   a listed server and allowed channel, or DMing it. It asks the
+//!   a listed server and allowed channel, or sending it a DM. It asks the
 //!   [`RouteDecision`] hook, which [`RelayRouter`] implements: the message
 //!   becomes a `route` with recent context. `route_result` then gets 👀
 //!   (`delivered`) or one short reply, rate limited per person (`offline`,
@@ -776,13 +776,8 @@ impl<D: BotDiscord> BotCore<D> {
                     .await;
                 return;
             }
-            DraftAction::Edited => match press.text.as_deref().filter(|text| postable(text)) {
-                Some(text) => (
-                    update_answer("Edited. Your Crumb is posting it."),
-                    ButtonAction::Edit,
-                    Some(text.to_owned()),
-                ),
-                None => {
+            DraftAction::Edited => {
+                let Some(text) = press.text.as_deref().filter(|text| postable(text)) else {
                     self.discord
                         .answer(
                             press,
@@ -790,8 +785,13 @@ impl<D: BotDiscord> BotCore<D> {
                         )
                         .await;
                     return;
-                }
-            },
+                };
+                (
+                    update_answer("Edited. Your Crumb is posting it."),
+                    ButtonAction::Edit,
+                    Some(text.to_owned()),
+                )
+            }
         };
         self.discord.answer(press, &answer).await;
         self.send(Message::Button {
@@ -1059,17 +1059,25 @@ mod tests {
     }
 
     impl BotDiscord for Arc<FakeDiscord> {
-        async fn context(&self, channel_id: &str, before: &str) -> Vec<ContextEntry> {
+        fn context(
+            &self,
+            channel_id: &str,
+            before: &str,
+        ) -> impl Future<Output = Vec<ContextEntry>> {
             self.log(format!("context {channel_id} {before}"));
-            vec![ContextEntry {
+            std::future::ready(vec![ContextEntry {
                 id: "119".to_owned(),
                 author_id: "300".to_owned(),
                 author_name: "bo".to_owned(),
                 content: "earlier".to_owned(),
-            }]
+            }])
         }
 
-        async fn create(&self, channel_id: &str, body: &Value) -> Result<String, String> {
+        fn create(
+            &self,
+            channel_id: &str,
+            body: &Value,
+        ) -> impl Future<Output = Result<String, String>> {
             assert_eq!(body["allowed_mentions"]["parse"], serde_json::json!([]));
             self.log(format!(
                 "reply {channel_id} {} {}",
@@ -1078,20 +1086,24 @@ mod tests {
                     .unwrap_or("-"),
                 body["content"].as_str().unwrap_or_default()
             ));
-            Ok("130".to_owned())
+            std::future::ready(Ok("130".to_owned()))
         }
 
         async fn react(&self, channel_id: &str, message_id: &str) {
             self.log(format!("react {channel_id} {message_id}"));
         }
 
-        async fn dm(&self, user_id: &str, body: &Value) -> Result<(String, String), String> {
+        fn dm(
+            &self,
+            user_id: &str,
+            body: &Value,
+        ) -> impl Future<Output = Result<(String, String), String>> {
             let custom_id = body["components"][0]["components"][0]["custom_id"]
                 .as_str()
                 .unwrap_or_default()
                 .to_owned();
             self.log(format!("dm {user_id} {custom_id}"));
-            Ok(("dm1".to_owned(), "dm2".to_owned()))
+            std::future::ready(Ok(("dm1".to_owned(), "dm2".to_owned())))
         }
 
         async fn delete(&self, channel_id: &str, message_id: &str) {
@@ -1495,7 +1507,10 @@ mod tests {
                 .core
                 .on_press(&press("666", &format!("crumb-relay:approve:{id}"), None)),
         );
-        assert!(fixture.drain().is_empty());
+        assert_eq!(
+            fixture.drain(),
+            [] as [crate::discord_relay::protocol::Message; 0]
+        );
         assert!(fixture.calls().contains(&"answer 1 type 4".to_owned()));
         // Edit opens the form; submitting it sends `button` edit.
         block_on(
@@ -1540,7 +1555,10 @@ mod tests {
                 .core
                 .on_press(&press("200", &format!("crumb-relay:approve:{id}"), None)),
         );
-        assert!(fixture.drain().is_empty());
+        assert_eq!(
+            fixture.drain(),
+            [] as [crate::discord_relay::protocol::Message; 0]
+        );
     }
 
     #[test]
@@ -1581,6 +1599,6 @@ mod tests {
         assert!(rules.check_post(None, "100000000000000222").is_ok());
         let empty = ConfigRules::new(Arc::new(Fixed("{}".to_owned())));
         assert!(empty.check_post(None, "100000000000000222").is_err());
-        assert!(empty.listed_guilds().is_empty());
+        assert_eq!(empty.listed_guilds(), [] as [String; 0]);
     }
 }

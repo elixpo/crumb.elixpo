@@ -22,7 +22,8 @@ use crate::discord::config::DiscordConfig;
 /// What [`InboundSource::next_event`] found.
 #[derive(Debug)]
 pub enum Next {
-    Event(InboundEvent),
+    /// Boxed: an event is far larger than the other variants.
+    Event(Box<InboundEvent>),
     /// Nothing arrived in time; the service uses the pause for digests.
     Idle,
     /// The connection is closed for good.
@@ -39,7 +40,7 @@ pub trait InboundSource {
 impl InboundSource for Receiver<InboundEvent> {
     fn next_event(&mut self, timeout: Duration) -> Next {
         match self.recv_timeout(timeout) {
-            Ok(event) => Next::Event(event),
+            Ok(event) => Next::Event(Box::new(event)),
             Err(RecvTimeoutError::Timeout) => Next::Idle,
             Err(RecvTimeoutError::Disconnected) => Next::Closed,
         }

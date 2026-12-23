@@ -386,7 +386,7 @@ fn serve(writer: &mut dyn Write) -> Result<()> {
         let time = chrono::Local::now().format("%H:%M:%S");
         let _ = writeln!(io::stdout().lock(), "{time} {}", super::one_line(text, 300));
     });
-    match bot::run(token, instance, stop, &workspace, log, notify) {
+    match bot::run(token, instance, stop, &workspace, log, &notify) {
         Ok(()) => {
             writeln!(writer, "Discord: stopped.")?;
             Ok(())

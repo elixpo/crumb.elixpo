@@ -353,7 +353,7 @@ fn trigger_rules_for_mentions_and_dms() {
     assert!(job_for(&harness, InboundEvent::Message(from_bot)).is_none());
     assert!(job_for(&harness, mention(BOT, Some(G1))).is_none());
     // Nothing was said to anyone.
-    assert!(harness.channel.calls().is_empty());
+    assert_eq!(harness.channel.calls(), [] as [Call; 0]);
 }
 
 #[test]
@@ -441,7 +441,7 @@ fn a_relay_router_gets_strangers_and_its_own_presses_only() {
         vec![("m1".to_owned(), C1.to_owned())]
     );
     // Handled: the bot itself says nothing.
-    assert!(harness.channel.calls().is_empty());
+    assert_eq!(harness.channel.calls(), [] as [Call; 0]);
     // A relay button goes to the router, untouched by the draft handler.
     let _ = harness.service.handle_event(press(
         "i1",
@@ -449,7 +449,7 @@ fn a_relay_router_gets_strangers_and_its_own_presses_only() {
         "crumb-relay:approve:6f1c0a52-aaaa-4bbb",
     ));
     assert_eq!(relay.presses.lock().expect("presses").len(), 1);
-    assert!(harness.channel.calls().is_empty());
+    assert_eq!(harness.channel.calls(), [] as [Call; 0]);
     // A draft button still reaches the draft handler, which refuses a
     // stranger.
     let _ = harness
@@ -471,7 +471,7 @@ fn no_config_means_nothing_happens() {
     *harness.config.0.lock().expect("config") = None;
     assert!(job_for(&harness, mention(OWNER, Some(G1))).is_none());
     assert!(job_for(&harness, mention(OWNER, None)).is_none());
-    assert!(harness.channel.calls().is_empty());
+    assert_eq!(harness.channel.calls(), [] as [Call; 0]);
 }
 
 #[test]
@@ -590,13 +590,9 @@ fn approve_acknowledges_first_then_replies_without_pings_and_audits() {
         content_hash(body["content"].as_str().expect("content"))
     );
     assert_eq!(audit[0].message_id.as_deref(), Some("posted"));
-    assert!(
-        harness
-            .service
-            .store()
-            .pending(START)
-            .expect("pending")
-            .is_empty()
+    assert_eq!(
+        harness.service.store().pending(START).expect("pending"),
+        [] as [crate::discord_inbound::drafts::Draft; 0]
     );
 
     // A second press finds nothing to post.
@@ -672,13 +668,9 @@ fn reject_discards_without_posting() {
     };
     assert_eq!(response["data"]["components"], json!([]));
     assert!(!calls.iter().any(|call| matches!(call, Call::Post(..))));
-    assert!(
-        harness
-            .service
-            .store()
-            .pending(START)
-            .expect("pending")
-            .is_empty()
+    assert_eq!(
+        harness.service.store().pending(START).expect("pending"),
+        [] as [crate::discord_inbound::drafts::Draft; 0]
     );
     assert!(harness.audit.0.lock().expect("audit").is_empty());
 }

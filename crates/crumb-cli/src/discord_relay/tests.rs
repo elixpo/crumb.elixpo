@@ -160,7 +160,7 @@ fn answers_encode_as_the_protocol_shows() {
     );
 }
 
-fn route(content: &str, context: usize) -> Route {
+fn route(content: &str, entries: usize) -> Route {
     Route {
         request_id: request_id(),
         bot_user_id: "900".to_owned(),
@@ -172,7 +172,7 @@ fn route(content: &str, context: usize) -> Route {
         channel_name: Some("general".to_owned()),
         message_id: "120".to_owned(),
         content: content.to_owned(),
-        context: (0..context)
+        context: (0..entries)
             .map(|index| ContextEntry {
                 id: index.to_string(),
                 author_id: "300".to_owned(),
@@ -295,9 +295,9 @@ impl FakeTransport {
 }
 
 impl Transport for FakeTransport {
-    async fn send(&mut self, text: &str) -> bool {
+    fn send(&mut self, text: &str) -> impl Future<Output = bool> {
         self.sent.push(text.to_owned());
-        true
+        std::future::ready(true)
     }
 
     async fn next(&mut self) -> Incoming {

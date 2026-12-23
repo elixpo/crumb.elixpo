@@ -54,6 +54,10 @@ const RELAY_URL_VARIABLE: &str = "CRUMB_DISCORD_RELAY_URL";
 /// The relay settings from the `"discord"` object of
 /// `~/.crumb/settings.json`. All default to off.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each bool mirrors an independent on/off key in settings.json"
+)]
 pub(crate) struct RelaySettings {
     /// `discord.relay`: the owner's bot routes other people's messages to
     /// their own Crumb.

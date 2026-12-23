@@ -570,7 +570,7 @@ pub fn serve(
     loop {
         match source.next_event(DIGEST_INTERVAL) {
             Next::Event(event) => {
-                for work in service.handle_event(event) {
+                for work in service.handle_event(*event) {
                     service.enqueue(&jobs, work);
                 }
             }

@@ -63,7 +63,7 @@ pub(crate) struct DraftView {
     pub request_id: String,
     pub origin: String,
     pub text: String,
-    /// Waiting for a press on the buttons the bot DMed.
+    /// Waiting for a press on the buttons the bot sent in a DM.
     pub in_discord: bool,
 }
 
@@ -715,7 +715,10 @@ mod tests {
                         == "Bot 900 in Crumb fans/#general wants to send you mentions. Allow? [y/N]"
         ));
         // Asked once: a second event is only held.
-        assert!(core.on_relay(event(R2, "900")).is_empty());
+        assert_eq!(
+            core.on_relay(event(R2, "900")),
+            [] as [crate::discord_relay::user::UserAction; 0]
+        );
         let denied = core.on_consent("900", false);
         assert_eq!(denied, vec![cancel(R1), cancel(R2)]);
         // Later events from a denied bot are refused at once.
@@ -847,26 +850,26 @@ mod tests {
         let mut core = UserCore::new(allowed("900"), true, false);
         let started = core.on_relay(event(R1, "900"));
         run_turns(&mut core, started);
-        assert!(
+        assert_eq!(
             core.on_relay(Message::Button {
                 request_id: R1.to_owned(),
                 action: ButtonAction::Approve,
                 text: None,
-            })
-            .is_empty()
+            }),
+            [] as [crate::discord_relay::user::UserAction; 0]
         );
         // Removing the bot from the list stops presses too.
         let mut core = UserCore::new(allowed("900"), true, true);
         let started = core.on_relay(event(R2, "900"));
         run_turns(&mut core, started);
         core.set_allowed(AllowList::default());
-        assert!(
+        assert_eq!(
             core.on_relay(Message::Button {
                 request_id: R2.to_owned(),
                 action: ButtonAction::Approve,
                 text: None,
-            })
-            .is_empty()
+            }),
+            [] as [crate::discord_relay::user::UserAction; 0]
         );
     }
 
