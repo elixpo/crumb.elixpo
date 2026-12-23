@@ -735,7 +735,7 @@ fn find_pull_request(
     for repo in &repos {
         let data = github_graphql(
             BRANCH_QUERY,
-            json!({"owner": repo.owner, "name": repo.name, "branch": head}),
+            &json!({"owner": repo.owner, "name": repo.name, "branch": head}),
             limits,
             cancellation,
         )?;
@@ -773,7 +773,7 @@ fn gather(options: &Options, context: &mut InputContext<'_>) -> Result<bool> {
         find_pull_request(context.cwd, options.target.as_ref(), limits, &cancellation)?;
     let data = github_graphql(
         PULL_REQUEST_QUERY,
-        json!({"owner": repo.owner, "name": repo.name, "number": number}),
+        &json!({"owner": repo.owner, "name": repo.name, "number": number}),
         limits,
         &cancellation,
     )?;
@@ -923,7 +923,7 @@ mod tests {
         let default = select(&pull.threads, &Options::default());
         assert_eq!(default.tasks.len(), 2);
         assert_eq!(default.outdated.len(), 1);
-        assert!(default.resolved.is_empty());
+        assert_eq!(default.resolved, Vec::<&Thread>::new());
         assert_eq!(default.hidden_resolved, 1);
 
         let all = Options {
@@ -933,7 +933,7 @@ mod tests {
         };
         let all = select(&pull.threads, &all);
         assert_eq!(all.tasks.len(), 3);
-        assert!(all.outdated.is_empty());
+        assert_eq!(all.outdated, Vec::<&Thread>::new());
         assert_eq!(all.resolved.len(), 1);
         assert_eq!(all.hidden_resolved, 0);
     }

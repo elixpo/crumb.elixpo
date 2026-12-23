@@ -30,7 +30,7 @@ const MAX_ERROR_CHARS: usize = 300;
 /// errors without any data.
 pub fn github_graphql(
     query: &str,
-    variables: Value,
+    variables: &Value,
     limits: GitHubIssueLimits,
     cancellation: &CancellationToken,
 ) -> Result<Value> {
