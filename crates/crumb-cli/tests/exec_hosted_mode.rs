@@ -1,0 +1,258 @@
+//! End-to-end hosted `crumb exec`: a mock OpenAI-compatible endpoint asks
+//! for one shell command, the approval is answered on stdin, the turn
+//! finishes, nothing is written to the home folder, and the session
+//! resumes from the two folders alone.
+
+#![cfg(unix)]
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::Duration;
+
+use serde_json::Value;
+
+const TOOL_CALL: &str = concat!(
+    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",",
+    "\"type\":\"function\",\"function\":{\"name\":\"run_shell\",",
+    "\"arguments\":\"{\\\"command\\\":\\\"echo hosted-ok\\\"}\"}}]},\"finish_reason\":null}]}\n\n",
+    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+    "data: [DONE]\n\n",
+);
+
+const ANSWER: &str = concat!(
+    "data: {\"choices\":[{\"delta\":{\"content\":\"The command printed hosted-ok.\"},",
+    "\"finish_reason\":null}]}\n\n",
+    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],",
+    "\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":6}}\n\n",
+    "data: [DONE]\n\n",
+);
+
+/// Answers every chat request: a tool call until the conversation holds a
+/// tool result, then a final answer.
+fn mock_endpoint() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let address = listener.local_addr().expect("address");
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            thread::spawn(move || answer(stream));
+        }
+    });
+    format!("http://{address}/v1")
+}
+
+fn answer(mut stream: TcpStream) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+    let mut length = 0_usize;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+            return;
+        }
+        if line == "\r\n" {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':')
+            && name.eq_ignore_ascii_case("content-length")
+        {
+            length = value.trim().parse().unwrap_or(0);
+        }
+    }
+    let mut body = vec![0_u8; length];
+    if reader.read_exact(&mut body).is_err() {
+        return;
+    }
+    let body = String::from_utf8_lossy(&body);
+    let events = if body.contains("\"role\":\"tool\"") {
+        ANSWER
+    } else {
+        TOOL_CALL
+    };
+    let _ = write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{events}",
+        events.len()
+    );
+}
+
+struct Folders {
+    _root: tempfile::TempDir,
+    home: PathBuf,
+    workspace: PathBuf,
+    state: PathBuf,
+}
+
+fn folders() -> Folders {
+    let root = tempfile::tempdir().expect("temp dir");
+    let home = root.path().join("home");
+    let workspace = root.path().join("work");
+    let state = root.path().join("state");
+    for dir in [&home, &workspace] {
+        std::fs::create_dir_all(dir).expect("dir");
+    }
+    std::fs::write(workspace.join("README.md"), "fixture\n").expect("file");
+    Folders {
+        _root: root,
+        home,
+        workspace,
+        state,
+    }
+}
+
+/// Runs one hosted turn, allowing each approval once on stdin. Returns
+/// every stdout line.
+fn hosted_turn(folders: &Folders, endpoint: &str, resume: Option<&str>) -> Vec<Value> {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_crumb"));
+    command
+        .current_dir(&folders.workspace)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", &folders.home)
+        .env("CRUMB_EXEC_BASE_URL", endpoint)
+        .env("CRUMB_EXEC_PROTOCOL", "openai_completions")
+        .args(["exec", "--stream-json", "--input-format", "stream-json"])
+        .args(["--approvals", "always-ask", "--approval-timeout", "60"])
+        .arg("--state-dir")
+        .arg(&folders.state)
+        // The test checks the protocol, whether or not this kernel has Landlock.
+        .arg("--allow-unconfined")
+        .args(["--model", "exec/mock"]);
+    if let Some(session) = resume {
+        command.args(["--resume", session]);
+    }
+    let mut child = command
+        .args(["--", "Run echo hosted-ok and tell me what it printed."])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("crumb starts");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let stdout = BufReader::new(child.stdout.take().expect("stdout"));
+    let mut lines = Vec::new();
+    for line in stdout.lines() {
+        let line: Value = serde_json::from_str(&line.expect("a line")).expect("JSON");
+        if line["type"] == "approval_required" {
+            let id = line["id"].as_str().expect("an id");
+            writeln!(
+                stdin,
+                "{{\"type\":\"approval\",\"id\":\"{id}\",\"decision\":\"allow_once\"}}"
+            )
+            .expect("answer written");
+            stdin.flush().expect("flushed");
+        }
+        lines.push(line);
+    }
+    drop(stdin);
+    let status = child.wait().expect("crumb exits");
+    assert!(status.success(), "crumb exec failed: {lines:?}");
+    lines
+}
+
+fn entries(dir: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(dir)
+        .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
+        .unwrap_or_default()
+}
+
+fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).expect("dir");
+    for entry in std::fs::read_dir(from).expect("read").flatten() {
+        let target = to.join(entry.file_name());
+        if entry.file_type().expect("type").is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else if entry.file_type().expect("type").is_file() {
+            std::fs::copy(entry.path(), &target).expect("copy");
+        }
+    }
+}
+
+#[test]
+fn a_hosted_turn_asks_once_finishes_and_resumes_from_two_folders() {
+    let endpoint = mock_endpoint();
+    let folders = folders();
+    let lines = hosted_turn(&folders, &endpoint, None);
+
+    assert_eq!(lines[0]["type"], "started");
+    assert_eq!(lines[1]["type"], "sandbox", "{lines:?}");
+    let asked: Vec<&Value> = lines
+        .iter()
+        .filter(|line| line["type"] == "approval_required")
+        .collect();
+    assert_eq!(asked.len(), 1, "{lines:?}");
+    assert_eq!(asked[0]["name"], "run_shell");
+    assert_eq!(asked[0]["tool_id"], "call_1");
+    assert_eq!(asked[0]["detail"], "echo hosted-ok");
+    let result = lines.last().expect("a result");
+    assert_eq!(result["type"], "result");
+    assert_eq!(result["outcome"], "completed", "{lines:?}");
+    let session = result["session_id"].as_str().expect("a session").to_owned();
+
+    assert!(
+        entries(&folders.home).is_empty(),
+        "hosted mode wrote to the home folder: {:?}",
+        entries(&folders.home)
+    );
+    assert!(folders.workspace.join(".crumb").is_dir());
+    assert!(folders.state.is_dir());
+
+    // A fresh machine: only the workspace's .crumb/ and the state folder
+    // come along, at the same paths.
+    let saved = tempfile::tempdir().expect("temp dir");
+    copy_tree(
+        &folders.workspace.join(".crumb"),
+        &saved.path().join("crumb"),
+    );
+    copy_tree(&folders.state, &saved.path().join("state"));
+    std::fs::remove_dir_all(&folders.workspace).expect("removed");
+    std::fs::remove_dir_all(&folders.state).expect("removed");
+    std::fs::create_dir_all(&folders.workspace).expect("dir");
+    std::fs::write(folders.workspace.join("README.md"), "fixture\n").expect("file");
+    copy_tree(
+        &saved.path().join("crumb"),
+        &folders.workspace.join(".crumb"),
+    );
+    copy_tree(&saved.path().join("state"), &folders.state);
+
+    let resumed = hosted_turn(&folders, &endpoint, Some(&session));
+    assert_eq!(resumed[0]["session_id"], session.as_str());
+    let result = resumed.last().expect("a result");
+    assert_eq!(result["type"], "result");
+    assert_eq!(result["session_id"], session.as_str());
+    assert_eq!(result["outcome"], "completed", "{resumed:?}");
+    assert!(entries(&folders.home).is_empty());
+}
+
+#[test]
+fn a_closed_stdin_denies_the_approval_and_the_turn_still_ends_with_result() {
+    let endpoint = mock_endpoint();
+    let folders = folders();
+    let output = Command::new(env!("CARGO_BIN_EXE_crumb"))
+        .current_dir(&folders.workspace)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", &folders.home)
+        .env("CRUMB_EXEC_BASE_URL", &endpoint)
+        .env("CRUMB_STATE_DIR", &folders.state)
+        .args(["exec", "--stream-json", "--input-format", "stream-json"])
+        .args(["--approvals", "always-ask", "--allow-unconfined"])
+        .args(["--model", "exec/mock", "--", "Run echo hosted-ok."])
+        .stdin(Stdio::null())
+        .output()
+        .expect("crumb runs");
+    let lines: Vec<Value> = String::from_utf8(output.stdout)
+        .expect("UTF-8")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("JSON"))
+        .collect();
+    let finished = lines
+        .iter()
+        .find(|line| line["type"] == "tool_finished" && line["name"] == "run_shell")
+        .expect("the shell call finished");
+    assert_eq!(finished["success"], false, "{lines:?}");
+    assert_eq!(lines.last().expect("a line")["type"], "result");
+    assert!(entries(&folders.home).is_empty());
+}

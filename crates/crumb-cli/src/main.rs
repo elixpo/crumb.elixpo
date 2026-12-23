@@ -11927,7 +11927,7 @@ fn configure_plugin(command: &str, cwd: &Path, writer: &mut dyn Write) -> Result
 const MAX_PROFILE_IMPORT_BYTES: u64 = 64 * 1024;
 
 fn show_profile(command: &str, cwd: &Path, writer: &mut dyn Write) -> Result<()> {
-    let store = ProfileStore::discover()?;
+    let store = hosted::profile_store()?;
     let (_, project_root) = agent_config_location(cwd);
     let selection = ProfileSelectionStore::for_project(&project_root);
     show_profile_with_stores(command, cwd, &store, &selection, writer)
@@ -12621,7 +12621,7 @@ const fn confidence_name(confidence: EdgeConfidence) -> &'static str {
 
 fn show_memory(command: &str, cwd: &Path, writer: &mut dyn Write) -> Result<()> {
     let (_, project_root) = agent_config_location(cwd);
-    let memory = MemorySet::discover(&project_root)?;
+    let memory = hosted::memory_set(&project_root)?;
     match command {
         "/memory" | "/memory status" => show_memory_status(&memory, writer),
         "/memory show" => {
@@ -16162,7 +16162,7 @@ fn selected_profile_id(cwd: &Path) -> Option<String> {
         .load()
         .ok()?
         .profile_id?;
-    ProfileStore::discover().ok()?.load(&selection).ok()?;
+    hosted::profile_store().ok()?.load(&selection).ok()?;
     Some(selection)
 }
 
