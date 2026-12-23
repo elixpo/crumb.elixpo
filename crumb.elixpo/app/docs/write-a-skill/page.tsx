@@ -45,9 +45,9 @@ license: MIT
     </ul>
 
     <h2 id="try">Try it</h2>
-    <p>Register the skill, turn it on, then call it by name:</p>
-    <Code>{'/skills add release-notes .crumb/skills/release-notes\n/skills load release-notes\n@skill:release-notes draft notes for the next release'}</Code>
-    <p>Registered skills stay off until you load them, and Crumb only reads the file in a turn that uses it.</p>
+    <p>With the folder in <code>.crumb/skills/</code>, check that Crumb found it, then call it by name:</p>
+    <Code>{'/skills\n/skills show release-notes\n@skill:release-notes draft notes for the next release'}</Code>
+    <p>The agent also sees the skill&apos;s name and description in every turn and loads it on its own when a request fits. Crumb only reads the whole file in a turn that uses it.</p>
 
     <h2 id="share">Share it</h2>
     <p>Send your skill to <a href={REPO} target="_blank" rel="noreferrer">Crumb&apos;s repository</a> as a pull request. There are two places it can go:</p>
