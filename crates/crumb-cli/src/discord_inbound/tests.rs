@@ -12,7 +12,8 @@ use super::events::{
 };
 use super::ports::{
     Clock, ContextMessage, ContextReader, DraftChannel, InboundConfigSource, OWNER_ONLY_REPLY,
-    OwnerOnly, PostAudit, PostRecord, SentMessage,
+    OwnerOnly, PostAudit, PostRecord, RouteDecision, RouteKind, RouteOutcome, RouteRequest,
+    SentMessage,
 };
 use super::runner::{TurnRequest, TurnRunner};
 use super::terminal::{DraftDesk, discord_subcommand};
@@ -205,6 +206,10 @@ struct Harness {
 }
 
 fn harness_with(config: &str, fail_posts: bool) -> Harness {
+    harness_routed(config, fail_posts, Arc::new(OwnerOnly))
+}
+
+fn harness_routed(config: &str, fail_posts: bool, router: Arc<dyn RouteDecision>) -> Harness {
     let workspace = tempfile::tempdir().expect("workspace");
     let channel = Arc::new(FakeChannel {
         fail_posts,
@@ -224,7 +229,7 @@ fn harness_with(config: &str, fail_posts: bool) -> Harness {
             audit: audit.clone(),
             clock: clock.clone(),
             store: DraftStore::in_workspace(workspace.path()),
-            router: Arc::new(OwnerOnly),
+            router,
             notify: Arc::new(|_: &str| {}),
             ledger: workspace.path().join(".crumb/discord/digests.json"),
         },
@@ -348,7 +353,7 @@ fn trigger_rules_for_mentions_and_dms() {
     assert!(job_for(&harness, InboundEvent::Message(from_bot)).is_none());
     assert!(job_for(&harness, mention(BOT, Some(G1))).is_none());
     // Nothing was said to anyone.
-    assert!(harness.channel.calls().is_empty());
+    assert_eq!(harness.channel.calls(), [] as [Call; 0]);
 }
 
 #[test]
@@ -392,13 +397,81 @@ fn strangers_go_to_the_route_hook_once_an_hour() {
     assert_eq!(harness.channel.calls().len(), 2);
 }
 
+/// Stands in for the relay: takes every routed message and the presses on
+/// its own `crumb-relay:` buttons.
+#[derive(Default)]
+struct RelayLike {
+    routed: Mutex<Vec<(String, String)>>,
+    presses: Mutex<Vec<String>>,
+}
+
+impl RouteDecision for RelayLike {
+    fn route(&self, request: &RouteRequest) -> RouteOutcome {
+        if let RouteKind::Message { message_id, .. } = &request.kind {
+            self.routed
+                .lock()
+                .expect("routed")
+                .push((message_id.clone(), request.home_channel.clone()));
+        }
+        RouteOutcome::Handled
+    }
+
+    fn component(&self, interaction: &Interaction) -> bool {
+        let InteractionKind::Button { custom_id } = &interaction.kind else {
+            return false;
+        };
+        let ours = custom_id.starts_with("crumb-relay:");
+        if ours {
+            self.presses
+                .lock()
+                .expect("presses")
+                .push(custom_id.clone());
+        }
+        ours
+    }
+}
+
+#[test]
+fn a_relay_router_gets_strangers_and_its_own_presses_only() {
+    let relay = Arc::new(RelayLike::default());
+    let harness = harness_routed(&config_text(""), false, relay.clone());
+    assert!(job_for(&harness, mention(STRANGER, Some(G1))).is_none());
+    assert_eq!(
+        *relay.routed.lock().expect("routed"),
+        vec![("m1".to_owned(), C1.to_owned())]
+    );
+    // Handled: the bot itself says nothing.
+    assert_eq!(harness.channel.calls(), [] as [Call; 0]);
+    // A relay button goes to the router, untouched by the draft handler.
+    let _ = harness.service.handle_event(press(
+        "i1",
+        STRANGER,
+        "crumb-relay:approve:6f1c0a52-aaaa-4bbb",
+    ));
+    assert_eq!(relay.presses.lock().expect("presses").len(), 1);
+    assert_eq!(harness.channel.calls(), [] as [Call; 0]);
+    // A draft button still reaches the draft handler, which refuses a
+    // stranger.
+    let _ = harness
+        .service
+        .handle_event(press("i2", STRANGER, "crumb:draft:approve:abcdef012345"));
+    assert_eq!(relay.presses.lock().expect("presses").len(), 1);
+    assert!(matches!(
+        harness.channel.calls().as_slice(),
+        [Call::Respond(id, _)] if id == "i2"
+    ));
+    // The owner is never routed.
+    assert!(job_for(&harness, mention(OWNER, Some(G1))).is_some());
+    assert_eq!(relay.routed.lock().expect("routed").len(), 1);
+}
+
 #[test]
 fn no_config_means_nothing_happens() {
     let harness = harness();
     *harness.config.0.lock().expect("config") = None;
     assert!(job_for(&harness, mention(OWNER, Some(G1))).is_none());
     assert!(job_for(&harness, mention(OWNER, None)).is_none());
-    assert!(harness.channel.calls().is_empty());
+    assert_eq!(harness.channel.calls(), [] as [Call; 0]);
 }
 
 #[test]
@@ -517,13 +590,9 @@ fn approve_acknowledges_first_then_replies_without_pings_and_audits() {
         content_hash(body["content"].as_str().expect("content"))
     );
     assert_eq!(audit[0].message_id.as_deref(), Some("posted"));
-    assert!(
-        harness
-            .service
-            .store()
-            .pending(START)
-            .expect("pending")
-            .is_empty()
+    assert_eq!(
+        harness.service.store().pending(START).expect("pending"),
+        [] as [crate::discord_inbound::drafts::Draft; 0]
     );
 
     // A second press finds nothing to post.
@@ -599,13 +668,9 @@ fn reject_discards_without_posting() {
     };
     assert_eq!(response["data"]["components"], json!([]));
     assert!(!calls.iter().any(|call| matches!(call, Call::Post(..))));
-    assert!(
-        harness
-            .service
-            .store()
-            .pending(START)
-            .expect("pending")
-            .is_empty()
+    assert_eq!(
+        harness.service.store().pending(START).expect("pending"),
+        [] as [crate::discord_inbound::drafts::Draft; 0]
     );
     assert!(harness.audit.0.lock().expect("audit").is_empty());
 }

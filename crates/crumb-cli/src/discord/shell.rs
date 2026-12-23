@@ -170,6 +170,11 @@ impl State {
     }
 }
 
+/// Queues a notice for the prompt, from the Discord relay roles.
+pub(crate) fn push_notice(text: String) {
+    state().notify(text);
+}
+
 /// Whether `CRUMB_DISCORD` turns the background job off for this session.
 fn disabled_by_environment(value: Option<&str>) -> bool {
     value.is_some_and(|value| {
@@ -191,6 +196,9 @@ pub(crate) fn autostart_once() {
         let spawned = thread::Builder::new()
             .name("crumb-discord-start".to_owned())
             .spawn(|| {
+                // The relay's user role (`discord.receive`) runs whether or
+                // not this computer also runs a bot.
+                crate::discord_relay::shell::start_user_role("shell", true);
                 if !store::autostart() {
                     return;
                 }
@@ -275,7 +283,7 @@ fn run_job(token: BotToken, stop: watch::Receiver<bool>) {
             stop,
             &workspace,
             |update| state().apply(update),
-            notify,
+            &notify,
         ),
         Err(error) => Err(error.to_string()),
     };
@@ -306,10 +314,7 @@ fn stop() -> bool {
 
 /// Prefixes the prompt status with a badge while notices wait.
 pub(crate) fn decorate_status(status: &str) -> Cow<'_, str> {
-    let waiting = STATE
-        .try_lock()
-        .map(|state| state.pending.len())
-        .unwrap_or(0);
+    let waiting = STATE.try_lock().map_or(0, |state| state.pending.len());
     if waiting == 0 {
         Cow::Borrowed(status)
     } else {
@@ -386,7 +391,11 @@ fn recent_line(event: &RecentEvent) -> String {
 /// Fails when writing or saving the setting fails.
 pub(crate) fn handle_command(command: &str, writer: &mut dyn Write) -> Result<()> {
     match command.trim().strip_prefix("/discord").map(str::trim) {
-        Some("" | "status") => command::status(writer, Some(shell_line())),
+        Some("" | "status") => {
+            command::status(writer, Some(shell_line()))?;
+            writeln!(writer, "{}", crate::discord_relay::shell::status_line())?;
+            Ok(())
+        }
         Some("on") => {
             store::set_autostart(true)?;
             match store::load_token()? {
@@ -416,6 +425,7 @@ pub(crate) fn handle_command(command: &str, writer: &mut dyn Write) -> Result<()
         }
         Some("off") => {
             store::set_autostart(false)?;
+            crate::discord_relay::shell::stop_user_role();
             let stopped = stop();
             writeln!(
                 writer,
@@ -430,13 +440,21 @@ pub(crate) fn handle_command(command: &str, writer: &mut dyn Write) -> Result<()
         }
         Some(rest) => {
             let words: Vec<&str> = rest.split_whitespace().collect();
+            // Relay drafts (`r1`, `r2`, …) and `/discord bots` first; the
+            // project's own drafts otherwise.
+            if crate::discord_relay::shell::handle_command(&words, writer)? {
+                return Ok(());
+            }
             match command::drafts(&words) {
                 Some(Ok(text)) => writeln!(writer, "{text}")?,
                 Some(Err(error)) => writeln!(writer, "◆ {error:#}")?,
                 None => writeln!(
                     writer,
-                    "usage: /discord [status|on|off|recent|drafts|draft ID|approve ID|reject ID]"
+                    "usage: /discord [status|on|off|recent|bots|drafts|draft ID|approve ID|reject ID|edit rN TEXT]"
                 )?,
+            }
+            if words.first() == Some(&"drafts") {
+                crate::discord_relay::shell::list_drafts(writer)?;
             }
             Ok(())
         }

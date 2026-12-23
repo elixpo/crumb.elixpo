@@ -252,11 +252,11 @@ fn a_mention_becomes_an_approved_post_with_an_audit_line() {
     assert_eq!(body["content"], ANSWER);
     assert_eq!(body["allowed_mentions"], json!({"parse": []}));
     assert_eq!(body["message_reference"]["message_id"], MESSAGE);
-    assert!(
+    assert_eq!(
         DraftStore::in_workspace(workspace.path())
             .pending(SystemClock.now_unix())
-            .expect("drafts")
-            .is_empty()
+            .expect("drafts"),
+        [] as [crate::discord_inbound::drafts::Draft; 0]
     );
 
     let audit =

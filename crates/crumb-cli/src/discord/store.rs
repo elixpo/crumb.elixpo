@@ -84,6 +84,24 @@ fn write_key(path: &Path, key: &str, value: Option<Value>) -> Result<()> {
     })
 }
 
+/// The `"discord"` object of `~/.crumb/settings.json`, for the relay
+/// settings (`discord_relay`); empty when missing or unreadable.
+pub(crate) fn settings_section() -> Map<String, Value> {
+    settings_path()
+        .map(|path| read_section(&path))
+        .unwrap_or_default()
+}
+
+/// Saves one key of the `"discord"` settings object (`None` removes it).
+///
+/// # Errors
+///
+/// Fails when the settings file cannot be written.
+pub(crate) fn set_setting(key: &str, value: Option<Value>) -> Result<()> {
+    let path = settings_path().context("no home directory")?;
+    write_key(&path, key, value)
+}
+
 /// Whether the shell starts the bot by itself (`discord.autostart`).
 pub(crate) fn autostart() -> bool {
     settings_path().is_some_and(|path| {

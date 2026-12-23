@@ -430,7 +430,10 @@ mod tests {
         assert!(store.take("aa", 1_050).expect("take").is_none());
         // `bb` expires at 1_100.
         assert!(store.get("bb", 1_100).expect("get").is_none());
-        assert!(store.pending(1_100).expect("pending").is_empty());
+        assert_eq!(
+            store.pending(1_100).expect("pending"),
+            [] as [crate::discord_inbound::drafts::Draft; 0]
+        );
     }
 
     #[cfg(unix)]

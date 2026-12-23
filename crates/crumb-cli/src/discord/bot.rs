@@ -24,7 +24,9 @@ use super::gateway::{self, ChannelObserver, Event, Update};
 use super::instance_lock::InstanceLock;
 use crate::discord_inbound::drafts::DraftStore;
 use crate::discord_inbound::events::{InboundEvent, parse_dispatch};
-use crate::discord_inbound::ports::{CommandRegistry, OwnerOnly, ProjectConfig, SystemClock};
+use crate::discord_inbound::ports::{
+    CommandRegistry, OwnerOnly, ProjectConfig, RouteDecision, SystemClock,
+};
 use crate::discord_inbound::runner::{CrumbAgentTurns, TurnRequest, TurnRunner};
 use crate::discord_inbound::{
     BotIdentity, InboundParts, InboundService, Notify, app_commands, serve,
@@ -66,11 +68,14 @@ impl TurnRunner for Unavailable {
     }
 }
 
-/// Builds the inbound service for `project`.
+/// Builds the inbound service for `project`. `router` decides about people
+/// the owner does not serve: [`OwnerOnly`], or the relay's router when
+/// `discord.relay` is on.
 pub(crate) fn inbound_service(
     bridge: &Arc<RestBridge>,
     start: &Path,
     project: &Project,
+    router: Arc<dyn RouteDecision>,
     notify: Notify,
 ) -> InboundService {
     // The owner from the Developer Portal; `owner_id` in the file wins.
@@ -83,7 +88,7 @@ pub(crate) fn inbound_service(
             audit: Arc::new(AuditLog::new(project.crumb_dir.clone())),
             clock: Arc::new(SystemClock),
             store: project.drafts(),
-            router: Arc::new(OwnerOnly),
+            router,
             notify,
             ledger: ledger_path(&project.root),
         },
@@ -134,53 +139,58 @@ pub(crate) fn run(
     stop: watch::Receiver<bool>,
     start: &Path,
     mut on_update: impl FnMut(&Update) + Send,
-    notify: Notify,
+    notify: &Notify,
 ) -> Result<(), String> {
     let bridge = Arc::new(RestBridge::new(token.clone()).map_err(|error| format!("{error:#}"))?);
     let project = Project::find(start);
+    // The relay's bot role (`discord.relay`), stopped when the Gateway ends.
+    let (relay_off, relay_watch) = watch::channel(false);
+    let (link, relay_task) = crate::discord_relay::shell::bot_role(
+        &token,
+        start,
+        &project.crumb_dir,
+        relay_watch,
+        crate::discord_relay::shell::notify_report(Arc::clone(notify)),
+    )
+    .unzip();
+    let router: Arc<dyn RouteDecision> = match &link {
+        Some(link) => link.router(),
+        None => Arc::new(OwnerOnly),
+    };
     let service = Arc::new(inbound_service(
         &bridge,
         start,
         &project,
-        Arc::clone(&notify),
+        router,
+        Arc::clone(notify),
     ));
     let runner_error = Arc::new(Mutex::new(None::<String>));
-    let (events, mut source) = mpsc::channel::<InboundEvent>();
-    let inbound = {
-        let service = Arc::clone(&service);
-        let root = project.root.clone();
-        let notify = Arc::clone(&notify);
-        let runner_error = Arc::clone(&runner_error);
-        thread::Builder::new()
-            .name("crumb-discord-inbound".to_owned())
-            .spawn(move || {
-                let result = match CrumbAgentTurns::new(&root) {
-                    Ok(runner) => serve(&service, &mut source, runner),
-                    Err(error) => {
-                        notify(&format!("Discord: turns are unavailable: {error:#}"));
-                        serve(&service, &mut source, Unavailable(format!("{error:#}")))
-                    }
-                };
-                if let Err(error) = result {
-                    *runner_error.lock().unwrap_or_else(PoisonError::into_inner) =
-                        Some(format!("{error:#}"));
-                }
-            })
-            .map_err(|error| format!("could not start the inbound thread: {error}"))?
-    };
+    let (events, source) = mpsc::channel::<InboundEvent>();
+    let inbound = spawn_inbound(
+        Arc::clone(&service),
+        project.root.clone(),
+        source,
+        Arc::clone(notify),
+        Arc::clone(&runner_error),
+    )?;
     let runtime = super::command::runtime().map_err(|error| format!("{error:#}"))?;
     let result = runtime.block_on(async {
         let (sender, mut updates) = tokio_mpsc::channel(256);
         let client = async {
             let mut observer = ChannelObserver(sender);
-            gateway::run(token, stop, &mut observer).await
+            let result = gateway::run(token, stop, &mut observer).await;
+            let _ = relay_off.send(true);
+            result
         };
         let consume = async {
             while let Some(update) = updates.recv().await {
+                if let Some(link) = &link {
+                    link.gateway(&update);
+                }
                 if let Update::Event(Event::Raw(raw)) = &update {
                     if let Some(event) = parse_dispatch(&raw.name, &raw.data) {
                         if let InboundEvent::Ready { application_id, .. } = &event {
-                            register_commands_once(&bridge, application_id, &notify);
+                            register_commands_once(&bridge, application_id, notify);
                         }
                         let _ = events.send(event);
                     }
@@ -189,7 +199,12 @@ pub(crate) fn run(
                 on_update(&update);
             }
         };
-        tokio::join!(client, consume).0
+        let relay = async {
+            if let Some(task) = relay_task {
+                task.await;
+            }
+        };
+        tokio::join!(client, consume, relay).0
     });
     drop(runtime);
     // Closing the channel ends the inbound loop.
@@ -204,4 +219,31 @@ pub(crate) fn run(
     }
     drop(instance);
     result.map_err(|fatal| fatal.to_string())
+}
+
+/// Runs the inbound service and its turn worker on their own thread until
+/// `source` closes. A failure is left in `runner_error`.
+fn spawn_inbound(
+    service: Arc<InboundService>,
+    root: PathBuf,
+    mut source: mpsc::Receiver<InboundEvent>,
+    notify: Notify,
+    runner_error: Arc<Mutex<Option<String>>>,
+) -> Result<thread::JoinHandle<()>, String> {
+    thread::Builder::new()
+        .name("crumb-discord-inbound".to_owned())
+        .spawn(move || {
+            let result = match CrumbAgentTurns::new(&root) {
+                Ok(runner) => serve(&service, &mut source, runner),
+                Err(error) => {
+                    notify(&format!("Discord: turns are unavailable: {error:#}"));
+                    serve(&service, &mut source, Unavailable(format!("{error:#}")))
+                }
+            };
+            if let Err(error) = result {
+                *runner_error.lock().unwrap_or_else(PoisonError::into_inner) =
+                    Some(format!("{error:#}"));
+            }
+        })
+        .map_err(|error| format!("could not start the inbound thread: {error}"))
 }

@@ -563,7 +563,7 @@ mod tests {
         let set = parse_rules(
             &json!({"servers": {"main": {"rules": [{"trigger": "mention", "action": "reply"}]}}}),
         );
-        assert!(set.rules.is_empty());
+        assert_eq!(set.rules, [] as [crate::discord_rules::parse::Rule; 0]);
         assert!(set.errors[0].message.contains("Discord ids"));
     }
 

@@ -416,7 +416,7 @@ mod tests {
     #[test]
     fn keywords_match_whole_words_ignoring_case() {
         let mut engine = engine(&json!([
-            {"name": "k", "trigger": {"keyword": ["deploy", "build failed"]}, "action": "draft_reply", "cooldown": "100000000000000001s"}
+            {"name": "k", "trigger": {"keyword": ["deploy", "build failed"]}, "action": "draft_reply", "cooldown": "1s"}
         ]));
         let mut at = now();
         for (content, expected) in [
@@ -492,7 +492,10 @@ mod tests {
         );
         let held = engine.on_message(&message(owner(), "x"), start + TimeDelta::minutes(1));
         assert!(held.matched);
-        assert!(held.dispatches.is_empty());
+        assert_eq!(
+            held.dispatches,
+            [] as [crate::discord_rules::evaluate::Dispatch; 0]
+        );
         assert_eq!(
             held.held,
             vec![(
@@ -522,20 +525,19 @@ mod tests {
             "rules": [{"name": "k", "trigger": {"keyword": ["x"]}, "action": "notify_only"}]
         }}}));
         let mut engine = RuleEngine::new(&set, BOT);
-        assert!(
-            !engine
-                .on_message(&message(owner(), "x"), now())
-                .dispatches
-                .is_empty()
+        assert_ne!(
+            engine.on_message(&message(owner(), "x"), now()).dispatches,
+            [] as [crate::discord_rules::evaluate::Dispatch; 0]
         );
         let mut other = message(owner(), "x");
         other.channel = "100000000000000201".to_owned();
-        assert!(!engine.on_message(&other, now()).dispatches.is_empty());
-        assert!(
-            engine
-                .on_message(&message(owner(), "x"), now())
-                .dispatches
-                .is_empty()
+        assert_ne!(
+            engine.on_message(&other, now()).dispatches,
+            [] as [crate::discord_rules::evaluate::Dispatch; 0]
+        );
+        assert_eq!(
+            engine.on_message(&message(owner(), "x"), now()).dispatches,
+            [] as [crate::discord_rules::evaluate::Dispatch; 0]
         );
     }
 

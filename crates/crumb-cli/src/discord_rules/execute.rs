@@ -336,7 +336,7 @@ mod tests {
             }
         );
         assert_eq!(outbox.asked, vec!["100000000000000200"]);
-        assert!(outbox.posts.is_empty());
+        assert_eq!(outbox.posts, [] as [(String, Option<String>, String); 0]);
         assert_eq!(
             outbox.drafts,
             vec![Draft {
@@ -379,8 +379,8 @@ mod tests {
         };
         let outcome = execute(&reply_task(false), &mut turns("hello"), &mut outbox).unwrap();
         assert!(matches!(outcome, Outcome::Drafted { .. }));
-        assert!(outbox.asked.is_empty());
-        assert!(outbox.posts.is_empty());
+        assert_eq!(outbox.asked, [] as [String; 0]);
+        assert_eq!(outbox.posts, [] as [(String, Option<String>, String); 0]);
     }
 
     #[test]
@@ -388,8 +388,11 @@ mod tests {
         let mut outbox = FakeOutbox::default();
         let outcome = execute(&reply_task(true), &mut turns("  "), &mut outbox).unwrap();
         assert_eq!(outcome, Outcome::Empty);
-        assert!(outbox.asked.is_empty());
-        assert!(outbox.drafts.is_empty());
+        assert_eq!(outbox.asked, [] as [String; 0]);
+        assert_eq!(
+            outbox.drafts,
+            [] as [crate::discord_rules::execute::Draft; 0]
+        );
     }
 
     #[test]
@@ -408,7 +411,10 @@ mod tests {
             execute(&dispatch, &mut turns, &mut outbox).unwrap(),
             Outcome::Notified
         );
-        assert!(turns.requests.is_empty());
+        assert_eq!(
+            turns.requests,
+            [] as [crate::discord_rules::execute::TurnRequest; 0]
+        );
         assert_eq!(
             outbox.notices,
             vec![

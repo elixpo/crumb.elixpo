@@ -73,6 +73,7 @@ impl fmt::Display for InitReport {
 }
 
 /// The starter config, as shipped in `docs/examples/discord.json`.
+#[cfg(test)]
 pub(crate) fn template() -> &'static str {
     TEMPLATE
 }
@@ -417,7 +418,7 @@ mod tests {
             channel_id: Some(CHANNEL.to_owned()),
         };
         let report = run_init(workspace.path(), options).expect("init");
-        assert!(report.placeholders.is_empty());
+        assert_eq!(report.placeholders, [] as [&str; 0]);
         assert!(!report.next_steps[0].contains("Edit"));
         let value = read(&report.path);
         let server = &value["servers"][SERVER];

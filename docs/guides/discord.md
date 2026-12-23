@@ -202,3 +202,133 @@ journalctl --user -u crumb-discord -f
 `serve` exits non-zero when Discord refuses the token or the intents, so
 systemd's `Restart=on-failure` retries; fix the token with
 `crumb discord login` and the service recovers.
+
+## Per-user routing
+
+Your bot can hand other people's mentions to **their own** Crumb, so they
+use their own connectors, memory and Pollinations balance, never yours.
+The messages pass through the Crumb relay (relay protocol 2). Both sides
+sign in to it with their own crumb.elixpo account (`/auth login`); your
+bot never holds anyone else's credentials, and their Crumb never holds
+your bot token.
+
+Routing is off by default and stays off until the relay is deployed.
+
+### For the bot's owner
+
+Add to `~/.crumb/settings.json`:
+
+```json
+{ "discord": { "relay": true } }
+```
+
+`crumb discord serve` (or the shell's background job) then connects to the
+relay and registers your bot and the servers from `.crumb/discord.json`
+that it is in. When someone who is neither you nor in that server's
+`allowed_users` mentions the bot, or DMs it, in a listed server and allowed
+channel (a thread follows its parent), the relay takes the place of the
+"Only the bot owner can use this bot" reply:
+
+- If they linked their Discord account to Crumb and their Crumb is running,
+  the message goes to it and the bot reacts with 👀.
+- If they linked it but their Crumb isn't running, the bot replies once:
+  "Your Crumb isn't running…".
+- If they haven't linked one, the bot replies once with the link
+  (`https://crumb.elixpo.com/connect/discord`). Nobody's balance is used.
+
+These replies are rate limited to one of each kind per person every
+10 minutes. `/ask` and `/summarize` from them are not routed; they get a
+private note to mention the bot instead.
+
+When their reply comes back, your bot still applies its own rules: the
+channel must still be allowed in `.crumb/discord.json`, and each channel
+takes at most 20 routed replies an hour, 3 seconds apart. The daily
+auto-post cap (`auto_post`) does not apply, since the person who asked
+approved the reply; it is not an auto-post. The reply is posted with
+mentions off, and a line goes to the same `.crumb/discord-audit.jsonl` as
+your other posts (rule `relay-approved`; ids and a SHA-256 of the text,
+never the text).
+
+### For someone mentioning a bot
+
+Link your Discord account at `https://crumb.elixpo.com/connect/discord`,
+then add:
+
+```json
+{ "discord": { "receive": true } }
+```
+
+Your interactive shell then receives your routed mentions in the
+background. The first time a bot routes something to you, Crumb asks once,
+after your next command:
+
+```
+◆ Discord: Bot 900123… in Crumb fans/#general wants to send you mentions. Allow? [y/N]
+```
+
+Anything but `y` refuses, and the held mentions are dropped. Allowed bots
+are kept in `discord.allowed_bots`; only you change that list, with this
+prompt or `/discord bots`:
+
+```
+/discord bots                          list allowed bots
+/discord bots allow <bot id> [label]   allow one
+/discord bots remove <bot id>          take it back
+```
+
+The model cannot change the list. `crumb acp` cannot ask, so there unknown
+bots are always refused.
+
+For an allowed bot, your Crumb runs the turn in its own session
+(`discord: <server>/#channel` in `/sessions`), with the Discord text fenced
+as untrusted data. It uses the same read-only tool set as a bot owner's own
+Discord turns: the clock, web reads, the Discord read tools, and the
+read-only tools of the connectors **you** listed under `connectors` in your
+own `.crumb/discord.json` (in the folder the shell started in). Without
+that file, a routed turn gets web reads only, with no connectors. Files,
+the shell and every write stay out.
+
+Your memory, persona and skills, and the project memory, stay out too,
+because the message comes from someone else's server. To include them, set
+`"include_personal_memory": true` in the `"discord"` object of your
+`~/.crumb/settings.json`.
+
+Then Crumb asks you to approve the reply, at once if you're between
+commands, or later: `/discord drafts` lists routed drafts as `r1`, `r2`, …
+after your bot's own drafts, and `/discord draft r1`,
+`/discord approve r1`, `/discord edit r1 <text>` and `/discord reject r1`
+act on them. They are kept with the relay connection rather than in
+`.crumb/discord-drafts.json`, because they are posted through the relay by
+the other bot, not with a bot token of yours. Nothing is posted until you
+approve.
+
+### Approving in Discord
+
+With `"approve_in_discord": true`, an allowed bot DMs you the draft with
+Approve, Edit and Reject buttons that only you can press. **The owner's bot
+sees the draft text then**, because it sends the DM. With the setting off
+(the default) the draft text stays on your computer until you approve it.
+
+### What passes through the relay
+
+- To your Crumb: the message, up to 20 earlier messages from the channel as
+  context, the server and channel names, and the bot's id.
+- To the bot: a notice that a draft exists (no text), the approved reply,
+  or a cancel; and the draft text only if you chose approval in Discord.
+- The relay stores no message text. It only knows which crumb.elixpo
+  account a Discord account is linked to and which account owns a bot.
+
+### Settings
+
+All in the `"discord"` object of `~/.crumb/settings.json`:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `relay` | `false` | The owner's bot routes other people's mentions to their own Crumb. |
+| `receive` | `false` | This Crumb receives your routed mentions. |
+| `approve_in_discord` | `false` | Approve drafts with Discord buttons (the bot sees the text). |
+| `include_personal_memory` | `false` | Routed turns see your memory, persona and skills, and the project memory. |
+| `allowed_bots` | `[]` | `{bot_user_id, label, added_at}` entries you allowed. |
+| `relay_url` | `https://crumb-discord.elixpo.workers.dev` | The relay; `CRUMB_DISCORD_RELAY_URL` overrides it. A placeholder until the relay is deployed. |
+
+`CRUMB_DISCORD=0` keeps both roles off for a session.

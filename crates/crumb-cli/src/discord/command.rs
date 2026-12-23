@@ -371,6 +371,12 @@ fn serve(writer: &mut dyn Write) -> Result<()> {
     for line in config_lines() {
         writeln!(writer, "{line}")?;
     }
+    if crate::discord_relay::RelaySettings::load().relay {
+        writeln!(
+            writer,
+            "Discord: relay routing is on (`discord.relay`); other people's mentions go to their own Crumb."
+        )?;
+    }
     let log = |update: &Update| {
         if let Some(line) = serve_log_line(update) {
             let _ = writeln!(io::stdout().lock(), "{line}");
@@ -380,7 +386,7 @@ fn serve(writer: &mut dyn Write) -> Result<()> {
         let time = chrono::Local::now().format("%H:%M:%S");
         let _ = writeln!(io::stdout().lock(), "{time} {}", super::one_line(text, 300));
     });
-    match bot::run(token, instance, stop, &workspace, log, notify) {
+    match bot::run(token, instance, stop, &workspace, log, &notify) {
         Ok(()) => {
             writeln!(writer, "Discord: stopped.")?;
             Ok(())

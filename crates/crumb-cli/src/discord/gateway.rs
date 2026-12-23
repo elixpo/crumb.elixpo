@@ -147,8 +147,8 @@ pub(crate) enum Event {
         id: String,
     },
     /// The whole payload of a dispatch the inbound service decodes itself
-    /// (`events::parse_dispatch`): READY, MESSAGE_CREATE, INTERACTION_CREATE
-    /// and THREAD_CREATE. It follows the typed event for the same dispatch.
+    /// (`events::parse_dispatch`): READY, `MESSAGE_CREATE`, `INTERACTION_CREATE`
+    /// and `THREAD_CREATE`. It follows the typed event for the same dispatch.
     Raw(RawDispatch),
 }
 
@@ -244,7 +244,8 @@ pub(crate) struct Session {
     token: BotToken,
     intents: u64,
     seq: Option<u64>,
-    session_id: Option<String>,
+    /// The Gateway `session_id` from READY.
+    id: Option<String>,
     resume_url: Option<String>,
     awaiting_ack: bool,
 }
@@ -266,7 +267,7 @@ impl Session {
             token,
             intents: INTENTS,
             seq: None,
-            session_id: None,
+            id: None,
             resume_url: None,
             awaiting_ack: false,
         }
@@ -274,7 +275,7 @@ impl Session {
 
     /// Whether the next connection can RESUME instead of IDENTIFY.
     pub(crate) fn can_resume(&self) -> bool {
-        self.session_id.is_some() && self.resume_url.is_some()
+        self.id.is_some() && self.resume_url.is_some()
     }
 
     /// The URL for the next connection: the session's resume URL when it
@@ -294,7 +295,7 @@ impl Session {
 
     fn forget(&mut self) {
         self.seq = None;
-        self.session_id = None;
+        self.id = None;
         self.resume_url = None;
     }
 
@@ -309,7 +310,7 @@ impl Session {
     }
 
     fn hello_reply(&self) -> Outgoing {
-        match (&self.session_id, self.can_resume()) {
+        match (&self.id, self.can_resume()) {
             (Some(session_id), true) => Outgoing::new(
                 6,
                 &Payload {
@@ -399,7 +400,7 @@ impl Session {
     fn dispatch(&mut self, name: &str, data: &Value) -> Option<Event> {
         match name {
             "READY" => {
-                self.session_id = string(data, "session_id");
+                self.id = string(data, "session_id");
                 self.resume_url = string(data, "resume_gateway_url");
                 let user = data.get("user").unwrap_or(&Value::Null);
                 Some(Event::Ready {
@@ -616,10 +617,10 @@ pub(crate) async fn drive<T: Transport>(
             }
             continue;
         }
-        let Some(step) = steps.pop_front() else {
+        let Some(next_step) = steps.pop_front() else {
             continue;
         };
-        match step {
+        match next_step {
             Step::Send(frame) => {
                 if !transport.send(frame.text()).await {
                     let end = match session.on_close(None) {
@@ -696,19 +697,61 @@ fn tls_config() -> Result<rustls::ClientConfig, String> {
         .with_no_client_auth())
 }
 
-/// Opens a Gateway socket at `url`.
-async fn connect(url: &str) -> Result<WebSocket, String> {
+/// Why a WebSocket could not be opened.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum OpenError {
+    /// The server answered the upgrade with this HTTP status.
+    Status(u16),
+    /// Anything else; short and without secrets.
+    Other(String),
+}
+
+impl fmt::Display for OpenError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Status(status) => write!(formatter, "the server answered HTTP {status}"),
+            Self::Other(reason) => formatter.write_str(reason),
+        }
+    }
+}
+
+/// Opens a WebSocket for `request` over the same rustls setup as the
+/// Gateway, accepting messages of at most `max_bytes`. The Discord relay
+/// client uses it too, with its `Authorization` header on `request`.
+pub(crate) async fn open_socket(
+    request: tokio_tungstenite::tungstenite::handshake::client::Request,
+    max_bytes: usize,
+) -> Result<WebSocket, OpenError> {
     let config = WebSocketConfig::default()
-        .max_message_size(Some(MAX_FRAME_BYTES))
-        .max_frame_size(Some(MAX_FRAME_BYTES));
-    let connector = Connector::Rustls(Arc::new(tls_config()?));
-    let handshake =
-        tokio_tungstenite::connect_async_tls_with_config(url, Some(config), true, Some(connector));
+        .max_message_size(Some(max_bytes))
+        .max_frame_size(Some(max_bytes));
+    let connector = Connector::Rustls(Arc::new(tls_config().map_err(OpenError::Other)?));
+    let handshake = tokio_tungstenite::connect_async_tls_with_config(
+        request,
+        Some(config),
+        true,
+        Some(connector),
+    );
     match tokio::time::timeout(CONNECT_TIMEOUT, handshake).await {
         Ok(Ok((socket, _response))) => Ok(WebSocket(socket)),
-        Ok(Err(error)) => Err(error.to_string()),
-        Err(_) => Err("timed out connecting to the Gateway".to_owned()),
+        Ok(Err(tokio_tungstenite::tungstenite::Error::Http(response))) => {
+            Err(OpenError::Status(response.status().as_u16()))
+        }
+        // Errors name the URL at most, never a header.
+        Ok(Err(error)) => Err(OpenError::Other(error.to_string())),
+        Err(_) => Err(OpenError::Other("timed out connecting".to_owned())),
     }
+}
+
+/// Opens a Gateway socket at `url`.
+async fn connect(url: &str) -> Result<WebSocket, String> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let request = url
+        .into_client_request()
+        .map_err(|error| error.to_string())?;
+    open_socket(request, MAX_FRAME_BYTES)
+        .await
+        .map_err(|error| error.to_string())
 }
 
 /// Sleeps for `delay` unless `stop` fires first; `true` when stopped.
@@ -1105,9 +1148,9 @@ mod tests {
     }
 
     impl Transport for FakeTransport {
-        async fn send(&mut self, text: &str) -> bool {
+        fn send(&mut self, text: &str) -> impl Future<Output = bool> {
             self.sent.push(text.to_owned());
-            true
+            std::future::ready(true)
         }
 
         async fn next(&mut self) -> Incoming {
