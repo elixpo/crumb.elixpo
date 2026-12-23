@@ -51,6 +51,7 @@ export const DOCS_GROUPS: DocsGroup[] = [
     title: 'Automation and editors',
     pages: [
       { href: '/docs/exec', title: 'Headless mode', description: 'Run one agent request from scripts and CI with crumb exec.', keywords: 'ci json stream automation script exec', art: 'terminal' },
+      { href: '/docs/github-action', title: 'GitHub Action', description: 'Answer issue and pull request comments that mention @crumb.', keywords: 'github actions workflow issue pull request comment ci', art: 'plug' },
       { href: '/docs/research-loop', title: 'Research loops', description: 'Leave the agent running experiments overnight, keeping only changes that improve a metric.', keywords: 'autoresearch karpathy experiment benchmark overnight unattended metric', art: 'checklist' },
       { href: '/docs/editors', title: 'Editor integration', description: 'Use Crumb as the coding agent in Zed, JetBrains, Neovim and Emacs.', keywords: 'zed jetbrains intellij neovim emacs acp agent client protocol ide', art: 'tools' },
       { href: '/docs/other-agents', title: 'Use Crumb with other agents', description: 'Find the coding agents on your machine and get ready-to-paste Crumb setup for each.', keywords: 'claude code codex gemini opencode cursor aider zed detect connectors memory harness', art: 'plug' },

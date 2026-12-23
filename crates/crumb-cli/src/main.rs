@@ -17823,6 +17823,13 @@ mod tests {
         assert_eq!(full.approvals, Some(ApprovalMode::FullAccess));
         assert!(parse(&["exec", "--approvals", "yolo", "task"]).is_err());
 
+        let bounded = parse(&["exec", "--max-steps", "12", "task"])
+            .unwrap()
+            .expect("exec action");
+        assert_eq!(bounded.max_steps, Some(12));
+        assert!(parse(&["exec", "--max-steps", "0", "task"]).is_err());
+        assert!(parse(&["exec", "--max-steps=many", "task"]).is_err());
+
         // `--option=value` sets the option instead of starting the request.
         let inline = parse(&[
             "exec",

@@ -53,6 +53,7 @@ export default function ExecPage() {
     <p>There is nobody to click &ldquo;approve&rdquo; in CI, so choose the approval mode up front. The model can&apos;t change it.</p>
     <Code>{'crumb exec --approvals sensitive-only "update the changelog for this release"'}</Code>
     <Callout type="warning"><code>--approvals full-access</code> lets the agent act without asking. Use it only in a disposable environment, such as a CI container.</Callout>
+    <p><code>--max-steps &lt;n&gt;</code> lowers the step limit for one run, so a CI job can&apos;t spend more than you planned.</p>
 
     <h2 id="limits">Limits</h2>
     <p>Cap a turn with <code>--max-steps &lt;n&gt;</code> (model steps), <code>--max-seconds &lt;n&gt;</code> (wall time) or <code>--max-output-tokens &lt;n&gt;</code>. Reaching one ends the turn with <code>outcome: limit</code>, <code>finish_reason: limit</code> and the answer written so far, and the command still succeeds.</p>
@@ -93,6 +94,7 @@ export default function ExecPage() {
     <p><code>--model &lt;provider&gt;/&lt;model&gt;</code> picks a configured model for one run without changing <code>.crumb/agent.json</code>. To use any OpenAI-compatible endpoint, see the <Link href="/docs/reference/environment#exec-endpoint">exec endpoint variables</Link>.</p>
 
     <h2 id="ci-example">Example: GitHub Actions</h2>
+    <p>To have Crumb answer issue and pull request comments, use the <Link href="/docs/github-action">Crumb GitHub Action</Link>. For your own steps:</p>
     <Code title=".github/workflows/crumb.yml">{`- name: Install Crumb
   run: curl --proto '=https' --tlsv1.2 -LsSf https://raw.githubusercontent.com/elixpo/crumb.elixpo/main/install.sh | sh
 - name: Ask Crumb to triage the failure

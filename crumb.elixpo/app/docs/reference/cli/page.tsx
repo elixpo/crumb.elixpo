@@ -43,6 +43,7 @@ export default function CliReferencePage() {
       [<code key="3">--resume &lt;session-id&gt;</code>, 'Continue a saved session.'],
       [<code key="4">--model &lt;provider&gt;/&lt;model&gt;</code>, 'Use a configured model for this request only.'],
       [<code key="5">--approvals &lt;mode&gt;</code>, <><code>always-ask</code>, <code>sensitive-only</code> or <code>full-access</code> for this run. See <Link key="l" href="/docs/permissions">Approvals</Link>.</>],
+      [<code key="6">--max-steps &lt;n&gt;</code>, 'Stop the turn after at most n model steps. The default is 60, from limits.max_steps in .crumb/agent.json.'],
     ]} />
 
     <h2 id="session-files">Session files</h2>
