@@ -686,7 +686,7 @@ fn located(path: &Path) -> PathBuf {
 fn shell_words(line: &str) -> Option<Vec<String>> {
     let (special, quoted_special): (&[char], &[char]) = if cfg!(windows) {
         (
-            &['&', '|', '<', '>', '(', ')', '^', '%', '!', '\n', '\r'],
+            &['&', '|', ';', '<', '>', '(', ')', '^', '%', '!', '\n', '\r'],
             &['%', '!', '\n', '\r'],
         )
     } else {
@@ -780,12 +780,22 @@ mod tests {
             [root.join("scripts/check.sh")]
         );
         assert_eq!(files("tools/lint", &root), [root.join("tools/lint")]);
+        let spaced = root.join("a b.sh");
         assert_eq!(
-            files(&format!("'{}/a b.sh'", root.display()), &root),
-            [root.join("a b.sh")]
+            files(&format!("\"{}\"", spaced.display()), &root),
+            std::slice::from_ref(&spaced)
         );
-        assert!(files("cargo fmt --all", &root).is_empty());
-        assert!(files("notify-send 'Crumb is done'", &root).is_empty());
+        // `cmd.exe` does not quote with `'`.
+        #[cfg(not(windows))]
+        assert_eq!(
+            files(&format!("'{}'", spaced.display()), &root),
+            std::slice::from_ref(&spaced)
+        );
+        assert_eq!(files("cargo fmt --all", &root), Vec::<PathBuf>::new());
+        assert_eq!(
+            files("notify-send 'Crumb is done'", &root),
+            Vec::<PathBuf>::new()
+        );
     }
 
     #[test]
@@ -851,16 +861,30 @@ mod tests {
     #[test]
     fn lines_crumb_cannot_read_are_unverifiable() {
         let (_folder, root) = workspace();
-        for line in [
+        // `cmd.exe` runs shell lines on Windows: it has no `$` variables,
+        // backticks, globs or `'` quotes, and uses `%`, `!` and `^` instead.
+        #[cfg(not(windows))]
+        let native = [
+            "./check.sh $FILE",
+            "\"$HOME/check.sh\"",
+            "`which check`",
+            "./scripts/*.sh",
+            "'unterminated",
+        ];
+        #[cfg(windows)]
+        let native = [
+            "./check.sh %FILE%",
+            "\"%USERPROFILE%\\check.sh\"",
+            "./check.sh !FILE!",
+            "./a.sh ^& ./b.sh",
+            "\"unterminated",
+        ];
+        for line in native.into_iter().chain([
             "./a.sh && ./b.sh",
             "./a.sh | tee log",
             "./a.sh; exit 2",
             "echo 'no' >&2",
-            "./check.sh $FILE",
-            "\"$HOME/check.sh\"",
             "$(which check)",
-            "`which check`",
-            "./scripts/*.sh",
             "FOO=1 ./a.sh",
             "bash -c 'echo hi'",
             "sh -s",
@@ -883,8 +907,7 @@ mod tests {
             "make lint",
             "npm run lint",
             "./a.sh\n./b.sh",
-            "'unterminated",
-        ] {
+        ]) {
             assert_eq!(
                 scripts(Launch::Shell(line), &root),
                 Scripts::Unverifiable,

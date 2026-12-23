@@ -392,9 +392,10 @@ mod tests {
             "the workspace is writable: {arguments:?}"
         );
         assert!(
-            arguments
-                .windows(2)
-                .any(|pair| pair[0] == "--read-only" && pair[1].ends_with(".crumb")),
+            arguments.windows(2).any(|pair| pair[0] == "--read-only"
+                && Path::new(&pair[1])
+                    .file_name()
+                    .is_some_and(|name| name == ".crumb")),
             "project settings stay read-only: {arguments:?}"
         );
         assert_eq!(

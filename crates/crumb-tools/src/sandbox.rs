@@ -849,7 +849,16 @@ mod tests {
                 );
             }
         }
-        assert!(dropped.is_empty(), "{dropped:?}");
+        // The fake home lives in a temporary folder, so that folder (`/tmp`
+        // on Linux) contains the fake `PATH` and is rightly dropped. No
+        // toolchain cache may be.
+        let real_home = std::fs::canonicalize(&home).expect("home");
+        assert!(
+            dropped
+                .iter()
+                .all(|path| home.starts_with(path) || real_home.starts_with(path)),
+            "{dropped:?}"
+        );
     }
 
     #[test]
