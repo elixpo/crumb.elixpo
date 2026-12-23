@@ -6,8 +6,6 @@
 //! (folder, environment, history), the mode, model and permissions, and the
 //! memory files are untouched. Nothing on disk is deleted.
 
-use std::io::Write;
-
 use anyhow::Result;
 
 /// Shown when `/clear` is typed while a turn is running or paused.
