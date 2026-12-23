@@ -69,6 +69,11 @@
         "category": "Crumb"
       },
       {
+        "command": "crumb.askSelection",
+        "title": "Ask about Selection",
+        "category": "Crumb"
+      },
+      {
         "command": "crumb.acceptEdit",
         "title": "Accept Edit",
         "category": "Crumb",
@@ -81,7 +86,34 @@
         "icon": "$(close)"
       }
     ],
+    "keybindings": [
+      {
+        "command": "crumb.askSelection",
+        "key": "ctrl+shift+alt+k",
+        "mac": "cmd+shift+alt+k",
+        "when": "editorTextFocus && editorHasSelection"
+      }
+    ],
+    "submenus": [
+      {
+        "id": "crumb.editor",
+        "label": "Crumb"
+      }
+    ],
     "menus": {
+      "editor/context": [
+        {
+          "submenu": "crumb.editor",
+          "when": "editorHasSelection && resourceScheme == file",
+          "group": "crumb@0"
+        }
+      ],
+      "crumb.editor": [
+        {
+          "command": "crumb.askSelection",
+          "group": "crumb@1"
+        }
+      ],
       "editor/title": [
         {
           "command": "crumb.acceptEdit",
@@ -95,6 +127,10 @@
         }
       ],
       "commandPalette": [
+        {
+          "command": "crumb.askSelection",
+          "when": "editorHasSelection"
+        },
         {
           "command": "crumb.acceptEdit",
           "when": "resourceScheme == crumb-review"

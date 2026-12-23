@@ -46,10 +46,27 @@ const MAX_INPUT = 2_000;
 /** Finished tool calls whose diffs are kept for "View diff". */
 const MAX_TOOL_DIFFS = 50;
 
+/** The group of the chat's own approvals. */
+export const CHAT_GROUP = "chat";
+
+export interface AskOptions {
+  /** Approvals are expired by group; the chat's are `CHAT_GROUP`. */
+  group?: string;
+  /**
+   * Open the diffs of an edit for review straight away, with no card in the
+   * chat. Requests without a diff still get a card.
+   */
+  review?: boolean;
+  /** Called when the user closes the last review editor of the request. */
+  onReviewClosed?: () => void;
+}
+
 interface Pending {
+  group: string;
   title: string;
   options: { optionId: string; kind: string }[];
   diffs: FileDiff[];
+  onReviewClosed?: () => void;
   resolve(answer: PermissionAnswer): void;
 }
 
@@ -64,11 +81,15 @@ export class Approvals implements vscode.Disposable {
     this.registrations = [
       vscode.commands.registerCommand("crumb.acceptEdit", (uri?: unknown) => this.fromEditor(uri, "allow_once")),
       vscode.commands.registerCommand("crumb.rejectEdit", (uri?: unknown) => this.fromEditor(uri, "reject_once")),
+      this.diffs.onDidCloseReview((id) => this.pending.get(id)?.onReviewClosed?.()),
     ];
   }
 
-  /** Shows a card and waits for its answer; `undefined` when cancelled. */
-  ask(request: PermissionRequest): Promise<PermissionAnswer> {
+  /**
+   * Shows a card, or with `review` the edit's diffs, and waits for the
+   * answer; `undefined` when cancelled.
+   */
+  ask(request: PermissionRequest, ask: AskOptions = {}): Promise<PermissionAnswer> {
     const id = `approval-${this.next++}`;
     const call = request.toolCall;
     const title = call.title || "a tool";
@@ -91,8 +112,16 @@ export class Approvals implements vscode.Disposable {
       kind: option.kind,
       label: CHOICE_LABEL[option.kind] ?? option.name,
     }));
+    const group = ask.group ?? CHAT_GROUP;
     return new Promise((resolve) => {
-      this.pending.set(id, { title, options, diffs, resolve });
+      this.pending.set(id, { group, title, options, diffs, onReviewClosed: ask.onReviewClosed, resolve });
+      if (ask.review && diffs.length) {
+        // Accept and Reject in the diff editors' title answer it.
+        for (const diff of diffs) {
+          void this.diffs.review(id, diff, { preview: false });
+        }
+        return;
+      }
       this.host.post({
         type: "approval",
         id,
@@ -167,16 +196,18 @@ export class Approvals implements vscode.Disposable {
     });
   }
 
-  /** Answers every waiting card with `cancelled`. */
-  cancelAll(): void {
-    for (const id of [...this.pending.keys()]) {
-      this.finish(id, undefined, "Request expired");
+  /** Answers every waiting request of `group`, or of every group, with `cancelled`. */
+  cancelAll(group?: string): void {
+    for (const [id, pending] of [...this.pending]) {
+      if (group === undefined || pending.group === group) {
+        this.finish(id, undefined, "Request expired");
+      }
     }
   }
 
-  /** Forgets everything for a new session. */
+  /** Forgets the chat's approvals and diffs for a new session. */
   reset(): void {
-    this.cancelAll();
+    this.cancelAll(CHAT_GROUP);
     this.toolDiffs.clear();
     this.diffs.forgetViewed();
   }

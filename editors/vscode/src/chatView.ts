@@ -4,11 +4,13 @@ import * as os from "os";
 import * as vscode from "vscode";
 import {
   AgentConnection,
+  PermissionAnswer,
+  PermissionRequest,
   SessionUpdate,
   TextContent,
   ToolCallContent,
 } from "./acpClient";
-import { ApprovalFromWebview, ApprovalToWebview, Approvals } from "./approvals";
+import { ApprovalFromWebview, ApprovalToWebview, Approvals, CHAT_GROUP } from "./approvals";
 
 /** Messages the extension posts to the webview. */
 type ToWebview =
@@ -29,6 +31,20 @@ type FromWebview =
   | { type: "newSession" }
   | ApprovalFromWebview;
 
+/** Handlers for a session that runs beside the chat, such as an inline ask. */
+export interface SideHandlers {
+  update(update: SessionUpdate): void;
+  requestPermission(request: PermissionRequest): Promise<PermissionAnswer>;
+}
+
+/** A session of its own on the chat's `crumb acp`, from `beginSideSession`. */
+export interface SideSession {
+  sessionId: string;
+  connection: AgentConnection;
+  /** Closes the session and lets the chat send again. */
+  end(): void;
+}
+
 /** Tool output kept for the view; the agent's own context is not limited. */
 const MAX_TOOL_OUTPUT = 20_000;
 /** Messages held while the view is not showing yet. */
@@ -44,7 +60,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   private starting?: Promise<AgentConnection>;
   private sessionId?: string;
   private busy = false;
-  private readonly approvals = new Approvals({
+  /** Sessions beside the chat's own, by id. */
+  private readonly side = new Map<string, SideHandlers>();
+  /** Whether a side session holds the agent; `crumb acp` runs one turn at a time. */
+  private sideBusy = false;
+  readonly approvals = new Approvals({
     post: (message) => this.post(message),
     visible: () => this.view?.visible === true,
     show: () => void vscode.commands.executeCommand(`${ChatViewProvider.viewType}.focus`),
@@ -54,6 +74,57 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     private readonly context: vscode.ExtensionContext,
     private readonly log: vscode.OutputChannel,
   ) {}
+
+  async reveal(): Promise<void> {
+    await vscode.commands.executeCommand(`${ChatViewProvider.viewType}.focus`);
+  }
+
+  /**
+   * Starts a session of its own on the chat's `crumb acp`, for a turn the
+   * chat does not show. Crumb runs one turn at a time per process, so this
+   * fails while the chat is answering, and the chat waits for `end`.
+   */
+  async beginSideSession(handlers: SideHandlers): Promise<SideSession> {
+    if (this.busy) {
+      throw new Error("Crumb is answering in the chat. Wait for it or stop it, then ask again.");
+    }
+    if (this.sideBusy) {
+      throw new Error("Crumb is already working on an inline ask.");
+    }
+    this.sideBusy = true;
+    try {
+      const connection = await this.agent();
+      const sessionId = await connection.newSession(workspaceFolder());
+      this.side.set(sessionId, handlers);
+      let ended = false;
+      return {
+        sessionId,
+        connection,
+        end: () => {
+          if (ended) {
+            return;
+          }
+          ended = true;
+          this.side.delete(sessionId);
+          this.sideBusy = false;
+          if (!connection.isClosed) {
+            connection.closeSession(sessionId).catch((error: unknown) => this.log.appendLine(describe(error)));
+          }
+        },
+      };
+    } catch (error) {
+      this.sideBusy = false;
+      throw error;
+    }
+  }
+
+  /** Shows a side session's answer in the chat. It is not part of the chat's session. */
+  showSideAnswer(heading: string, answer: string): void {
+    this.post({ type: "user", text: heading });
+    this.post({ type: "chunk", kind: "message", text: answer });
+    this.post({ type: "turnEnd", stopReason: "end_turn" });
+    void this.reveal();
+  }
 
   resolveWebviewView(view: vscode.WebviewView): void {
     this.view = view;
@@ -65,7 +136,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     view.onDidDispose(() => {
       this.view = undefined;
       this.ready = false;
-      this.approvals.cancelAll();
+      this.approvals.cancelAll(CHAT_GROUP);
     });
   }
 
@@ -86,7 +157,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
 
   cancel(): void {
     // Crumb drops its waiting approvals on cancel; close their cards too.
-    this.approvals.cancelAll();
+    this.approvals.cancelAll(CHAT_GROUP);
     if (this.busy && this.sessionId && this.connection && !this.connection.isClosed) {
       this.connection.cancel(this.sessionId);
     }
@@ -151,6 +222,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     if (!text || this.busy) {
       return;
     }
+    if (this.sideBusy) {
+      this.post({ type: "user", text });
+      this.post({
+        type: "notice",
+        level: "info",
+        text: "Crumb is working on an inline ask. Wait for it or cancel it, then send again.",
+      });
+      return;
+    }
     this.setBusy(true);
     this.post({ type: "user", text });
     try {
@@ -158,12 +238,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       if (!this.sessionId) {
         this.sessionId = await agent.newSession(workspaceFolder());
       }
-      const stopReason = await agent.prompt(this.sessionId, text);
+      const stopReason = await agent.prompt(this.sessionId, [{ type: "text", text }]);
       this.post({ type: "turnEnd", stopReason });
     } catch (error) {
       this.post({ type: "notice", level: "error", text: withHint(describe(error)) });
     } finally {
-      this.approvals.cancelAll();
+      this.approvals.cancelAll(CHAT_GROUP);
       this.setBusy(false);
     }
   }
@@ -185,9 +265,20 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     const command = crumbCommand();
     this.log.appendLine(`Starting ${command} acp`);
     const connection: AgentConnection = new AgentConnection(command, workspaceFolder(), {
-      update: (sessionId, update) => this.update(sessionId, update),
-      requestPermission: (request) =>
-        request.sessionId === this.sessionId ? this.approvals.ask(request) : Promise.resolve(undefined),
+      update: (sessionId, update) => {
+        const side = this.side.get(sessionId);
+        if (side) {
+          side.update(update);
+        } else {
+          this.update(sessionId, update);
+        }
+      },
+      requestPermission: (request) => {
+        if (request.sessionId === this.sessionId) {
+          return this.approvals.ask(request);
+        }
+        return this.side.get(request.sessionId)?.requestPermission(request) ?? Promise.resolve(undefined);
+      },
       log: (line) => this.log.appendLine(line),
       exited: (reason) => this.exited(connection, reason),
     });
@@ -326,11 +417,11 @@ function workspaceFolder(): string {
   return folder?.uri.fsPath ?? os.homedir();
 }
 
-function describe(error: unknown): string {
+export function describe(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function withHint(message: string): string {
+export function withHint(message: string): string {
   return /sign in|log ?in|auth|credential|api key|unauthori[sz]ed/i.test(message)
     ? `${message}\nRun "Crumb: Sign In" from the Command Palette to connect your account.`
     : message;

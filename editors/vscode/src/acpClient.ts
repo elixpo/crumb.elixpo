@@ -11,6 +11,12 @@ export interface TextContent {
   text?: string;
 }
 
+/** A prompt content block Crumb accepts (see `prompt_text` in acp.rs). */
+export type ContentBlock =
+  | { type: "text"; text: string }
+  | { type: "resource_link"; uri: string; name: string }
+  | { type: "resource"; resource: { uri: string; text: string; mimeType?: string } };
+
 /** One `content` entry of a tool call: text output or a file diff. */
 export interface ToolCallContent {
   type: string;
@@ -157,11 +163,8 @@ export class AgentConnection {
     return result.sessionId;
   }
 
-  async prompt(sessionId: string, text: string): Promise<string> {
-    const result = (await this.request("session/prompt", {
-      sessionId,
-      prompt: [{ type: "text", text }],
-    })) as { stopReason?: string };
+  async prompt(sessionId: string, prompt: ContentBlock[]): Promise<string> {
+    const result = (await this.request("session/prompt", { sessionId, prompt })) as { stopReason?: string };
     return result.stopReason ?? "end_turn";
   }
 
