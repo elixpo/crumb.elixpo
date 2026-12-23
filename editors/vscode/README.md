@@ -83,6 +83,9 @@ and press Enter.
   is open. **Accept Edit** in its title bar answers Crumb's approval with
   allow once; **Reject Edit** answers deny. These are the same commands
   and the same approval flow as [Reviewing edits](#reviewing-edits).
+- An inline ask only edits the selected file. If Crumb proposes an edit
+  to any other file, the extension denies it without opening a diff, and
+  the result notification lists the files that were left untouched.
 - If Crumb answers with text only, a notification shows the answer with
   **Show in Chat**, which copies it into the chat view for reading. It is
   still not part of the chat's session.
