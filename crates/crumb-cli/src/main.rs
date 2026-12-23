@@ -142,6 +142,7 @@ mod project_instructions;
 mod provider_discovery;
 mod provider_projection;
 mod queue_command;
+mod research;
 mod rewind;
 mod running;
 mod running_panel;
@@ -224,7 +225,12 @@ fn sandbox_exec(arguments: Vec<std::ffi::OsString>) -> Result<()> {
     #[cfg(target_os = "macos")]
     if crumb_tools::sandbox_available() {
         use std::os::unix::process::CommandExt;
-        let profile = crumb_tools::seatbelt_profile(&exec.writable, &exec.read_only, &exec.hidden);
+        let profile = crumb_tools::seatbelt_profile_with(
+            &exec.writable,
+            &exec.read_only,
+            &exec.hidden,
+            exec.network,
+        );
         let mut command = std::process::Command::new(crumb_tools::SEATBELT_EXEC);
         command
             .arg("-p")
@@ -235,8 +241,19 @@ fn sandbox_exec(arguments: Vec<std::ffi::OsString>) -> Result<()> {
         return Err(error).context("failed to start the sandboxed command");
     }
     #[cfg(not(target_os = "macos"))]
-    crumb_tools::restrict_current_thread(&exec.writable, &exec.hidden)
-        .map_err(|error| anyhow::anyhow!("could not apply the agent command sandbox: {error}"))?;
+    {
+        let restriction =
+            crumb_tools::restrict_current_thread_with(&exec.writable, &exec.hidden, exec.network)
+                .map_err(|error| {
+                anyhow::anyhow!("could not apply the agent command sandbox: {error}")
+            })?;
+        if restriction.network == crumb_tools::NetworkEnforcement::NotSupported {
+            // Never run a network-off command as if it were offline.
+            eprintln!(
+                "crumb: network-off is not enforced on this system (Linux needs Landlock ABI 4, kernel 6.7 or later); this command can still use the network"
+            );
+        }
+    }
     let mut command = std::process::Command::new(&exec.program);
     command.args(&exec.arguments);
     #[cfg(unix)]
@@ -331,6 +348,8 @@ Usage:
                                 Open a session in VS Code
   crumb completions <shell>     Print a completion script (bash, zsh, fish, powershell)
   crumb jobs list|tick|run <id> Manage scheduled jobs
+  crumb research run [--spec <file>] [--background] | status | stop | log
+                                Run an unattended experiment loop
   crumb --version, -V           Print the version
   crumb --help, -h              Print this help
 
@@ -416,6 +435,7 @@ const COMMAND_USAGE: &[(&str, &str)] = &[
     ("mcp", mcp_command::USAGE),
     ("memory", memory_command::USAGE),
     ("provider", local_models::USAGE),
+    ("research", research::USAGE),
     ("review", "usage: crumb review export <id|all>"),
     ("session", session_file::USAGE),
 ];
@@ -533,6 +553,10 @@ fn run_command_line_action() -> Result<bool> {
             &mut input,
             &mut io::stdout().lock(),
         )?;
+        return Ok(true);
+    }
+    if let Some(command) = research::parse(&arguments)? {
+        research::run(&command, &current_process_dir()?, &mut io::stdout().lock())?;
         return Ok(true);
     }
     if let [group, action, id] = arguments.as_slice()
@@ -2016,6 +2040,7 @@ fn shell_tool_config(config: &AgentConfig, max_output_bytes: usize) -> AgentShel
         inherit_environment: config.permissions.mode == ApprovalMode::FullAccess,
         sandbox: sandbox_launcher(config),
         additional_directories: Vec::new(),
+        network: true,
         max_output_bytes: disposable.max_output_bytes,
         timeout: Duration::from_secs(config.limits.max_shell_command_seconds),
     }
@@ -8218,6 +8243,8 @@ fn handle_builtin(
         BuiltInCommand::Reserved(command) => {
             if command == "/skill" || command.starts_with("/skill ") {
                 handle_skill_command(&command, cwd, writer)?;
+            } else if command == "/research" || command.starts_with("/research ") {
+                research::handle_slash(&command, cwd, writer)?;
             } else {
                 show_reserved(&command, cwd, agent_runtime, writer)?;
             }
@@ -8349,6 +8376,64 @@ fn show_slash_help(writer: &mut dyn Write) -> Result<()> {
     )?;
     writeln!(writer, "  Esc or Ctrl+C stops a running request")?;
     for (title, roots) in HELP_GROUPS {
+    for (title, roots) in [
+        (
+            "SHELL",
+            &[
+                "/help",
+                "/history",
+                "/platform",
+                "/version",
+                "/shell",
+                "/exit",
+            ][..],
+        ),
+        (
+            "AGENT",
+            &[
+                "/init",
+                "/mode",
+                "/model",
+                "/pack",
+                "/effort",
+                "/instance",
+                "/peers",
+                "/peer",
+                "/session",
+                "/rewind",
+                "/compact",
+                "/review",
+                "/jobs",
+                "/research",
+                "/background",
+                "/pause",
+                "/resume",
+                "/cancel",
+                "/cost",
+            ][..],
+        ),
+        (
+            "CONTEXT & CAPABILITIES",
+            &[
+                "/context",
+                "/attach",
+                "/detach",
+                "/skill",
+                "/skills",
+                "/plugins",
+                "/marketplace",
+                "/tools",
+                "/permissions",
+                "/memory",
+                "/graph",
+                "/profile",
+            ][..],
+        ),
+        (
+            "ACCOUNT & SYSTEM",
+            &["/auth", "/connectors", "/mcp", "/config", "/doctor"][..],
+        ),
+    ] {
         writeln!(writer, "\n  {title}")?;
         for command in crumb_repl::SLASH_COMMANDS.iter().filter(|command| {
             roots
@@ -17491,6 +17576,7 @@ mod tests {
             "--teleport",
             "crumb completions",
             "crumb jobs",
+            "crumb research",
             "--version",
             "--resume",
         ] {

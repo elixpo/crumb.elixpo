@@ -153,6 +153,28 @@ Without the new flags, `crumb exec` behaves as before.
   marked tainted when the session used web, MCP or Discord content.
   `/memory distill off` turns it off with the session-end pass.
 
+### Added
+
+- Research loops (#663): `crumb research run [--spec research.md]
+  [--background]`, `status`, `stop` and `log`, and `/research` in the
+  terminal. A Markdown spec names the only files the agent may edit, an
+  experiment command, a metric regex, a goal and budgets. Crumb runs a
+  baseline, then one agent turn and one sandboxed experiment at a time,
+  commits improvements on a research branch with the metric in the message,
+  restores everything else, logs each run to `research/<branch>/results.tsv`
+  and writes a summary with a sparkline. It runs unattended without turning
+  approvals off: writes outside the editable files are refused, only the
+  spec's command is pre-approved, every other privileged tool is denied, and
+  the spec is fixed at start. See `docs/guides/research-loop.md`, which also
+  covers running karpathy/autoresearch.
+- A built-in `research-loop` skill, off by default, that every loop turn uses.
+- The agent sandbox can block outgoing network connections
+  (`__sandbox-exec --no-network`: Landlock on Linux 6.7+, Seatbelt on macOS).
+  Research loops use it unless their spec sets `network: true`. The loop
+  reports whether network-off is actually enforced on the machine (older
+  Linux kernels cannot block it) and warns in its status and summary when it
+  is not; `require_network_off: true` makes it refuse to start instead.
+
 ## 1.9.0 - 2026-12-21
 
 ### Security

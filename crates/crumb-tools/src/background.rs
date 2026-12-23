@@ -617,6 +617,7 @@ mod tests {
                 inherit_environment: false,
                 sandbox: None,
                 additional_directories: Vec::new(),
+                network: true,
                 max_output_bytes: 4096,
                 timeout: Duration::from_secs(30),
             },
