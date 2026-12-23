@@ -18179,9 +18179,9 @@ mod tests {
             serde_json::json!({ "hooks": { "pre_tool": [{ "command": command }] } }).to_string()
         };
         std::fs::write(&path, hooks("echo before")).expect("config");
-        let mut guard = config_guard::ConfigGuard::new();
-        let read = |guard: &config_guard::ConfigGuard| {
-            read_agent_config_with(root, &|path| guard.read(path))
+        let mut guard = super::config_guard::ConfigGuard::new();
+        let read = |guard: &super::config_guard::ConfigGuard| {
+            super::read_agent_config_with(root, &|path| guard.read(path))
                 .expect("config loads")
                 .hooks
                 .pre_tool
@@ -18202,7 +18202,7 @@ mod tests {
 
         // At a terminal, it is applied once the user asks for it.
         std::fs::write(&path, hooks("echo before")).expect("config restored");
-        let mut guard = config_guard::ConfigGuard::at_terminal();
+        let mut guard = super::config_guard::ConfigGuard::at_terminal();
         guard.begin_turn(root);
         std::fs::write(&path, hooks("echo during")).expect("config changes");
         guard.end_turn(root);
