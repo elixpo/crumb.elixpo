@@ -3,6 +3,27 @@
 This file records notable public changes to Crumb. Until the first stable
 release, behavior and interfaces may change without compatibility guarantees.
 
+## Unreleased
+
+### Added
+
+- Research loops (#663): `crumb research run [--spec research.md]
+  [--background]`, `status`, `stop` and `log`, and `/research` in the
+  terminal. A Markdown spec names the only files the agent may edit, an
+  experiment command, a metric regex, a goal and budgets. Crumb runs a
+  baseline, then one agent turn and one sandboxed experiment at a time,
+  commits improvements on a research branch with the metric in the message,
+  restores everything else, logs each run to `research/<branch>/results.tsv`
+  and writes a summary with a sparkline. It runs unattended without turning
+  approvals off: writes outside the editable files are refused, only the
+  spec's command is pre-approved, every other privileged tool is denied, and
+  the spec is fixed at start. See `docs/guides/research-loop.md`, which also
+  covers running karpathy/autoresearch.
+- A built-in `research-loop` skill, off by default, that every loop turn uses.
+- The agent sandbox can block outgoing network connections
+  (`__sandbox-exec --no-network`: Landlock on Linux 6.7+, Seatbelt on macOS).
+  Research loops use it unless their spec sets `network: true`.
+
 ## 1.9.0 - 2026-12-21
 
 ### Security

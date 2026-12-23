@@ -384,6 +384,26 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         description: "launch due opted-in schedules",
     },
     SlashCommand {
+        usage: "/research",
+        description: "show the running research loop",
+    },
+    SlashCommand {
+        usage: "/research run ",
+        description: "start a research loop in the background (spec: research.md)",
+    },
+    SlashCommand {
+        usage: "/research status",
+        description: "experiment, best metric and elapsed time",
+    },
+    SlashCommand {
+        usage: "/research stop",
+        description: "stop the loop after its current step",
+    },
+    SlashCommand {
+        usage: "/research log",
+        description: "print the loop's results.tsv",
+    },
+    SlashCommand {
         usage: "/background",
         description: "continue the active agent turn as a local job",
     },

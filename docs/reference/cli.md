@@ -20,6 +20,7 @@ reason to standard error and exits with a non-zero status.
 | [`crumb review export`](#crumb-review-export) | Export edit checkpoints as JSON |
 | [`crumb completions`](#crumb-completions) | Print a shell completion script |
 | [`crumb jobs`](#crumb-jobs) | List and start background jobs |
+| [`crumb research`](#crumb-research) | Run an unattended experiment loop |
 | [`crumb --version`](#crumb---version) | Print the version |
 
 ## `crumb`
@@ -201,6 +202,24 @@ crumb jobs run <id>
 starts the scheduled jobs that are due and prints how many it launched, for
 example `launched 0 due jobs`. `run` claims and runs one due job, which calls a
 model.
+
+## `crumb research`
+
+Runs a [research loop](../guides/research-loop.md): the agent changes only the
+files a spec allows, Crumb runs a fixed experiment command, and keeps the change
+when the metric improves.
+
+```bash
+crumb research run [--spec research.md] [--background]
+crumb research status
+crumb research stop
+crumb research log
+```
+
+`run` reads `research.md` unless `--spec` names another file, and must run from
+the repository root. `--background` starts it as a job that `/jobs` lists.
+`status` prints the current experiment, best metric and elapsed time; `stop`
+ends the loop after its current step; `log` prints `results.tsv`.
 
 ## `crumb --version`
 

@@ -555,6 +555,8 @@ pub struct AgentRuntime {
     jobs_slot: Arc<Mutex<Option<crumb_tools::BackgroundJobs>>>,
     /// Saves files' previous content per turn so `/rewind` can restore them.
     turn_checkpoints: crumb_tools::TurnCheckpoints,
+    /// Set for research loop turns: fixed approvals and scoped tools.
+    research: Option<Arc<crate::research::ResearchPolicy>>,
 }
 
 /// Live state behind the agent map, safe to read from the terminal thread
@@ -1015,7 +1017,35 @@ impl AgentRuntime {
             team: crumb_harness::TeamRegistry::default(),
             jobs_slot: std::sync::Arc::default(),
             turn_checkpoints: crumb_tools::TurnCheckpoints::default(),
+            research: None,
         })
+    }
+
+    /// Runs this runtime's turns under a research loop's rules: its broker
+    /// answers every approval, and its write and shell tools replace the
+    /// usual ones. `None` restores normal turns.
+    pub(crate) fn set_research_policy(
+        &mut self,
+        policy: Option<Arc<crate::research::ResearchPolicy>>,
+    ) {
+        self.research = policy;
+    }
+
+    /// The approval broker for a turn. A research loop's fixed broker comes
+    /// first; it never asks anyone.
+    ///
+    /// PR #591 adds `set_unattended`: its read-only unattended policy should
+    /// be chosen here too, ahead of the interactive policy.
+    fn approvals_for_turn(
+        &self,
+        config: &AgentConfig,
+        interactive: Option<InteractiveApprovalBroker>,
+        workspace: &Path,
+    ) -> Arc<dyn ApprovalBroker> {
+        match &self.research {
+            Some(policy) => policy.broker(),
+            None => turn_approvals(config, interactive, workspace),
+        }
     }
 
     /// Starts or reuses this process's local A2A lease for `workspace`.
@@ -1898,6 +1928,9 @@ impl AgentRuntime {
             config.limits.max_file_write_bytes,
             &self.turn_checkpoints,
         )?;
+        if let Some(policy) = &self.research {
+            policy.restrict_tools(&mut tools, workspace, config, &self.turn_checkpoints)?;
+        }
         Ok(tools)
     }
 
@@ -1982,7 +2015,7 @@ impl AgentRuntime {
         let mut tools = self.turn_tool_host(&workspace, config, interaction.questions)?;
         let mut on_activity = on_activity;
         connect_native_mcp_servers(&mut tools, &workspace, config, &mut on_activity)?;
-        let approvals = turn_approvals(config, interaction.interactive, &workspace);
+        let approvals = self.approvals_for_turn(config, interaction.interactive, &workspace);
         self.ensure_session(&workspace, config.mode)?;
         let background = self.background_jobs(&workspace, config)?;
         crumb_tools::register_background_tools(&mut tools, background.clone())?;
@@ -3448,6 +3481,42 @@ impl Drop for AgentRuntime {
     }
 }
 
+/// Sends Ctrl+C to `cancellation` until the returned guard drops, for long
+/// work that runs between agent turns, such as a research experiment.
+///
+/// # Errors
+///
+/// Returns an error when the interrupt handler cannot be installed.
+pub(crate) fn interrupt_scope(cancellation: &CancellationToken) -> Result<InterruptScope> {
+    let slot = install_cancellation_handler()?;
+    *slot
+        .lock()
+        .map_err(|_| anyhow::anyhow!("agent cancellation state is unavailable"))? =
+        Some(cancellation.clone());
+    Ok(InterruptScope {
+        slot,
+        cancellation: cancellation.clone(),
+    })
+}
+
+/// Routes Ctrl+C to one cancellation token while it lives.
+pub(crate) struct InterruptScope {
+    slot: Arc<Mutex<Option<CancellationToken>>>,
+    cancellation: CancellationToken,
+}
+
+impl Drop for InterruptScope {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.slot.lock()
+            && active
+                .as_ref()
+                .is_some_and(|token| token.shares_signal_with(&self.cancellation))
+        {
+            *active = None;
+        }
+    }
+}
+
 struct ActiveCancellation<'a> {
     slot: &'a Mutex<Option<CancellationToken>>,
     cancellation: CancellationToken,
@@ -4060,6 +4129,7 @@ mod tests {
             team: crumb_harness::TeamRegistry::default(),
             jobs_slot: std::sync::Arc::default(),
             turn_checkpoints: crumb_tools::TurnCheckpoints::default(),
+            research: None,
         }
     }
 

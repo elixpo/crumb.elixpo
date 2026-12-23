@@ -712,6 +712,7 @@ dependencies = [
  "image",
  "nu-ansi-term",
  "reedline",
+ "regex",
  "reqwest",
  "rustix",
  "serde",

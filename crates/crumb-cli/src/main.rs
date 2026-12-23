@@ -123,6 +123,7 @@ mod post_edit_check;
 mod project_instructions;
 mod provider_discovery;
 mod provider_projection;
+mod research;
 mod rewind;
 mod session_resume;
 mod sessions_view;
@@ -272,6 +273,8 @@ Usage:
   crumb review export <id|all>  Export edit checkpoints for review
   crumb completions <shell>     Print a completion script (bash, zsh, fish, powershell)
   crumb jobs list|tick|run <id> Manage scheduled jobs
+  crumb research run [--spec <file>] [--background] | status | stop | log
+                                Run an unattended experiment loop
   crumb --version, -V           Print the version
   crumb --help, -h              Print this help
 
@@ -344,6 +347,7 @@ const COMMAND_USAGE: &[(&str, &str)] = &[
     ),
     ("jobs", "usage: crumb jobs list|tick|run <id>"),
     ("mcp", mcp_command::USAGE),
+    ("research", research::USAGE),
     ("review", "usage: crumb review export <id|all>"),
 ];
 
@@ -407,11 +411,11 @@ fn run_command_line_action() -> Result<bool> {
         return Ok(true);
     }
     if matches!(arguments.as_slice(), [group, action] if group == "jobs" && action == "list") {
-        serde_json::to_writer(
-            &mut io::stdout().lock(),
-            &JobStore::new(current_process_dir()?).list()?,
-        )?;
-        writeln!(io::stdout().lock())?;
+        write_job_list_json(&current_process_dir()?, &mut io::stdout().lock())?;
+        return Ok(true);
+    }
+    if let Some(command) = research::parse(&arguments)? {
+        research::run(&command, &current_process_dir()?, &mut io::stdout().lock())?;
         return Ok(true);
     }
     if let [group, action, id] = arguments.as_slice()
@@ -461,6 +465,13 @@ fn run_command_line_action() -> Result<bool> {
     };
     handle_auth(action, &mut io::stdout().lock())?;
     Ok(true)
+}
+
+/// `crumb jobs list`: every job as JSON, without request text.
+fn write_job_list_json(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
+    serde_json::to_writer(&mut *writer, &JobStore::new(cwd.to_path_buf()).list()?)?;
+    writeln!(writer)?;
+    Ok(())
 }
 
 /// How `crumb exec` reports its turn.
@@ -7436,6 +7447,8 @@ fn handle_builtin(
         BuiltInCommand::Reserved(command) => {
             if command == "/skill" || command.starts_with("/skill ") {
                 handle_skill_command(&command, cwd, writer)?;
+            } else if command == "/research" || command.starts_with("/research ") {
+                research::handle_slash(&command, cwd, writer)?;
             } else {
                 show_reserved(&command, cwd, agent_runtime, writer)?;
             }
@@ -7511,6 +7524,7 @@ fn show_slash_help(writer: &mut dyn Write) -> Result<()> {
                 "/compact",
                 "/review",
                 "/jobs",
+                "/research",
                 "/background",
                 "/pause",
                 "/resume",
@@ -16779,6 +16793,7 @@ mod tests {
             "crumb review export",
             "crumb completions",
             "crumb jobs",
+            "crumb research",
             "--version",
             "--resume",
         ] {

@@ -97,6 +97,10 @@ pub(crate) static ALL: &[BundledSkill] = &[
         "apply Karpathy-inspired simplicity, surgical changes, explicit assumptions, and verification"
     ),
     skill!(
+        "research-loop",
+        "make one small reviewable change per experiment inside a research loop"
+    ),
+    skill!(
         "skill-authoring",
         "create or update focused reusable Crumb Agent Skills"
     ),
