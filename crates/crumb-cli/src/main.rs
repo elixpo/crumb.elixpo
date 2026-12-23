@@ -2672,20 +2672,14 @@ impl TranscriptState {
             return;
         }
         self.expand_matching_tool_outputs(&self.search.query.clone());
-        let query_lower = self.search.query.to_lowercase();
         for (line_index, line) in self.lines.iter().enumerate() {
             let plain = strip_ansi_sequences(&line.text);
-            let plain_lower = plain.to_lowercase();
-            let mut offset = 0;
-            while let Some(pos) = plain_lower[offset..].find(&query_lower) {
-                let start = offset + pos;
-                let end = start + query_lower.len();
+            for (start, end) in find_case_insensitive_ranges(&plain, &self.search.query) {
                 self.search.matches.push(TranscriptMatch {
                     line_index,
                     start,
                     end,
                 });
-                offset = end.max(offset + 1);
             }
         }
         if !self.search.matches.is_empty() {
@@ -2694,16 +2688,13 @@ impl TranscriptState {
     }
 
     fn expand_matching_tool_outputs(&mut self, query: &str) {
-        let query_lower = query.to_lowercase();
         let mut index = 0;
         while index < self.lines.len() {
             if let Some(ToolOutputLine::Header(id)) = self.lines[index].tool_output
                 && let Some(block) = self.tool_outputs.get(&id)
                 && !block.expanded
                 && block.body.iter().any(|line| {
-                    strip_ansi_sequences(line)
-                        .to_lowercase()
-                        .contains(&query_lower)
+                    !find_case_insensitive_ranges(&strip_ansi_sequences(line), query).is_empty()
                 })
             {
                 self.toggle_tool_output_line(index);
@@ -2738,9 +2729,20 @@ impl TranscriptState {
         };
         self.search.current = match_index;
         let line_index = matched.line_index;
+        let match_rows = crumb_ui::wrap_styled_line(&self.lines[line_index].text, width).len();
+        let below_budget = height.saturating_sub(match_rows) / 2;
+        let mut rows_below = 0_usize;
+        let mut end = line_index + 1;
+        for (index, line) in self.lines.iter().enumerate().skip(line_index + 1) {
+            let wrapped = crumb_ui::wrap_styled_line(&line.text, width).len();
+            if rows_below.saturating_add(wrapped) > below_budget {
+                break;
+            }
+            rows_below = rows_below.saturating_add(wrapped);
+            end = index + 1;
+        }
         let max_offset = self.max_scroll_offset(height, width);
-        let desired = self.lines.len().saturating_sub(line_index + 1 + height / 2);
-        self.scroll_offset = desired.min(max_offset);
+        self.scroll_offset = self.lines.len().saturating_sub(end).min(max_offset);
     }
 
     fn scroll(&mut self, direction: TranscriptScroll, header_rows: u16) {
@@ -5523,7 +5525,22 @@ fn handle_active_terminal_event(
 ) -> Result<bool> {
     if let Some(action) = active_transcript_action(event) {
         if matches!(action, TranscriptAction::Search) && terminal.fullscreen {
+            let activity_label = activity.as_ref().map(|active| active.label().to_owned());
+            if let Some(active) = activity.take() {
+                active.finish();
+            }
             run_transcript_search_loop(&terminal.transcript, input.renderer, terminal.header_rows)?;
+            let state = terminal
+                .transcript
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.scroll_offset == 0
+                && let Some(label) = activity_label
+            {
+                position_after_transcript(&state, terminal.header_rows)?;
+                *activity = Some(start_activity(input.renderer, &label, true));
+            }
+            drop(state);
             refresh_active_footer(input.renderer, true)?;
             return Ok(false);
         }
@@ -16075,25 +16092,79 @@ fn strip_ansi_sequences(text: &str) -> String {
     out
 }
 
+fn find_case_insensitive_ranges(plain: &str, query: &str) -> Vec<(usize, usize)> {
+    let query_lower = query.to_lowercase();
+    if query_lower.is_empty() {
+        return Vec::new();
+    }
+    let mut folded = String::with_capacity(plain.len());
+    // Map each byte in `folded` back to its owning char's `(start, end)` in `plain`.
+    let mut byte_spans = Vec::with_capacity(plain.len());
+    for (orig_start, ch) in plain.char_indices() {
+        let orig_end = orig_start + ch.len_utf8();
+        for lower in ch.to_lowercase() {
+            let mut buf = [0_u8; 4];
+            let encoded = lower.encode_utf8(&mut buf);
+            folded.push_str(encoded);
+            byte_spans.resize(byte_spans.len() + encoded.len(), (orig_start, orig_end));
+        }
+    }
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut offset = 0;
+    while let Some(pos) = folded[offset..].find(&query_lower) {
+        let match_start = offset + pos;
+        let match_end = match_start + query_lower.len();
+        let start = byte_spans[match_start].0;
+        let end = byte_spans[match_end - 1].1;
+        if ranges.last().is_none_or(|prev| start >= prev.1) {
+            ranges.push((start, end));
+        }
+        offset = match_end;
+    }
+    ranges
+}
+
+fn consume_escape_sequence(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+) -> (String, bool) {
+    let mut seq = String::from('\x1b');
+    let mut is_sgr = false;
+    match chars.peek().copied() {
+        Some('[') => {
+            if let Some(bracket) = chars.next() {
+                seq.push(bracket);
+            }
+            for next in chars.by_ref() {
+                seq.push(next);
+                if ('@'..='~').contains(&next) {
+                    is_sgr = next == 'm';
+                    break;
+                }
+            }
+        }
+        Some(']') => {
+            if let Some(bracket) = chars.next() {
+                seq.push(bracket);
+            }
+            for next in chars.by_ref() {
+                seq.push(next);
+                if next == '\x07' {
+                    break;
+                }
+            }
+        }
+        _ => {}
+    }
+    (seq, is_sgr)
+}
+
 fn highlight_line_matches(
     styled: &str,
     query: &str,
     active_range: Option<(usize, usize)>,
 ) -> String {
     let plain = strip_ansi_sequences(styled);
-    let query_lower = query.to_lowercase();
-    if query_lower.is_empty() {
-        return styled.to_owned();
-    }
-    let plain_lower = plain.to_lowercase();
-    let mut ranges = Vec::new();
-    let mut offset = 0;
-    while let Some(pos) = plain_lower[offset..].find(&query_lower) {
-        let start = offset + pos;
-        let end = start + query_lower.len();
-        ranges.push((start, end));
-        offset = end.max(offset + 1);
-    }
+    let ranges = find_case_insensitive_ranges(&plain, query);
     if ranges.is_empty() {
         return styled.to_owned();
     }
@@ -16101,58 +16172,54 @@ fn highlight_line_matches(
     let mut plain_idx = 0_usize;
     let mut range_idx = 0_usize;
     let mut in_highlight = false;
+    let mut highlight_code = "\x1b[7m";
+    let mut active_sgr: Vec<String> = Vec::new();
     let mut chars = styled.chars().peekable();
     while let Some(ch) = chars.next() {
         if ch == '\x1b' {
-            out.push(ch);
-            if matches!(chars.peek(), Some('[')) {
-                out.push(chars.next().unwrap_or_default());
-                for next in chars.by_ref() {
-                    out.push(next);
-                    if ('@'..='~').contains(&next) {
-                        break;
-                    }
+            let (seq, is_sgr) = consume_escape_sequence(&mut chars);
+            if is_sgr {
+                if seq == "\x1b[0m" || seq == "\x1b[m" {
+                    active_sgr.clear();
+                } else {
+                    active_sgr.push(seq.clone());
                 }
-            } else if matches!(chars.peek(), Some(']')) {
-                out.push(chars.next().unwrap_or_default());
-                for next in chars.by_ref() {
-                    out.push(next);
-                    if next == '\x07' {
-                        break;
-                    }
-                }
+            }
+            out.push_str(&seq);
+            if in_highlight && is_sgr {
+                out.push_str(highlight_code);
             }
             continue;
-        }
-        while range_idx < ranges.len() && plain_idx >= ranges[range_idx].1 {
-            if in_highlight {
-                out.push_str("\x1b[27;39;49m");
-                in_highlight = false;
-            }
-            range_idx += 1;
         }
         if !in_highlight
             && range_idx < ranges.len()
             && plain_idx >= ranges[range_idx].0
             && plain_idx < ranges[range_idx].1
         {
-            if active_range == Some(ranges[range_idx]) {
-                out.push_str("\x1b[43;30m");
+            highlight_code = if active_range == Some(ranges[range_idx]) {
+                "\x1b[43;30m"
             } else {
-                out.push_str("\x1b[7m");
-            }
+                "\x1b[7m"
+            };
+            out.push_str(highlight_code);
             in_highlight = true;
         }
         out.push(ch);
         plain_idx += ch.len_utf8();
         if in_highlight && range_idx < ranges.len() && plain_idx >= ranges[range_idx].1 {
-            out.push_str("\x1b[27;39;49m");
+            out.push_str("\x1b[0m");
+            for sgr in &active_sgr {
+                out.push_str(sgr);
+            }
             in_highlight = false;
             range_idx += 1;
         }
     }
     if in_highlight {
-        out.push_str("\x1b[27;39;49m");
+        out.push_str("\x1b[0m");
+        for sgr in &active_sgr {
+            out.push_str(sgr);
+        }
     }
     out
 }
@@ -16171,8 +16238,16 @@ fn run_transcript_search_loop(
         render_transcript_view(&state, renderer, header_rows)?;
     }
     loop {
-        let TerminalEvent::Key(key) = read_terminal_event()? else {
-            continue;
+        let key = match read_terminal_event()? {
+            TerminalEvent::Key(key) => key,
+            TerminalEvent::Resize(_, _) => {
+                let state = transcript
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                render_transcript_view(&state, renderer, header_rows)?;
+                continue;
+            }
+            _ => continue,
         };
         if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
             continue;
@@ -16184,7 +16259,10 @@ fn run_transcript_search_loop(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match key.code {
-            TerminalKeyCode::Esc => {
+            TerminalKeyCode::Esc | TerminalKeyCode::Char('c' | 'C')
+                if key.code == TerminalKeyCode::Esc
+                    || key.modifiers.contains(TerminalModifiers::CONTROL) =>
+            {
                 state.close_search();
                 render_transcript_view(&state, renderer, header_rows)?;
                 break;
@@ -16241,9 +16319,16 @@ fn render_transcript_footer_with_writer(
             "Search: _  · type to find · Esc close".to_owned()
         } else if state.search.matches.is_empty() {
             format!("Search: {}_  · no matches · Esc close", state.search.query)
+        } else if state.search.navigating {
+            format!(
+                "Search: {}  · match {} of {} · Enter/n next · N prev · / edit · Esc close",
+                state.search.query,
+                state.search.current + 1,
+                state.search.matches.len()
+            )
         } else {
             format!(
-                "Search: {}_  · match {} of {} · Enter/n next · N prev · Esc close",
+                "Search: {}_  · match {} of {} · Enter navigate · Esc close",
                 state.search.query,
                 state.search.current + 1,
                 state.search.matches.len()
@@ -19369,5 +19454,34 @@ mod tests {
         state.close_search();
         assert!(!state.search.active);
         assert_eq!(state.scroll_offset, 1);
+    }
+
+    #[test]
+    fn transcript_search_handles_unicode_styles_and_wrapped_scroll() {
+        // Lowercasing `İ` (2 bytes -> 3 bytes) and `K` (3 bytes -> 1 byte) shifts byte lengths.
+        assert_eq!(super::find_case_insensitive_ranges("İ error", "error"), vec![(3, 8)]);
+        assert_eq!(super::find_case_insensitive_ranges("Kelvin", "kelvin"), vec![(0, 8)]);
+        let styled = "\x1b[31mFirst Error here\x1b[0m";
+        assert_eq!(
+            super::highlight_line_matches(styled, "error", Some((6, 11))),
+            "\x1b[31mFirst \x1b[43;30mError\x1b[0m\x1b[31m here\x1b[0m"
+        );
+        assert_eq!(
+            super::highlight_line_matches("İ error", "error", Some((3, 8))),
+            "İ \x1b[43;30merror\x1b[0m"
+        );
+
+        // Long wrapped lines below the match must not push the match off the viewport.
+        let mut state = TranscriptState::default();
+        for i in 0..6 {
+            state.append(&format!("before {i}"));
+        }
+        state.append("needle");
+        state.append(&"x".repeat(80));
+        state.begin_search();
+        state.set_search_query("needle".to_owned(), 6, 10);
+        assert_eq!(state.scroll_offset, 1);
+        let rows = state.visible_rows(6, 10);
+        assert!(rows.iter().any(|(index, _)| *index == 6));
     }
 }
