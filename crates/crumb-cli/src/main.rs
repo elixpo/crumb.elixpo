@@ -2105,6 +2105,8 @@ const TOGGLE_LATEST_TOOL_OUTPUT: &str = "crumb:toggle-latest-tool-output";
 const REDRAW_TRANSCRIPT: &str = "crumb:transcript-redraw";
 /// Host command for F9, which switches text selection on and off.
 const TOGGLE_SELECTION: &str = "crumb:toggle-selection";
+/// Host command for Ctrl+F, which searches the fullscreen transcript.
+const SEARCH_TRANSCRIPT: &str = "crumb:search-transcript";
 
 /// Selection mode: mouse capture is off, so the terminal itself selects and
 /// copies text. The wheel and clicks reach Crumb again when it is switched off.
@@ -2147,6 +2149,8 @@ enum TranscriptAction {
     Redraw,
     /// F9: let the terminal select text, or give the mouse back to Crumb.
     ToggleSelection,
+    /// Ctrl+F: search the fullscreen transcript.
+    Search,
 }
 
 #[derive(Default)]
@@ -2212,6 +2216,7 @@ impl FullscreenTranscript {
             TranscriptAction::ToggleLatestToolOutput => self.toggle_latest_tool_output(),
             TranscriptAction::Redraw => self.redraw(),
             TranscriptAction::ToggleSelection => self.toggle_selection(),
+            TranscriptAction::Search => self.run_search(),
         }
     }
 
@@ -2324,6 +2329,13 @@ impl FullscreenTranscript {
         render_transcript_view(&state, self.renderer, self.header_rows)
     }
 
+    fn run_search(&mut self) -> io::Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        run_transcript_search_loop(&self.state, self.renderer, self.header_rows)
+    }
+
     fn toggle_selection(&mut self) -> io::Result<()> {
         if !self.enabled {
             return Ok(());
@@ -2367,6 +2379,24 @@ struct TranscriptState {
     footer_items: Vec<(FooterItem, String)>,
     /// Trailing lines that belong to the response block still streaming.
     live_lines: usize,
+    search: TranscriptSearchState,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct TranscriptMatch {
+    line_index: usize,
+    start: usize,
+    end: usize,
+}
+
+#[derive(Default)]
+struct TranscriptSearchState {
+    active: bool,
+    navigating: bool,
+    query: String,
+    matches: Vec<TranscriptMatch>,
+    current: usize,
+    previous_scroll_offset: usize,
 }
 
 struct TranscriptLine {
@@ -2411,7 +2441,18 @@ impl TranscriptState {
             if rows.len() >= height {
                 break;
             }
-            for row in crumb_ui::wrap_styled_line(&self.lines[index].text, width)
+            let rendered_line = if self.search.active && !self.search.query.is_empty() {
+                let active_range = self
+                    .search
+                    .matches
+                    .get(self.search.current)
+                    .filter(|matched| matched.line_index == index)
+                    .map(|matched| (matched.start, matched.end));
+                highlight_line_matches(&self.lines[index].text, &self.search.query, active_range)
+            } else {
+                self.lines[index].text.clone()
+            };
+            for row in crumb_ui::wrap_styled_line(&rendered_line, width)
                 .into_iter()
                 .rev()
             {
@@ -2612,6 +2653,110 @@ impl TranscriptState {
         }
         self.scroll_offset = self.scroll_offset.min(self.lines.len().saturating_sub(1));
         true
+    }
+
+    fn begin_search(&mut self) {
+        if !self.search.active {
+            self.search.previous_scroll_offset = self.scroll_offset;
+        }
+        self.search.active = true;
+        self.search.navigating = false;
+        self.search.query.clear();
+        self.search.matches.clear();
+        self.search.current = 0;
+    }
+
+    fn close_search(&mut self) {
+        self.search.active = false;
+        self.search.navigating = false;
+        self.search.query.clear();
+        self.search.matches.clear();
+        self.search.current = 0;
+        self.scroll_offset = self
+            .search
+            .previous_scroll_offset
+            .min(self.lines.len().saturating_sub(1));
+    }
+
+    fn set_search_query(&mut self, query: String, height: usize, width: usize) {
+        self.search.query = query;
+        self.search.matches.clear();
+        self.search.current = 0;
+        if self.search.query.is_empty() {
+            return;
+        }
+        self.expand_matching_tool_outputs(&self.search.query.clone());
+        for (line_index, line) in self.lines.iter().enumerate() {
+            let plain = strip_ansi_sequences(&line.text);
+            for (start, end) in find_case_insensitive_ranges(&plain, &self.search.query) {
+                self.search.matches.push(TranscriptMatch {
+                    line_index,
+                    start,
+                    end,
+                });
+            }
+        }
+        if !self.search.matches.is_empty() {
+            self.scroll_to_match(0, height, width);
+        }
+    }
+
+    fn expand_matching_tool_outputs(&mut self, query: &str) {
+        let mut index = 0;
+        while index < self.lines.len() {
+            if let Some(ToolOutputLine::Header(id)) = self.lines[index].tool_output
+                && let Some(block) = self.tool_outputs.get(&id)
+                && !block.expanded
+                && block.body.iter().any(|line| {
+                    !find_case_insensitive_ranges(&strip_ansi_sequences(line), query).is_empty()
+                })
+            {
+                self.toggle_tool_output_line(index);
+            }
+            index += 1;
+        }
+    }
+
+    fn next_search_match(&mut self, height: usize, width: usize) {
+        if self.search.matches.is_empty() {
+            return;
+        }
+        let next = (self.search.current + 1) % self.search.matches.len();
+        self.scroll_to_match(next, height, width);
+    }
+
+    fn prev_search_match(&mut self, height: usize, width: usize) {
+        if self.search.matches.is_empty() {
+            return;
+        }
+        let prev = if self.search.current == 0 {
+            self.search.matches.len() - 1
+        } else {
+            self.search.current - 1
+        };
+        self.scroll_to_match(prev, height, width);
+    }
+
+    fn scroll_to_match(&mut self, match_index: usize, height: usize, width: usize) {
+        let Some(matched) = self.search.matches.get(match_index) else {
+            return;
+        };
+        self.search.current = match_index;
+        let line_index = matched.line_index;
+        let match_rows = crumb_ui::wrap_styled_line(&self.lines[line_index].text, width).len();
+        let below_budget = height.saturating_sub(match_rows) / 2;
+        let mut rows_below = 0_usize;
+        let mut end = line_index + 1;
+        for (index, line) in self.lines.iter().enumerate().skip(line_index + 1) {
+            let wrapped = crumb_ui::wrap_styled_line(&line.text, width).len();
+            if rows_below.saturating_add(wrapped) > below_budget {
+                break;
+            }
+            rows_below = rows_below.saturating_add(wrapped);
+            end = index + 1;
+        }
+        let max_offset = self.max_scroll_offset(height, width);
+        self.scroll_offset = self.lines.len().saturating_sub(end).min(max_offset);
     }
 
     fn scroll(&mut self, direction: TranscriptScroll, header_rows: u16) {
@@ -2899,6 +3044,9 @@ fn read_repl_submission(
         }
         Signal::HostCommand(command) if command == TOGGLE_SELECTION => {
             ReplSubmission::Transcript(TranscriptAction::ToggleSelection)
+        }
+        Signal::HostCommand(command) if command == SEARCH_TRANSCRIPT => {
+            ReplSubmission::Transcript(TranscriptAction::Search)
         }
         Signal::HostCommand(command) if command == permission_mode::CYCLE_HOST_COMMAND => {
             permission_mode::cycle();
@@ -5390,6 +5538,26 @@ fn handle_active_terminal_event(
     terminal: &AgentTerminal,
 ) -> Result<bool> {
     if let Some(action) = active_transcript_action(event) {
+        if matches!(action, TranscriptAction::Search) && terminal.fullscreen {
+            let activity_label = activity.as_ref().map(|active| active.label().to_owned());
+            if let Some(active) = activity.take() {
+                active.finish();
+            }
+            run_transcript_search_loop(&terminal.transcript, input.renderer, terminal.header_rows)?;
+            let state = terminal
+                .transcript
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.scroll_offset == 0
+                && let Some(label) = activity_label
+            {
+                position_after_transcript(&state, terminal.header_rows)?;
+                *activity = Some(start_activity(input.renderer, &label, true));
+            }
+            drop(state);
+            refresh_active_footer(input.renderer, true)?;
+            return Ok(false);
+        }
         if terminal.fullscreen {
             apply_active_transcript_action(action, input, activity, terminal)?;
         }
@@ -5480,6 +5648,13 @@ fn active_transcript_action(event: &TerminalEvent) -> Option<TranscriptAction> {
         {
             Some(TranscriptAction::ToggleSelection)
         }
+        TerminalEvent::Key(key)
+            if key.kind == KeyEventKind::Press
+                && matches!(key.code, TerminalKeyCode::Char('f' | 'F'))
+                && key.modifiers.contains(TerminalModifiers::CONTROL) =>
+        {
+            Some(TranscriptAction::Search)
+        }
         _ => None,
     }
 }
@@ -5523,6 +5698,7 @@ fn apply_active_transcript_action(
             toggle_selection_mode()?;
             false
         }
+        TranscriptAction::Search => false,
     };
     if changed {
         render_transcript_view(&state, input.renderer, terminal.header_rows)?;
@@ -14515,6 +14691,7 @@ fn crumb_keybindings() -> reedline::Keybindings {
             TOGGLE_LATEST_TOOL_OUTPUT,
         ),
         (KeyModifiers::NONE, KeyCode::F(9), TOGGLE_SELECTION),
+        (KeyModifiers::CONTROL, KeyCode::Char('f'), SEARCH_TRANSCRIPT),
     ] {
         keybindings.add_binding(
             modifiers,
@@ -15906,6 +16083,245 @@ fn render_transcript_footer(
     writer.flush()
 }
 
+fn strip_ansi_sequences(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            if matches!(chars.peek(), Some('[')) {
+                chars.next();
+                for next in chars.by_ref() {
+                    if ('@'..='~').contains(&next) {
+                        break;
+                    }
+                }
+            } else if matches!(chars.peek(), Some(']')) {
+                chars.next();
+                for next in chars.by_ref() {
+                    if next == '\x07' {
+                        break;
+                    }
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn find_case_insensitive_ranges(plain: &str, query: &str) -> Vec<(usize, usize)> {
+    let query_lower = query.to_lowercase();
+    if query_lower.is_empty() {
+        return Vec::new();
+    }
+    let mut folded = String::with_capacity(plain.len());
+    // Map each byte in `folded` back to its owning char's `(start, end)` in `plain`.
+    let mut byte_spans = Vec::with_capacity(plain.len());
+    for (orig_start, ch) in plain.char_indices() {
+        let orig_end = orig_start + ch.len_utf8();
+        for lower in ch.to_lowercase() {
+            let mut buf = [0_u8; 4];
+            let encoded = lower.encode_utf8(&mut buf);
+            folded.push_str(encoded);
+            byte_spans.resize(byte_spans.len() + encoded.len(), (orig_start, orig_end));
+        }
+    }
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut offset = 0;
+    while let Some(pos) = folded[offset..].find(&query_lower) {
+        let match_start = offset + pos;
+        let match_end = match_start + query_lower.len();
+        let start = byte_spans[match_start].0;
+        let end = byte_spans[match_end - 1].1;
+        if ranges.last().is_none_or(|prev| start >= prev.1) {
+            ranges.push((start, end));
+        }
+        offset = match_end;
+    }
+    ranges
+}
+
+fn consume_escape_sequence(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> (String, bool) {
+    let mut seq = String::from('\x1b');
+    let mut is_sgr = false;
+    match chars.peek().copied() {
+        Some('[') => {
+            if let Some(bracket) = chars.next() {
+                seq.push(bracket);
+            }
+            for next in chars.by_ref() {
+                seq.push(next);
+                if ('@'..='~').contains(&next) {
+                    is_sgr = next == 'm';
+                    break;
+                }
+            }
+        }
+        Some(']') => {
+            if let Some(bracket) = chars.next() {
+                seq.push(bracket);
+            }
+            for next in chars.by_ref() {
+                seq.push(next);
+                if next == '\x07' {
+                    break;
+                }
+            }
+        }
+        _ => {}
+    }
+    (seq, is_sgr)
+}
+
+fn highlight_line_matches(
+    styled: &str,
+    query: &str,
+    active_range: Option<(usize, usize)>,
+) -> String {
+    let plain = strip_ansi_sequences(styled);
+    let ranges = find_case_insensitive_ranges(&plain, query);
+    if ranges.is_empty() {
+        return styled.to_owned();
+    }
+    let mut out = String::with_capacity(styled.len() + ranges.len() * 12);
+    let mut plain_idx = 0_usize;
+    let mut range_idx = 0_usize;
+    let mut in_highlight = false;
+    let mut highlight_code = "\x1b[7m";
+    let mut active_sgr: Vec<String> = Vec::new();
+    let mut chars = styled.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            let (seq, is_sgr) = consume_escape_sequence(&mut chars);
+            if is_sgr {
+                if seq == "\x1b[0m" || seq == "\x1b[m" {
+                    active_sgr.clear();
+                } else {
+                    active_sgr.push(seq.clone());
+                }
+            }
+            out.push_str(&seq);
+            if in_highlight && is_sgr {
+                out.push_str(highlight_code);
+            }
+            continue;
+        }
+        if !in_highlight
+            && range_idx < ranges.len()
+            && plain_idx >= ranges[range_idx].0
+            && plain_idx < ranges[range_idx].1
+        {
+            highlight_code = if active_range == Some(ranges[range_idx]) {
+                "\x1b[43;30m"
+            } else {
+                "\x1b[7m"
+            };
+            out.push_str(highlight_code);
+            in_highlight = true;
+        }
+        out.push(ch);
+        plain_idx += ch.len_utf8();
+        if in_highlight && range_idx < ranges.len() && plain_idx >= ranges[range_idx].1 {
+            out.push_str("\x1b[0m");
+            for sgr in &active_sgr {
+                out.push_str(sgr);
+            }
+            in_highlight = false;
+            range_idx += 1;
+        }
+    }
+    if in_highlight {
+        out.push_str("\x1b[0m");
+        for sgr in &active_sgr {
+            out.push_str(sgr);
+        }
+    }
+    out
+}
+
+fn run_transcript_search_loop(
+    transcript: &Arc<Mutex<TranscriptState>>,
+    renderer: Renderer,
+    header_rows: u16,
+) -> io::Result<()> {
+    let _raw = RawModeGuard::enable()?;
+    {
+        let mut state = transcript
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.begin_search();
+        render_transcript_view(&state, renderer, header_rows)?;
+    }
+    loop {
+        let key = match read_terminal_event()? {
+            TerminalEvent::Key(key) => key,
+            TerminalEvent::Resize(_, _) => {
+                let state = transcript
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                render_transcript_view(&state, renderer, header_rows)?;
+                continue;
+            }
+            _ => continue,
+        };
+        if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+            continue;
+        }
+        let (top, bottom, _, _) = fullscreen_rows(header_rows)?;
+        let height = bottom.saturating_sub(top) as usize + 1;
+        let width = transcript_width();
+        let mut state = transcript
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match key.code {
+            TerminalKeyCode::Esc | TerminalKeyCode::Char('c' | 'C')
+                if key.code == TerminalKeyCode::Esc
+                    || key.modifiers.contains(TerminalModifiers::CONTROL) =>
+            {
+                state.close_search();
+                render_transcript_view(&state, renderer, header_rows)?;
+                break;
+            }
+            TerminalKeyCode::Enter => {
+                if state.search.navigating {
+                    state.next_search_match(height, width);
+                } else {
+                    state.search.navigating = true;
+                }
+            }
+            TerminalKeyCode::Char('n') if state.search.navigating => {
+                state.next_search_match(height, width);
+            }
+            TerminalKeyCode::Char('N') if state.search.navigating => {
+                state.prev_search_match(height, width);
+            }
+            TerminalKeyCode::Char('/') if state.search.navigating => {
+                state.search.navigating = false;
+            }
+            TerminalKeyCode::Backspace => {
+                state.search.navigating = false;
+                let mut query = state.search.query.clone();
+                query.pop();
+                state.set_search_query(query, height, width);
+            }
+            TerminalKeyCode::Char(ch)
+                if !key
+                    .modifiers
+                    .intersects(TerminalModifiers::CONTROL | TerminalModifiers::ALT) =>
+            {
+                state.search.navigating = false;
+                let mut query = state.search.query.clone();
+                query.push(ch);
+                state.set_search_query(query, height, width);
+            }
+            _ => {}
+        }
+        render_transcript_view(&state, renderer, header_rows)?;
+    }
+    Ok(())
+}
+
 fn render_transcript_footer_with_writer(
     writer: &mut impl Write,
     state: &TranscriptState,
@@ -15914,6 +16330,32 @@ fn render_transcript_footer_with_writer(
 ) -> io::Result<()> {
     let (columns, rows) = size()?;
     let (_, _, composer_row, _) = fullscreen_rows_for_height(header_rows, rows);
+    if state.search.active {
+        let status = if state.search.query.is_empty() {
+            "Search: _  · type to find · Esc close".to_owned()
+        } else if state.search.matches.is_empty() {
+            format!("Search: {}_  · no matches · Esc close", state.search.query)
+        } else if state.search.navigating {
+            format!(
+                "Search: {}  · match {} of {} · Enter/n next · N prev · / edit · Esc close",
+                state.search.query,
+                state.search.current + 1,
+                state.search.matches.len()
+            )
+        } else {
+            format!(
+                "Search: {}_  · match {} of {} · Enter navigate · Esc close",
+                state.search.query,
+                state.search.current + 1,
+                state.search.matches.len()
+            )
+        };
+        return write!(
+            writer,
+            "{}",
+            fixed_footer_frame(rows, &renderer.composer_status(&status))
+        );
+    }
     write!(
         writer,
         "{}",
@@ -16241,7 +16683,7 @@ mod tests {
         DiscoverySource, ExecOutput, ExecRequest, ExitGesture, FooterItem, MarketplaceContent,
         PausedSubmission, PendingComposerArtifacts, Renderer, SessionCommandContext,
         SteeringAction, TerminalModeTracker, TranscriptAction, TranscriptCapture, TranscriptLine,
-        TranscriptScroll, TranscriptState, UiSettings, active_scroll_direction,
+        TranscriptMatch, TranscriptScroll, TranscriptState, UiSettings, active_scroll_direction,
         active_transcript_action, agent_config_label, agent_config_location,
         aligned_composer_prompt, apply_builtin_model_packs, apply_exec_overrides, approval_answer,
         artifact_modal_action, builtin_agent_config, bundled_catalog, compact_folder,
@@ -16264,10 +16706,10 @@ mod tests {
         sanitize_transcript_output, select_discovery_skill, select_text_model, selecting_text,
         set_skill_enabled, shell_blast_radius, shell_tool_config, should_auto_enable_rtk,
         show_graph, show_instance, show_marketplace, show_memory, show_profile_with_stores,
-        status_tone_for_output, stream_event, suggestion_width, transcript_activity_row,
-        unregister_local_skill, validate_marketplace_path, validate_marketplace_response,
-        visible_tool_activity, workspace_read_host, write_block_with_line_break,
-        write_bounded_response_delta_for_width, write_stream_event,
+        status_tone_for_output, stream_event, strip_ansi_sequences, suggestion_width,
+        transcript_activity_row, unregister_local_skill, validate_marketplace_path,
+        validate_marketplace_response, visible_tool_activity, workspace_read_host,
+        write_block_with_line_break, write_bounded_response_delta_for_width, write_stream_event,
     };
     use super::{
         POLLINATIONS_CONNECTORS_ID, POLLINATIONS_CONNECTORS_SETUP, POLLINATIONS_CONNECTORS_URL,
@@ -18976,5 +19418,92 @@ mod tests {
             enabled: false,
         });
         assert!(!should_auto_enable_rtk(&config));
+    }
+
+    #[test]
+    fn transcript_search_finds_case_insensitive_matches_expands_tools_and_restores_scroll() {
+        let mut state = TranscriptState::default();
+        state.append("First \x1b[31mError\x1b[0m line");
+        state.append("Middle line with nothing");
+        state.append_tool_output(
+            "▸ Ran tool (collapsed)".to_owned(),
+            "▾ Ran tool (expanded)".to_owned(),
+            vec!["  output: another ERROR here".to_owned()],
+        );
+        state.append("Last line");
+        state.scroll_offset = 1;
+
+        state.begin_search();
+        assert_eq!(state.search.previous_scroll_offset, 1);
+
+        state.set_search_query("error".to_owned(), 2, 40);
+        assert_eq!(
+            state.search.matches,
+            vec![
+                TranscriptMatch {
+                    line_index: 0,
+                    start: 6,
+                    end: 11,
+                },
+                TranscriptMatch {
+                    line_index: 3,
+                    start: 18,
+                    end: 23,
+                },
+            ]
+        );
+        assert_eq!(state.search.current, 0);
+        // Collapsed tool output was expanded to reveal its match.
+        assert!(state.lines.iter().any(|l| l.text.contains("another ERROR")));
+
+        state.next_search_match(2, 40);
+        assert_eq!(state.search.current, 1);
+        state.next_search_match(2, 40);
+        assert_eq!(state.search.current, 0);
+        state.prev_search_match(2, 40);
+        assert_eq!(state.search.current, 1);
+
+        let rows = state.visible_rows(10, 80);
+        assert!(rows.iter().any(|(_, r)| r.contains("\x1b[43;30m")));
+        assert_eq!(strip_ansi_sequences("\x1b[31mError\x1b[0m"), "Error");
+
+        state.close_search();
+        assert!(!state.search.active);
+        assert_eq!(state.scroll_offset, 1);
+    }
+
+    #[test]
+    fn transcript_search_handles_unicode_styles_and_wrapped_scroll() {
+        // Lowercasing `İ` (2 bytes -> 3 bytes) and U+212A (3 bytes -> 1 byte) shifts byte lengths.
+        assert_eq!(
+            super::find_case_insensitive_ranges("İ error", "error"),
+            vec![(3, 8)]
+        );
+        assert_eq!(
+            super::find_case_insensitive_ranges("\u{212a}elvin", "kelvin"),
+            vec![(0, 8)]
+        );
+        let styled = "\x1b[31mFirst Error here\x1b[0m";
+        assert_eq!(
+            super::highlight_line_matches(styled, "error", Some((6, 11))),
+            "\x1b[31mFirst \x1b[43;30mError\x1b[0m\x1b[31m here\x1b[0m"
+        );
+        assert_eq!(
+            super::highlight_line_matches("İ error", "error", Some((3, 8))),
+            "İ \x1b[43;30merror\x1b[0m"
+        );
+
+        // Long wrapped lines below the match must not push the match off the viewport.
+        let mut state = TranscriptState::default();
+        for i in 0..6 {
+            state.append(&format!("before {i}"));
+        }
+        state.append("needle");
+        state.append(&"x".repeat(80));
+        state.begin_search();
+        state.set_search_query("needle".to_owned(), 6, 10);
+        assert_eq!(state.scroll_offset, 1);
+        let rows = state.visible_rows(6, 10);
+        assert!(rows.iter().any(|(index, _)| *index == 6));
     }
 }
