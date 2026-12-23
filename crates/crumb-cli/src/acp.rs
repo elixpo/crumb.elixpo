@@ -2254,7 +2254,9 @@ mod tests {
             "2023-11-14T22:13:20Z"
         );
         assert_eq!(out[3]["error"]["code"], INVALID_PARAMS);
-        assert_eq!(out[4]["error"]["code"], METHOD_NOT_FOUND);
+        // `session/load` exists, so a request without a session id is
+        // refused as invalid rather than unknown.
+        assert_eq!(out[4]["error"]["code"], INVALID_PARAMS);
         assert_eq!(out[5]["error"]["code"], INVALID_PARAMS);
     }
 
