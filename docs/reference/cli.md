@@ -162,33 +162,56 @@ signed in, and `remove` deletes the server and its token. See
 
 Runs Crumb as your own Discord bot. You create the Discord application and
 Crumb holds the connection; nothing is hosted for you. See
-[Crumb on Discord](../guides/discord.md).
+[Crumb on Discord](../guides/discord.md) and the
+[`.crumb/discord.json` reference](../guides/discord-config.md).
 
 ```bash
 crumb discord setup
 crumb discord login
-crumb discord status
-crumb discord serve [--background]
 crumb discord logout
+crumb discord status
+crumb discord init [--force] [--owner ID] [--server ID] [--channel ID]
+crumb discord serve [--background]
+crumb discord drafts
+crumb discord draft ID
+crumb discord approve ID
+crumb discord reject ID
 ```
 
-`setup` walks through creating the application, its token, the Message
-Content intent and the invite, and opens the Developer Portal. `login` asks for
-the bot token without showing it (or reads it from standard input), checks it
-with Discord, stores it in the system keyring (or `~/.crumb/discord/bot-token`,
-mode 0600, where there is no keyring) and prints the invite link. `status`
-shows whether a token is stored and valid, the bot's servers, and whether
-Message Content looks enabled. `logout` removes the token.
+- `setup` walks through creating the application, its token, the Message
+  Content intent and the invite, and opens the Developer Portal.
+- `login` asks for the bot token without showing it (or reads it from
+  standard input), checks it with Discord, stores it in the system keyring (or
+  `~/.crumb/discord/bot-token`, mode 0600, where there is no keyring) and
+  prints the invite link. `logout` removes the token.
+- `status` shows whether a token is stored and valid, the bot's servers,
+  whether Message Content looks enabled, and the state of
+  `.crumb/discord.json`: what it allows, the active rules, each digest's next
+  run and the drafts waiting, or the error that keeps the bot idle.
+- `init` writes a starter `.crumb/discord.json` in the current folder from the
+  template. `--owner`, `--server` and `--channel` fill in the ids (17 to 20
+  digits); `--force` replaces an existing file and keeps it as
+  `discord.json.bak`.
+- `serve` runs the bot in the foreground for the current folder's project:
+  mentions, DMs, `/ask`, `/summarize`, draft buttons, rules and digests. It
+  logs ids only, never message text. Ctrl+C stops it. It exits non-zero when
+  Discord refuses the token or the intents. `serve --background` instead lets
+  the interactive terminal run the bot as a background job each time it
+  starts.
+- `drafts` lists the drafts waiting for you, `draft ID` shows one,
+  `approve ID` posts it and `reject ID` discards it.
 
-`serve` keeps the bot online in the foreground and logs events by id only,
-never message text. Ctrl+C stops it. It exits non-zero when Discord refuses the
-token or the intents. `serve --background` instead lets the interactive
-terminal hold the connection as a background job each time it starts.
+Inside the terminal:
 
-Inside the terminal, `/discord` shows the same status plus the background job,
-`/discord on` and `/discord off` start and stop the job (and set
-`discord.autostart` in `~/.crumb/settings.json`), and `/discord recent` lists
-the last mentions and DMs. `CRUMB_DISCORD=0` keeps the job off for one session.
+```text
+/discord [status|on|off|recent|drafts|draft ID|approve ID|reject ID]
+```
+
+`/discord` (or `/discord status`) shows the same status plus the background
+job. `/discord on` and `/discord off` start and stop the job (and set
+`discord.autostart` in `~/.crumb/settings.json`). `/discord recent` lists the
+last mentions and DMs. The draft commands work as above.
+`CRUMB_DISCORD=0` keeps the job off for one session.
 
 ## `crumb review export`
 

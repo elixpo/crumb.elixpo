@@ -11,8 +11,8 @@ Start here if you are new: [Newcomer guide](NEWCOMERS.md).
 ## Guides
 
 - [Custom slash commands](guides/custom-commands.md): reusable prompt templates as `/` commands.
-- [Discord rules and digests](guides/discord-rules.md): per-channel rules and scheduled digests for the self-hosted Discord bot.
-- [Discord bot config](guides/discord-config.md): every key of `.crumb/discord.json`, and how to find Discord ids.
+- [Crumb on Discord](guides/discord.md): run Crumb as your own Discord bot, with drafts you approve, rules and digests.
+- [Discord bot config reference](guides/discord-config.md): every key of `.crumb/discord.json`, rules and digests, and how to find Discord ids.
 
 ## Development
 

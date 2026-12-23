@@ -104,17 +104,21 @@ DM or slash command (#572). Nobody can answer an approval prompt there, so
 these turns get a narrowed, read-only tool set
 (`crumb_agent::UnattendedToolPolicy`):
 
-- **Built-ins:** only `current_time`, `web_search` and `web_fetch`. No file,
-  shell, write, subagent or peer tools.
+- **Built-ins:** only `current_time`, `web_search` and `web_fetch`, plus the
+  four Discord read tools (`discord_read_channel`, `discord_thread`,
+  `discord_search`, `discord_list_channels`). No `discord_post`, file, shell,
+  write, subagent or peer tools.
 - **Connectors:** none unless the user lists them in `.crumb/discord.json`:
 
   ```json
   {"connectors": ["github", "linear"]}
   ```
 
-  The list sits next to the Discord settings (`servers`, `owner_id`, …) in
-  the same file, and the loader ignores those keys. A listed connector is
-  used only while it is configured, enabled and signed in. `github` also
+  crumb-cli's single loader (`discord::config`) reads the file with the
+  rest of the Discord settings and refuses unknown keys; crumb-agent only
+  receives the list. A listed connector is used only while it is configured,
+  enabled and signed in. See the
+  [config reference](../guides/discord-config.md#connectors). `github` also
   covers the native `github` and `github_issue` readers.
 - **MCP tools:** only those the server marks `readOnlyHint: true` and not
   `destructiveHint: true`. A tool without annotations is left out. These
@@ -128,7 +132,10 @@ these turns get a narrowed, read-only tool set
   that grant.
 - **Output is fenced.** Results from web and connector tools are wrapped in
   `<untrusted-tool-output source="…">` with a note to treat them as data, not
-  instructions.
+  instructions. The Discord read tools use the same fence themselves.
+- **Approvals come as they are.** The turn uses `UnattendedApprovals`
+  directly, not behind the session's permission mode, so its denial message
+  reaches the model.
 
 Only GitHub has been signed in live so far. Its server is expected to mark
 read tools with `readOnlyHint`; confirm that with a live `tools/list` before
