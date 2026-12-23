@@ -355,7 +355,7 @@ mod tests {
             assert!(agent.detect.folders.iter().all(|f| f.starts_with("~/")));
             assert!(agent.note.is_some() || !agent.recommendations.is_empty());
             for recommendation in &agent.recommendations {
-                assert!(!recommendation.snippet.text.trim().is_empty());
+                assert_ne!(recommendation.snippet.text.trim(), "");
                 assert!(recommendation.docs.starts_with("https://"));
             }
         }
