@@ -17,8 +17,8 @@
 //! tested without a model; [`RuntimeBackend`] runs real Crumb turns.
 
 pub(crate) mod diff;
-pub(crate) mod running;
 pub(crate) mod discord;
+pub(crate) mod running;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, Write};

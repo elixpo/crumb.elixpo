@@ -585,7 +585,14 @@ pub(crate) fn wrapped_arguments(
     program: &Path,
     arguments: impl IntoIterator<Item = OsString>,
 ) -> Vec<OsString> {
-    wrapped_arguments_with(writable, read_only, hidden, NetworkAccess::Any, program, arguments)
+    wrapped_arguments_with(
+        writable,
+        read_only,
+        hidden,
+        NetworkAccess::Any,
+        program,
+        arguments,
+    )
 }
 
 /// Like [`wrapped_arguments`]; `network` also limits outgoing connections
@@ -1139,7 +1146,9 @@ mod tests {
     #[test]
     fn seatbelt_profiles_follow_the_network_access() {
         assert!(!seatbelt_profile(&[], &[], &[]).contains("network"));
-        assert!(seatbelt_profile_with(&[], &[], &[], NetworkAccess::None).contains("(deny network*)\n"));
+        assert!(
+            seatbelt_profile_with(&[], &[], &[], NetworkAccess::None).contains("(deny network*)\n")
+        );
         let proxied = seatbelt_profile_with(&[], &[], &[], NetworkAccess::Proxy(41_234));
         assert!(proxied.contains(
             "(deny network-outbound)\n(allow network-outbound (remote ip \"localhost:41234\"))\n"

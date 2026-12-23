@@ -116,27 +116,27 @@ mod copy_command;
 mod custom_agents;
 mod custom_commands;
 mod device_auth;
-mod export_command;
-mod exec_hosted;
 mod discord;
 mod discord_inbound;
 mod discord_init;
 mod discord_relay;
 mod discord_rules;
+mod exec_hosted;
+mod export_command;
 mod hooks;
 mod hosted;
 mod init_command;
 mod local_models;
 mod mcp_command;
 mod mcp_panel;
-mod memory_recall;
-mod memory_serve;
 mod memory_command;
 mod memory_commands;
 mod memory_import;
 mod memory_migration;
 mod memory_proposals;
+mod memory_recall;
 mod memory_review;
+mod memory_serve;
 mod network_permissions;
 mod next_reply;
 mod next_reply_model;
@@ -8403,6 +8403,7 @@ const HELP_GROUPS: &[(&str, &[&str])] = &[
             "/compact",
             "/review",
             "/jobs",
+            "/research",
             "/background",
             "/pause",
             "/resume",
@@ -8438,7 +8439,14 @@ const HELP_GROUPS: &[(&str, &[&str])] = &[
     ),
     (
         "ACCOUNT & SYSTEM",
-        &["/auth", "/connectors", "/mcp", "/config", "/doctor"],
+        &[
+            "/auth",
+            "/connectors",
+            "/mcp",
+            "/discord",
+            "/config",
+            "/doctor",
+        ],
     ),
 ];
 
@@ -8472,71 +8480,6 @@ fn show_slash_help(writer: &mut dyn Write) -> Result<()> {
     )?;
     writeln!(writer, "  Esc or Ctrl+C stops a running request")?;
     for (title, roots) in HELP_GROUPS {
-    for (title, roots) in [
-        (
-            "SHELL",
-            &[
-                "/help",
-                "/history",
-                "/platform",
-                "/version",
-                "/shell",
-                "/exit",
-            ][..],
-        ),
-        (
-            "AGENT",
-            &[
-                "/init",
-                "/mode",
-                "/model",
-                "/pack",
-                "/effort",
-                "/instance",
-                "/peers",
-                "/peer",
-                "/session",
-                "/rewind",
-                "/compact",
-                "/review",
-                "/jobs",
-                "/research",
-                "/background",
-                "/pause",
-                "/resume",
-                "/cancel",
-                "/cost",
-            ][..],
-        ),
-        (
-            "CONTEXT & CAPABILITIES",
-            &[
-                "/context",
-                "/attach",
-                "/detach",
-                "/skill",
-                "/skills",
-                "/plugins",
-                "/marketplace",
-                "/tools",
-                "/permissions",
-                "/memory",
-                "/graph",
-                "/profile",
-            ][..],
-        ),
-        (
-            "ACCOUNT & SYSTEM",
-            &[
-                "/auth",
-                "/connectors",
-                "/mcp",
-                "/discord",
-                "/config",
-                "/doctor",
-            ][..],
-        ),
-    ] {
         writeln!(writer, "\n  {title}")?;
         for command in crumb_repl::SLASH_COMMANDS.iter().filter(|command| {
             roots
@@ -17616,15 +17559,14 @@ mod tests {
         parse_exec_request, parse_interactive_skill_run, parse_paused_submission,
         parse_provider_header, parse_resume_session_argument, read_agent_config,
         read_agent_config_with, read_bounded_response, register_local_skill,
-        render_skill_discovery_search, sandbox_status,
-        sanitize_completion_menu_body, sanitize_transcript_output, select_discovery_skill,
-        select_text_model, selecting_text, set_skill_enabled, shell_blast_radius,
-        shell_tool_config, should_auto_enable_rtk, show_graph, show_instance, show_marketplace,
-        show_profile_with_stores, status_tone_for_output, stream_event, strip_ansi_sequences,
-        suggestion_width, transcript_activity_row, unregister_local_skill,
-        validate_marketplace_path, validate_marketplace_response, visible_tool_activity,
-        workspace_read_host, write_block_with_line_break, write_bounded_response_delta_for_width,
-        write_stream_event,
+        render_skill_discovery_search, sandbox_status, sanitize_completion_menu_body,
+        sanitize_transcript_output, select_discovery_skill, select_text_model, selecting_text,
+        set_skill_enabled, shell_blast_radius, shell_tool_config, should_auto_enable_rtk,
+        show_graph, show_instance, show_marketplace, show_profile_with_stores,
+        status_tone_for_output, stream_event, strip_ansi_sequences, suggestion_width,
+        transcript_activity_row, unregister_local_skill, validate_marketplace_path,
+        validate_marketplace_response, visible_tool_activity, workspace_read_host,
+        write_block_with_line_break, write_bounded_response_delta_for_width, write_stream_event,
     };
     use super::{
         POLLINATIONS_CONNECTORS_ID, POLLINATIONS_CONNECTORS_SETUP, POLLINATIONS_CONNECTORS_URL,

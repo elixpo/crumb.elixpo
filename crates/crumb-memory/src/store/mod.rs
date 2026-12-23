@@ -74,13 +74,13 @@ pub use entry::{
     MAX_SUMMARY_CHARS, Provenance, Surface, Writer, ensure_no_secrets, is_valid_entry_id,
     validate_entry,
 };
-pub use import::{
-    IMPORT_TAG, ImportCandidate, ImportFormat, ImportRefusal, MAX_IMPORT_CANDIDATES,
-    MAX_IMPORT_FILE_BYTES, infer_entry_type, screen_candidate, split_import_file,
-};
 pub use export::{
     EXPORT_BEGIN_MARKER, EXPORT_END_MARKER, EXPORTED_TYPES, ExportDigest, ExportPlan, ExportTarget,
     MAX_EXPORT_BYTES, export_root, has_export_block, render_digest, splice_block, unified_diff,
+};
+pub use import::{
+    IMPORT_TAG, ImportCandidate, ImportFormat, ImportRefusal, MAX_IMPORT_CANDIDATES,
+    MAX_IMPORT_FILE_BYTES, infer_entry_type, screen_candidate, split_import_file,
 };
 pub use index::{IndexEntry, MemoryIndex};
 pub use migrate::{LegacySource, MigrationReport, split_content};

@@ -97,9 +97,8 @@ pub(crate) fn legacy_memory(
         policy.include_project = profile.memory.include_project;
         profile.memory.tags.iter().map(String::as_str).collect()
     });
-    if place.is_some_and(|place| {
-        !crate::memory_migration::skip_migrated_scopes(&mut policy, place)
-    }) {
+    if place.is_some_and(|place| !crate::memory_migration::skip_migrated_scopes(&mut policy, place))
+    {
         return None;
     }
     let mut retrieval = set
@@ -377,7 +376,8 @@ mod tests {
         assert_eq!(contents, ["Release tags are signed"]);
         assert!(!legacy.selected_ids().contains(&memory.shown_ids()[0]));
 
-        let without = legacy_memory(&set, "release notes tags", None, (None, None)).expect("legacy");
+        let without =
+            legacy_memory(&set, "release notes tags", None, (None, None)).expect("legacy");
         assert_eq!(without.selected.len(), 2);
     }
 }
