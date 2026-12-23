@@ -19456,13 +19456,13 @@ mod tests {
 
     #[test]
     fn transcript_search_handles_unicode_styles_and_wrapped_scroll() {
-        // Lowercasing `İ` (2 bytes -> 3 bytes) and `K` (3 bytes -> 1 byte) shifts byte lengths.
+        // Lowercasing `İ` (2 bytes -> 3 bytes) and U+212A (3 bytes -> 1 byte) shifts byte lengths.
         assert_eq!(
             super::find_case_insensitive_ranges("İ error", "error"),
             vec![(3, 8)]
         );
         assert_eq!(
-            super::find_case_insensitive_ranges("Kelvin", "kelvin"),
+            super::find_case_insensitive_ranges("\u{212a}elvin", "kelvin"),
             vec![(0, 8)]
         );
         let styled = "\x1b[31mFirst Error here\x1b[0m";
