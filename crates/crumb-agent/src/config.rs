@@ -435,6 +435,10 @@ pub struct ToolPermissions {
     /// (Landlock on Linux) unless the mode is full access.
     #[serde(default = "default_true")]
     pub sandbox: bool,
+    /// Which hosts sandboxed agent shell commands may connect to. Only the
+    /// user sets this; models cannot change it.
+    #[serde(skip_serializing_if = "crate::network::NetworkPermissions::is_default")]
+    pub network: crate::network::NetworkPermissions,
 }
 
 const fn default_true() -> bool {
@@ -451,6 +455,7 @@ impl Default for ToolPermissions {
             allow_peer_tools: BTreeSet::new(),
             allow_mcp_tools: BTreeSet::new(),
             sandbox: true,
+            network: crate::network::NetworkPermissions::default(),
         }
     }
 }
@@ -701,6 +706,10 @@ impl AgentConfig {
         {
             bail!("tool permission entries must be valid identifiers");
         }
+        self.permissions
+            .network
+            .rules()
+            .map_err(anyhow::Error::msg)?;
         Ok(())
     }
 
@@ -1437,6 +1446,37 @@ mod tests {
         )
         .expect("invalid grant has valid JSON shape");
         assert!(invalid.validate().is_err());
+    }
+
+    #[test]
+    fn network_permissions_default_to_any_and_are_validated() {
+        let legacy = serde_json::from_str::<AgentConfig>(r#"{"permissions":{"sandbox":true}}"#)
+            .expect("permissions without a network field parse");
+        assert_eq!(
+            legacy.permissions.network.mode,
+            crate::network::NetworkMode::Any
+        );
+        let encoded = serde_json::to_string(&legacy).expect("config serializes");
+        assert!(!encoded.contains("\"network\""), "the default is not saved");
+
+        let configured = serde_json::from_str::<AgentConfig>(
+            r#"{"permissions":{"network":{"mode":"allowlist","allow":["crates.io","*.github.com:443"]}}}"#,
+        )
+        .expect("network permissions parse");
+        configured.validate().expect("valid entries validate");
+        assert!(
+            serde_json::to_string(&configured)
+                .expect("serializes")
+                .contains("*.github.com:443")
+        );
+
+        for allow in [r#"["*"]"#, r#"["10.0.0.0/8"]"#, r#"["crates.io:0"]"#] {
+            let invalid = serde_json::from_str::<AgentConfig>(&format!(
+                r#"{{"permissions":{{"network":{{"mode":"allowlist","allow":{allow}}}}}}}"#
+            ))
+            .expect("invalid entries have a valid JSON shape");
+            assert!(invalid.validate().is_err(), "{allow} is rejected");
+        }
     }
 
     #[test]

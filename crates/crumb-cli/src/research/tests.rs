@@ -96,7 +96,7 @@ fn shell(timeout: Duration) -> AgentShellConfig {
         inherit_environment: false,
         sandbox: None,
         additional_directories: Vec::new(),
-        network: false,
+        network: crumb_tools::CommandNetwork::None,
         max_output_bytes: 4096,
         timeout,
     }

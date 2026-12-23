@@ -11,6 +11,7 @@ mod github_graphql;
 mod github_read;
 mod github_write;
 mod notebook;
+mod network_proxy;
 mod rewind;
 mod sandbox;
 mod shell;
@@ -39,6 +40,10 @@ pub use github::{GitHubIssueLimits, register_github_issue_tool};
 pub use github_graphql::github_graphql;
 pub use github_read::{GITHUB, register_github_read_tool};
 pub use github_write::{GITHUB_WRITE, github_write_preview, register_github_write_tool};
+pub use network_proxy::{
+    CommandNetwork, NetworkProxy, ProxyResolver, Refusal, proxy_environment, session_proxy,
+    session_refusals,
+};
 pub use notebook::{NotebookEdit, edit_notebook, notebook_view};
 pub use rewind::{
     BeforeState, FileCheckpoint, FilePreview, PreviewAction, REWIND_MAX_FILE_BYTES, RestoreReport,
@@ -47,12 +52,12 @@ pub use rewind::{
     restore_code, rewind_to,
 };
 pub use sandbox::{
-    NetworkEnforcement, ReadGrants, Restriction, SANDBOX_EXEC_ARG, SEATBELT_EXEC, SandboxExec,
-    credential_overlap, dependency_cache_hint, dropped_writable_paths, hidden_paths, looks_blocked,
-    network_block_support, parse_sandbox_exec, prepare_toolchain_caches, read_grants,
-    read_only_paths, restrict_current_thread, restrict_current_thread_with, sandbox_available,
-    sandboxed_command, sandboxed_command_with, seatbelt_profile, seatbelt_profile_with,
-    writable_paths, writable_paths_with,
+    NetworkAccess, NetworkEnforcement, ReadGrants, Restriction, SANDBOX_EXEC_ARG, SEATBELT_EXEC,
+    SandboxExec, credential_overlap, dependency_cache_hint, dropped_writable_paths, hidden_paths,
+    landlock_abi, landlock_connect_ports, looks_blocked, network_block_support, parse_sandbox_exec,
+    prepare_toolchain_caches, read_grants, read_only_paths, restrict_current_thread,
+    restrict_current_thread_with, sandbox_available, sandboxed_command, sandboxed_command_with,
+    seatbelt_profile, seatbelt_profile_with, writable_paths, writable_paths_with,
 };
 pub use shell::{
     AgentShellConfig, ExperimentRun, RUN_SHELL_OUTSIDE_SANDBOX, register_shell_tool,

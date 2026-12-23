@@ -16,6 +16,7 @@ Start here if you are new: [Newcomer guide](NEWCOMERS.md).
 - [Crumb builds Crumb](guides/dogfooding.md): develop this repository with Crumb on your own machine.
 - [Use your chat.elixpo plan in Crumb](guides/chat-elixpo.md): sign in, `chat/` models, credits, teleport and privacy.
 - [Share Crumb memory with other agents](guides/memory-mcp.md): `crumb memory serve` for Claude Code, Codex and other MCP clients.
+- [Limiting the network for agent commands](guides/agent-network.md): `permissions.network`, its host allowlist, and its limits.
 
 ## Development
 
