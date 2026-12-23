@@ -115,6 +115,7 @@ mod hooks;
 mod init_command;
 mod mcp_command;
 mod mcp_panel;
+mod memory_command;
 mod next_reply;
 mod next_reply_model;
 mod notify;
@@ -268,6 +269,8 @@ Usage:
   crumb mcp serve               Run Crumb as an MCP server (stdio)
   crumb mcp list|add|login|logout|remove
                                 Manage remote MCP servers and their sign-ins
+  crumb memory export [--target agents|claude] [--dry-run]
+                                Write project memory into AGENTS.md or CLAUDE.md
   crumb review export <id|all>  Export edit checkpoints for review
   crumb completions <shell>     Print a completion script (bash, zsh, fish, powershell)
   crumb jobs list|tick|run <id> Manage scheduled jobs
@@ -343,6 +346,7 @@ const COMMAND_USAGE: &[(&str, &str)] = &[
     ),
     ("jobs", "usage: crumb jobs list|tick|run <id>"),
     ("mcp", mcp_command::USAGE),
+    ("memory", memory_command::USAGE),
     ("review", "usage: crumb review export <id|all>"),
 ];
 
@@ -384,6 +388,10 @@ fn run_command_line_action() -> Result<bool> {
     }
     if let Some(command) = mcp_command::parse(&arguments)? {
         mcp_command::run(command, &current_process_dir()?, &mut io::stdout().lock())?;
+        return Ok(true);
+    }
+    if let Some(command) = memory_command::parse(&arguments)? {
+        memory_command::run(command, &current_process_dir()?, &mut io::stdout().lock())?;
         return Ok(true);
     }
     if let [group, shell] = arguments.as_slice()
@@ -16774,6 +16782,7 @@ mod tests {
             "crumb auth",
             "crumb acp",
             "crumb mcp serve",
+            "crumb memory export",
             "crumb review export",
             "crumb completions",
             "crumb jobs",
@@ -16813,6 +16822,7 @@ mod tests {
         );
         assert_eq!(error(&["review"]), "usage: crumb review export <id|all>");
         assert_eq!(error(&["mcp"]), super::mcp_command::USAGE);
+        assert_eq!(error(&["memory"]), super::memory_command::USAGE);
         assert_eq!(
             error(&["--resume", "a", "b"]),
             "usage: crumb --resume <session-id>"
