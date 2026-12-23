@@ -117,7 +117,6 @@ export interface InitializeResult {
   protocolVersion: number;
   agentCapabilities?: { loadSession?: boolean; _meta?: Record<string, unknown> };
   agentInfo?: { name?: string; title?: string; version?: string };
-  agentCapabilities?: { _meta?: Record<string, unknown> };
   authMethods?: AuthMethod[];
 }
 
