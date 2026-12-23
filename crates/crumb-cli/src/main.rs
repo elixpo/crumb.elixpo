@@ -104,6 +104,7 @@ mod add_dir;
 mod agent_runtime;
 mod agent_tool;
 mod bundled_skills;
+mod cache_command;
 mod choice_dialog;
 mod clear_command;
 mod compaction;
@@ -1753,6 +1754,12 @@ fn handle_repl_event(
                 let text = agents_command_text(&command, context);
                 writeln!(context.writer, "{text}")?;
             }
+            Ok(None)
+        }
+        InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
+            if cache_command::parse(&command).is_some() =>
+        {
+            cache_command::run(&command, context)?;
             Ok(None)
         }
         InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
@@ -7788,6 +7795,7 @@ const HELP_GROUPS: &[(&str, &[&str])] = &[
             "/pr-comments",
             "/add-dir",
             "/queued",
+            "/cache",
         ],
     ),
     (

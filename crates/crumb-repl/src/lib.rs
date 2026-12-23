@@ -348,6 +348,22 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         description: "start a fresh conversation; the old one stays in /sessions",
     },
     SlashCommand {
+        usage: "/cache",
+        description: "show how long the prompt cache is kept",
+    },
+    SlashCommand {
+        usage: "/cache short",
+        description: "keep the prompt cache for the provider's default time",
+    },
+    SlashCommand {
+        usage: "/cache long",
+        description: "keep the prompt cache for up to an hour where the model allows",
+    },
+    SlashCommand {
+        usage: "/cache off",
+        description: "stop marking prompts for caching",
+    },
+    SlashCommand {
         usage: "/review",
         description: "review Crumb-owned edits",
     },

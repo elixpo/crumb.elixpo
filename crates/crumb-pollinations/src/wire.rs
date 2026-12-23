@@ -175,6 +175,33 @@ fn cache_control(retention: CacheRetention, model: &str) -> Option<CacheControl>
     })
 }
 
+/// What a model's cacheable prompt prefix gets under a retention setting.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PromptCacheLifetime {
+    /// The model does not accept cache markers in agent turns.
+    Unsupported,
+    /// Retention is `none`, so no markers are sent.
+    Off,
+    /// The provider's default lifetime.
+    Default,
+    /// The one-hour lifetime.
+    OneHour,
+}
+
+/// Reports what an agent turn's prompt cache gets on `model`. Agent turns
+/// always carry tools, which rules out caching on some models.
+#[must_use]
+pub fn prompt_cache_lifetime(model: &str, retention: CacheRetention) -> PromptCacheLifetime {
+    if !supports_prompt_cache(model, false) {
+        return PromptCacheLifetime::Unsupported;
+    }
+    match cache_control(retention, model) {
+        None => PromptCacheLifetime::Off,
+        Some(CacheControl { ttl: Some(_), .. }) => PromptCacheLifetime::OneHour,
+        Some(_) => PromptCacheLifetime::Default,
+    }
+}
+
 /// Reports whether `long` retention gets the one-hour lifetime on `model`,
 /// rather than falling back to the default lifetime.
 fn supports_long_cache(model: &str) -> bool {
@@ -679,6 +706,37 @@ mod tests {
         for marker in cache_markers("nova-fast", CacheRetention::Long) {
             assert_eq!(marker, serde_json::json!({"type": "ephemeral"}));
         }
+    }
+
+    #[test]
+    fn lifetime_reports_what_agent_turns_get() {
+        use super::{PromptCacheLifetime, prompt_cache_lifetime};
+
+        assert_eq!(
+            prompt_cache_lifetime("claude", CacheRetention::Long),
+            PromptCacheLifetime::OneHour
+        );
+        assert_eq!(
+            prompt_cache_lifetime("nova-fast", CacheRetention::Long),
+            PromptCacheLifetime::Default
+        );
+        assert_eq!(
+            prompt_cache_lifetime("claude", CacheRetention::Short),
+            PromptCacheLifetime::Default
+        );
+        assert_eq!(
+            prompt_cache_lifetime("claude", CacheRetention::None),
+            PromptCacheLifetime::Off
+        );
+        // Gemini caches only requests without tools, and agent turns have tools.
+        assert_eq!(
+            prompt_cache_lifetime("gemini", CacheRetention::Long),
+            PromptCacheLifetime::Unsupported
+        );
+        assert_eq!(
+            prompt_cache_lifetime("openai", CacheRetention::Short),
+            PromptCacheLifetime::Unsupported
+        );
     }
 
     #[test]
