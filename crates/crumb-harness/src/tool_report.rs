@@ -165,7 +165,7 @@ mod tests {
         let secret_output = "exit: 1\nstdout:\nhunter2 leaked line\nstderr:\nboom";
         let (detail, sources) = finish_report("run_shell", &Ok(output(secret_output, None, true)));
         assert_eq!(detail.as_deref(), Some("exit 1"));
-        assert!(sources.is_empty());
+        assert_eq!(sources, Vec::<ToolSource>::new());
 
         let spoofed = "exit: hunter2\nstdout:\n";
         let (detail, _) = finish_report("run_shell", &Ok(output(spoofed, None, false)));
