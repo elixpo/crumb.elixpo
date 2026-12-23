@@ -187,8 +187,21 @@ pub(crate) fn clear_stop(workspace: &Path) {
 }
 
 /// Held while a loop runs, so two loops never share a working tree.
+///
+/// The lock file is created with `create_new`, so of two starts only one
+/// gets it. A background start takes it before it creates the job, names
+/// the job in it and hands it over; the worker then adopts it with
+/// [`LoopLock::adopt`]. The file holds the process id of the loop, or
+/// `job <id>` while the lock waits for that job's worker.
 pub(crate) struct LoopLock {
     path: PathBuf,
+    /// Whether dropping the lock removes the file.
+    release: bool,
+}
+
+/// What the lock file holds while it waits for the worker of `job_id`.
+fn job_holder(job_id: &str) -> String {
+    format!("job {job_id}")
 }
 
 impl LoopLock {
@@ -203,15 +216,60 @@ impl LoopLock {
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 let holder = std::fs::read_to_string(&path).unwrap_or_default();
                 bail!(
-                    "another research loop is running in this folder (process {}). If it is not, delete {}",
+                    "another research loop is running in this folder (lock holder: {}); see `crumb research status`. If none is, delete {}",
                     holder.trim(),
                     path.display()
                 );
             }
             Err(error) => return Err(error).context("cannot create the research lock"),
         };
+        let lock = Self {
+            path,
+            release: true,
+        };
         writeln!(file, "{}", std::process::id()).context("cannot write the research lock")?;
-        Ok(Self { path })
+        Ok(lock)
+    }
+
+    /// Names the background job that will run the loop, so its worker can
+    /// adopt the lock.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the lock file cannot be written.
+    pub(crate) fn assign_job(&self, job_id: &str) -> Result<()> {
+        std::fs::write(&self.path, format!("{}\n", job_holder(job_id)))
+            .context("cannot write the research lock")
+    }
+
+    /// Leaves the lock in place for the worker of the job it names.
+    pub(crate) fn hand_off(mut self) {
+        self.release = false;
+    }
+
+    /// Takes over the lock a background start handed to the worker of
+    /// `job_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the lock is missing or not waiting for that
+    /// job.
+    pub(crate) fn adopt(workspace: &Path, job_id: &str) -> Result<Self> {
+        let path = lock_path(workspace);
+        let holder = std::fs::read_to_string(&path).unwrap_or_default();
+        if holder.trim() != job_holder(job_id) {
+            bail!(
+                "research job {job_id} does not hold the research lock in {}",
+                workspace.display()
+            );
+        }
+        let lock = Self {
+            path,
+            release: true,
+        };
+        std::fs::write(&lock.path, format!("{}\n", std::process::id()))
+            .context("cannot write the research lock")?;
+        Ok(lock)
     }
 
     /// Whether a loop holds the lock in `workspace`.
@@ -222,7 +280,9 @@ impl LoopLock {
 
 impl Drop for LoopLock {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        if self.release {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -276,6 +336,30 @@ mod tests {
         assert!(LoopLock::acquire(workspace.path()).is_err());
         drop(lock);
         assert!(LoopLock::acquire(workspace.path()).is_ok());
+    }
+
+    #[test]
+    fn a_background_start_hands_the_lock_to_its_worker_only() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let launcher = LoopLock::acquire(workspace.path()).expect("launcher lock");
+        // A second start racing the first cannot get the lock.
+        assert!(LoopLock::acquire(workspace.path()).is_err());
+        launcher.assign_job("job-1").expect("job named");
+        launcher.hand_off();
+        assert!(LoopLock::held(workspace.path()));
+        assert!(LoopLock::acquire(workspace.path()).is_err());
+        assert!(LoopLock::adopt(workspace.path(), "job-2").is_err());
+
+        let worker = LoopLock::adopt(workspace.path(), "job-1").expect("worker adopts");
+        assert!(LoopLock::held(workspace.path()));
+        // Once adopted, the lock names the worker's process, not the job.
+        assert!(LoopLock::adopt(workspace.path(), "job-1").is_err());
+        drop(worker);
+        assert!(!LoopLock::held(workspace.path()));
+
+        let missing = LoopLock::adopt(workspace.path(), "job-1");
+        assert!(missing.is_err());
+        assert!(!LoopLock::held(workspace.path()));
     }
 
     #[test]

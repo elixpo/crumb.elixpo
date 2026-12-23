@@ -198,43 +198,58 @@ fn run_foreground(
     job: Option<&str>,
     writer: &mut dyn Write,
 ) -> Result<()> {
-    if let Some(job) = job {
+    let Some(job) = job else {
+        return run_prepared(cwd, spec, None, None, writer);
+    };
+    // The start took the lock for this job before spawning the worker.
+    // Adopting it first means every way out below releases it.
+    let workspace = super::git::toplevel(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let result = LoopLock::adopt(&workspace, job).and_then(|lock| {
         wait_for_claim(cwd, job)?;
-    }
-    let result = run_prepared(cwd, spec, job, writer);
-    if let Some(job) = job {
-        let error = result.as_ref().err().map(|error| format!("{error:#}"));
-        // The job ledger only records how the run ended.
-        let _ = JobStore::new(cwd.to_path_buf()).finish(job, error.as_deref());
-    }
+        run_prepared(cwd, spec, Some(job), Some(lock), writer)
+    });
+    let error = result.as_ref().err().map(|error| format!("{error:#}"));
+    // The job ledger only records how the run ended.
+    let _ = JobStore::new(cwd.to_path_buf()).finish(job, error.as_deref());
     result
 }
 
-fn run_prepared(cwd: &Path, spec: &Path, job: Option<&str>, writer: &mut dyn Write) -> Result<()> {
+/// The status a loop starts with, in `phase`.
+fn initial_status(prepared: &Prepared, job: Option<&str>, phase: &str) -> ResearchStatus {
+    let folder = results_folder(&prepared.spec.branch);
+    ResearchStatus {
+        branch: prepared.spec.branch.clone(),
+        spec: prepared.spec_path.display().to_string(),
+        metric_name: prepared.spec.metric_name.clone(),
+        results: format!("{folder}/results.tsv"),
+        summary: format!("{folder}/summary.md"),
+        process_id: std::process::id(),
+        job_id: job.map(str::to_owned),
+        started_at_unix: status::unix_now(),
+        phase: phase.to_owned(),
+        ..ResearchStatus::default()
+    }
+}
+
+fn run_prepared(
+    cwd: &Path,
+    spec: &Path,
+    job: Option<&str>,
+    lock: Option<LoopLock>,
+    writer: &mut dyn Write,
+) -> Result<()> {
     let prepared = prepare(cwd, spec)?;
     let workspace = prepared.workspace.as_path();
     let policy = Arc::new(ResearchPolicy::new(&prepared.spec)?);
     let shell = policy.experiment_shell(&prepared.config);
-    let _lock = LoopLock::acquire(workspace)?;
+    let _lock = match lock {
+        Some(lock) => lock,
+        None => LoopLock::acquire(workspace)?,
+    };
     if job.is_none() {
         status::clear_stop(workspace);
     }
-    let folder = results_folder(&prepared.spec.branch);
-    let mut status_file = StatusFile::new(
-        workspace,
-        ResearchStatus {
-            branch: prepared.spec.branch.clone(),
-            spec: prepared.spec_path.display().to_string(),
-            metric_name: prepared.spec.metric_name.clone(),
-            results: format!("{folder}/results.tsv"),
-            summary: format!("{folder}/summary.md"),
-            process_id: std::process::id(),
-            job_id: job.map(str::to_owned),
-            started_at_unix: status::unix_now(),
-            phase: "starting".to_owned(),
-            ..ResearchStatus::default()
-        },
-    );
+    let mut status_file = StatusFile::new(workspace, initial_status(&prepared, job, "starting"));
     let confinement = prepared.confinement;
     status_file.update(|status| {
         status.network = network_text(confinement.network, std::env::consts::OS);
@@ -449,10 +464,10 @@ fn wait_for_claim(cwd: &Path, job: &str) -> Result<()> {
 
 fn launch_background(cwd: &Path, spec: &Path, writer: &mut dyn Write) -> Result<()> {
     let prepared = prepare(cwd, spec)?;
-    let workspace = prepared.workspace;
-    if LoopLock::held(&workspace) {
-        bail!("a research loop is already running here; see `crumb research status`");
-    }
+    let workspace = prepared.workspace.clone();
+    // Taken atomically before the job exists, so of two starts only one
+    // goes ahead. The worker adopts it.
+    let lock = LoopLock::acquire(&workspace)?;
     status::clear_stop(&workspace);
     let store = JobStore::new(workspace.clone());
     let spec_text = prepared.spec_path.display().to_string();
@@ -463,8 +478,7 @@ fn launch_background(cwd: &Path, spec: &Path, writer: &mut dyn Write) -> Result<
         scheduler_opt_in: false,
     })?;
     let job_id = job.id.as_str().to_owned();
-    std::fs::create_dir_all(status::state_dir(&workspace))
-        .context("cannot create .crumb/research")?;
+    lock.assign_job(&job_id)?;
     let log_path = status::state_dir(&workspace).join("loop.log");
     let log = std::fs::File::create(&log_path)
         .with_context(|| format!("cannot create `{}`", log_path.display()))?;
@@ -483,13 +497,26 @@ fn launch_background(cwd: &Path, spec: &Path, writer: &mut dyn Write) -> Result<
         // not stop an overnight loop.
         command.process_group(0);
     }
+    // Written before the worker starts, so `status` right after this
+    // command shows this loop rather than the last one.
+    let mut status_file = StatusFile::new(
+        &workspace,
+        initial_status(&prepared, Some(&job_id), "queued"),
+    );
+    status_file.update(|_| ())?;
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
             let _ = store.request_cancel(&job_id);
+            let _ = status_file.update(|status| {
+                status.finished = true;
+                "finished".clone_into(&mut status.phase);
+                status.stop_reason = Some(format!("error: the worker did not start: {error}"));
+            });
             return Err(error).context("cannot start the research loop worker");
         }
     };
+    lock.hand_off();
     store.claim_due(&job_id, child.id())?;
     drop(std::thread::spawn(move || {
         let _ = child.wait();
