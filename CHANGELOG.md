@@ -144,6 +144,14 @@ Without the new flags, `crumb exec` behaves as before.
 
 - `crumb memory migrate [--dry-run]` moves the old memory files by hand, or
   shows what would move.
+- `crumb memory import [--from claude|agents|cursor|windsurf|all] [--dry-run]`
+  turns `CLAUDE.md`, `AGENTS.md`, Cursor and Windsurf rules and Claude Code's
+  auto memory into memory proposals for the project (#647). Nothing is active
+  until you accept it with `/memory review`; secrets are refused and the
+  files are never changed.
+- Compaction also proposes up to 3 memories from the same summary request,
+  marked tainted when the session used web, MCP or Discord content.
+  `/memory distill off` turns it off with the session-end pass.
 
 ## 1.9.0 - 2026-12-21
 

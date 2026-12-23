@@ -55,7 +55,9 @@ two is an error.
 
 | Variable | What it does | Accepted values | Default | Read in |
 | --- | --- | --- | --- | --- |
-| `CRUMB_MEMORY_DISTILL` | Skips the session-end request that turns a session into memory proposals. `/memory distill off` does the same and is saved. | `0`, `off`, `false` or `no` (case-insensitive) skips it. Any other value, or unset, leaves it on. | On. | `crates/crumb-cli/src/memory_proposals.rs` (`distill_disabled_by_env`) |
+| `CRUMB_MEMORY_DISTILL` | Skips the session-end request that turns a session into memory proposals, and the memory candidates asked for during compaction. `/memory distill off` does the same and is saved. | `0`, `off`, `false` or `no` (case-insensitive) skips it. Any other value, or unset, leaves it on. | On. | `crates/crumb-cli/src/memory_proposals.rs` (`distill_disabled_by_env`) |
+| `CLAUDE_CONFIG_DIR` | Where `crumb memory import` looks for Claude Code's auto memory, in place of `~/.claude`. Read, never written. | A folder. | `~/.claude`. | `crates/crumb-cli/src/memory_import.rs` (`claude_config_dir`) |
+| `CLAUDE_CODE_PROJECT_DIR_NAME` | With `CLAUDE_CONFIG_DIR` set, the Claude Code project folder `crumb memory import` reads auto memory from, as Claude Code does. | 1-64 letters, digits, `-` or `_`; anything else is ignored. | Derived from the repository path. | `crates/crumb-cli/src/memory_import.rs` (`ImportPlaces::discover`) |
 
 ## Set by Crumb
 

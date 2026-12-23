@@ -19,8 +19,8 @@ use std::io::Write;
 
 use anyhow::{Context, Result, anyhow, bail};
 use crumb_memory::store::{
-    AUTO_ACCEPT_TYPES, Entry, EntryScope, EntryStatus, EntryStore, EntryType, ProjectId, Writer,
-    is_valid_entry_id, needs_second_confirmation,
+    AUTO_ACCEPT_TYPES, Entry, EntryScope, EntryStatus, EntryStore, EntryType, ProjectId, Surface,
+    Writer, is_valid_entry_id, needs_second_confirmation,
 };
 
 use crate::InputContext;
@@ -304,9 +304,9 @@ fn distill_setting(arguments: &str, store: &EntryStore, writer: &mut dyn Write) 
     }
     writeln!(
         writer,
-        "◆ Session-end distillation · {}",
+        "◆ Memory distillation · {}",
         if settings.distill_on_exit {
-            "on · leaving a session proposes up to 5 memories for review"
+            "on · leaving a session proposes up to 5 memories, and each compaction up to 3, for review"
         } else {
             "off"
         }
@@ -368,9 +368,11 @@ pub(crate) fn entry_details(entry: &Entry) -> Vec<String> {
 
 fn origin_label(entry: &Entry) -> String {
     let provenance = &entry.provenance;
-    let mut parts = vec![match provenance.writer {
-        Writer::User => "written by you".to_owned(),
-        Writer::Agent => "proposed by an agent".to_owned(),
+    let mut parts = vec![match (&provenance.surface, &provenance.source) {
+        (Surface::Import, Some(source)) => format!("imported from {source}"),
+        (Surface::Import, None) => "imported".to_owned(),
+        _ if provenance.writer == Writer::User => "written by you".to_owned(),
+        _ => "proposed by an agent".to_owned(),
     }];
     if let Some(model) = &provenance.model {
         parts.push(format!("model {model}"));

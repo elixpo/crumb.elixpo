@@ -1,6 +1,6 @@
-//! The agent's side of unified memory writing (#647, phase 1): the
-//! `propose_memory` tool, taint tracking, the notice after a turn, and
-//! session-end distillation.
+//! The agent's side of unified memory writing (#647): the
+//! `propose_memory` tool, taint tracking, the notice after a turn,
+//! session-end distillation and, in phase 2, candidates from compaction.
 //!
 //! The agent never writes active memory. Everything it sends becomes a
 //! proposal in `~/.crumb/memory/proposals/`, which the user accepts or
@@ -26,8 +26,8 @@ use crumb_harness_dsh::HarnessActivity;
 use crumb_llm::{ChatMessage, ChatRequest, ChatRole, ToolChoice};
 use crumb_memory::store::{
     DISTILL_SYSTEM_PROMPT, DistillInput, EntryDraft, EntryScope, EntryStore, EntryType, IndexEntry,
-    MemorySettings, ProjectId, ProposalOutcome, Provenance, Surface, distill_prompt,
-    parse_candidates,
+    MAX_COMPACTION_CANDIDATES, MAX_DISTILLED, MemorySettings, ProjectId, ProposalOutcome,
+    Provenance, Surface, distill_prompt, parse_candidates,
 };
 use serde_json::{Value, json};
 
@@ -422,6 +422,70 @@ pub(crate) fn distill_on_exit(
     }
 }
 
+/// Distillation at compaction: what the compaction request needs to ask
+/// for candidates, and where to file them afterwards.
+///
+/// It is off when the user turned distillation off (`/memory distill off`
+/// or `CRUMB_MEMORY_DISTILL=off`), when there is no store, and in unit
+/// tests unless a test builds one. Every failure is silent: compaction
+/// never waits on or fails because of memory.
+pub(crate) struct CompactionMemory {
+    store: EntryStore,
+    project: ProjectId,
+    known: Vec<IndexEntry>,
+    settings: MemorySettings,
+}
+
+impl CompactionMemory {
+    /// The user's store for `workspace`, or `None` when distillation is off.
+    pub(crate) fn prepare(workspace: &Path) -> Option<Self> {
+        if cfg!(test) || distill_disabled_by_env() {
+            return None;
+        }
+        let store = EntryStore::discover().ok()?;
+        Self::with_store(store, ProjectId::for_workspace(workspace))
+    }
+
+    /// Like [`Self::prepare`] with a given store. `None` when the user's
+    /// settings turn distillation off.
+    pub(crate) fn with_store(store: EntryStore, project: ProjectId) -> Option<Self> {
+        let settings = store.settings().unwrap_or_default();
+        if !settings.distill_on_exit {
+            return None;
+        }
+        let known = known_entries(&store, &project);
+        Some(Self {
+            store,
+            project,
+            known,
+            settings,
+        })
+    }
+
+    /// Entries and proposals the model should not repeat.
+    pub(crate) fn known(&self) -> &[IndexEntry] {
+        &self.known
+    }
+
+    /// Files up to [`MAX_COMPACTION_CANDIDATES`] candidates from the
+    /// compaction answer as proposals, tainted when the session used web,
+    /// MCP or Discord content, and counts them for the next notice.
+    pub(crate) fn save(&self, answer: &str, memory: &SessionMemory) -> (usize, usize) {
+        let counts = save_candidates_limited(
+            &self.store,
+            &self.project,
+            answer,
+            &self.known,
+            &memory.provenance(),
+            &self.settings,
+            MAX_COMPACTION_CANDIDATES,
+        );
+        memory.proposed.fetch_add(counts.0, Ordering::Relaxed);
+        memory.auto_accepted.fetch_add(counts.1, Ordering::Relaxed);
+        counts
+    }
+}
+
 fn distill_disabled_by_env() -> bool {
     std::env::var("CRUMB_MEMORY_DISTILL").is_ok_and(|value| {
         matches!(
@@ -515,8 +579,29 @@ pub(crate) fn save_candidates(
     provenance: &Provenance,
     settings: &MemorySettings,
 ) -> (usize, usize) {
+    save_candidates_limited(
+        store,
+        project,
+        answer,
+        known,
+        provenance,
+        settings,
+        MAX_DISTILLED,
+    )
+}
+
+/// [`save_candidates`] keeping at most `limit` candidates.
+fn save_candidates_limited(
+    store: &EntryStore,
+    project: &ProjectId,
+    answer: &str,
+    known: &[IndexEntry],
+    provenance: &Provenance,
+    settings: &MemorySettings,
+    limit: usize,
+) -> (usize, usize) {
     let mut counts = (0, 0);
-    for candidate in parse_candidates(answer, known) {
+    for candidate in parse_candidates(answer, known).into_iter().take(limit) {
         let draft = candidate.into_draft(project, provenance.clone());
         match store.submit_proposal(draft, settings) {
             Ok(ProposalOutcome::Pending(_)) => counts.0 += 1,

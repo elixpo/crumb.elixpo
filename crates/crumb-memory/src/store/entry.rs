@@ -21,6 +21,8 @@ const MAX_TAGS: usize = 16;
 const MAX_TAG_BYTES: usize = 64;
 const MAX_LINKS: usize = 32;
 const MAX_METADATA_BYTES: usize = 128;
+/// Longest import source path kept in provenance, in bytes.
+pub const MAX_SOURCE_BYTES: usize = 512;
 
 /// What kind of knowledge an entry holds.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Deserialize, Serialize)]
@@ -200,6 +202,10 @@ pub enum Surface {
     Discord,
     /// Imported from the pre-v2.5 `MEMORY.md` stores.
     Legacy,
+    /// Imported by `crumb memory import` from another agent's instruction
+    /// files (`CLAUDE.md`, `AGENTS.md`, Cursor or Windsurf rules, Claude
+    /// Code auto memory). Always a proposal first.
+    Import,
     /// Another agent over MCP, with its client name.
     Mcp(String),
 }
@@ -212,6 +218,7 @@ impl Surface {
             Self::Chat => "chat".to_owned(),
             Self::Discord => "discord".to_owned(),
             Self::Legacy => "legacy".to_owned(),
+            Self::Import => "import".to_owned(),
             Self::Mcp(client) => format!("mcp:{client}"),
         }
     }
@@ -223,6 +230,7 @@ impl Surface {
             "chat" => Self::Chat,
             "discord" => Self::Discord,
             "legacy" => Self::Legacy,
+            "import" => Self::Import,
             _ => Self::Mcp(value.strip_prefix("mcp:")?.to_owned()),
         })
     }
@@ -242,6 +250,9 @@ pub struct Provenance {
     /// Set when untrusted content (web, MCP output, Discord) influenced the
     /// entry. Tainted proposals are never auto-accepted.
     pub tainted: bool,
+    /// For imported entries: the file the text came from, such as
+    /// `CLAUDE.md` or `.cursor/rules/style.mdc`.
+    pub source: Option<String>,
 }
 
 impl Provenance {
@@ -255,6 +266,7 @@ impl Provenance {
             model: None,
             approved_by: Some("user".to_owned()),
             tainted: false,
+            source: None,
         }
     }
 
@@ -268,6 +280,7 @@ impl Provenance {
             model,
             approved_by: None,
             tainted: false,
+            source: None,
         }
     }
 }
@@ -403,6 +416,10 @@ impl Entry {
         }
         if provenance.tainted {
             push_field(&mut out, "  tainted", "true");
+        }
+        if let Some(source) = &provenance.source {
+            // Paths may hold spaces or quotes, so this one is JSON-quoted.
+            push_field(&mut out, "  source", &json_string(source));
         }
         out.push_str("---\n");
         if !self.body.is_empty() {
@@ -559,6 +576,7 @@ impl FrontMatter {
             model: get("model")?,
             approved_by: get("approved_by")?,
             tainted: flag(lookup(&self.provenance, "tainted"))?,
+            source: get("source")?,
         })
     }
 }
@@ -702,6 +720,12 @@ pub fn validate_entry(entry: &Entry) -> Result<()> {
         scanned.push_str(value);
         scanned.push('\n');
     }
+    // A source is a file path: scan each folder name on its own, so a long
+    // path with mixed case and digits is not mistaken for one random token.
+    if let Some(source) = &entry.provenance.source {
+        scanned.push_str(&source.replace(['/', '\\'], " "));
+        scanned.push('\n');
+    }
     ensure_no_secrets(&scanned)
 }
 
@@ -745,6 +769,13 @@ fn validate_provenance(entry: &Entry) -> Result<()> {
         if !is_valid_metadata(value) {
             bail!("memory provenance metadata must be 1-{MAX_METADATA_BYTES} safe bytes");
         }
+    }
+    if let Some(source) = &provenance.source
+        && (source.trim().is_empty()
+            || source.len() > MAX_SOURCE_BYTES
+            || source.chars().any(char::is_control))
+    {
+        bail!("memory provenance source must be one line of 1-{MAX_SOURCE_BYTES} bytes");
     }
     let proposed = entry.status == EntryStatus::Proposed;
     if proposed == provenance.approved_by.is_some() {

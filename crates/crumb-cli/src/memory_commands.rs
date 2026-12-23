@@ -32,43 +32,11 @@ use crate::memory_review::{entry_line, run_text_command, visible, write_broken};
 
 const USAGE: &str = "usage: /memory [status | list | show [<id> | project | global] | remember [project|global] <text> | forget <id> | replace <id> <text> | tag|untag <id> <tag> | search <words> | review | auto-accept | distill on|off]";
 
-/// Words that make `/memory remember` text an instruction when they open it.
-const RULE_OPENERS: &[&str] = &[
-    "always", "never", "don't", "dont", "do", "use", "avoid", "run", "keep", "make", "prefer",
-    "put", "write", "add", "remove", "ask", "check", "follow", "call", "set", "stop", "please",
-    "only", "must", "should",
-];
-/// Words that make it an instruction anywhere in the text.
-const RULE_WORDS: &[&str] = &[
-    "must",
-    "mustn't",
-    "should",
-    "shouldn't",
-    "never",
-    "always",
-    "don't",
-];
-
-/// The type of a `/memory remember` entry. Deliberately simple: the text is
-/// a `rule` when it reads as an instruction, which means it opens with an
-/// imperative such as "use", "run", "avoid" or "never" (see
-/// [`RULE_OPENERS`]) or contains "must", "should", "never", "always" or
-/// "don't" anywhere. Anything else is a `fact`.
+/// The type of a `/memory remember` entry: a `rule` when the text reads as
+/// an instruction, otherwise a `fact`. The heuristic is shared with
+/// `crumb memory import`; see [`crumb_memory::store::infer_entry_type`].
 pub(crate) fn infer_entry_type(text: &str) -> EntryType {
-    let lower = text.to_lowercase().replace('\u{2019}', "'");
-    let words = lower
-        .split(|character: char| !(character.is_alphanumeric() || character == '\''))
-        .filter(|word| !word.is_empty())
-        .collect::<Vec<_>>();
-    let instruction = words
-        .first()
-        .is_some_and(|word| RULE_OPENERS.contains(word))
-        || words.iter().any(|word| RULE_WORDS.contains(word));
-    if instruction {
-        EntryType::Rule
-    } else {
-        EntryType::Fact
-    }
+    crumb_memory::store::infer_entry_type(text)
 }
 
 /// Runs a `/memory` command on the unified store.

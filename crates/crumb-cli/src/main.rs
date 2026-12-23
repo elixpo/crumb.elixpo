@@ -126,6 +126,7 @@ mod memory_recall;
 mod memory_serve;
 mod memory_command;
 mod memory_commands;
+mod memory_import;
 mod memory_migration;
 mod memory_proposals;
 mod memory_review;
@@ -315,6 +316,8 @@ Usage:
                                 Write project memory into AGENTS.md or CLAUDE.md
   crumb memory migrate [--dry-run]
                                 Move old MEMORY.md files into the memory store
+  crumb memory import [--from claude|agents|cursor|windsurf|all] [--dry-run]
+                                Propose memories from CLAUDE.md, AGENTS.md and rules
   crumb review export <id|all>  Export edit checkpoints for review
   crumb session export <id> [-o <file>] [--force]
                                 Save a session to one file
@@ -541,10 +544,10 @@ fn run_command_line_action() -> Result<bool> {
     Ok(true)
 }
 
-/// `crumb memory migrate` and `crumb memory export`; `false` when the command
+/// `crumb memory import`, `migrate` and `export`; `false` when the command
 /// is something else. `crumb memory serve` is a server command.
 fn run_memory_cli_command(arguments: &[OsString]) -> Result<bool> {
-    if memory_migration::run_cli(arguments)? {
+    if memory_import::run_cli(arguments)? || memory_migration::run_cli(arguments)? {
         return Ok(true);
     }
     let Some(command) = memory_command::parse(arguments)? else {
@@ -17425,6 +17428,7 @@ mod tests {
             "crumb memory serve",
             "crumb memory export",
             "crumb memory migrate",
+            "crumb memory import",
             "crumb review export",
             "crumb session export",
             "crumb session import",

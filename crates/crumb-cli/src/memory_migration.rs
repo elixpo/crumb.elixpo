@@ -27,7 +27,7 @@ use crumb_memory::store::{
 };
 use crumb_memory::{MemoryScope, MemorySet, RetrievalPolicy};
 
-pub(crate) const USAGE: &str = "usage: crumb memory migrate [--dry-run]";
+pub(crate) const USAGE: &str = "usage: crumb memory migrate [--dry-run] | crumb memory import [--from claude|agents|cursor|windsurf|all] [--dry-run]";
 
 /// Everything memory code needs for one workspace: the unified store, the
 /// old files and the project id.
