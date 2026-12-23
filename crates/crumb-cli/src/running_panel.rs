@@ -5,7 +5,6 @@
 //! output, s stops it after a confirmation, a goes to the pending approval,
 //! Esc (or q) closes. The list refreshes twice a second.
 
-use std::io::Write as _;
 use std::time::Duration;
 
 use anyhow::Result;

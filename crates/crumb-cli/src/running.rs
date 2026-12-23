@@ -783,7 +783,7 @@ pub(crate) mod tests {
         let team = crumb_harness::TeamRegistry::default();
         let slot: super::SessionJobsSlot = Arc::default();
         let source = super::HelperSource::new(team, slot);
-        assert!(source.items().is_empty());
+        assert_eq!(source.items().len(), 0);
         assert!(source.stop("agent:none").is_none());
         assert!(source.stop("command:s:1").is_none());
     }
@@ -792,7 +792,7 @@ pub(crate) mod tests {
     fn local_jobs_of_an_empty_workspace_are_none() {
         let workspace = tempfile::tempdir().unwrap();
         let source = super::LocalJobSource::new(workspace.path().to_path_buf());
-        assert!(source.items().is_empty());
+        assert_eq!(source.items().len(), 0);
         assert!(source.stop("agent:x").is_none());
         assert_eq!(RunningKind::Service.label(), "service");
     }
