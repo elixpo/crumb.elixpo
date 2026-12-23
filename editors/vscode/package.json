@@ -1,5 +1,5 @@
 {
-  "name": "crumb-vscode",
+  "name": "crumb",
   "displayName": "Crumb",
   "description": "Chat with Crumb's coding agent in VS Code. Runs the crumb CLI you already have installed.",
   "version": "0.1.0",
