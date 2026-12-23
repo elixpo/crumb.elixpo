@@ -925,7 +925,7 @@ mod tests {
         write(root, "hook.sh", "created during the turn");
         assert_eq!(
             guard.end_scripts(std::slice::from_ref(&hook)),
-            [hook.clone()]
+            std::slice::from_ref(&hook)
         );
         assert_eq!(guard.refused_scripts(std::slice::from_ref(&hook)), [hook]);
     }
