@@ -635,6 +635,8 @@ fn run_worker(worker: WorkerSpec) -> Result<Finding> {
         images: Vec::new(),
         persona,
         project_instructions: config.project_instructions,
+        // Helpers report to the parent agent, not to the user.
+        output_style: None,
         static_context: Vec::new(),
         selected_skills: Vec::new(),
         trusted_context: Vec::new(),

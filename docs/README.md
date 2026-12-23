@@ -11,6 +11,7 @@ Start here if you are new: [Newcomer guide](NEWCOMERS.md).
 ## Guides
 
 - [Custom slash commands](guides/custom-commands.md): reusable prompt templates as `/` commands.
+- [Output styles](guides/output-styles.md): `/style`, the built-in styles, and writing your own.
 
 ## Development
 

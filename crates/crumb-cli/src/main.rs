@@ -123,6 +123,7 @@ mod mcp_panel;
 mod next_reply;
 mod next_reply_model;
 mod notify;
+mod output_styles;
 mod permission_mode;
 mod post_edit_check;
 mod project_instructions;
@@ -137,6 +138,7 @@ mod status_line;
 mod steering_line;
 mod terminal_setup;
 mod unsandboxed_scripts;
+mod user_settings;
 mod vim_mode;
 
 use agent_runtime::{
@@ -1660,12 +1662,20 @@ fn handle_peer_reserved(command: &str, context: &mut InputContext<'_>) -> Result
     }
 }
 
+/// `command` is `name` alone or `name` followed by arguments.
+fn is_command(command: &str, name: &str) -> bool {
+    command
+        .strip_prefix(name)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+}
+
 /// Reserved commands that need nothing from the REPL beyond the input
-/// context, each owned by its own module.
+/// context, each owned by its own module. `/vim` and `/style` are per-user
+/// preferences kept in `~/.crumb/settings.json`.
 fn is_standalone_command(command: &str) -> bool {
     command == "/terminal-setup"
-        || command == "/vim"
-        || command.starts_with("/vim ")
+        || is_command(command, "/vim")
+        || is_command(command, "/style")
         || copy_command::parse(command).is_some()
         || export_command::parse(command).is_some()
 }
@@ -1673,8 +1683,10 @@ fn is_standalone_command(command: &str) -> bool {
 fn run_standalone_command(command: &str, context: &mut InputContext<'_>) -> Result<()> {
     if command == "/terminal-setup" {
         terminal_setup::run(context.writer)
-    } else if command == "/vim" || command.starts_with("/vim ") {
+    } else if is_command(command, "/vim") {
         vim_mode::run_command(command, context.writer)
+    } else if is_command(command, "/style") {
+        output_styles::run_command(command, context.cwd, context.writer)
     } else if export_command::parse(command).is_some() {
         export_command::run(command, context)
     } else {
@@ -7605,6 +7617,7 @@ const HELP_GROUPS: &[(&str, &[&str])] = &[
             "/copy",
             "/export",
             "/clear",
+            "/style",
         ],
     ),
     (

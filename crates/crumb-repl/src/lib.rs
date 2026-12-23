@@ -160,6 +160,14 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         description: "set light, medium, high, extra high, or default",
     },
     SlashCommand {
+        usage: "/style",
+        description: "list output styles and show the current one",
+    },
+    SlashCommand {
+        usage: "/style ",
+        description: "switch output style: default, concise, explanatory or a custom one",
+    },
+    SlashCommand {
         usage: "/terminal-setup",
         description: "make Shift+Enter insert a new line in VS Code's terminal",
     },
