@@ -316,10 +316,10 @@ mod tests {
     fn reply_task(may_post: bool) -> Dispatch {
         Dispatch {
             rule: "r".to_owned(),
-            server: "100".to_owned(),
+            server: "100000000000000100".to_owned(),
             task: Task::Reply {
-                channel: "200".to_owned(),
-                message: Some("500".to_owned()),
+                channel: "100000000000000200".to_owned(),
+                message: Some("100000000000000500".to_owned()),
                 may_post,
             },
         }
@@ -332,17 +332,17 @@ mod tests {
         assert_eq!(
             outcome,
             Outcome::Drafted {
-                channel: "200".to_owned()
+                channel: "100000000000000200".to_owned()
             }
         );
-        assert_eq!(outbox.asked, vec!["200"]);
+        assert_eq!(outbox.asked, vec!["100000000000000200"]);
         assert!(outbox.posts.is_empty());
         assert_eq!(
             outbox.drafts,
             vec![Draft {
                 rule: "r".to_owned(),
-                channel: "200".to_owned(),
-                reply_to: Some("500".to_owned()),
+                channel: "100000000000000200".to_owned(),
+                reply_to: Some("100000000000000500".to_owned()),
                 text: "hello".to_owned(),
             }]
         );
@@ -351,26 +351,26 @@ mod tests {
     #[test]
     fn reply_posts_when_the_channel_auto_posts() {
         let mut outbox = FakeOutbox {
-            auto_post: vec!["200".to_owned()],
+            auto_post: vec!["100000000000000200".to_owned()],
             ..FakeOutbox::default()
         };
         let outcome = execute(&reply_task(true), &mut turns(" hello \n"), &mut outbox).unwrap();
         assert_eq!(
             outcome,
             Outcome::Posted {
-                channel: "200".to_owned()
+                channel: "100000000000000200".to_owned()
             }
         );
         assert_eq!(
             outbox.posts,
-            vec![("200".to_owned(), Some("500".to_owned()), "hello".to_owned())]
+            vec![("100000000000000200".to_owned(), Some("100000000000000500".to_owned()), "hello".to_owned())]
         );
     }
 
     #[test]
     fn draft_reply_never_asks_to_post() {
         let mut outbox = FakeOutbox {
-            auto_post: vec!["200".to_owned()],
+            auto_post: vec!["100000000000000200".to_owned()],
             ..FakeOutbox::default()
         };
         let outcome = execute(&reply_task(false), &mut turns("hello"), &mut outbox).unwrap();
@@ -394,10 +394,10 @@ mod tests {
         let mut turns = turns("unused");
         let dispatch = Dispatch {
             rule: "n".to_owned(),
-            server: "100".to_owned(),
+            server: "100000000000000100".to_owned(),
             task: Task::Notify {
-                channel: "200".to_owned(),
-                message: Some("500".to_owned()),
+                channel: "100000000000000200".to_owned(),
+                message: Some("100000000000000500".to_owned()),
             },
         };
         assert_eq!(
@@ -407,7 +407,7 @@ mod tests {
         assert!(turns.requests.is_empty());
         assert_eq!(
             outbox.notices,
-            vec!["Discord rule \"n\" matched: https://discord.com/channels/100/200/500"]
+            vec!["Discord rule \"n\" matched: https://discord.com/channels/100000000000000100/100000000000000200/100000000000000500"]
         );
     }
 
@@ -418,9 +418,9 @@ mod tests {
             .with_timezone(&Utc);
         let digest = |to: DigestTarget| Dispatch {
             rule: "morning".to_owned(),
-            server: "100".to_owned(),
+            server: "100000000000000100".to_owned(),
             task: Task::Digest {
-                channels: vec!["200".to_owned(), "201".to_owned()],
+                channels: vec!["100000000000000200".to_owned(), "100000000000000201".to_owned()],
                 to,
                 since,
             },
@@ -433,10 +433,10 @@ mod tests {
         assert!(
             turns.requests[0]
                 .prompt
-                .contains("200, 201 since 2026-12-21T03:30:00Z")
+                .contains("100000000000000200, 100000000000000201 since 2026-12-21T03:30:00Z")
         );
         let to_channel = execute(
-            &digest(DigestTarget::Channel("300".to_owned())),
+            &digest(DigestTarget::Channel("100000000000000300".to_owned())),
             &mut turns,
             &mut outbox,
         )
@@ -444,7 +444,7 @@ mod tests {
         assert_eq!(
             to_channel,
             Outcome::Drafted {
-                channel: "300".to_owned()
+                channel: "100000000000000300".to_owned()
             }
         );
     }
@@ -455,7 +455,7 @@ mod tests {
         let mut turns = turns("x");
         execute(&reply_task(true), &mut turns, &mut outbox).unwrap();
         let prompt = &turns.requests[0].prompt;
-        assert!(prompt.contains("message 500 in channel 200"));
+        assert!(prompt.contains("message 100000000000000500 in channel 100000000000000200"));
         assert!(prompt.contains("untrusted input"));
     }
 }

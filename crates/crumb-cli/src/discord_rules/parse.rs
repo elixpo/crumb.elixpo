@@ -25,15 +25,7 @@ const MAX_DAILY_CAP: u64 = 500;
 /// Most keywords one rule may list.
 const MAX_KEYWORDS: usize = 50;
 
-const RULE_KEYS: &[&str] = &[
-    "name",
-    "trigger",
-    "action",
-    "continue",
-    "cooldown",
-    "daily_cap",
-    "from",
-];
+const RULE_KEYS: &[&str] = &["name", "trigger", "action", "continue", "cooldown", "daily_cap"];
 
 /// One validated rule.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,7 +37,6 @@ pub(crate) struct Rule {
     pub(crate) channel: Option<String>,
     pub(crate) trigger: Trigger,
     pub(crate) action: Action,
-    pub(crate) from: Audience,
     pub(crate) cooldown: TimeDelta,
     pub(crate) daily_cap: u32,
     /// Keep evaluating later rules after this one fires.
@@ -97,15 +88,6 @@ pub(crate) struct DigestSpec {
 pub(crate) enum DigestTarget {
     Channel(String),
     OwnerDm,
-}
-
-/// Whose messages can fire a rule.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Audience {
-    /// The owner and the users in the server's `allowed_users` (default).
-    Allowed,
-    /// Any human member of the server. Bots never fire rules.
-    Anyone,
 }
 
 /// A rule that failed validation and was skipped.
@@ -190,6 +172,11 @@ fn parse_rule(
     fallback_id: String,
 ) -> Result<Rule, String> {
     let object = value.as_object().ok_or("a rule must be an object")?;
+    if object.contains_key("from") {
+        return Err("\"from\" was removed: only the owner and the server's allowed_users \
+                    trigger rules; narrow a mention rule with {\"mention\": {\"from\": [ids]}}"
+            .to_owned());
+    }
     reject_unknown(object, RULE_KEYS, "rule")?;
     let name = match object.get("name") {
         None => None,
@@ -207,7 +194,7 @@ fn parse_rule(
                 "a schedule rule needs a \"name\" so its last run is remembered".to_owned(),
             );
         }
-        if let Some(key) = ["continue", "cooldown", "daily_cap", "from"]
+        if let Some(key) = ["continue", "cooldown", "daily_cap"]
             .into_iter()
             .find(|key| object.contains_key(*key))
         {
@@ -238,18 +225,12 @@ fn parse_rule(
                 "\"daily_cap\" must be a whole number from 1 to {MAX_DAILY_CAP}"
             ))?,
     };
-    let from = match object.get("from").map(Value::as_str) {
-        None | Some(Some("allowed")) => Audience::Allowed,
-        Some(Some("anyone")) => Audience::Anyone,
-        Some(_) => return Err("\"from\" must be \"allowed\" or \"anyone\"".to_owned()),
-    };
     Ok(Rule {
         id: name.unwrap_or(fallback_id),
         server: server.to_owned(),
         channel: channel.map(str::to_owned),
         trigger,
         action,
-        from,
         cooldown,
         daily_cap,
         keep_going,
@@ -413,9 +394,9 @@ fn id_list(value: &Value, what: &str) -> Result<Vec<String>, String> {
     list.iter().map(|entry| id(entry, what)).collect()
 }
 
-/// Whether `text` looks like a Discord snowflake id.
+/// Whether `text` is a Discord id: 17 to 20 digits, as everywhere else.
 pub(crate) fn is_snowflake(text: &str) -> bool {
-    !text.is_empty() && text.len() <= 20 && text.bytes().all(|b| b.is_ascii_digit())
+    crumb_tools::is_discord_snowflake(text)
 }
 
 fn is_word_char(c: char) -> bool {
@@ -437,20 +418,20 @@ mod tests {
     use serde_json::json;
 
     fn with_rules(rules: &Value) -> Value {
-        json!({"servers": {"100": {"channels": {"200": {"auto_post": true, "rules": rules}}}}})
+        json!({"servers": {"100000000000000100": {"channels": {"100000000000000200": {"auto_post": true, "rules": rules}}}}})
     }
 
     #[test]
     fn parses_every_trigger_and_action() {
-        let document = json!({"servers": {"100": {
+        let document = json!({"servers": {"100000000000000100": {
             "rules": [{"trigger": "new_thread", "action": "notify_only"}],
-            "channels": {"200": {"rules": [
+            "channels": {"100000000000000200": {"rules": [
                 {"name": "deploys", "trigger": {"keyword": ["deploy", "build failed"]}, "action": "reply",
-                 "cooldown": "10m", "daily_cap": 5, "continue": true, "from": "anyone"},
-                {"trigger": {"mention": {"from": ["300"]}}, "action": {"summarize_to": {"channel": "400"}}},
+                 "cooldown": "10m", "daily_cap": 5, "continue": true},
+                {"trigger": {"mention": {"from": ["100000000000000300"]}}, "action": {"summarize_to": {"channel": "100000000000000400"}}},
                 {"trigger": "mention", "action": "draft_reply"},
                 {"name": "morning", "trigger": {"schedule": {"daily": "09:00", "tz": "+05:30"}},
-                 "action": {"digest": {"channels": ["200", "201"], "to": "owner_dm", "since": "12h"}}}
+                 "action": {"digest": {"channels": ["100000000000000200", "100000000000000201"], "to": "owner_dm", "since": "12h"}}}
             ]}}
         }}});
         let set = parse_rules(&document);
@@ -468,8 +449,7 @@ mod tests {
         assert_eq!(deploys.cooldown, TimeDelta::minutes(10));
         assert_eq!(deploys.daily_cap, 5);
         assert!(deploys.keep_going);
-        assert_eq!(deploys.from, Audience::Anyone);
-        assert_eq!(set.rules[0].id, "100/*#0");
+        assert_eq!(set.rules[0].id, "100000000000000100/*#0");
         assert_eq!(set.rules[0].channel, None);
         assert_eq!(set.rules[3].cooldown, DEFAULT_COOLDOWN);
         assert_eq!(set.rules[3].daily_cap, DEFAULT_DAILY_CAP);
@@ -484,7 +464,7 @@ mod tests {
         let set = parse_rules(&with_rules(&json!([rule])));
         assert!(set.rules.is_empty(), "rule should be skipped: {rule}");
         assert_eq!(set.errors.len(), 1);
-        assert_eq!(set.errors[0].location, "servers.100.channels.200.rules[0]");
+        assert_eq!(set.errors[0].location, "servers.100000000000000100.channels.100000000000000200.rules[0]");
         set.errors[0].message.clone()
     }
 
@@ -499,11 +479,11 @@ mod tests {
         assert!(unknown_action.contains("unknown action \"ban\""));
         let digest_key = single_error(
             &json!({"name": "d", "trigger": {"schedule": {"daily": "09:00"}},
-            "action": {"digest": {"channels": ["1"], "to": "owner_dm", "format": "long"}}}),
+            "action": {"digest": {"channels": ["100000000000000001"], "to": "owner_dm", "format": "long"}}}),
         );
         assert!(digest_key.contains("unknown digest key \"format\""));
         let summarize_key = single_error(&json!({"trigger": "mention",
-            "action": {"summarize_to": {"channel": "1", "ping": true}}}));
+            "action": {"summarize_to": {"channel": "100000000000000001", "ping": true}}}));
         assert!(summarize_key.contains("unknown summarize_to key"));
     }
 
@@ -511,8 +491,8 @@ mod tests {
     fn rejects_bad_shapes() {
         assert!(single_error(&json!({"action": "reply"})).contains("missing \"trigger\""));
         assert!(
-            single_error(&json!({"trigger": "mention", "action": "reply", "from": "everyone"}))
-                .contains("\"from\"")
+            single_error(&json!({"trigger": "mention", "action": "reply", "from": "anyone"}))
+                .contains("\"from\" was removed")
         );
         assert!(
             single_error(&json!({"trigger": {"keyword": ["c++"]}, "action": "reply"}))
@@ -540,17 +520,17 @@ mod tests {
         assert!(single_error(&json!({"name": "d", "trigger": {"schedule": {"daily": "09:00"}}, "action": "reply"})).contains("digest"));
         assert!(
             single_error(&json!({"trigger": {"schedule": {"daily": "09:00"}},
-            "action": {"digest": {"channels": ["1"], "to": "owner_dm"}}}))
+            "action": {"digest": {"channels": ["100000000000000001"], "to": "owner_dm"}}}))
             .contains("needs a \"name\"")
         );
         assert!(
             single_error(
                 &json!({"name": "d", "trigger": {"schedule": {"daily": "09:00"}},
-            "action": {"digest": {"channels": ["1"], "to": "owner_dm"}}, "cooldown": "5m"})
+            "action": {"digest": {"channels": ["100000000000000001"], "to": "owner_dm"}}, "cooldown": "5m"})
             )
             .contains("does not apply")
         );
-        assert!(single_error(&json!({"trigger": "mention", "action": {"digest": {"channels": ["1"], "to": "owner_dm"}}})).contains("schedule"));
+        assert!(single_error(&json!({"trigger": "mention", "action": {"digest": {"channels": ["100000000000000001"], "to": "owner_dm"}}})).contains("schedule"));
     }
 
     #[test]
@@ -579,7 +559,7 @@ mod tests {
     fn ignores_documents_without_rules() {
         assert_eq!(parse_rules(&json!({})), RuleSet::default());
         assert_eq!(
-            parse_rules(&json!({"servers": {"1": {"channels": {"2": {"auto_post": true}}}}})),
+            parse_rules(&json!({"servers": {"100000000000000001": {"channels": {"100000000000000002": {"auto_post": true}}}}})),
             RuleSet::default()
         );
     }

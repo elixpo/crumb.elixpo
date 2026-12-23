@@ -13,7 +13,7 @@ use std::collections::HashMap;
 
 use chrono::{DateTime, NaiveDate, Utc};
 
-use super::parse::{Action, Audience, DigestTarget, Rule, RuleSet, Trigger, words};
+use super::parse::{Action, DigestTarget, Rule, RuleSet, Trigger, words};
 use super::persist::DigestLedger;
 
 /// Who sent a message or created a thread.
@@ -288,7 +288,8 @@ fn matches_event(rule: &Rule, event: &Event<'_>) -> bool {
         Event::Message { author, .. } => author,
         Event::Thread { creator, .. } => creator,
     };
-    if rule.from == Audience::Allowed && !author.allowed {
+    // Only the owner and the server's `allowed_users` fire rules.
+    if !author.allowed {
         return false;
     }
     match (&rule.trigger, event) {
@@ -347,18 +348,18 @@ mod tests {
     use chrono::TimeDelta;
     use serde_json::{Value, json};
 
-    const BOT: &str = "999";
+    const BOT: &str = "100000000000000999";
 
     fn engine(rules: &Value) -> RuleEngine {
         let set =
-            parse_rules(&json!({"servers": {"100": {"channels": {"200": {"rules": rules}}}}}));
+            parse_rules(&json!({"servers": {"100000000000000100": {"channels": {"100000000000000200": {"rules": rules}}}}}));
         assert_eq!(set.errors, Vec::new());
         RuleEngine::new(&set, BOT)
     }
 
     fn owner() -> Author {
         Author {
-            id: "1".to_owned(),
+            id: "100000000000000001".to_owned(),
             is_bot: false,
             allowed: true,
         }
@@ -366,10 +367,10 @@ mod tests {
 
     fn message(author: Author, content: &str) -> InboundMessage {
         InboundMessage {
-            server: Some("100".to_owned()),
-            channel: "200".to_owned(),
+            server: Some("100000000000000100".to_owned()),
+            channel: "100000000000000200".to_owned(),
             parent: None,
-            message: "500".to_owned(),
+            message: "100000000000000500".to_owned(),
             author,
             content: content.to_owned(),
             mentions_bot: false,
@@ -393,7 +394,7 @@ mod tests {
     #[test]
     fn keywords_match_whole_words_ignoring_case() {
         let mut engine = engine(&json!([
-            {"name": "k", "trigger": {"keyword": ["deploy", "build failed"]}, "action": "draft_reply", "cooldown": "1s"}
+            {"name": "k", "trigger": {"keyword": ["deploy", "build failed"]}, "action": "draft_reply", "cooldown": "100000000000000001s"}
         ]));
         let mut at = now();
         for (content, expected) in [
@@ -422,8 +423,8 @@ mod tests {
         assert_eq!(
             evaluation.dispatches[1].task,
             Task::Reply {
-                channel: "200".to_owned(),
-                message: Some("500".to_owned()),
+                channel: "100000000000000200".to_owned(),
+                message: Some("100000000000000500".to_owned()),
                 may_post: false,
             }
         );
@@ -431,9 +432,9 @@ mod tests {
 
     #[test]
     fn channel_rules_come_before_server_rules() {
-        let set = parse_rules(&json!({"servers": {"100": {
+        let set = parse_rules(&json!({"servers": {"100000000000000100": {
             "rules": [{"name": "server", "trigger": {"keyword": ["x"]}, "action": "notify_only"}],
-            "channels": {"200": {"rules": [{"name": "channel", "trigger": {"keyword": ["x"]}, "action": "reply"}]}}
+            "channels": {"100000000000000200": {"rules": [{"name": "channel", "trigger": {"keyword": ["x"]}, "action": "reply"}]}}
         }}}));
         let mut engine = RuleEngine::new(&set, BOT);
         assert_eq!(
@@ -441,7 +442,7 @@ mod tests {
             vec!["channel"]
         );
         let mut elsewhere = message(owner(), "x");
-        elsewhere.channel = "201".to_owned();
+        elsewhere.channel = "100000000000000201".to_owned();
         assert_eq!(fired(&engine.on_message(&elsewhere, now())), vec!["server"]);
     }
 
@@ -449,11 +450,11 @@ mod tests {
     fn threads_use_their_parent_channel_rules() {
         let mut engine = engine(&json!([{"trigger": {"keyword": ["x"]}, "action": "reply"}]));
         let mut in_thread = message(owner(), "x");
-        in_thread.channel = "700".to_owned();
-        in_thread.parent = Some("200".to_owned());
+        in_thread.channel = "100000000000000700".to_owned();
+        in_thread.parent = Some("100000000000000200".to_owned());
         let evaluation = engine.on_message(&in_thread, now());
         assert!(
-            matches!(&evaluation.dispatches[0].task, Task::Reply { channel, .. } if channel == "700")
+            matches!(&evaluation.dispatches[0].task, Task::Reply { channel, .. } if channel == "100000000000000700")
         );
     }
 
@@ -495,7 +496,7 @@ mod tests {
 
     #[test]
     fn cooldown_is_per_channel() {
-        let set = parse_rules(&json!({"servers": {"100": {
+        let set = parse_rules(&json!({"servers": {"100000000000000100": {
             "rules": [{"name": "k", "trigger": {"keyword": ["x"]}, "action": "notify_only"}]
         }}}));
         let mut engine = RuleEngine::new(&set, BOT);
@@ -506,7 +507,7 @@ mod tests {
                 .is_empty()
         );
         let mut other = message(owner(), "x");
-        other.channel = "201".to_owned();
+        other.channel = "100000000000000201".to_owned();
         assert!(!engine.on_message(&other, now()).dispatches.is_empty());
         assert!(
             engine
@@ -519,8 +520,8 @@ mod tests {
     #[test]
     fn never_fires_on_bots_or_itself() {
         let mut engine = engine(&json!([
-            {"trigger": {"keyword": ["x"]}, "action": "reply", "from": "anyone"},
-            {"trigger": "new_thread", "action": "reply", "from": "anyone"}
+            {"trigger": {"keyword": ["x"]}, "action": "reply"},
+            {"trigger": "new_thread", "action": "reply"}
         ]));
         let own = Author {
             id: BOT.to_owned(),
@@ -528,7 +529,7 @@ mod tests {
             allowed: true,
         };
         let other_bot = Author {
-            id: "42".to_owned(),
+            id: "100000000000000042".to_owned(),
             is_bot: true,
             allowed: true,
         };
@@ -542,9 +543,9 @@ mod tests {
         );
         for creator in [own, other_bot] {
             let thread = ThreadCreated {
-                server: "100".to_owned(),
-                parent: "200".to_owned(),
-                thread: "700".to_owned(),
+                server: "100000000000000100".to_owned(),
+                parent: "100000000000000200".to_owned(),
+                thread: "100000000000000700".to_owned(),
                 creator,
             };
             assert_eq!(
@@ -557,11 +558,11 @@ mod tests {
     #[test]
     fn audience_and_mentions() {
         let mut engine = engine(&json!([
-            {"name": "m", "trigger": {"mention": {"from": ["7"]}}, "action": "draft_reply"},
+            {"name": "m", "trigger": {"mention": {"from": ["100000000000000007"]}}, "action": "draft_reply"},
             {"name": "k", "trigger": {"keyword": ["help"]}, "action": "notify_only"}
         ]));
         let stranger = Author {
-            id: "8".to_owned(),
+            id: "100000000000000008".to_owned(),
             is_bot: false,
             allowed: false,
         };
@@ -571,28 +572,28 @@ mod tests {
         mention.mentions_bot = true;
         // The owner is not in the mention rule's list, so it does not match.
         assert!(!engine.on_message(&mention, now()).matched);
-        mention.author.id = "7".to_owned();
+        mention.author.id = "100000000000000007".to_owned();
         assert_eq!(fired(&engine.on_message(&mention, now())), vec!["m"]);
     }
 
     #[test]
     fn new_thread_summarizes_the_thread() {
         let mut engine = engine(&json!([
-            {"name": "t", "trigger": "new_thread", "action": {"summarize_to": {"channel": "300"}}}
+            {"name": "t", "trigger": "new_thread", "action": {"summarize_to": {"channel": "100000000000000300"}}}
         ]));
         let thread = ThreadCreated {
-            server: "100".to_owned(),
-            parent: "200".to_owned(),
-            thread: "700".to_owned(),
+            server: "100000000000000100".to_owned(),
+            parent: "100000000000000200".to_owned(),
+            thread: "100000000000000700".to_owned(),
             creator: owner(),
         };
         let evaluation = engine.on_thread_created(&thread, now());
         assert_eq!(
             evaluation.dispatches[0].task,
             Task::Summarize {
-                source: "700".to_owned(),
+                source: "100000000000000700".to_owned(),
                 message: None,
-                to: "300".to_owned(),
+                to: "100000000000000300".to_owned(),
             }
         );
     }
