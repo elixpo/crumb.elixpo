@@ -31,7 +31,7 @@ use regex::{Regex, RegexBuilder};
 /// Experiments when the spec sets no `max_experiments`.
 pub(crate) const DEFAULT_MAX_EXPERIMENTS: u32 = 100;
 /// Experiment wall time when the spec sets no `timeout`.
-pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_mins(10);
 /// The largest spec file read.
 const MAX_SPEC_BYTES: usize = 64 * 1024;
 
@@ -349,7 +349,7 @@ fn validate_branch(branch: &str) -> Result<()> {
     let valid = !branch.is_empty()
         && !branch.starts_with(['-', '/', '.'])
         && !branch.ends_with(['/', '.'])
-        && !branch.ends_with(".lock")
+        && !branch.as_bytes().ends_with(b".lock")
         && !branch.contains("..")
         && !branch.contains("//")
         && branch
@@ -413,7 +413,7 @@ Try one idea at a time.
         assert_eq!(spec.goal, Goal::Minimize);
         assert_eq!(spec.timeout, Duration::from_secs(300));
         assert_eq!(spec.max_experiments, 40);
-        assert_eq!(spec.max_duration, Some(Duration::from_secs(27_000)));
+        assert_eq!(spec.max_duration, Some(Duration::from_mins(450)));
         assert_eq!(spec.stop_after_no_improvement, Some(12));
         assert_eq!(spec.branch, "research/2026-12-23");
         assert!(!spec.network);
@@ -435,7 +435,7 @@ Try one idea at a time.
         assert_eq!(spec.branch, "research/speed");
         assert_eq!(spec.metric_name, "time");
         assert!(spec.network);
-        assert!(spec.instructions.is_empty());
+        assert_eq!(spec.instructions, "");
     }
 
     #[test]
@@ -549,7 +549,7 @@ Try one idea at a time.
         assert_eq!(parse_duration("300").unwrap(), Duration::from_secs(300));
         assert_eq!(parse_duration("45s").unwrap(), Duration::from_secs(45));
         assert_eq!(parse_duration("5m").unwrap(), Duration::from_secs(300));
-        assert_eq!(parse_duration("1h30m").unwrap(), Duration::from_secs(5_400));
+        assert_eq!(parse_duration("1h30m").unwrap(), Duration::from_mins(90));
         assert!(parse_duration("0").is_err());
         assert!(parse_duration("5 minutes").is_err());
     }

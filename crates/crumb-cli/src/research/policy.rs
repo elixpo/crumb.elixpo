@@ -276,7 +276,7 @@ mod tests {
         let turn = ResearchPolicy::turn_config(&config);
         assert_eq!(turn.permissions.mode, crumb_agent::ApprovalMode::AlwaysAsk);
         assert!(turn.permissions.sandbox);
-        assert!(turn.mcp_servers.is_empty());
+        assert_eq!(turn.mcp_servers.len(), 0);
         let shell = policy().experiment_shell(&config);
         assert!(!shell.network);
         assert!(shell.command_rewriter.is_none());

@@ -302,7 +302,7 @@ fn stop_rules_end_the_loop() {
         stopped.outcome.expect("loop").stop_reason,
         "stopped on request"
     );
-    assert!(stopped.turns.requests.is_empty());
+    assert_eq!(stopped.turns.requests, Vec::<String>::new());
 }
 
 #[test]

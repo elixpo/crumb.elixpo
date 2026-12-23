@@ -278,6 +278,6 @@ mod tests {
     fn elapsed_time_is_short() {
         assert_eq!(elapsed_text(Duration::from_secs(9)), "9s");
         assert_eq!(elapsed_text(Duration::from_secs(725)), "12m05s");
-        assert_eq!(elapsed_text(Duration::from_secs(3_840)), "1h04m");
+        assert_eq!(elapsed_text(Duration::from_mins(64)), "1h04m");
     }
 }

@@ -254,7 +254,7 @@ fn run_prepared(cwd: &Path, spec: &Path, job: Option<&str>, writer: &mut dyn Wri
     let result = run_loop(&setup, &mut turns, &mut status_file, writer);
     status_file.update(|status| {
         status.finished = true;
-        status.phase = "finished".to_owned();
+        "finished".clone_into(&mut status.phase);
         status.stop_reason = Some(match &result {
             Ok(outcome) => outcome.stop_reason.clone(),
             Err(error) => format!("error: {error:#}"),
@@ -524,6 +524,6 @@ mod tests {
     fn sandbox_notes_are_honest() {
         assert_eq!(sandbox_notes(false, false).len(), 2);
         assert_eq!(sandbox_notes(false, true).len(), 1);
-        assert!(sandbox_notes(true, true).is_empty());
+        assert_eq!(sandbox_notes(true, true), Vec::<String>::new());
     }
 }

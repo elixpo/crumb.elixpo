@@ -128,7 +128,7 @@ pub(crate) fn run_loop(
     let mut next = report::open_results(&results)?;
     let spec_digest = digest(setup.spec_bytes);
 
-    status.update(|status| status.phase = "baseline".to_owned())?;
+    status.update(|status| "baseline".clone_into(&mut status.phase))?;
     let baseline = run_baseline(setup, next, &results, log)?;
     let baseline_metric = baseline.metric.context("the baseline has a metric")?;
     status.update(|status| {
@@ -152,7 +152,7 @@ pub(crate) fn run_loop(
         note_spec_edits(setup, &spec_digest, status)?;
         status.update(|status| {
             status.experiment = next;
-            status.phase = "agent turn".to_owned();
+            "agent turn".clone_into(&mut status.phase);
         })?;
         let step = run_experiment(setup, turns, (next, best, rows.as_slice()), status, log);
         let (row, failed_turn) = match step {
@@ -313,7 +313,7 @@ fn run_experiment(
         let note = format!("{description} [error: no change to the editable files]");
         return Ok((discarded(number, note, None), false));
     }
-    status.update(|status| status.phase = "experiment".to_owned())?;
+    status.update(|status| "experiment".clone_into(&mut status.phase))?;
     writeln!(log, "◇ experiment {number}: {}", setup.spec.run)?;
     let measured = match measure(setup) {
         Ok(measured) => measured,
