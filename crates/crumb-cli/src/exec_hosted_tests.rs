@@ -199,7 +199,7 @@ fn stdin_hosting() -> ExecHosting {
 
 /// Answers every approval request with `decision`.
 fn answer_with(decision: Decision) -> impl FnMut(&Value, &Sender<InputMessage>) {
-    move |line, input| {
+    move |line: &Value, input: &Sender<InputMessage>| {
         if line["type"] == "approval_required" {
             let id = line["id"].as_str().expect("an id").to_owned();
             input
