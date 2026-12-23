@@ -3,6 +3,18 @@
 This file records notable public changes to Crumb. Until the first stable
 release, behavior and interfaces may change without compatibility guarantees.
 
+## Unreleased
+
+### Sessions
+
+- `crumb session export <id>` saves one session to an owner-only JSON file,
+  and `crumb session import <file>` adds it to the current folder under a
+  new id, ready for `crumb --resume`. The file holds the redacted
+  conversation, journal, task list, model and git position, never keys,
+  tokens or settings, and writes the workspace and home folders as `.` and
+  `~`. An import cannot change permissions, settings, hooks or tools. The format is version 1 and stays
+  a draft until chat.elixpo confirms it; see `docs/reference/session-file.md`.
+
 ## 1.9.0 - 2026-12-21
 
 ### Security

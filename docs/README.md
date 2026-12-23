@@ -38,6 +38,7 @@ Start here if you are new: [Newcomer guide](NEWCOMERS.md).
 - [Custom agents](reference/custom-agents.md): Markdown-defined helper types for `spawn_agents`.
 - [Environment variables](reference/environment.md): every `CRUMB` environment variable Crumb reads.
 - [Pollinations chat completions](reference/pollinations.md): the OpenAI-compatible response shape.
+- [Session files](reference/session-file.md): the JSON format of `crumb session export` and `import`.
 - [Spawned processes](reference/spawned-processes.md): the child processes Crumb starts and the boundaries around them.
 
 ## Provider material
