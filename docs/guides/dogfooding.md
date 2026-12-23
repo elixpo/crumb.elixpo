@@ -22,10 +22,11 @@ harness and Pollinations models. `/pack` lists the model packs and
 
 ### Claude Code, Codex or OpenCode underneath
 
-Crumb can run an installed coding CLI as its harness. Crumb still owns tool
-permissions, workspace confinement, cancellation and output filtering; the CLI
-only gets Crumb's own tools through `crumb mcp serve`. Credentials stay in
-that CLI's own login, never in `agent.json`. Details:
+Crumb can run an installed coding CLI as its harness, one call per turn. The
+CLI gets Crumb's tools through `crumb mcp serve`. Credentials stay in that
+CLI's own login, never in `agent.json`. Read
+[What Crumb protects when another agent does the work](#what-crumb-protects-when-another-agent-does-the-work)
+before you use this. Details:
 [Coding-agent backends](../development/coding-backends.md).
 
 Replace the `harness` and `models` blocks of `.crumb/agent.json` (see step 2
@@ -62,6 +63,63 @@ and the checked-in examples
   the provider's current docs.
 - `/doctor` shows the selected backend, whether its executable was found, and
   the model and effort, without contacting a provider.
+
+### What Crumb protects when another agent does the work
+
+> **Read this before you use a coding CLI backend.** Crumb's protections cover
+> only what Crumb itself runs. Anything the CLI runs with its own tools is
+> under the CLI's own permissions and sandbox.
+
+How Crumb starts each CLI
+([`crates/crumb-harness-cli/src/lib.rs`](../../crates/crumb-harness-cli/src/lib.rs)):
+
+| Backend | The CLI's own tools | Who controls them |
+| --- | --- | --- |
+| Claude Code | Turned off: `--tools ""`, `--allowedTools mcp__crumb__*`, `--strict-mcp-config` with only Crumb's server | Crumb, through its MCP tools |
+| OpenCode | Denied by the per-run config, except `crumb_*` | Crumb, through its MCP tools |
+| Codex | **Not turned off.** Crumb adds its MCP server and passes `--sandbox read-only`, or `workspace-write` when `write_file` is granted and the mode is auto. | **Codex.** Its shell commands run under Codex's sandbox and approval rules, not Crumb's. |
+
+What applies when work goes through Crumb's MCP tools (all three backends),
+and what doesn't:
+
+| Crumb feature | Under a coding CLI backend |
+| --- | --- |
+| Landlock/Seatbelt sandbox for agent commands | Yes for `run_shell` and `run_disposable` called through Crumb's MCP server. **No** for Codex's own shell commands. |
+| Crumb approval prompts | **No prompts.** `crumb mcp serve` has no way to ask you. A call that would need approval is denied unless `.crumb/agent.json` already grants it ([MCP boundary](../development/mcp-boundary.md)). So under Claude Code or OpenCode, edits and commands fail until you grant them, for example `/permissions allow-workspace write_file`. |
+| Post-edit check (`checks`) and hooks | **No.** Both are attached to the native harness only (`with_turn_checks` in `crates/crumb-cli/src/agent_runtime.rs`). Run `cargo fmt --all --check` yourself. |
+| Protected `.crumb/` config and script guard (#595, #597) | Not on `main` yet: both PRs are open. Whether they will cover MCP tool calls is unconfirmed. They cannot cover Codex's own tools. |
+| Read-only dependency caches (#600, #645) | Not on `main` yet: both PRs are open. They would apply to commands run through Crumb's sandbox, not to Codex's own shell commands. |
+| Approved memory and skills | Yes. Crumb adds approved memory and skill instructions to the request it sends to the CLI. |
+| `AGENTS.md` | Crumb loads it for the native harness only. Whether the CLI reads it itself in this mode is unconfirmed. |
+| Sessions | Crumb opens its own session record. The CLI keeps none: Claude runs with `--no-session-persistence`, Codex with `--ephemeral`, OpenCode with `--archived`. Whether earlier turns are passed back to the CLI is unconfirmed. |
+
+Recommended settings for the CLI underneath:
+
+- **Claude Code.** Crumb sets the permission mode itself: `plan` in plan
+  mode, `acceptEdits` when auto mode has `write_file` granted, and otherwise
+  `default`. Claude's built-in tools are off, so its Bash sandbox is not
+  involved. As an extra guard, set `permissions.disableBypassPermissionsMode`
+  to `"disable"` in your Claude Code user settings. The docs say it works from
+  any scope and blocks `bypassPermissions`
+  ([permissions](https://code.claude.com/docs/en/permissions),
+  [sandboxing](https://code.claude.com/docs/en/sandboxing)). Whether
+  `--print` runs read those user settings with the flags Crumb passes is
+  unconfirmed.
+- **Codex.** Codex's own sandbox is the only one around its shell commands.
+  Keep `write_file` ungranted unless you need edits, so Codex stays
+  `read-only`. Crumb never passes `danger-full-access`. Crumb starts Codex with
+  `--ignore-user-config` and `--ignore-rules`, so your `~/.codex` settings and
+  execpolicy rules are **not** applied. See Codex's
+  [sandboxing](https://learn.chatgpt.com/docs/sandboxing) and
+  [approvals and security](https://learn.chatgpt.com/docs/agent-approvals-security)
+  docs. Which approval policy `codex exec` uses in this setup is unconfirmed.
+- **OpenCode.** Your user config and plugins are not loaded for the run. Only
+  a system-wide `/etc/opencode/opencode.json` still applies
+  ([coding backends](../development/coding-backends.md),
+  [OpenCode permissions](https://opencode.ai/docs/permissions/)).
+
+For work on this repository, prefer the native harness. With Codex, treat its
+sandbox as the boundary, not Crumb's.
 
 ## 2. Recommended `.crumb/agent.json` for this repository
 

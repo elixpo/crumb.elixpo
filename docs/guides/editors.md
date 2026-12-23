@@ -32,9 +32,9 @@ every editor below.
 | Diffs | Yes | File edits carry a `diff`, before approval when one is needed and after the edit. |
 | Sessions | Yes | `session/new`, `session/load` (replays the saved conversation), `session/resume`, `session/list`, `session/close`, `session/cancel` |
 | Sign-in | Yes | A browser sign-in method, plus a terminal method (`crumb auth login`) when the editor supports terminal auth |
-| Plans | No | Crumb does not send `plan` updates. |
-| Slash commands | No | Crumb does not send `available_commands_update`, so editors show no Crumb `/` commands. |
-| Modes and model pickers | No | No session modes or config options; `session/set_mode` is not implemented. |
+| Plans | Not yet | Crumb does not send `plan` updates. Coming in the next release (PRs #556 and #570). |
+| Slash commands | Not yet | Crumb does not send `available_commands_update` yet, so editors show no Crumb `/` commands. Coming in the next release (PRs #556 and #570). |
+| Modes and model pickers | Not yet | No session modes or config options; `session/set_mode` is not implemented. Coming in the next release (PRs #556 and #570). |
 | Images and audio in prompts | No | `promptCapabilities.image` and `audio` are `false`. |
 | MCP servers from the editor | No | Ignored with a warning. Put MCP servers in the project's `.crumb/agent.json`. |
 
@@ -65,8 +65,7 @@ Open the agent panel and start a new thread with **Crumb**.
   Zed shows ACP permission requests and edit diffs, but its External Agents
   page does not list per-feature support, so how each one looks is
   not confirmed.
-- **Not available:** plans, slash commands, mode and model pickers (Crumb does
-  not send them).
+- **Not yet:** plans, slash commands, mode and model pickers (not sent yet; coming in the next release, PRs #556 and #570).
 - **Limits:** Zed may forward its own MCP servers to external agents; Crumb
   ignores them. Zed Agent profiles and Zed Skills do not apply to external
   agents ([source](https://zed.dev/docs/ai/external-agents)). Use
@@ -102,7 +101,7 @@ Replace `/full/path/to/crumb` with the output of `which crumb`.
 - **Works (from Crumb's side):** approvals, diffs, sessions. The JetBrains page
   does not describe how permission prompts, diffs or session history appear
   for ACP agents, so the IDE side is not confirmed.
-- **Not available:** plans, slash commands, modes (Crumb does not send them).
+- **Not yet:** plans, slash commands, modes (not sent yet; coming in the next release, PRs #556 and #570).
 - **Limits:** the docs say ACP agents are not supported in WSL, and that when
   an administrator manages AI through JetBrains IDE Services or JetBrains
   Central you may not be able to add a custom agent. If the JSON does not match
@@ -184,8 +183,7 @@ as shown under "Setting a Default Adapter" in the same docs.
   its approval modes also apply to ACP agents, and that each tool call is
   summarised in the chat buffer
   ([Agents and tools](https://github.com/olimorris/codecompanion.nvim/blob/main/doc/usage/chat-buffer/agents-tools.md)).
-- **Not available:** plans, slash commands from the agent, modes (Crumb does
-  not send them). CodeCompanion's own `/` commands still work in the chat
+- **Not yet:** plans, slash commands from the agent, modes (not sent yet; coming in the next release, PRs #556 and #570). CodeCompanion's own `/` commands still work in the chat
   buffer.
 - **Limits:** the `auth` handler above skips sign-in. Run `crumb auth login`
   in a terminal first. The `fs` client capabilities are copied from the
@@ -217,8 +215,9 @@ Select it with `:AvanteSwitchProvider`.
   loading, and `:Avante acp sessions` lists and resumes an agent's sessions.
   How avante shows permission requests is not documented on those pages, so
   it is not confirmed.
-- **Not available:** plans, slash commands from the agent, `:Avante acp modes`
-  and `:Avante acp models` (Crumb offers no modes or model options).
+- **Not yet:** plans, slash commands from the agent, `:Avante acp modes`
+  and `:Avante acp models` (Crumb offers no modes or model options yet;
+  coming in the next release, PRs #556 and #570).
 - **Limits:** avante buffers pending events without a limit, so very large
   outputs can use a lot of memory (stated in its docs).
 - **Tested:** no.
@@ -257,9 +256,10 @@ Then run `M-x agent-shell` and pick Crumb.
 - **Works (from Crumb's side):** approvals and diffs. agent-shell handles
   `session/request_permission` and tool-call diffs
   ([source](https://github.com/xenodium/agent-shell/blob/main/agent-shell.el)).
-- **Not available:** plans and slash commands. agent-shell can show both, but
+- **Not yet:** plans and slash commands. agent-shell can show both, but
   its README says it can only offer the slash commands an agent advertises,
-  and Crumb advertises none.
+  and Crumb advertises none yet. Coming in the next release (PRs #556 and
+  #570).
 - **Limits:** the config relies on an internal function; see above.
   `agent-shell-agent-configs` accepts functions or alists, per its docstring.
 - **Tested:** no.

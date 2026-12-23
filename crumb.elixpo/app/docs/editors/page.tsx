@@ -29,9 +29,9 @@ export default function EditorsPage() {
       ['Diffs', 'Yes: file edits carry a diff, before approval when one is needed and after the edit.'],
       ['Sessions', 'Yes: new, load (replays the conversation), resume, list, close and cancel.'],
       ['Sign-in', <>Yes: in the browser, or with <code>crumb auth login</code> in the editor&apos;s terminal when it supports that.</>],
-      ['Plans', 'No: Crumb does not send plan updates.'],
-      ['Slash commands', 'No: Crumb does not advertise any, so editors show no Crumb / commands.'],
-      ['Modes and model pickers', 'No.'],
+      ['Plans', 'Not yet: coming in the next release (PRs #556 and #570).'],
+      ['Slash commands', 'Not yet: Crumb does not advertise any yet. Coming in the next release (PRs #556 and #570).'],
+      ['Modes and model pickers', 'Not yet: coming in the next release (PRs #556 and #570).'],
       ['Images and audio in prompts', 'No.'],
       ['MCP servers from the editor', <>No: ignored with a warning. Put MCP servers in the project&apos;s <code>.crumb/agent.json</code>.</>],
     ]} />
@@ -114,7 +114,7 @@ export default function EditorsPage() {
     },
   },
 })`}</Code>
-    <p><code>:Avante acp sessions</code> lists Crumb&apos;s sessions. <code>:Avante acp modes</code> and <code>models</code> have nothing to show, because Crumb offers no modes or model options.</p>
+    <p><code>:Avante acp sessions</code> lists Crumb&apos;s sessions. <code>:Avante acp modes</code> and <code>models</code> have nothing to show yet, because Crumb offers no modes or model options. They are coming in the next release (PRs #556 and #570).</p>
 
     <h2 id="emacs">Emacs: agent-shell</h2>
     <p><a href="https://github.com/xenodium/agent-shell" {...ext}>agent-shell</a> does not document adding an agent by command. This copies the shape of its built-in agents and uses an internal function, <code>agent-shell--make-acp-client</code>, which may change:</p>
