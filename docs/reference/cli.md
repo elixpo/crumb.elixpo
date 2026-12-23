@@ -17,6 +17,7 @@ reason to standard error and exits with a non-zero status.
 | [`crumb acp`](#crumb-acp) | Serve editors over the Agent Client Protocol |
 | [`crumb mcp serve`](#crumb-mcp-serve) | Serve Crumb's tools over MCP |
 | [`crumb mcp add`, `login`, …](#crumb-mcp-add-login-logout-list-remove) | Add remote MCP servers and sign in to them |
+| [`crumb memory migrate`](#crumb-memory-migrate) | Move old `MEMORY.md` files into the memory store |
 | [`crumb review export`](#crumb-review-export) | Export edit checkpoints as JSON |
 | [`crumb completions`](#crumb-completions) | Print a shell completion script |
 | [`crumb jobs`](#crumb-jobs) | List and start background jobs |
@@ -156,6 +157,24 @@ with `--scope`. Tokens go to the system keyring, or to owner-only files under
 `logout` deletes the local token, `list` shows each server and whether it is
 signed in, and `remove` deletes the server and its token. See
 [MCP connectors](../development/mcp-connectors.md).
+
+## `crumb memory migrate`
+
+Moves the old `MEMORY.md` files (`~/.crumb/memory/MEMORY.md` and the
+project's `.crumb/MEMORY.md`) into the memory store in `~/.crumb/memory/`.
+Crumb also does this by itself the first time it reads memory, so you only
+need this command to run it by hand or to look first.
+
+```bash
+crumb memory migrate --dry-run   # show what would move; writes nothing
+crumb memory migrate
+```
+
+It prints counts for each old file: how many entries move, how many are
+refused (they looked like secrets or were invalid; their text is never
+shown) and how many are already in the store. The old files are kept and
+never changed. Each file is moved once; running the command again reports
+`already moved`.
 
 ## `crumb review export`
 
