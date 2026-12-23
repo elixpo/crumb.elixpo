@@ -107,6 +107,7 @@ mod choice_dialog;
 mod compaction;
 mod completion;
 mod composer_artifacts;
+mod connectors_command;
 mod context;
 mod custom_agents;
 mod custom_commands;
@@ -268,6 +269,9 @@ Usage:
   crumb mcp serve               Run Crumb as an MCP server (stdio)
   crumb mcp list|add|login|logout|remove
                                 Manage remote MCP servers and their sign-ins
+  crumb connectors detect [--open] [--json]
+                                Find coding agents on this machine and show
+                                the Crumb setup for each; nothing is uploaded
   crumb review export <id|all>  Export edit checkpoints for review
   crumb completions <shell>     Print a completion script (bash, zsh, fish, powershell)
   crumb jobs list|tick|run <id> Manage scheduled jobs
@@ -360,6 +364,32 @@ fn command_line_error(arguments: &[std::ffi::OsString]) -> String {
     }
 }
 
+/// Runs `crumb jobs list|tick|run <id>`; `false` when the command line is
+/// something else.
+fn run_jobs_command(arguments: &[OsString]) -> Result<bool> {
+    if let [group, action, id] = arguments
+        && group == "jobs"
+        && action == "run"
+    {
+        let id = id.to_str().context("job identifier must be UTF-8")?;
+        run_job_worker(&current_process_dir()?, id, &mut io::stdout().lock())?;
+        return Ok(true);
+    }
+    if matches!(arguments, [group, action] if group == "jobs" && action == "tick") {
+        launch_due_jobs(&current_process_dir()?, &mut io::stdout().lock())?;
+        return Ok(true);
+    }
+    if matches!(arguments, [group, action] if group == "jobs" && action == "list") {
+        serde_json::to_writer(
+            &mut io::stdout().lock(),
+            &JobStore::new(current_process_dir()?).list()?,
+        )?;
+        writeln!(io::stdout().lock())?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 fn run_command_line_action() -> Result<bool> {
     let arguments = std::env::args_os().skip(1).collect::<Vec<_>>();
     if is_version_request(&arguments) {
@@ -393,24 +423,11 @@ fn run_command_line_action() -> Result<bool> {
         write_completion(CompletionShell::parse(shell)?, &mut io::stdout().lock())?;
         return Ok(true);
     }
-    if let [group, action, id] = arguments.as_slice()
-        && group == "jobs"
-        && action == "run"
-    {
-        let id = id.to_str().context("job identifier must be UTF-8")?;
-        run_job_worker(&current_process_dir()?, id, &mut io::stdout().lock())?;
+    if run_jobs_command(&arguments)? {
         return Ok(true);
     }
-    if matches!(arguments.as_slice(), [group, action] if group == "jobs" && action == "tick") {
-        launch_due_jobs(&current_process_dir()?, &mut io::stdout().lock())?;
-        return Ok(true);
-    }
-    if matches!(arguments.as_slice(), [group, action] if group == "jobs" && action == "list") {
-        serde_json::to_writer(
-            &mut io::stdout().lock(),
-            &JobStore::new(current_process_dir()?).list()?,
-        )?;
-        writeln!(io::stdout().lock())?;
+    if let Some(command) = connectors_command::parse(&arguments)? {
+        connectors_command::run(command, &mut io::stdout().lock())?;
         return Ok(true);
     }
     if let [group, action, id] = arguments.as_slice()
@@ -16774,6 +16791,7 @@ mod tests {
             "crumb auth",
             "crumb acp",
             "crumb mcp serve",
+            "crumb connectors detect",
             "crumb review export",
             "crumb completions",
             "crumb jobs",
