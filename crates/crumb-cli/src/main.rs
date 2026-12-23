@@ -10002,22 +10002,7 @@ fn set_model_pack(command: &str, cwd: &Path, writer: &mut dyn Write) -> Result<(
         .map(str::trim)
         .filter(|id| !id.is_empty())
         .context("usage: /pack use <id>")?;
-    let selected = update_agent_config(cwd, |config| {
-        let pack = config
-            .model_packs
-            .get(id)
-            .cloned()
-            .with_context(|| format!("model pack `{id}` is not configured"))?;
-        promote_model_route(&mut config.models, Modality::Text, pack.coder.clone());
-        promote_model_route(&mut config.models, Modality::Text, pack.router.clone());
-        promote_model_route(
-            &mut config.models,
-            Modality::Image,
-            pack.image_generation.clone(),
-        );
-        config.active_model_pack = Some(id.to_owned());
-        Ok(())
-    })?;
+    let selected = update_agent_config(cwd, |config| apply_model_pack(config, id))?;
     let pack = selected
         .model_packs
         .get(id)
@@ -10028,6 +10013,25 @@ fn set_model_pack(command: &str, cwd: &Path, writer: &mut dyn Write) -> Result<(
         writer,
         "  Router, coder, vision, and image roles switch automatically."
     )?;
+    Ok(())
+}
+
+/// Switches to model pack `id`, as `/pack use` does. The pack must be
+/// configured.
+fn apply_model_pack(config: &mut AgentConfig, id: &str) -> Result<()> {
+    let pack = config
+        .model_packs
+        .get(id)
+        .cloned()
+        .with_context(|| format!("model pack `{id}` is not configured"))?;
+    promote_model_route(&mut config.models, Modality::Text, pack.coder.clone());
+    promote_model_route(&mut config.models, Modality::Text, pack.router.clone());
+    promote_model_route(
+        &mut config.models,
+        Modality::Image,
+        pack.image_generation.clone(),
+    );
+    config.active_model_pack = Some(id.to_owned());
     Ok(())
 }
 
@@ -10062,16 +10066,22 @@ fn set_reasoning_effort(command: &str, cwd: &Path, writer: &mut dyn Write) -> Re
     let selected = effort_wire_name(value)?;
     let display = selected.as_deref().map_or("default", effort_display_name);
     update_agent_config(cwd, |config| {
-        if !config.models.contains_key(&Modality::Text) {
-            bail!("select a text model before setting reasoning effort");
-        }
-        config.reasoning_effort.clone_from(&selected);
-        for route in config.models.values_mut().flatten() {
-            route.reasoning_effort = None;
-        }
-        Ok(())
+        apply_reasoning_effort(config, selected.as_deref())
     })?;
     writeln!(writer, "◆ Reasoning effort · {display}")?;
+    Ok(())
+}
+
+/// Sets the reasoning effort for every route, or the provider default for
+/// `None`, as `/effort use` does.
+fn apply_reasoning_effort(config: &mut AgentConfig, selected: Option<&str>) -> Result<()> {
+    if !config.models.contains_key(&Modality::Text) {
+        bail!("select a text model before setting reasoning effort");
+    }
+    config.reasoning_effort = selected.map(str::to_owned);
+    for route in config.models.values_mut().flatten() {
+        route.reasoning_effort = None;
+    }
     Ok(())
 }
 

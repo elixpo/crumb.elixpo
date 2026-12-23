@@ -30,6 +30,12 @@ pub(crate) fn cycle() {
     let _next = session_cell().cycle();
 }
 
+/// Sets the mode for an editor session in `crumb acp`, as the
+/// `/permissions session` command does. Only the user's choice reaches it.
+pub(crate) fn set(mode: PermissionMode) {
+    session_cell().set(mode);
+}
+
 /// Puts the live mode in front of a turn's approval policy. `additional`
 /// are the directories added with `/add-dir`; accept-edits treats edits
 /// there like workspace edits.

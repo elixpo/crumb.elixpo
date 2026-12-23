@@ -179,7 +179,11 @@ editor, approvals appear there as permission prompts, and sessions can be
 listed, resumed and loaded. Loading a session replays its saved conversation
 (your requests and Crumb's replies, already redacted) into the editor; tool
 calls are not replayed. The same session continues in the terminal with
-`crumb --resume <session-id>`. Add `--approvals always-ask|sensitive-only|full-access`
+`crumb --resume <session-id>`. The editor can switch the session's permission
+mode (default, accept edits, plan: the modes Shift+Tab cycles in the
+terminal), the text model or model pack, and the reasoning effort; model and
+effort are saved to the workspace's agent config, as `/model use` and
+`/effort use` do. Add `--approvals always-ask|sensitive-only|full-access`
 to `args` to override the workspace's approval policy. Crumb speaks ACP v1;
 image and audio prompts, and MCP servers offered by the editor, are not
 supported yet.

@@ -6,8 +6,10 @@
 //! notifications, approvals become `session/request_permission` requests to
 //! the editor, and `session/cancel` cancels the turn. Crumb's file edits
 //! carry a `diff` so the editor can show them, before approval when one is
-//! needed and once they are done. stdout carries protocol
-//! messages only; diagnostics go to stderr.
+//! needed and once they are done. Sessions offer Crumb's permission modes
+//! (the terminal's Shift+Tab modes) as ACP session modes, and the mode, text
+//! model and reasoning effort as session config options. stdout carries
+//! protocol messages only; diagnostics go to stderr.
 //!
 //! The protocol loop is written against [`AcpBackend`] so that it can be
 //! tested without a model; [`RuntimeBackend`] runs real Crumb turns.
@@ -22,7 +24,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use crumb_agent::{
-    AgentConfig, ApprovalMode, ApprovalRequest, PendingApproval, QuestionAnswer, RiskClass,
+    AgentConfig, ApprovalMode, ApprovalRequest, PendingApproval, PermissionMode, QuestionAnswer,
+    RiskClass,
 };
 use crumb_harness::ConversationSnapshot;
 use crumb_harness_dsh::HarnessActivity;
@@ -185,6 +188,31 @@ pub(crate) struct ListedSession {
     pub updated_at_ms: Option<u64>,
 }
 
+/// The session setting shown as the ACP session mode.
+const MODE_SETTING: &str = "mode";
+const MODEL_SETTING: &str = "model";
+const EFFORT_SETTING: &str = "effort";
+
+/// One value a session setting can take.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SettingChoice {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+}
+
+/// A session setting the editor can change, sent as an ACP `select` config
+/// option. The one with id [`MODE_SETTING`] is also sent as the session modes.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SessionSetting {
+    pub id: &'static str,
+    pub name: &'static str,
+    /// The ACP option category: `mode`, `model` or `thought_level`.
+    pub category: &'static str,
+    pub current: String,
+    pub choices: Vec<SettingChoice>,
+}
+
 pub(crate) trait AcpBackend {
     type Turn: AcpTurn;
     fn new_session(&mut self, cwd: &Path) -> Result<String>;
@@ -196,6 +224,12 @@ pub(crate) trait AcpBackend {
     fn saved_conversation(&self, session: &str) -> Option<ConversationSnapshot>;
     /// The workspace a session's tools run in, for edit paths and diffs.
     fn session_cwd(&self, session: &str) -> Option<PathBuf>;
+    /// The settings the editor can change for a session; empty when there
+    /// are none.
+    fn session_settings(&self, session: &str) -> Result<Vec<SessionSetting>>;
+    /// Changes one setting to one of the choices it offers. The server checks
+    /// that the value was offered before calling this.
+    fn set_session_setting(&mut self, session: &str, setting: &str, value: &str) -> Result<()>;
     fn start_turn(&mut self, session: &str, prompt: String) -> Result<Self::Turn>;
     fn finish_turn(&mut self, session: &str, turn: Self::Turn, cancelled: bool) -> TurnEnd;
 }
@@ -251,7 +285,9 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
                     .backend
                     .new_session(&cwd)
                     .map_err(|error| internal(&error))?;
-                Ok(json!({"sessionId": session}))
+                let mut result = self.session_setup(&session);
+                result.insert("sessionId".to_owned(), Value::from(session));
+                Ok(Value::Object(result))
             }
             "session/resume" => {
                 let session = session_param(params)?;
@@ -260,7 +296,7 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
                 self.backend
                     .resume_session(&session, &cwd)
                     .map_err(|error| internal(&error))?;
-                Ok(json!({}))
+                Ok(Value::Object(self.session_setup(&session)))
             }
             "session/load" => {
                 let session = session_param(params)?;
@@ -271,7 +307,9 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
                     .map_err(|error| internal(&error))?;
                 self.replay_history(&session)
                     .map_err(|error| internal(&error))?;
-                Ok(json!({}))
+                // A loaded session offers the same modes and options as a
+                // resumed one.
+                Ok(Value::Object(self.session_setup(&session)))
             }
             "session/close" => {
                 let session = session_param(params)?;
@@ -288,8 +326,69 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
                     .map_err(|error| internal(&error))?;
                 Ok(json!({"sessions": sessions.iter().map(session_info).collect::<Vec<_>>()}))
             }
+            "session/set_mode" => {
+                let session = session_param(params)?;
+                let mode = string_param(params, "modeId")?;
+                self.change_setting(&session, MODE_SETTING, &mode)?;
+                Ok(json!({}))
+            }
+            "session/set_config_option" => {
+                let session = session_param(params)?;
+                let setting = string_param(params, "configId")?;
+                let value = string_param(params, "value")?;
+                let settings = self.change_setting(&session, &setting, &value)?;
+                Ok(json!({"configOptions": config_options(&settings)}))
+            }
             other => Err((METHOD_NOT_FOUND, format!("method not found: {other}"))),
         }
+    }
+
+    /// The modes and config options a new or resumed session starts with.
+    /// A session still opens when its settings cannot be read.
+    fn session_setup(&self, session: &str) -> Map<String, Value> {
+        let mut setup = Map::new();
+        match self.backend.session_settings(session) {
+            Ok(settings) if !settings.is_empty() => {
+                if let Some(modes) = modes_state(&settings) {
+                    setup.insert("modes".to_owned(), modes);
+                }
+                setup.insert("configOptions".to_owned(), config_options(&settings));
+            }
+            Ok(_) => {}
+            Err(error) => eprintln!("crumb acp: session settings are unavailable: {error:#}"),
+        }
+        setup
+    }
+
+    /// Changes a setting the editor picked and returns all settings after
+    /// the change. Only a value the session offers is accepted, so the
+    /// editor cannot reach anything the user could not pick in the terminal.
+    fn change_setting(
+        &mut self,
+        session: &str,
+        setting: &str,
+        value: &str,
+    ) -> Result<Vec<SessionSetting>, (i64, String)> {
+        let settings = self
+            .backend
+            .session_settings(session)
+            .map_err(|error| (INVALID_PARAMS, format!("{error:#}")))?;
+        let offered = settings
+            .iter()
+            .find(|offered| offered.id == setting)
+            .ok_or_else(|| (INVALID_PARAMS, format!("unknown setting `{setting}`")))?;
+        if !offered.choices.iter().any(|choice| choice.id == value) {
+            return Err((
+                INVALID_PARAMS,
+                format!("`{value}` is not a choice for `{setting}`"),
+            ));
+        }
+        self.backend
+            .set_session_setting(session, setting, value)
+            .map_err(|error| internal(&error))?;
+        self.backend
+            .session_settings(session)
+            .map_err(|error| internal(&error))
     }
 
     fn prompt(&mut self, id: &Value, params: &Value, incoming: &Receiver<Incoming>) -> Result<()> {
@@ -525,6 +624,62 @@ fn session_param(params: &Value) -> Result<String, (i64, String)> {
         .filter(|session| !session.is_empty())
         .map(str::to_owned)
         .ok_or_else(|| (INVALID_PARAMS, "sessionId is required".to_owned()))
+}
+
+fn string_param(params: &Value, key: &str) -> Result<String, (i64, String)> {
+    params
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| (INVALID_PARAMS, format!("{key} is required")))
+}
+
+/// A choice as an ACP mode (`id`) or config option value (`value`).
+fn choice_json(choice: &SettingChoice, id_key: &str) -> Value {
+    let mut entry = Map::new();
+    entry.insert(id_key.to_owned(), Value::from(choice.id.as_str()));
+    entry.insert("name".to_owned(), Value::from(choice.name.as_str()));
+    if let Some(description) = &choice.description {
+        entry.insert("description".to_owned(), Value::from(description.as_str()));
+    }
+    Value::Object(entry)
+}
+
+/// The stable ACP session modes, from the mode setting.
+fn modes_state(settings: &[SessionSetting]) -> Option<Value> {
+    let mode = settings.iter().find(|setting| setting.id == MODE_SETTING)?;
+    Some(json!({
+        "currentModeId": mode.current,
+        "availableModes": mode
+            .choices
+            .iter()
+            .map(|choice| choice_json(choice, "id"))
+            .collect::<Vec<_>>(),
+    }))
+}
+
+/// Every setting as an ACP `select` config option.
+fn config_options(settings: &[SessionSetting]) -> Value {
+    Value::Array(
+        settings
+            .iter()
+            .map(|setting| {
+                json!({
+                    "id": setting.id,
+                    "name": setting.name,
+                    "category": setting.category,
+                    "type": "select",
+                    "currentValue": setting.current,
+                    "options": setting
+                        .choices
+                        .iter()
+                        .map(|choice| choice_json(choice, "value"))
+                        .collect::<Vec<_>>(),
+                })
+            })
+            .collect(),
+    )
 }
 
 fn cwd_param(params: &Value) -> Result<PathBuf, (i64, String)> {
@@ -969,6 +1124,9 @@ struct Session {
     cwd: PathBuf,
     config: AgentConfig,
     runtime: Option<AgentRuntime>,
+    /// The session's permission mode. Like a terminal session, every
+    /// session starts in `default`, and only the editor's user changes it.
+    mode: PermissionMode,
 }
 
 pub(crate) struct RuntimeTurn {
@@ -1011,6 +1169,7 @@ impl AcpBackend for RuntimeBackend {
                 cwd,
                 config,
                 runtime: Some(runtime),
+                mode: PermissionMode::Default,
             },
         );
         Ok(session)
@@ -1027,6 +1186,7 @@ impl AcpBackend for RuntimeBackend {
                 cwd,
                 config,
                 runtime: Some(runtime),
+                mode: PermissionMode::Default,
             },
         );
         Ok(())
@@ -1086,6 +1246,49 @@ impl AcpBackend for RuntimeBackend {
         self.sessions.get(session).map(|open| open.cwd.clone())
     }
 
+    fn session_settings(&self, session: &str) -> Result<Vec<SessionSetting>> {
+        let open = self
+            .sessions
+            .get(session)
+            .ok_or_else(|| anyhow!("unknown session `{session}`"))?;
+        let mut settings = vec![mode_setting(open.mode)];
+        // The model and effort live in the workspace's agent config, shared
+        // with the terminal; without a readable config only the mode is offered.
+        if let Ok(config) = crate::read_agent_config(&open.cwd) {
+            settings.extend(model_setting(&config));
+            settings.extend(effort_setting(&config));
+        }
+        Ok(settings)
+    }
+
+    fn set_session_setting(&mut self, session: &str, setting: &str, value: &str) -> Result<()> {
+        let open = self
+            .sessions
+            .get_mut(session)
+            .ok_or_else(|| anyhow!("unknown session `{session}`"))?;
+        match setting {
+            MODE_SETTING => {
+                let mode = PermissionMode::parse(value)
+                    .ok_or_else(|| anyhow!("unknown permission mode `{value}`"))?;
+                open.mode = mode;
+                // A running turn reads the mode on every approval, as it does
+                // when Shift+Tab is pressed during a terminal turn.
+                if open.runtime.is_none() {
+                    crate::permission_mode::set(mode);
+                }
+            }
+            MODEL_SETTING => select_model(&open.cwd, value)?,
+            EFFORT_SETTING => {
+                let effort = (value != DEFAULT_EFFORT).then_some(value);
+                crate::update_agent_config(&open.cwd, |config| {
+                    crate::apply_reasoning_effort(config, effort)
+                })?;
+            }
+            other => bail!("unknown setting `{other}`"),
+        }
+        Ok(())
+    }
+
     fn start_turn(&mut self, session: &str, prompt: String) -> Result<RuntimeTurn> {
         let approvals = self.approvals;
         let open = self
@@ -1120,6 +1323,8 @@ impl AcpBackend for RuntimeBackend {
             open.runtime = Some(runtime);
             return Err(error);
         }
+        // One turn runs at a time, so the process-wide mode is this session's.
+        crate::permission_mode::set(open.mode);
         let task = runtime.spawn_turn(prompt, open.config.clone(), open.cwd.clone(), capacity)?;
         Ok(RuntimeTurn {
             task,
@@ -1137,6 +1342,133 @@ impl AcpBackend for RuntimeBackend {
         }
         turn_end(result.map(|result| result.finish_reason), cancelled)
     }
+}
+
+/// The effort value meaning "the provider's default".
+const DEFAULT_EFFORT: &str = "default";
+/// Model setting values that select a model pack rather than one model.
+const PACK_PREFIX: &str = "pack:";
+
+fn choice(id: &str, name: &str, description: Option<&str>) -> SettingChoice {
+    SettingChoice {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        description: description.map(str::to_owned),
+    }
+}
+
+/// Crumb's permission modes, in the order Shift+Tab cycles them.
+fn mode_setting(current: PermissionMode) -> SessionSetting {
+    SessionSetting {
+        id: MODE_SETTING,
+        name: "Mode",
+        category: "mode",
+        current: current.id().to_owned(),
+        choices: PermissionMode::ALL
+            .into_iter()
+            .map(|mode| {
+                let name = match mode {
+                    PermissionMode::Default => "Default",
+                    PermissionMode::AcceptEdits => "Accept edits",
+                    PermissionMode::Plan => "Plan",
+                };
+                choice(mode.id(), name, Some(mode.description()))
+            })
+            .collect(),
+    }
+}
+
+/// The text model: the configured model packs, then each configured model
+/// that can call tools, as `pack:<id>` and `<provider>/<model>`. The current
+/// selection is always offered.
+fn model_setting(config: &AgentConfig) -> Option<SessionSetting> {
+    let route = crate::selected_text_route(config)?;
+    let current = match &config.active_model_pack {
+        Some(pack) if config.model_packs.contains_key(pack) => format!("{PACK_PREFIX}{pack}"),
+        _ => format!("{}/{}", route.provider, route.model),
+    };
+    let mut choices: Vec<SettingChoice> = config
+        .model_packs
+        .iter()
+        .map(|(id, pack)| {
+            choice(
+                &format!("{PACK_PREFIX}{id}"),
+                &format!("{} pack", pack.label),
+                Some(crate::model_pack_summary(id)),
+            )
+        })
+        .collect();
+    for (provider_id, provider) in &config.providers {
+        for model in &provider.models {
+            let id = format!("{provider_id}/{}", model.id);
+            if model.tool_calling || id == current {
+                let name = model.display_name.as_deref().unwrap_or(&model.id);
+                choices.push(choice(&id, name, Some(provider.display_name.as_str())));
+            }
+        }
+    }
+    if !choices.iter().any(|offered| offered.id == current) {
+        choices.push(choice(&current, &current, None));
+    }
+    Some(SessionSetting {
+        id: MODEL_SETTING,
+        name: "Model",
+        category: "model",
+        current,
+        choices,
+    })
+}
+
+/// The reasoning effort, offered only when the selected model has levels.
+fn effort_setting(config: &AgentConfig) -> Option<SessionSetting> {
+    let route = crate::selected_text_route(config)?;
+    let model = config
+        .providers
+        .get(&route.provider)?
+        .models
+        .iter()
+        .find(|model| model.id == route.model)?;
+    if model.reasoning_efforts.is_empty() {
+        return None;
+    }
+    let current = config
+        .reasoning_effort_for(route)
+        .unwrap_or(DEFAULT_EFFORT)
+        .to_owned();
+    let mut choices = vec![choice(
+        DEFAULT_EFFORT,
+        "Default",
+        Some("the provider's default"),
+    )];
+    for effort in model.reasoning_efforts.keys() {
+        choices.push(choice(effort, crate::effort_display_name(effort), None));
+    }
+    if !choices.iter().any(|offered| offered.id == current) {
+        choices.push(choice(&current, crate::effort_display_name(&current), None));
+    }
+    Some(SessionSetting {
+        id: EFFORT_SETTING,
+        name: "Effort",
+        category: "thought_level",
+        current,
+        choices,
+    })
+}
+
+/// Selects a model pack or one model, through the same config update as
+/// `/pack use` and `/model use`, so the terminal sees the same choice.
+fn select_model(cwd: &Path, value: &str) -> Result<()> {
+    if let Some(pack) = value.strip_prefix(PACK_PREFIX) {
+        crate::update_agent_config(cwd, |config| crate::apply_model_pack(config, pack))?;
+    } else {
+        let (provider, model) = value
+            .split_once('/')
+            .ok_or_else(|| anyhow!("model `{value}` is not `<provider>/<model>`"))?;
+        crate::update_agent_config(cwd, |config| {
+            crate::select_text_model(config, provider, model)
+        })?;
+    }
+    Ok(())
 }
 
 /// The ACP stop reason for a finished Crumb turn.
@@ -1264,6 +1596,30 @@ mod tests {
         cancelled: Arc<Mutex<bool>>,
         cwd: Option<PathBuf>,
         saved: Option<ConversationSnapshot>,
+        /// The current mode and model when the backend offers settings.
+        settings: Option<(String, String)>,
+    }
+
+    fn fake_setting(
+        id: &'static str,
+        category: &'static str,
+        current: &str,
+        choices: &[&str],
+    ) -> SessionSetting {
+        SessionSetting {
+            id,
+            name: id,
+            category,
+            current: current.to_owned(),
+            choices: choices
+                .iter()
+                .map(|value| SettingChoice {
+                    id: (*value).to_owned(),
+                    name: (*value).to_owned(),
+                    description: None,
+                })
+                .collect(),
+        }
     }
 
     impl AcpBackend for FakeBackend {
@@ -1300,6 +1656,33 @@ mod tests {
 
         fn session_cwd(&self, _session: &str) -> Option<PathBuf> {
             self.cwd.clone()
+        }
+
+        fn session_settings(&self, _session: &str) -> Result<Vec<SessionSetting>> {
+            let Some((mode, model)) = &self.settings else {
+                return Ok(Vec::new());
+            };
+            Ok(vec![
+                fake_setting(MODE_SETTING, "mode", mode, &["default", "plan"]),
+                fake_setting(MODEL_SETTING, "model", model, &["a", "b"]),
+            ])
+        }
+
+        fn set_session_setting(
+            &mut self,
+            _session: &str,
+            setting: &str,
+            value: &str,
+        ) -> Result<()> {
+            let Some((mode, model)) = &mut self.settings else {
+                bail!("no settings");
+            };
+            if setting == MODE_SETTING {
+                value.clone_into(mode);
+            } else {
+                value.clone_into(model);
+            }
+            Ok(())
         }
 
         fn start_turn(&mut self, _session: &str, prompt: String) -> Result<ScriptedTurn> {
@@ -1663,7 +2046,7 @@ mod tests {
             ),
             ("session/list", json!({})),
             ("session/new", json!({"cwd": "relative"})),
-            ("session/set_mode", json!({})),
+            ("session/load", json!({})),
             ("session/prompt", json!({"sessionId": "s1", "prompt": []})),
         ];
         let out: Vec<Value> = calls
@@ -1754,6 +2137,76 @@ mod tests {
         let long = request_title(&"x".repeat(200)).unwrap();
         assert_eq!(long.chars().count(), TITLE_CHARS);
         assert!(long.ends_with('…'));
+    }
+
+    #[test]
+    fn sessions_offer_modes_and_config_options_the_editor_can_change() {
+        let editor = Editor::start(FakeBackend {
+            settings: Some(("default".to_owned(), "a".to_owned())),
+            ..FakeBackend::default()
+        });
+        let calls = [
+            ("session/new", json!({"cwd": work_dir()})),
+            (
+                "session/set_mode",
+                json!({"sessionId": "s1", "modeId": "plan"}),
+            ),
+            (
+                "session/set_config_option",
+                json!({"sessionId": "s1", "configId": "model", "value": "b"}),
+            ),
+            (
+                "session/set_mode",
+                json!({"sessionId": "s1", "modeId": "full-access"}),
+            ),
+            (
+                "session/set_config_option",
+                json!({"sessionId": "s1", "configId": "speed", "value": "fast"}),
+            ),
+            ("session/set_mode", json!({"sessionId": "s1"})),
+            (
+                "session/resume",
+                json!({"sessionId": "s1", "cwd": work_dir()}),
+            ),
+        ];
+        let out: Vec<Value> = calls
+            .into_iter()
+            .zip(1_u64..)
+            .map(|((method, params), id)| {
+                editor.request(id, method, params);
+                editor.next()
+            })
+            .collect();
+        editor.close();
+        let created = &out[0]["result"];
+        assert_eq!(created["sessionId"], "s1");
+        assert_eq!(
+            created["modes"],
+            json!({
+                "currentModeId": "default",
+                "availableModes": [
+                    {"id": "default", "name": "default"},
+                    {"id": "plan", "name": "plan"},
+                ],
+            })
+        );
+        assert_eq!(created["configOptions"][0]["category"], "mode");
+        assert_eq!(created["configOptions"][1]["type"], "select");
+        assert_eq!(created["configOptions"][1]["currentValue"], "a");
+        assert_eq!(
+            created["configOptions"][1]["options"][1],
+            json!({"value": "b", "name": "b"})
+        );
+        assert_eq!(out[1]["result"], json!({}));
+        // Setting an option answers with every option's current value.
+        let options = &out[2]["result"]["configOptions"];
+        assert_eq!(options[0]["currentValue"], "plan");
+        assert_eq!(options[1]["currentValue"], "b");
+        // Only offered values and settings are accepted.
+        for refused in &out[3..6] {
+            assert_eq!(refused["error"]["code"], INVALID_PARAMS);
+        }
+        assert_eq!(out[6]["result"]["modes"]["currentModeId"], "plan");
     }
 
     #[test]
