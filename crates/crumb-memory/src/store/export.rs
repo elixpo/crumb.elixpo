@@ -170,8 +170,11 @@ const fn type_label(kind: EntryType) -> &'static str {
     }
 }
 
+/// Byte ranges (start, end) of whole lines in a text.
+type LineRanges = Vec<(usize, usize)>;
+
 /// Byte ranges of the lines that start with the begin and end markers.
-fn marker_lines(text: &str) -> (Vec<(usize, usize)>, Vec<(usize, usize)>) {
+fn marker_lines(text: &str) -> (LineRanges, LineRanges) {
     let (mut begins, mut ends) = (Vec::new(), Vec::new());
     let mut offset = 0;
     for line in text.split_inclusive('\n') {
@@ -294,15 +297,12 @@ fn hunk_range(start: usize, count: usize) -> String {
 
 fn push_diff_line(out: &mut String, sign: char, line: &str) {
     out.push(sign);
-    match line.strip_suffix('\n') {
-        Some(text) => {
-            out.push_str(text.strip_suffix('\r').unwrap_or(text));
-            out.push('\n');
-        }
-        None => {
-            out.push_str(line);
-            out.push_str("\n\\ No newline at end of file\n");
-        }
+    if let Some(text) = line.strip_suffix('\n') {
+        out.push_str(text.strip_suffix('\r').unwrap_or(text));
+        out.push('\n');
+    } else {
+        out.push_str(line);
+        out.push_str("\n\\ No newline at end of file\n");
     }
 }
 

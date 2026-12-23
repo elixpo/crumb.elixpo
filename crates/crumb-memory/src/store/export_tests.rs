@@ -104,7 +104,7 @@ fn export_writes_a_fenced_section_and_rewrites_it_idempotently() {
         .plan_export(&workspace, ExportTarget::Agents)
         .expect("second plan");
     assert!(!plan.changed());
-    assert!(plan.diff().is_empty());
+    assert_eq!(plan.diff(), "");
     assert_eq!(export(&store, &workspace, ExportTarget::Agents), first);
 }
 
@@ -280,7 +280,7 @@ fn broken_markers_are_refused_and_comment_markers_are_not_exported() {
 
 #[test]
 fn unified_diff_marks_only_changed_lines() {
-    assert!(unified_diff("f", "a\n", "a\n").is_empty());
+    assert_eq!(unified_diff("f", "a\n", "a\n"), "");
     let diff = unified_diff("f", "a\nb\nc\n", "a\nB\nc\n");
     assert_eq!(diff, "--- a/f\n+++ b/f\n@@ -1,3 +1,3 @@\n a\n-b\n+B\n c\n");
     let created = unified_diff("f", "", "x\n");
