@@ -658,7 +658,7 @@ fn validate_sha256(digest: &str) -> Result<()> {
     Ok(())
 }
 
-fn line_change_counts(before: Option<&[u8]>, after: &[u8]) -> (usize, usize) {
+pub(crate) fn line_change_counts(before: Option<&[u8]>, after: &[u8]) -> (usize, usize) {
     const MAX_LCS_CELLS: usize = 4_000_000;
     let before = before
         .and_then(|content| std::str::from_utf8(content).ok())

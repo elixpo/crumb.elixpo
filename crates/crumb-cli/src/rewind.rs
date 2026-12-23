@@ -4,6 +4,8 @@
 //! checkpoints in `crumb_tools::rewind`; this module adds the picker, the
 //! conversation truncation, and the composer prefill.
 
+pub(crate) mod api;
+
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
