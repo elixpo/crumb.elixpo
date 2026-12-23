@@ -45,7 +45,7 @@ export default function SkillsDocsPage() {
 
     <h2 id="write">Write your own</h2>
     <p>A skill is a <code>SKILL.md</code> file: a short header, then instructions in plain Markdown.</p>
-    <Code title="skills/release-notes/SKILL.md">{`---
+    <Code title=".crumb/skills/release-notes/SKILL.md">{`---
 name: release-notes
 description: Draft release notes from the commits since the last tag.
 ---
@@ -55,7 +55,8 @@ description: Draft release notes from the commits since the last tag.
 3. Group them into Added, Changed and Fixed.
 4. Show the draft and ask before writing CHANGELOG.md.`}</Code>
     <p>Register it, then load it:</p>
-    <Code>{'/skills add release-notes skills/release-notes/SKILL.md\n/skills load release-notes'}</Code>
-    <Callout type="tip">The built-in <code>skill-authoring</code> skill can draft one with you. To share a skill with everyone, <Link href="/contribute">describe it on GitHub</Link>.</Callout>
+    <Code>{'/skills add release-notes .crumb/skills/release-notes\n/skills load release-notes'}</Code>
+    <p>The <Link href="/docs/reference/skill-format">skill format</Link> lists every field, the size limits and where a downloaded skill goes. <Link href="/docs/write-a-skill">Write a skill</Link> walks through writing one and sending it to Crumb.</p>
+    <Callout type="tip">The built-in <code>skill-authoring</code> skill can draft one with you. Every skill and plugin is listed on the <Link href="/skills">skills page</Link>.</Callout>
   </article>
 }
