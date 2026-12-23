@@ -4207,6 +4207,7 @@ mod tests {
             team: crumb_harness::TeamRegistry::default(),
             jobs_slot: std::sync::Arc::default(),
             turn_checkpoints: crumb_tools::TurnCheckpoints::default(),
+            memory: crate::memory_proposals::SessionMemory::default(),
         }
     }
 

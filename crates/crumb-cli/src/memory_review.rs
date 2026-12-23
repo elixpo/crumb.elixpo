@@ -3,8 +3,8 @@
 //!
 //! - `/memory review` opens a panel of pending proposals: accept, edit,
 //!   reject, or keep for later. Without a terminal UI it lists them, and
-//!   `/memory review accept|reject <id>` and `/memory review edit <id>
-//!   <summary>` do the same work.
+//!   `/memory review accept|reject <id>` and
+//!   `/memory review edit <id> <summary>` do the same work.
 //! - `/memory list`, `/memory show <id>` and `/memory forget <id>` read and
 //!   forget entries in the global area and the current project.
 //! - `/memory auto-accept [off | <types>]` and `/memory distill on|off`
@@ -589,7 +589,8 @@ fn confirm_accept(proposal: &Entry, context: &InputContext<'_>) -> Result<bool> 
 #[cfg(test)]
 mod tests {
     use crumb_memory::store::{
-        EntryDraft, EntryScope, EntryStatus, EntryStore, EntryType, ProjectId, Provenance, Surface,
+        Entry, EntryDraft, EntryScope, EntryStatus, EntryStore, EntryType, ProjectId, Provenance,
+        Surface,
     };
     use tempfile::{TempDir, tempdir};
 
@@ -673,12 +674,9 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].summary, "Use plain files with an index");
         assert_eq!(entries[0].status, EntryStatus::Active);
-        assert!(
-            store
-                .proposals(&scope)
-                .expect("proposals")
-                .entries
-                .is_empty()
+        assert_eq!(
+            store.proposals(&scope).expect("proposals").entries,
+            Vec::<Entry>::new()
         );
 
         let listed = run(&store, "list").expect("list");
@@ -686,7 +684,10 @@ mod tests {
         let shown = run(&store, &format!("show {}", entries[0].id)).expect("show");
         assert!(shown.contains("approved by user"));
         run(&store, &format!("forget {}", entries[0].id)).expect("forget");
-        assert!(store.list(&scope).expect("list").entries.is_empty());
+        assert_eq!(
+            store.list(&scope).expect("list").entries,
+            Vec::<Entry>::new()
+        );
     }
 
     #[test]

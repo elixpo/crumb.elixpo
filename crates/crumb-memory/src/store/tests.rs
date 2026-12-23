@@ -69,8 +69,8 @@ fn entries_round_trip_through_markdown_and_disk() {
         created
     );
     let listing = store.list(&created.scope).expect("list");
-    assert_eq!(listing.entries, [created.clone()]);
-    assert!(listing.broken.is_empty());
+    assert_eq!(listing.entries, std::slice::from_ref(&created));
+    assert_eq!(listing.broken, Vec::<String>::new());
     assert_eq!(
         store
             .read_visible(None, &created.id)
@@ -230,12 +230,9 @@ fn proposals_need_user_acceptance() {
     assert_eq!(accepted.status, EntryStatus::Active);
     assert_eq!(accepted.provenance.writer, Writer::Agent);
     assert_eq!(accepted.provenance.approved_by.as_deref(), Some("user"));
-    assert!(
-        store
-            .proposals(&scope)
-            .expect("proposals")
-            .entries
-            .is_empty()
+    assert_eq!(
+        store.proposals(&scope).expect("proposals").entries,
+        Vec::<Entry>::new()
     );
 
     let rejected = store.propose(agent_draft("Wrong idea")).expect("propose");
@@ -467,9 +464,9 @@ fn write_repo(root: &Path, remote: Option<&str>) {
     fs::create_dir_all(git.join("worktrees/feature")).expect("git dir");
     let mut config = "[core]\n\tbare = false\n".to_owned();
     if let Some(url) = remote {
-        config.push_str(&format!(
-            "[remote \"origin\"]\n\turl = {url}\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n"
-        ));
+        config.push_str("[remote \"origin\"]\n\turl = ");
+        config.push_str(url);
+        config.push_str("\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n");
     }
     fs::write(git.join("config"), config).expect("config");
     fs::write(git.join("worktrees/feature/commondir"), "../..\n").expect("commondir");

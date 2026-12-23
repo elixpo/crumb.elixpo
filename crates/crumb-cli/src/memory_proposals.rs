@@ -535,7 +535,7 @@ mod tests {
     use crumb_harness::{ConversationSnapshot, SavedTurn};
     use crumb_harness_dsh::HarnessActivity;
     use crumb_memory::store::{
-        AUTO_ACCEPT_TYPES, EntryScope, EntryStatus, EntryStore, EntryType, MemorySettings,
+        AUTO_ACCEPT_TYPES, Entry, EntryScope, EntryStatus, EntryStore, EntryType, MemorySettings,
         ProjectId, Surface,
     };
     use serde_json::json;
@@ -663,7 +663,10 @@ mod tests {
             .expect("call");
         assert!(!output.is_error, "{}", output.text);
         let scope = EntryScope::Project(project());
-        assert!(store.list(&scope).expect("list").entries.is_empty());
+        assert_eq!(
+            store.list(&scope).expect("list").entries,
+            Vec::<Entry>::new()
+        );
         let pending = store.proposals(&scope).expect("proposals").entries;
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].status, EntryStatus::Proposed);
@@ -706,7 +709,10 @@ mod tests {
         );
         assert_eq!((pending, accepted), (3, 0));
         let scope = EntryScope::Project(project());
-        assert!(store.list(&scope).expect("list").entries.is_empty());
+        assert_eq!(
+            store.list(&scope).expect("list").entries,
+            Vec::<Entry>::new()
+        );
 
         let mut settings = MemorySettings::default();
         settings
@@ -723,7 +729,10 @@ mod tests {
             &settings,
         );
         assert_eq!(counts, (1, 0), "tainted candidates are never auto-accepted");
-        assert!(store.list(&scope).expect("list").entries.is_empty());
+        assert_eq!(
+            store.list(&scope).expect("list").entries,
+            Vec::<Entry>::new()
+        );
     }
 
     #[test]
@@ -738,7 +747,7 @@ mod tests {
         let request = distill_request("openai", &snapshot, &[]);
         let encoded = format!("{:?}", request.messages);
         assert!(!encoded.contains(TOKEN));
-        assert!(request.tools.is_empty());
+        assert_eq!(request.tools, Vec::<crumb_llm::ToolDefinition>::new());
         assert!(request.max_output_tokens.is_some());
     }
 

@@ -373,9 +373,15 @@ mod tests {
         assert_eq!(parse_candidates(fenced, &[]).len(), 1);
         let object = r#"{"memories":[{"type":"thread","summary":"Finish /memory review"}]}"#;
         assert_eq!(parse_candidates(object, &[]).len(), 1);
-        assert!(parse_candidates("[]", &[]).is_empty());
-        assert!(parse_candidates("Nothing worth remembering.", &[]).is_empty());
-        assert!(parse_candidates("[{\"type\": \"fact\"", &[]).is_empty());
+        assert_eq!(parse_candidates("[]", &[]), Vec::<Candidate>::new());
+        assert_eq!(
+            parse_candidates("Nothing worth remembering.", &[]),
+            Vec::<Candidate>::new()
+        );
+        assert_eq!(
+            parse_candidates("[{\"type\": \"fact\"", &[]),
+            Vec::<Candidate>::new()
+        );
     }
 
     #[test]
