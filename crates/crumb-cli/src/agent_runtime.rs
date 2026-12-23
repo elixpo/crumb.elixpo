@@ -258,7 +258,16 @@ pub(crate) fn native_chat_provider(
         )?
         .with_base_url(base_url)?;
     apply_client_settings(&mut client, provider_config);
-    Ok(Arc::new(PollinationsProvider::new(client)?))
+    let provider: Arc<dyn crumb_llm::LlmProvider> = Arc::new(PollinationsProvider::new(client)?);
+    // A local server's failures name the fix: start it, pull the model, or
+    // pick one that can call tools.
+    Ok(
+        if crate::local_models::is_local_provider(name, provider_config) {
+            crate::local_models::LocalErrors::wrap(provider, name, provider_config)
+        } else {
+            provider
+        },
+    )
 }
 
 /// Applies a provider's request timeout, stream idle timeout and retry
@@ -287,7 +296,7 @@ pub(crate) fn apply_client_settings(
     }
 }
 
-fn is_loopback_endpoint(base_url: &str) -> bool {
+pub(crate) fn is_loopback_endpoint(base_url: &str) -> bool {
     url::Url::parse(base_url).is_ok_and(|endpoint| {
         endpoint
             .host_str()

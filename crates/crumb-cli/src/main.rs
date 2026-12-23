@@ -120,6 +120,7 @@ mod exec_hosted;
 mod hooks;
 mod hosted;
 mod init_command;
+mod local_models;
 mod mcp_command;
 mod mcp_panel;
 mod memory_recall;
@@ -318,6 +319,9 @@ Usage:
                                 Move old MEMORY.md files into the memory store
   crumb memory import [--from claude|agents|cursor|windsurf|all] [--dry-run]
                                 Propose memories from CLAUDE.md, AGENTS.md and rules
+  crumb provider add <server> [--url <url>] [--model <model>] [--yes]
+                                Set up a model that runs on this machine
+                                (ollama, lmstudio, llamacpp or vllm)
   crumb review export <id|all>  Export edit checkpoints for review
   crumb session export <id> [-o <file>] [--force]
                                 Save a session to one file
@@ -411,6 +415,7 @@ const COMMAND_USAGE: &[(&str, &str)] = &[
     ("jobs", "usage: crumb jobs list|tick|run <id>"),
     ("mcp", mcp_command::USAGE),
     ("memory", memory_command::USAGE),
+    ("provider", local_models::USAGE),
     ("review", "usage: crumb review export <id|all>"),
     ("session", session_file::USAGE),
 ];
@@ -518,6 +523,16 @@ fn run_command_line_action() -> Result<bool> {
     }
     if let Some(command) = chat_elixpo::parse(&arguments)? {
         chat_elixpo::run(&command, &mut io::stdout().lock())?;
+        return Ok(true);
+    }
+    if let Some(command) = local_models::parse(&arguments)? {
+        let mut input = io::stdin().lock();
+        local_models::run(
+            &command,
+            &current_process_dir()?,
+            &mut input,
+            &mut io::stdout().lock(),
+        )?;
         return Ok(true);
     }
     if let [group, action, id] = arguments.as_slice()
@@ -1941,6 +1956,10 @@ fn workspace_read_host(
     register_github_issue_tool(&mut host, github_limits)?;
     register_github_read_tool(&mut host, github_limits)?;
     crumb_tools::register_github_write_tool(&mut host, github_limits)?;
+    // With a model on this machine, a turn makes no remote call of its own:
+    // Pollinations web search and Jev decisions stay off. Tools that reach
+    // the network (web_fetch, GitHub) still ask before they run.
+    let search_api_key = search_api_key.filter(|_| !local_models::text_route_is_local(config));
     let search_route = config
         .models
         .get(&Modality::WebSearch)
@@ -3639,7 +3658,8 @@ fn render_startup(
     let config = read_agent_config(&cwd).unwrap_or_default();
     let instance = instance_store(&cwd).load().ok();
     let text_route = selected_text_route(&config);
-    let pack = text_route.map(|_| active_pack_label(&config));
+    let model_label = text_route.map(|route| footer_model_label(&config, route));
+    let pack = model_label.as_deref();
     let startup = StartupContext {
         version: env!("CARGO_PKG_VERSION"),
         platform,
@@ -3782,7 +3802,8 @@ fn context_footer_items(
     let config = read_agent_config(cwd).unwrap_or_default();
     let instance = instance_store(cwd).load().ok();
     let text_route = selected_text_route(&config);
-    let pack = text_route.map(|_| active_pack_label(&config));
+    let model_label = text_route.map(|route| footer_model_label(&config, route));
+    let pack = model_label.as_deref();
     let startup = StartupContext {
         version: env!("CARGO_PKG_VERSION"),
         platform,
@@ -12210,13 +12231,24 @@ fn show_models(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
                     .as_deref()
                     .or(config.reasoning_effort.as_deref())
                     .map_or(String::new(), |effort| format!(" · effort {effort}"));
+                let local = config
+                    .providers
+                    .get(&route.provider)
+                    .is_some_and(|provider| {
+                        local_models::is_local_provider(&route.provider, provider)
+                    });
                 writeln!(
                     writer,
-                    "  {marker} {:<13} {}/{}{}",
+                    "  {marker} {:<13} {}/{}{}{}",
                     modality_name(*modality),
                     route.provider,
                     route.model,
-                    effort
+                    effort,
+                    if local {
+                        format!(" · {}", local_models::LOCAL_LABEL)
+                    } else {
+                        String::new()
+                    }
                 )?;
             }
         }
@@ -12226,8 +12258,13 @@ fn show_models(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
     for (provider_id, provider) in &config.providers {
         writeln!(
             writer,
-            "  {provider_id:<18} {} models{}",
+            "  {provider_id:<18} {} models{}{}",
             provider.models.len(),
+            if local_models::is_local_provider(provider_id, provider) {
+                format!(" · local · {}", local_models::LOCAL_LABEL)
+            } else {
+                String::new()
+            },
             if provider_id == chat_elixpo::PROVIDER_ID && !provider.models.is_empty() {
                 " · chat.elixpo plan, remote (connected) · refresh with `crumb chat models`"
                     .to_owned()
@@ -12238,6 +12275,8 @@ fn show_models(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
             }
         )?;
     }
+    // Asked for, so a short local probe is fine here; never at startup.
+    local_models::write_local_servers(&config, writer)?;
     Ok(())
 }
 
@@ -16299,6 +16338,21 @@ fn active_pack_label(config: &AgentConfig) -> &str {
         .map_or("Custom", |pack| pack.label.as_str())
 }
 
+/// The model shown in the footer: the pack's name, or for a model on this
+/// machine its id and the local label. Connected providers are never shown
+/// as local.
+fn footer_model_label(config: &AgentConfig, route: &ModelRoute) -> String {
+    let local = config
+        .providers
+        .get(&route.provider)
+        .is_some_and(|provider| local_models::is_local_provider(&route.provider, provider));
+    if local {
+        format!("{} · {}", route.model, local_models::LOCAL_LABEL)
+    } else {
+        active_pack_label(config).to_owned()
+    }
+}
+
 pub(crate) fn selected_text_route(config: &AgentConfig) -> Option<&ModelRoute> {
     config
         .active_model_pack
@@ -17429,6 +17483,7 @@ mod tests {
             "crumb memory export",
             "crumb memory migrate",
             "crumb memory import",
+            "crumb provider add",
             "crumb review export",
             "crumb session export",
             "crumb session import",

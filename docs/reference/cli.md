@@ -21,6 +21,7 @@ reason to standard error and exits with a non-zero status.
 | [`crumb memory serve`](#crumb-memory-serve) | Serve Crumb memory to other agents over MCP |
 | [`crumb memory migrate`](#crumb-memory-migrate) | Move old `MEMORY.md` files into the memory store |
 | [`crumb memory import`](#crumb-memory-import) | Propose memories from `CLAUDE.md`, `AGENTS.md`, Cursor and Windsurf rules |
+| [`crumb provider add`](#crumb-provider-add) | Set up a model that runs on this machine |
 | [`crumb review export`](#crumb-review-export) | Export edit checkpoints as JSON |
 | [`crumb session export`, `import`](#crumb-session-export-import) | Move a session to another machine as one file |
 | [`crumb --teleport`](#crumb---teleport) | Continue a chat.elixpo session by id, or import a session file from a file, standard input or an HTTPS link |
@@ -306,6 +307,20 @@ items were found, proposed, already in memory, and refused (they looked like sec
 over the size limits; their text is never shown). See
 [Importing other agents' files](../development/marketplace-and-memory.md#importing-other-agents-files-phase-2)
 for how files are split.
+
+## `crumb provider add`
+
+Sets up a local model server as a provider and makes one of its models the
+text model.
+
+```bash
+crumb provider add <ollama|lmstudio|llamacpp|vllm> [--url <url>] [--model <model>] [--yes]
+```
+
+It looks for the server at its default local address, lists its models,
+warns about models without tool calling or with less than 16k tokens of
+context, and writes `.crumb/agent.json`. It asks before replacing the current
+text model unless `--yes` is given. See [Local models](../guides/local-models.md).
 
 ## `crumb review export`
 
