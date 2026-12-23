@@ -173,9 +173,9 @@ pub fn normalize_request_host(host: &str) -> String {
 
 /// Whether `ip` is an address agent commands must not reach through a name:
 /// loopback, private, link-local (which includes cloud metadata at
-/// 169.254.169.254), shared (100.64.0.0/10), unspecified, broadcast,
+/// `169.254.169.254`), shared (`100.64.0.0/10`), unspecified, broadcast,
 /// multicast and reserved ranges, and the IPv6 equivalents including
-/// unique-local (fd00:ec2::254 is AWS metadata) and IPv4-mapped forms.
+/// unique-local (`fd00:ec2::254` is AWS metadata) and IPv4-mapped forms.
 #[must_use]
 pub fn is_restricted_address(ip: IpAddr) -> bool {
     match ip {
