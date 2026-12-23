@@ -442,6 +442,14 @@ pub enum PeerTurnStatus {
     RecoveryRequired,
 }
 
+/// The session and model a turn will use, decided before it runs.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TurnIdentity {
+    pub session_id: String,
+    /// The route as `<provider>/<model>`, when the config selects one.
+    pub model: Option<String>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PeerTurnResult {
     pub status: PeerTurnStatus,
@@ -1650,6 +1658,35 @@ impl AgentRuntime {
         let workspace = std::fs::canonicalize(workspace).ok()?;
         crate::session_resume::interrupted_turn(&session_root(&workspace).join(session))
             .map(|turn| turn.request)
+    }
+
+    /// Creates the session the next turn will run in, unless one is active,
+    /// and names it with the model the request will use. The stream of
+    /// `crumb exec --stream-json` reports both before the turn starts, so a
+    /// client that loses the process mid-turn can still resume.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the workspace, profile or session journal is
+    /// unavailable.
+    pub fn prepare_turn_identity(
+        &mut self,
+        workspace: &Path,
+        config: &AgentConfig,
+        request: &str,
+    ) -> Result<TurnIdentity> {
+        let workspace = std::fs::canonicalize(workspace)
+            .with_context(|| format!("failed to resolve workspace `{}`", workspace.display()))?;
+        let application = apply_selected_profile(config, &workspace)
+            .context("selected persona profile could not be applied")?;
+        self.ensure_session(&workspace, application.config.mode)?;
+        let session_id = self
+            .active_session_id()
+            .context("agent session is unavailable")?
+            .to_owned();
+        let model = select_request_route(&application.config, request)
+            .map(|route| format!("{}/{}", route.provider, route.model));
+        Ok(TurnIdentity { session_id, model })
     }
 
     #[must_use]

@@ -40,14 +40,14 @@ use crumb_agent::{
 use crumb_auth::{CredentialStore, OsCredentialStore, credential_status, login};
 use crumb_core::{
     AuthAction, BlastRadiusAssessment, BuiltInCommand, HistoryAction, InputEvent, Severity,
-    assess_shell_command,
+    assess_shell_command, redact_sensitive_text,
 };
 use crumb_graph::{
     EdgeConfidence, EvidenceFreshness, GraphEvidence, GraphLimits, GraphSettingsStore,
     GraphifyAdapter, NativeSearchEvidence, NativeSearchLimits, ProjectGraph, native_project_search,
 };
 use crumb_harness::SelectedSkill;
-use crumb_harness_dsh::HarnessActivity;
+use crumb_harness_dsh::{ActivitySource, HarnessActivity};
 use crumb_history::{HistoryEntry, HistoryMode, HistoryStore, RecordContext};
 use crumb_instance::InstanceStore;
 use crumb_marketplace::{
@@ -133,10 +133,13 @@ mod steering_line;
 mod terminal_setup;
 mod vim_mode;
 
+#[cfg(test)]
+mod exec_stream_tests;
+
 use agent_runtime::{
     AgentRuntime, PeerDeliveryInspection, PeerDiscardedFile, PeerImportedFile, PeerInspectionKind,
     PeerInspectionPart, PeerQuarantinedFile, PeerResponseSummary, PeerTaskSummary, PeerTurnStatus,
-    ResumeContinuity, apply_selected_profile, validate_skill_path,
+    ResumeContinuity, TurnIdentity, apply_selected_profile, validate_skill_path,
 };
 use completion::{COMPLETION_PALETTE_ROWS, CompletionWorkspace, CrumbCompleter};
 use composer_artifacts::{
@@ -611,27 +614,44 @@ fn exec_runtime(cwd: &Path) -> Result<AgentRuntime> {
 }
 
 fn run_agent_exec(cwd: &Path, exec: &ExecRequest, writer: &mut dyn Write) -> Result<()> {
-    let output = exec.output;
-    let request = exec.request.as_str();
-    let mut config = read_agent_config(cwd)?;
-    apply_exec_overrides(&mut config, exec, &|name| std::env::var(name).ok())?;
-    if selected_text_route(&config).is_some_and(|route| route.provider == "pollinations")
-        && let Some(message) = pollinations_access_message(&ensure_pollinations(&config))
-    {
-        bail!("{message}");
-    }
-    let mut runtime = exec_runtime(cwd)?;
-    if let Some(session) = &exec.resume {
-        runtime
-            .resume(cwd, session)
-            .with_context(|| format!("session `{session}` could not be resumed"))?;
-    }
+    report_exec_turn(exec.output, writer, |cancellation, progress, writer| {
+        run_exec_turn(cwd, exec, cancellation, progress, writer)
+    })
+}
+
+/// Runs one `crumb exec` turn and reports it in `output`'s form. With
+/// `--stream-json`, `result` is always the last line: after an answer, a
+/// failure, or a stop.
+fn report_exec_turn(
+    output: ExecOutput,
+    writer: &mut dyn Write,
+    turn: impl FnOnce(
+        &CancellationToken,
+        &mut ExecProgress,
+        &mut dyn Write,
+    ) -> Result<crumb_harness_dsh::RunResult>,
+) -> Result<()> {
     let cancellation = CancellationToken::default();
     let mut progress = ExecProgress::new(output);
-    let result =
-        runtime.run_local_job_with_events(request, &config, cwd, &cancellation, |event| {
-            progress.handle(&event, writer).map_err(Into::into)
-        })?;
+    let result = match turn(&cancellation, &mut progress, &mut *writer) {
+        Ok(result) => result,
+        Err(error) => {
+            if output == ExecOutput::StreamJson {
+                let outcome = if cancellation.is_cancelled() {
+                    ExecOutcome::Cancelled
+                } else {
+                    ExecOutcome::Failed
+                };
+                // The stream always ends with `result`; a closed stdout must
+                // not hide the turn's own error.
+                let _ = write_stream_event(
+                    writer,
+                    &exec_failure_result(progress.session_id.as_deref(), outcome, &error),
+                );
+            }
+            return Err(error);
+        }
+    };
     let response = crumb_ui::visible_agent_text(&result.final_response);
     if progress.streamed {
         progress.end_line(writer)?;
@@ -641,6 +661,7 @@ fn run_agent_exec(cwd: &Path, exec: &ExecRequest, writer: &mut dyn Write) -> Res
         "session_id": result.session_id,
         "response": response,
         "finish_reason": result.finish_reason,
+        "outcome": ExecOutcome::finished(result.finish_reason.as_deref()).as_str(),
         "usage": {
             "input_tokens": result.input_tokens,
             "cached_input_tokens": result.cached_input_tokens,
@@ -660,6 +681,98 @@ fn run_agent_exec(cwd: &Path, exec: &ExecRequest, writer: &mut dyn Write) -> Res
         }
     }
     Ok(())
+}
+
+/// Runs one `crumb exec` turn. With `--stream-json` the session is created
+/// first, so `started` can name it before any other event.
+fn run_exec_turn(
+    cwd: &Path,
+    exec: &ExecRequest,
+    cancellation: &CancellationToken,
+    progress: &mut ExecProgress,
+    writer: &mut dyn Write,
+) -> Result<crumb_harness_dsh::RunResult> {
+    let request = exec.request.as_str();
+    let mut config = read_agent_config(cwd)?;
+    apply_exec_overrides(&mut config, exec, &|name| std::env::var(name).ok())?;
+    if selected_text_route(&config).is_some_and(|route| route.provider == "pollinations")
+        && let Some(message) = pollinations_access_message(&ensure_pollinations(&config))
+    {
+        bail!("{message}");
+    }
+    let mut runtime = exec_runtime(cwd)?;
+    if let Some(session) = &exec.resume {
+        runtime
+            .resume(cwd, session)
+            .with_context(|| format!("session `{session}` could not be resumed"))?;
+    }
+    if progress.stream_json {
+        let identity = runtime.prepare_turn_identity(cwd, &config, request)?;
+        progress.start(&identity, writer)?;
+    }
+    let result = runtime.run_local_job_with_events(request, &config, cwd, cancellation, |event| {
+        progress.handle(&event, writer).map_err(Into::into)
+    });
+    if progress.session_id.is_none() {
+        progress.session_id = runtime.active_session_id().map(str::to_owned);
+    }
+    result
+}
+
+/// How a `crumb exec` turn ended, reported as `outcome` in its result.
+/// `finish_reason` keeps its older `stop`/`limit` values alongside.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ExecOutcome {
+    Completed,
+    Cancelled,
+    Limit,
+    Failed,
+}
+
+impl ExecOutcome {
+    /// The outcome of a turn that returned normally.
+    fn finished(finish_reason: Option<&str>) -> Self {
+        if finish_reason == Some("limit") {
+            Self::Limit
+        } else {
+            Self::Completed
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Cancelled => "cancelled",
+            Self::Limit => "limit",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// The `result` line for a turn that did not return normally. It has the
+/// same fields as a successful one, plus a short redacted `error`.
+fn exec_failure_result(
+    session_id: Option<&str>,
+    outcome: ExecOutcome,
+    error: &anyhow::Error,
+) -> serde_json::Value {
+    let mut result = serde_json::json!({
+        "type": "result",
+        "session_id": session_id,
+        "response": "",
+        "finish_reason": null,
+        "outcome": outcome.as_str(),
+        "usage": {
+            "input_tokens": 0,
+            "cached_input_tokens": 0,
+            "output_tokens": 0,
+            "context_tokens": 0,
+        }
+    });
+    if let Some(message) = stream_safe_text(&format!("{error:#}"), MAX_STREAM_DETAIL_CHARS) {
+        result["error"] = serde_json::Value::from(message);
+    }
+    result
 }
 
 /// Applies a `crumb exec` turn's overrides to an in-memory copy of the
@@ -716,6 +829,12 @@ fn apply_exec_overrides(
     Ok(())
 }
 
+/// The `--stream-json` event set's version, sent in `started`. Added fields
+/// and events keep it; only an incompatible change raises it.
+const STREAM_JSON_PROTOCOL: u32 = 1;
+/// The longest `detail` or `error` text an event carries, in characters.
+const MAX_STREAM_DETAIL_CHARS: usize = 240;
+
 /// One line of `crumb exec --stream-json`.
 fn write_stream_event(writer: &mut dyn Write, event: &serde_json::Value) -> io::Result<()> {
     serde_json::to_writer(&mut *writer, event)?;
@@ -745,17 +864,34 @@ fn stream_event(event: &HarnessActivity) -> serde_json::Value {
             "output_tokens": output_tokens,
         }),
         HarnessActivity::Status { state } => json!({"type": "status", "state": state}),
-        HarnessActivity::ToolStarted { name, detail, .. } => {
-            json!({"type": "tool_started", "name": name, "detail": detail})
-        }
+        HarnessActivity::ToolStarted { name, detail, id } => with_id(
+            json!({"type": "tool_started", "name": name, "detail": detail}),
+            id.as_deref(),
+        ),
         HarnessActivity::ApprovalRequired { name } => {
             json!({"type": "approval_required", "name": name})
         }
-        HarnessActivity::ToolOutput { name, bytes, .. } => {
-            json!({"type": "tool_output", "name": name, "bytes": bytes})
-        }
-        HarnessActivity::ToolFinished { name, success, .. } => {
-            json!({"type": "tool_finished", "name": name, "success": success})
+        HarnessActivity::ToolOutput {
+            name, bytes, id, ..
+        } => with_id(
+            json!({"type": "tool_output", "name": name, "bytes": bytes}),
+            id.as_deref(),
+        ),
+        HarnessActivity::ToolFinished {
+            name,
+            success,
+            id,
+            detail,
+            ..
+        } => {
+            let mut event = json!({"type": "tool_finished", "name": name, "success": success});
+            if let Some(detail) = detail
+                .as_deref()
+                .and_then(|detail| stream_safe_text(detail, MAX_STREAM_DETAIL_CHARS))
+            {
+                event["detail"] = serde_json::Value::from(detail);
+            }
+            with_id(event, id.as_deref())
         }
         HarnessActivity::FileChanged {
             path,
@@ -770,8 +906,99 @@ fn stream_event(event: &HarnessActivity) -> serde_json::Value {
         HarnessActivity::Completed { reason } => json!({"type": "completed", "reason": reason}),
         HarnessActivity::Failed { reason } => json!({"type": "failed", "reason": reason}),
         HarnessActivity::Cancelled => json!({"type": "cancelled"}),
-        HarnessActivity::Progress { label, .. } => json!({"type": "progress", "label": label}),
+        HarnessActivity::Progress { label, id } => {
+            with_id(json!({"type": "progress", "label": label}), id.as_deref())
+        }
     }
+}
+
+/// Adds a tool call's `id` to an event when the harness reported one.
+fn with_id(mut event: serde_json::Value, id: Option<&str>) -> serde_json::Value {
+    if let Some(id) = id {
+        event["id"] = serde_json::Value::from(id);
+    }
+    event
+}
+
+/// Text safe for the event stream: one line, at most `limit` characters,
+/// and left out entirely when the secret scanner flags any of it.
+fn stream_safe_text(text: &str, limit: usize) -> Option<String> {
+    let (redacted, removed) = redact_sensitive_text(text);
+    if removed > 0 {
+        return None;
+    }
+    let line = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.is_empty() {
+        return None;
+    }
+    if line.chars().count() <= limit {
+        return Some(line);
+    }
+    let mut bounded: String = line.chars().take(limit.saturating_sub(1)).collect();
+    bounded.push('…');
+    Some(bounded)
+}
+
+/// The `sources` event a web tool's finish is preceded by. A source whose
+/// title or URL the secret scanner flags is left out.
+fn sources_event(id: &str, sources: &[ActivitySource]) -> Option<serde_json::Value> {
+    let sources: Vec<serde_json::Value> = sources
+        .iter()
+        .filter_map(|source| {
+            let url = stream_safe_text(&source.url, usize::MAX)?;
+            let title = stream_safe_text(&source.title, MAX_STREAM_DETAIL_CHARS)?;
+            Some(serde_json::json!({"title": title, "url": url}))
+        })
+        .collect();
+    (!sources.is_empty())
+        .then(|| serde_json::json!({"type": "sources", "id": id, "sources": sources}))
+}
+
+/// What kind of shown file a written path is, by its extension: an
+/// `artifact` for a page or drawing, an `asset` for media.
+fn file_output_kind(path: &str) -> Option<FileOutput> {
+    let extension = Path::new(path).extension()?.to_str()?.to_ascii_lowercase();
+    let (kind, mime) = match extension.as_str() {
+        "html" | "htm" => return Some(FileOutput::Artifact("html")),
+        "svg" => return Some(FileOutput::Artifact("svg")),
+        "png" => ("image", "image/png"),
+        "jpg" | "jpeg" => ("image", "image/jpeg"),
+        "gif" => ("image", "image/gif"),
+        "webp" => ("image", "image/webp"),
+        "avif" => ("image", "image/avif"),
+        "mp4" => ("video", "video/mp4"),
+        "webm" => ("video", "video/webm"),
+        "mov" => ("video", "video/quicktime"),
+        "mp3" => ("audio", "audio/mpeg"),
+        "wav" => ("audio", "audio/wav"),
+        "ogg" => ("audio", "audio/ogg"),
+        "flac" => ("audio", "audio/flac"),
+        "m4a" => ("audio", "audio/mp4"),
+        "pdf" => ("file", "application/pdf"),
+        _ => return None,
+    };
+    Some(FileOutput::Asset { kind, mime })
+}
+
+/// A written file a client may show, from [`file_output_kind`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FileOutput {
+    /// `html` or `svg`.
+    Artifact(&'static str),
+    /// `image`, `video`, `audio` or `file`, with its MIME type.
+    Asset {
+        kind: &'static str,
+        mime: &'static str,
+    },
+}
+
+/// A workspace-relative path with no `..`, as file events must carry.
+fn workspace_relative(path: &str) -> bool {
+    let path = Path::new(path);
+    path.is_relative()
+        && path
+            .components()
+            .all(|component| matches!(component, std::path::Component::Normal(_)))
 }
 
 /// Live progress for `crumb exec`. Model text streams to stdout only when it
@@ -783,6 +1010,11 @@ struct ExecProgress {
     targets: ExecTargets,
     streamed: bool,
     mid_line: bool,
+    /// The turn's session, once known: set when `started` is written, and
+    /// repeated by `result` after a failure.
+    session_id: Option<String>,
+    /// How often each artifact path has been written this turn.
+    artifact_versions: BTreeMap<String, u32>,
 }
 
 /// Where `crumb exec` may show live output.
@@ -803,12 +1035,85 @@ impl ExecProgress {
             },
             streamed: false,
             mid_line: false,
+            session_id: None,
+            artifact_versions: BTreeMap::new(),
         }
+    }
+
+    /// Writes `started` with the session and model, before any other event.
+    fn start(&mut self, identity: &TurnIdentity, writer: &mut dyn Write) -> io::Result<()> {
+        self.session_id = Some(identity.session_id.clone());
+        write_stream_event(
+            writer,
+            &serde_json::json!({
+                "type": "started",
+                "session_id": identity.session_id,
+                "model": identity.model,
+                "protocol": STREAM_JSON_PROTOCOL,
+            }),
+        )
+    }
+
+    /// Writes one activity as `--stream-json` lines: `sources` before a web
+    /// tool's `tool_finished`, and `artifact` or `asset` after a
+    /// `file_changed` for a page or media file.
+    fn write_stream(&mut self, event: &HarnessActivity, writer: &mut dyn Write) -> io::Result<()> {
+        match event {
+            // `started` was written with the session before the turn ran.
+            HarnessActivity::RequestAccepted if self.session_id.is_some() => return Ok(()),
+            HarnessActivity::ToolFinished {
+                id: Some(id),
+                sources,
+                ..
+            } => {
+                if let Some(line) = sources_event(id, sources) {
+                    write_stream_event(writer, &line)?;
+                }
+            }
+            _ => {}
+        }
+        write_stream_event(writer, &stream_event(event))?;
+        if let HarnessActivity::FileChanged { path, .. } = event
+            && let Some(line) = self.file_output_event(path)
+        {
+            write_stream_event(writer, &line)?;
+        }
+        Ok(())
+    }
+
+    /// The `artifact` or `asset` event for a file the agent wrote.
+    fn file_output_event(&mut self, path: &str) -> Option<serde_json::Value> {
+        if !workspace_relative(path) {
+            return None;
+        }
+        Some(match file_output_kind(path)? {
+            FileOutput::Artifact(kind) => {
+                let version = self.artifact_versions.entry(path.to_owned()).or_insert(0);
+                *version += 1;
+                let title = Path::new(path)
+                    .file_name()
+                    .and_then(std::ffi::OsStr::to_str)
+                    .unwrap_or(path);
+                serde_json::json!({
+                    "type": "artifact",
+                    "path": path,
+                    "title": title,
+                    "kind": kind,
+                    "version": *version,
+                })
+            }
+            FileOutput::Asset { kind, mime } => serde_json::json!({
+                "type": "asset",
+                "path": path,
+                "mime": mime,
+                "kind": kind,
+            }),
+        })
     }
 
     fn handle(&mut self, event: &HarnessActivity, writer: &mut dyn Write) -> io::Result<()> {
         if self.stream_json {
-            return write_stream_event(writer, &stream_event(event));
+            return self.write_stream(event, writer);
         }
         match event {
             HarnessActivity::ResponseDelta { text } if self.targets.stream_text => {

@@ -27,7 +27,7 @@ pub(crate) fn finish_report(
     match result {
         Ok(output) if output.is_error => (output_detail(name, output), Vec::new()),
         Ok(output) => {
-            let sources = sources(name, output.structured.as_ref());
+            let sources = web_sources(name, output.structured.as_ref());
             let detail = if name == "web_search" {
                 Some(format!("{} sources", sources.len()))
             } else {
@@ -87,7 +87,7 @@ fn exit_status(text: &str) -> Option<&str> {
 
 /// The pages a web tool reports: `web_fetch` its final URL, `web_search`
 /// its citations, given as URLs or as `{title, url}` objects.
-fn sources(name: &str, structured: Option<&Value>) -> Vec<ToolSource> {
+fn web_sources(name: &str, structured: Option<&Value>) -> Vec<ToolSource> {
     let Some(structured) = structured else {
         return Vec::new();
     };
