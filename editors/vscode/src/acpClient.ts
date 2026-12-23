@@ -115,7 +115,7 @@ export interface AuthMethod {
 
 export interface InitializeResult {
   protocolVersion: number;
-  agentCapabilities?: { loadSession?: boolean };
+  agentCapabilities?: { loadSession?: boolean; _meta?: Record<string, unknown> };
   agentInfo?: { name?: string; title?: string; version?: string };
   authMethods?: AuthMethod[];
 }
@@ -262,6 +262,11 @@ export class AgentConnection {
 
   async resumeSession(sessionId: string, cwd: string): Promise<SessionSetup> {
     return ((await this.request("session/resume", { sessionId, cwd, mcpServers: [] })) ?? {}) as SessionSetup;
+  }
+
+  /** A Crumb extension request, such as `_crumb/checkpoints`. */
+  extension(method: `_${string}`, params: unknown): Promise<unknown> {
+    return this.request(method, params);
   }
 
   dispose(): void {

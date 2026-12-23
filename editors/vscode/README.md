@@ -48,6 +48,13 @@ send it and Shift+Enter for a new line.
   opens a list of them. ↑ and ↓ move, Enter or Tab fills in the command,
   and Esc closes the list. If a command takes input, a hint shows what to
   type next. Without commands from Crumb, `/` is plain text.
+- **Checkpoints** lists each turn where Crumb edited files in the current
+  session, newest first. **Rewind to Here** opens a diff of what would
+  change, then asks before putting those files back as they were before
+  that turn. If you changed one of them since, Crumb says so and only
+  replaces your change after a second confirmation, keeping a copy in the
+  session folder. The conversation is not changed. The view appears when
+  your `crumb` supports rewind (it advertises `com.elixpo.crumb/rewind`).
 - File references in replies and tool output, such as `src/main.rs`,
   `src/main.rs:42` or `src/main.rs:42:7`, are links. Click one to open the
   file at that line. Relative paths are looked up in the workspace; paths

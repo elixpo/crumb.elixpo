@@ -42,6 +42,11 @@
           "type": "webview",
           "id": "crumb.chat",
           "name": "Chat"
+        },
+        {
+          "id": "crumb.checkpoints",
+          "name": "Checkpoints",
+          "when": "crumb.rewindAvailable"
         }
       ]
     },
@@ -105,6 +110,18 @@
         "command": "crumb.showTasks",
         "title": "Show Tasks",
         "category": "Crumb"
+      },
+      {
+        "command": "crumb.refreshCheckpoints",
+        "title": "Refresh Checkpoints",
+        "category": "Crumb",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "crumb.rewindToCheckpoint",
+        "title": "Rewind to Here",
+        "category": "Crumb",
+        "icon": "$(discard)"
       }
     ],
     "keybindings": [
@@ -140,6 +157,14 @@
         {
           "command": "crumb.addSelection",
           "when": "editorHasSelection"
+        },
+        {
+          "command": "crumb.rewindToCheckpoint",
+          "when": "false"
+        },
+        {
+          "command": "crumb.refreshCheckpoints",
+          "when": "crumb.rewindAvailable"
         }
       ],
       "view/title": [
@@ -152,6 +177,11 @@
           "command": "crumb.resumeSession",
           "when": "view == crumb.chat",
           "group": "navigation@2"
+        },
+        {
+          "command": "crumb.refreshCheckpoints",
+          "when": "view == crumb.checkpoints",
+          "group": "navigation"
         }
       ],
       "editor/context": [
@@ -178,6 +208,18 @@
           "command": "crumb.addFile",
           "when": "resourceScheme == file",
           "group": "crumb@1"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "crumb.rewindToCheckpoint",
+          "when": "view == crumb.checkpoints && viewItem == checkpoint",
+          "group": "inline"
+        },
+        {
+          "command": "crumb.rewindToCheckpoint",
+          "when": "view == crumb.checkpoints && viewItem == checkpoint",
+          "group": "rewind"
         }
       ]
     },
