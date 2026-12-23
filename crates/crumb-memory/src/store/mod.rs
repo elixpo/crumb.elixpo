@@ -26,6 +26,9 @@
 //! [`EntryStore::propose`] and becomes active only through
 //! [`EntryStore::accept`].
 //!
+//! Turns read the store through [`TurnMemory`]: a small index of summaries
+//! in each turn and bodies on demand, under fixed byte budgets.
+//!
 //! The pre-v2.5 stores (`MemorySet`) are not changed by this module; see
 //! [`EntryStore::migrate_memory_set`].
 
@@ -33,7 +36,10 @@ mod entry;
 mod index;
 mod migrate;
 mod project;
+mod reading;
 
+#[cfg(test)]
+mod reading_tests;
 #[cfg(test)]
 mod tests;
 
@@ -57,6 +63,10 @@ pub use entry::{
 pub use index::{IndexEntry, MemoryIndex};
 pub use migrate::{LegacySource, MigrationReport};
 pub use project::{ProjectId, normalize_remote_url};
+pub use reading::{
+    MAX_RECALL_IDS, MAX_RECALL_MATCHES, MEMORY_GUIDANCE, RECALL_BYTES_PER_TURN, RecallResult,
+    TURN_INDEX_BYTES, TurnMemory,
+};
 
 use entry::{MAX_ENTRY_FILE_BYTES, now_utc};
 

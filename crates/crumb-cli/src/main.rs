@@ -115,6 +115,7 @@ mod hooks;
 mod init_command;
 mod mcp_command;
 mod mcp_panel;
+mod memory_recall;
 mod next_reply;
 mod next_reply_model;
 mod notify;
