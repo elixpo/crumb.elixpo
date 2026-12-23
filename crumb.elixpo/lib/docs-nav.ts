@@ -51,6 +51,7 @@ export const DOCS_GROUPS: DocsGroup[] = [
     pages: [
       { href: '/docs/exec', title: 'Headless mode', description: 'Run one agent request from scripts and CI with crumb exec.', keywords: 'ci json stream automation script exec', art: 'terminal' },
       { href: '/docs/editors', title: 'Editor integration', description: 'Use Crumb as the coding agent in Zed and other ACP editors.', keywords: 'zed acp agent client protocol ide', art: 'tools' },
+      { href: '/docs/other-agents', title: 'Use Crumb with other agents', description: 'Find the coding agents on your machine and get ready-to-paste Crumb setup for each.', keywords: 'claude code codex gemini opencode cursor aider zed detect connectors memory harness', art: 'plug' },
     ],
   },
   {

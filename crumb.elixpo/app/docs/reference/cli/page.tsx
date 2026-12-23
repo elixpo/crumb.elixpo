@@ -2,7 +2,7 @@ import Link from 'next/link'
 import { pageMetadata } from '@/lib/seo'
 import { Code, OptionTable } from '../../DocsKit'
 
-export const metadata = pageMetadata({ title: 'CLI reference', description: 'Every crumb subcommand and flag: interactive mode, exec, skill, auth, acp, mcp serve, review, completions and jobs.', path: '/docs/reference/cli', keywords: ['crumb --help', 'crumb exec flags', 'crumb subcommands'] })
+export const metadata = pageMetadata({ title: 'CLI reference', description: 'Every crumb subcommand and flag: interactive mode, exec, skill, auth, acp, mcp serve, connectors detect, review, completions and jobs.', path: '/docs/reference/cli', keywords: ['crumb --help', 'crumb exec flags', 'crumb subcommands'] })
 
 export default function CliReferencePage() {
   return <article>
@@ -22,6 +22,7 @@ export default function CliReferencePage() {
       [<code key="5">crumb auth login|status|logout</code>, <>Sign in to your crumb.elixpo account so the agent can use Pollinations. See <Link key="l" href="/docs/authentication">Signing in</Link>.</>],
       [<code key="6">crumb acp</code>, <>Run as an Agent Client Protocol agent for editors. See <Link key="l" href="/docs/editors">Editor integration</Link>.</>],
       [<code key="7">crumb mcp serve</code>, <>Run Crumb itself as an MCP server over stdio. See <Link key="l" href="/docs/mcp">MCP servers</Link>.</>],
+      [<code key="c">crumb connectors detect [--open] [--json]</code>, <>Find the coding agents on this machine and print the Crumb setup for each. Nothing is read or uploaded; <code>--open</code> passes only the agent names to the connectors page. See <Link key="l" href="/docs/other-agents">Use Crumb with other agents</Link>.</>],
       [<code key="8">crumb review export &lt;id|all&gt;</code>, 'Export edit checkpoints so you can review what the agent changed.'],
       [<code key="9">crumb completions &lt;shell&gt;</code>, <>Print a completion script for <code>bash</code>, <code>zsh</code>, <code>fish</code> or <code>powershell</code>.</>],
       [<code key="10">crumb jobs list|tick|run &lt;id&gt;</code>, 'Manage scheduled jobs.'],

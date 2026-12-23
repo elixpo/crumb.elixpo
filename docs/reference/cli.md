@@ -17,6 +17,7 @@ reason to standard error and exits with a non-zero status.
 | [`crumb acp`](#crumb-acp) | Serve editors over the Agent Client Protocol |
 | [`crumb mcp serve`](#crumb-mcp-serve) | Serve Crumb's tools over MCP |
 | [`crumb mcp add`, `login`, …](#crumb-mcp-add-login-logout-list-remove) | Add remote MCP servers and sign in to them |
+| [`crumb connectors detect`](#crumb-connectors-detect) | Recommend Crumb setup for the coding agents on this machine |
 | [`crumb review export`](#crumb-review-export) | Export edit checkpoints as JSON |
 | [`crumb completions`](#crumb-completions) | Print a shell completion script |
 | [`crumb jobs`](#crumb-jobs) | List and start background jobs |
@@ -156,6 +157,30 @@ with `--scope`. Tokens go to the system keyring, or to owner-only files under
 `logout` deletes the local token, `list` shows each server and whether it is
 signed in, and `remove` deletes the server and its token. See
 [MCP connectors](../development/mcp-connectors.md).
+
+## `crumb connectors detect`
+
+Finds the coding agents installed on this machine (Claude Code, Codex, Gemini
+CLI, OpenCode, Cursor CLI, Aider and Zed) and prints the Crumb setup
+recommended for each: Crumb's memory as an MCP server (coming in v2.5), running
+Crumb's turns through the agent, or using Crumb in an ACP editor.
+
+```bash
+crumb connectors detect [--open] [--json]
+```
+
+Detection looks for each agent's executable on `PATH` and for its config
+folder (such as `~/.claude` or `~/.codex`). It does not run the executables,
+read any file, or send anything over the network.
+
+| Flag | What it does |
+|---|---|
+| `--open` | Opens [the connectors page](https://crumb.elixpo.com/connect#your-agents) with the detected agents at the top. Only their ids go into the link, after `#` (for example `#detected=claude,codex`); browsers never send that part to the server. |
+| `--json` | Prints the detected agents and their recommendations as JSON. |
+
+The recommendations come from `crumb.elixpo/lib/agent-recommendations.json`,
+which the connectors page uses too. See
+[Use Crumb with other agents](https://crumb.elixpo.com/docs/other-agents).
 
 ## `crumb review export`
 
