@@ -144,12 +144,12 @@ pub(crate) fn run(
     let bridge = Arc::new(RestBridge::new(token.clone()).map_err(|error| format!("{error:#}"))?);
     let project = Project::find(start);
     // The relay's bot role (`discord.relay`), stopped when the Gateway ends.
-    let (relay_stop, relay_stopped) = watch::channel(false);
+    let (relay_off, relay_watch) = watch::channel(false);
     let (link, relay_task) = crate::discord_relay::shell::bot_role(
         &token,
         start,
         &project.crumb_dir,
-        relay_stopped,
+        relay_watch,
         crate::discord_relay::shell::notify_report(Arc::clone(&notify)),
     )
     .unzip();
@@ -179,7 +179,7 @@ pub(crate) fn run(
         let client = async {
             let mut observer = ChannelObserver(sender);
             let result = gateway::run(token, stop, &mut observer).await;
-            let _ = relay_stop.send(true);
+            let _ = relay_off.send(true);
             result
         };
         let consume = async {
