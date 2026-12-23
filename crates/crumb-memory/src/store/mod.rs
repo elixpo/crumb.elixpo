@@ -75,7 +75,7 @@ pub use export::{
     MAX_EXPORT_BYTES, export_root, has_export_block, render_digest, splice_block, unified_diff,
 };
 pub use index::{IndexEntry, MemoryIndex};
-pub use migrate::{LegacySource, MigrationReport};
+pub use migrate::{LegacySource, MigrationReport, split_content};
 pub use project::{ProjectId, normalize_remote_url};
 pub use reading::{
     MAX_RECALL_IDS, MAX_RECALL_MATCHES, MEMORY_GUIDANCE, RECALL_BYTES_PER_TURN, RecallResult,

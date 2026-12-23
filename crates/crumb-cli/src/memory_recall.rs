@@ -79,12 +79,17 @@ fn first_line(text: &str) -> String {
 ///
 /// Records already migrated into the unified store keep their ids there and
 /// are listed by its index, so they are left out here: no entry is given
-/// to the model twice. Returns `None` when the old files cannot be read.
+/// to the model twice. Scopes whose old file `place` has migrated are left
+/// out (#679). Returns `None` when the old files cannot be read or every
+/// scope was migrated.
 pub(crate) fn legacy_memory(
     set: &MemorySet,
     retrieval_query: &str,
     profile: Option<&ProfileDocument>,
-    turn: Option<&TurnMemory>,
+    (turn, place): (
+        Option<&TurnMemory>,
+        Option<&crate::memory_migration::MemoryPlace>,
+    ),
 ) -> Option<MemoryRetrieval> {
     let mut policy = RetrievalPolicy::default();
     let tags = profile.map_or_else(Vec::new, |profile| {
@@ -92,6 +97,11 @@ pub(crate) fn legacy_memory(
         policy.include_project = profile.memory.include_project;
         profile.memory.tags.iter().map(String::as_str).collect()
     });
+    if place.is_some_and(|place| {
+        !crate::memory_migration::skip_migrated_scopes(&mut policy, place)
+    }) {
+        return None;
+    }
     let mut retrieval = set
         .retrieve_for_request_with_policy(retrieval_query, &tags, policy)
         .ok()?;
@@ -358,7 +368,7 @@ mod tests {
             .expect("migrated entry is visible");
         assert_eq!(memory.shown_ids().len(), 1);
         let legacy =
-            legacy_memory(&set, "release notes tags", None, Some(&memory)).expect("legacy");
+            legacy_memory(&set, "release notes tags", None, (Some(&memory), None)).expect("legacy");
         let contents = legacy
             .selected
             .iter()
@@ -367,7 +377,7 @@ mod tests {
         assert_eq!(contents, ["Release tags are signed"]);
         assert!(!legacy.selected_ids().contains(&memory.shown_ids()[0]));
 
-        let without = legacy_memory(&set, "release notes tags", None, None).expect("legacy");
+        let without = legacy_memory(&set, "release notes tags", None, (None, None)).expect("legacy");
         assert_eq!(without.selected.len(), 2);
     }
 }

@@ -44,16 +44,53 @@ catalog and publisher-artifact Sigstore chain while its multi-package atomic ins
 
 ## Memory lifecycle
 
-Durable memory has two scopes:
+Since v2.5 (#647) memory lives in one store in `~/.crumb/memory/`: one Markdown file per entry,
+in `global/` for every project and `projects/<project-id>/` for one repository (all its clones
+and worktrees share the id).
+
+### What happened to the old `MEMORY.md` files
+
+Before v2.5 memory was kept in two files:
 
 - project: `<workspace>/.crumb/MEMORY.md`
 - user: `~/.crumb/memory/MEMORY.md`
 
-Only `/memory remember <project|user> <text>` writes an entry. Models have no durable-memory write
-tool. Entries are single-line, bounded, atomically saved, and rejected when they resemble common
-credentials. Agent turns receive a bounded read-only projection labeled as user-approved context,
-never as permission. `/memory show`, `/memory forget`, `/memory compact`, and `/memory status` keep
-the state inspectable and reversible.
+The first time Crumb reads memory (the first agent turn, or the first `/memory` or `crumb memory`
+command) it moves their entries into the store, once. User entries become global `preference`
+entries, project entries become `fact` entries in the project's area, and each keeps its `mem_`
+id. A short notice says how many moved, for example `Moved 12 memories to Crumb's new memory
+store (old file kept)`. Entries that look like secrets are refused and counted, never printed.
+
+- The old files are kept and never changed. No command writes them any more.
+- Each moved file is recorded in `~/.crumb/memory/migrations.json`, so it is never moved twice.
+  Once a file is recorded, agent turns stop reading it inline; the store's index and the
+  `recall_memory` tool serve those entries instead.
+- If a file cannot be read or its entries cannot be written, it is not recorded. Crumb keeps
+  reading it the old way and tries again in a later session.
+- Terminal startup never touches memory, and a failed move never fails a turn.
+- `crumb memory migrate --dry-run` shows what would move, and `crumb memory migrate` runs it by
+  hand.
+
+### `/memory` commands
+
+| Command | What it does |
+| --- | --- |
+| `/memory remember [project\|global] <text>` | Saves an entry. In a git checkout it goes to the project unless you say `global` (`user` still works). Text that reads as an instruction (it starts with a word like "use", "run", "avoid", "never", or contains "must", "should", "never", "always" or "don't") is a `rule`; anything else is a `fact`. |
+| `/memory list` (or `/memory show`) | Active entries, global and this project. |
+| `/memory show project\|global` | One area, numbered. |
+| `/memory show <id>` | One entry with its history and provenance. `/memory inspect <scope> <id>` still works. |
+| `/memory forget <id>` | Moves the entry to the trash (deleted after 7 days). `/memory forget <scope> <number>` uses the number from `/memory show <scope>`. |
+| `/memory replace <id> <text>`, `/memory tag\|untag <id> <tag>` | Writes a correction that supersedes the entry, so history is kept. The old `<scope>` word is optional. |
+| `/memory search <words>` | Searches summaries, bodies and tags. |
+| `/memory status` | Counts, pending proposals, and whether each old file was moved. |
+| `/memory review`, `auto-accept`, `distill` | Agent proposals; see below. |
+
+`/memory compact`, `conflicts`, `resolve` and `repair` worked on the old files and are retired:
+the store keeps no duplicates and corrections keep their history.
+
+Models have no direct write path: they can only propose (below). Every write runs the full
+secret scanner and refuses the entry on a hit. Agent turns receive memory as user-approved
+context, never as permission.
 
 ### Unified memory proposals (v2.5, #647)
 
@@ -73,8 +110,8 @@ active on its own:
 - `/memory auto-accept reference thread fact` is an opt-in user setting, off by default, saved in
   `~/.crumb/memory/settings.json`. It never covers other types, tainted proposals, MCP or Discord
   proposals, or corrections (`supersedes`). No tool can change it.
-- `/memory list`, `/memory show <id>` and `/memory forget <id>` read and forget unified entries.
-  The older `/memory show project|user` and `/memory forget <scope> <id>` forms are unchanged.
+- `/memory list`, `/memory show <id>` and `/memory forget <id>` read and forget entries; see the
+  table above for the older forms.
 
 Every write runs the full secret scanner and refuses the entry on a hit.
 

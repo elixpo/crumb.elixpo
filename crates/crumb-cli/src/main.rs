@@ -61,9 +61,6 @@ use crumb_mcp::{
     McpDiagnostic, McpDispatcher, StdioMcpLimits, StreamableHttpLimits, register_stdio_servers,
     register_streamable_http_servers, serve_stdio,
 };
-use crumb_memory::{
-    MemoryProvenance, MemoryRecord, MemoryRetirement, MemoryScope, MemorySet, MemoryStore,
-};
 use crumb_native::session::{CommandOutcome, ShellSession};
 use crumb_native::shell_for;
 use crumb_optimize::{OptimizationPipeline, RtkOptimizer};
@@ -128,6 +125,8 @@ mod mcp_panel;
 mod memory_recall;
 mod memory_serve;
 mod memory_command;
+mod memory_commands;
+mod memory_migration;
 mod memory_proposals;
 mod memory_review;
 mod next_reply;
@@ -314,6 +313,8 @@ Usage:
                                 Serve Crumb memory to other agents over MCP (stdio)
   crumb memory export [--target agents|claude] [--dry-run]
                                 Write project memory into AGENTS.md or CLAUDE.md
+  crumb memory migrate [--dry-run]
+                                Move old MEMORY.md files into the memory store
   crumb review export <id|all>  Export edit checkpoints for review
   crumb session export <id> [-o <file>] [--force]
                                 Save a session to one file
@@ -490,8 +491,7 @@ fn run_command_line_action() -> Result<bool> {
         mcp_command::run(command, &current_process_dir()?, &mut io::stdout().lock())?;
         return Ok(true);
     }
-    if let Some(command) = memory_command::parse(&arguments)? {
-        memory_command::run(command, &current_process_dir()?, &mut io::stdout().lock())?;
+    if run_memory_cli_command(&arguments)? {
         return Ok(true);
     }
     if let [group, shell] = arguments.as_slice()
@@ -538,6 +538,19 @@ fn run_command_line_action() -> Result<bool> {
         }
     };
     handle_auth(action, &mut io::stdout().lock())?;
+    Ok(true)
+}
+
+/// `crumb memory migrate` and `crumb memory export`; `false` when the command
+/// is something else. `crumb memory serve` is a server command.
+fn run_memory_cli_command(arguments: &[OsString]) -> Result<bool> {
+    if memory_migration::run_cli(arguments)? {
+        return Ok(true);
+    }
+    let Some(command) = memory_command::parse(arguments)? else {
+        return Ok(false);
+    };
+    memory_command::run(command, &current_process_dir()?, &mut io::stdout().lock())?;
     Ok(true)
 }
 
@@ -13148,401 +13161,15 @@ const fn confidence_name(confidence: EdgeConfidence) -> &'static str {
     }
 }
 
+/// `/memory …` outside the review panel. Every form works on the unified
+/// store; the old `MEMORY.md` files are only read, by the one-time
+/// migration that runs before the first memory command.
 fn show_memory(command: &str, cwd: &Path, writer: &mut dyn Write) -> Result<()> {
-    let (_, project_root) = agent_config_location(cwd);
-    let memory = hosted::memory_set(&project_root)?;
-    match command {
-        "/memory" | "/memory status" => show_memory_status(&memory, writer),
-        "/memory show" => {
-            show_memory_store(&memory.project, writer)?;
-            show_memory_store(&memory.user, writer)
-        }
-        command if command.starts_with("/memory show ") => {
-            let store = select_memory_store(&memory, command.trim_start_matches("/memory show "))?;
-            show_memory_store(store, writer)
-        }
-        command if command.starts_with("/memory inspect ") => {
-            inspect_memory(&memory, command, writer)
-        }
-        command if command.starts_with("/memory search ") => {
-            search_memory(&memory, command, writer)
-        }
-        "/memory conflicts" => show_memory_conflicts(&memory, writer),
-        command if command.starts_with("/memory resolve keep ") => {
-            resolve_memory_keep(&memory, command, writer)
-        }
-        command if command.starts_with("/memory resolve merge ") => {
-            resolve_memory_merge(&memory, command, writer)
-        }
-        "/memory repair" | "/memory repair check" => check_memory_repair(&memory, writer),
-        command if command.starts_with("/memory remember ") => {
-            let (store, entry) = parse_memory_entry(&memory, command, "/memory remember ")?;
-            let added = store.remember_approved(entry)?;
-            writeln!(
-                writer,
-                "◆ {} memory · {}",
-                memory_scope_name(store.scope()),
-                if added {
-                    "remembered"
-                } else {
-                    "already present"
-                }
-            )?;
-            writeln!(
-                writer,
-                "  Stored only after this explicit command · secrets rejected"
-            )?;
-            Ok(())
-        }
-        command if command.starts_with("/memory forget ") => {
-            forget_memory(&memory, command, writer)
-        }
-        command if command.starts_with("/memory tag ") => {
-            update_memory_tag(&memory, command, false, writer)
-        }
-        command if command.starts_with("/memory untag ") => {
-            update_memory_tag(&memory, command, true, writer)
-        }
-        command if command.starts_with("/memory replace ") => {
-            replace_memory(&memory, command, writer)
-        }
-        command if command.starts_with("/memory compact ") => {
-            let scope = command.trim_start_matches("/memory compact ").trim();
-            let store = select_memory_store(&memory, scope)?;
-            let removed = store.compact_approved()?;
-            writeln!(
-                writer,
-                "◆ {} memory · compacted · {removed} duplicate entries removed",
-                memory_scope_name(store.scope())
-            )?;
-            Ok(())
-        }
-        _ => Err(anyhow!(
-            "usage: /memory [status | show [project|user] | inspect <scope> <id> | search <query> | conflicts | resolve keep <topic> <id> | resolve merge <topic> <scope> <text> | repair | remember <scope> <text> | tag|untag <scope> <id> <tag> | replace <scope> <id> <text> | forget <scope> <id|index> | compact <scope>]"
-        )),
+    let place = memory_migration::MemoryPlace::discover(cwd)?;
+    if let Some(notice) = memory_migration::migrate_for_command(&place) {
+        writeln!(writer, "◇ {notice}")?;
     }
-}
-
-fn inspect_memory(memory: &MemorySet, command: &str, writer: &mut dyn Write) -> Result<()> {
-    let (scope, id) = parse_memory_arguments(command, "/memory inspect ")?;
-    let record = select_memory_store(memory, scope)?
-        .record(id)?
-        .with_context(|| format!("memory record `{id}` was not found"))?;
-    show_memory_record(&record, writer)
-}
-
-fn search_memory(memory: &MemorySet, command: &str, writer: &mut dyn Write) -> Result<()> {
-    let query = command.trim_start_matches("/memory search ").trim();
-    let matches = memory.search(query, 20)?;
-    writeln!(writer, "◆ Memory search · {query}")?;
-    if matches.is_empty() {
-        writeln!(writer, "  No matching approved memory")?;
-    }
-    for candidate in matches {
-        writeln!(
-            writer,
-            "  {} [{}] · {} hit(s) · {}",
-            candidate.record.id,
-            memory_scope_name(candidate.record.scope),
-            candidate.lexical_hits,
-            candidate.record.content
-        )?;
-    }
-    Ok(())
-}
-
-fn forget_memory(memory: &MemorySet, command: &str, writer: &mut dyn Write) -> Result<()> {
-    let (scope, target) = parse_memory_arguments(command, "/memory forget ")?;
-    let store = select_memory_store(memory, scope)?;
-    if target.starts_with("mem_") {
-        store.forget_approved_id(target)?;
-    } else {
-        let index = target
-            .parse::<usize>()
-            .context("memory target must be a stable ID or positive display index")?;
-        store.forget_approved(index)?;
-    }
-    writeln!(
-        writer,
-        "◆ {} memory · forgot {target}",
-        memory_scope_name(store.scope()),
-    )?;
-    Ok(())
-}
-
-fn update_memory_tag(
-    memory: &MemorySet,
-    command: &str,
-    remove: bool,
-    writer: &mut dyn Write,
-) -> Result<()> {
-    let prefix = if remove {
-        "/memory untag "
-    } else {
-        "/memory tag "
-    };
-    let (store, id, tag) = parse_memory_record_value(memory, command, prefix)?;
-    let changed = if remove {
-        store.untag_approved(id, tag)?
-    } else {
-        store.tag_approved(id, tag)?
-    };
-    let status = match (remove, changed) {
-        (true, true) => "removed",
-        (true, false) => "was not present",
-        (false, true) => "added",
-        (false, false) => "already present",
-    };
-    writeln!(
-        writer,
-        "◆ {} memory · tag `{tag}` {status}",
-        memory_scope_name(store.scope())
-    )?;
-    Ok(())
-}
-
-fn replace_memory(memory: &MemorySet, command: &str, writer: &mut dyn Write) -> Result<()> {
-    let (store, id, entry) = parse_memory_record_value(memory, command, "/memory replace ")?;
-    let replacement = store.replace_approved(id, entry)?;
-    writeln!(
-        writer,
-        "◆ {} memory · {} replaces {id}",
-        memory_scope_name(store.scope()),
-        replacement.id
-    )?;
-    Ok(())
-}
-
-fn resolve_memory_keep(memory: &MemorySet, command: &str, writer: &mut dyn Write) -> Result<()> {
-    let arguments = command.trim_start_matches("/memory resolve keep ").trim();
-    let (topic, id) = split_memory_value(arguments, "conflict topic and stable ID")?;
-    let resolution = memory.resolve_keep(topic, id)?;
-    writeln!(
-        writer,
-        "◆ Memory conflict `{}` · kept {} · retired {} source(s)",
-        resolution.topic,
-        resolution.resolution_id,
-        resolution.retired_ids.len()
-    )?;
-    Ok(())
-}
-
-fn resolve_memory_merge(memory: &MemorySet, command: &str, writer: &mut dyn Write) -> Result<()> {
-    let arguments = command.trim_start_matches("/memory resolve merge ").trim();
-    let (topic, remaining) = split_memory_value(arguments, "conflict topic, scope, and text")?;
-    let (scope, content) = split_memory_value(remaining, "scope and merged text")?;
-    let scope = select_memory_store(memory, scope)?.scope();
-    let resolution = memory.resolve_merge(topic, scope, content)?;
-    writeln!(
-        writer,
-        "◆ Memory conflict `{}` · merged as {} · retired {} source(s)",
-        resolution.topic,
-        resolution.resolution_id,
-        resolution.retired_ids.len()
-    )?;
-    Ok(())
-}
-
-fn check_memory_repair(memory: &MemorySet, writer: &mut dyn Write) -> Result<()> {
-    let status = memory.repair_check()?;
-    writeln!(writer, "◆ Memory repair check · valid")?;
-    writeln!(
-        writer,
-        "  project  {} records · legacy backup {}",
-        status.project_records,
-        if status.project_legacy_backup {
-            "available"
-        } else {
-            "none"
-        }
-    )?;
-    writeln!(
-        writer,
-        "  user     {} records · legacy backup {}",
-        status.user_records,
-        if status.user_legacy_backup {
-            "available"
-        } else {
-            "none"
-        }
-    )?;
-    Ok(())
-}
-
-fn split_memory_value<'a>(value: &'a str, expected: &str) -> Result<(&'a str, &'a str)> {
-    let boundary = value
-        .find(char::is_whitespace)
-        .with_context(|| format!("memory command requires {expected}"))?;
-    let (first, remaining) = value.split_at(boundary);
-    let remaining = remaining.trim();
-    if first.is_empty() || remaining.is_empty() {
-        bail!("memory command requires {expected}");
-    }
-    Ok((first, remaining))
-}
-
-fn show_memory_status(memory: &MemorySet, writer: &mut dyn Write) -> Result<()> {
-    writeln!(writer, "◆ Approved memory")?;
-    for store in [&memory.project, &memory.user] {
-        let status = store.status()?;
-        writeln!(
-            writer,
-            "  {:<8} {:>3} entries · {:>5} bytes · {}",
-            memory_scope_name(store.scope()),
-            status.entries,
-            status.bytes,
-            store.path().display()
-        )?;
-    }
-    writeln!(
-        writer,
-        "  Models can read approved entries but cannot persist them."
-    )?;
-    Ok(())
-}
-
-fn show_memory_store(store: &MemoryStore, writer: &mut dyn Write) -> Result<()> {
-    writeln!(writer, "◆ {} memory", memory_scope_name(store.scope()))?;
-    let records = store.records()?;
-    if records.is_empty() {
-        writeln!(writer, "  No approved entries")?;
-    }
-    for (index, record) in records.iter().enumerate() {
-        let state = record
-            .supersedes
-            .as_deref()
-            .map_or(String::new(), |id| format!(" · replaces {id}"));
-        writeln!(
-            writer,
-            "  {}. {} · {}{state}",
-            index + 1,
-            record.id,
-            record.content
-        )?;
-        if !record.tags.is_empty() {
-            writeln!(writer, "     tags: {}", record.tags.join(", "))?;
-        }
-    }
-    Ok(())
-}
-
-fn show_memory_record(record: &MemoryRecord, writer: &mut dyn Write) -> Result<()> {
-    let provenance = match &record.provenance {
-        MemoryProvenance::Manual => "manual".to_owned(),
-        MemoryProvenance::LegacyMigration { source, index } => {
-            format!("legacy migration · {source} entry {index}")
-        }
-    };
-    writeln!(writer, "◆ Memory record · {}", record.id)?;
-    writeln!(writer, "  scope       {}", memory_scope_name(record.scope))?;
-    writeln!(writer, "  source      {provenance}")?;
-    writeln!(writer, "  created     {} ms", record.created_at_unix_ms)?;
-    writeln!(writer, "  updated     {} ms", record.updated_at_unix_ms)?;
-    writeln!(
-        writer,
-        "  tags        {}",
-        if record.tags.is_empty() {
-            "none".to_owned()
-        } else {
-            record.tags.join(", ")
-        }
-    )?;
-    writeln!(
-        writer,
-        "  supersedes  {}",
-        record.supersedes.as_deref().unwrap_or("none")
-    )?;
-    match &record.retirement {
-        Some(MemoryRetirement::ConflictResolution {
-            topic,
-            resolution_id,
-            at_unix_ms,
-        }) => writeln!(
-            writer,
-            "  retired     conflict `{topic}` → {resolution_id} at {at_unix_ms} ms"
-        )?,
-        None => writeln!(writer, "  retired     no")?,
-    }
-    writeln!(writer, "  content     {}", record.content)?;
-    Ok(())
-}
-
-fn show_memory_conflicts(memory: &MemorySet, writer: &mut dyn Write) -> Result<()> {
-    let conflicts = memory.conflicts()?;
-    writeln!(writer, "◆ Memory conflicts")?;
-    if conflicts.is_empty() {
-        writeln!(writer, "  No unresolved conflicts")?;
-    }
-    for conflict in conflicts {
-        writeln!(
-            writer,
-            "  {} · {}",
-            conflict.topic,
-            conflict.record_ids.join(", ")
-        )?;
-    }
-    writeln!(
-        writer,
-        "  Inspect IDs, then use replace, tag, untag, or forget explicitly."
-    )?;
-    Ok(())
-}
-
-fn parse_memory_entry<'a>(
-    memory: &'a MemorySet,
-    command: &'a str,
-    prefix: &str,
-) -> Result<(&'a MemoryStore, &'a str)> {
-    let (scope, entry) = parse_memory_arguments(command, prefix)?;
-    Ok((select_memory_store(memory, scope)?, entry))
-}
-
-fn parse_memory_record_value<'a>(
-    memory: &'a MemorySet,
-    command: &'a str,
-    prefix: &str,
-) -> Result<(&'a MemoryStore, &'a str, &'a str)> {
-    let (scope, remaining) = parse_memory_arguments(command, prefix)?;
-    let boundary = remaining
-        .find(char::is_whitespace)
-        .context("memory command requires a stable ID and value")?;
-    let (id, value) = remaining.split_at(boundary);
-    let value = value.trim();
-    if !id.starts_with("mem_") || value.is_empty() {
-        bail!("memory command requires a stable ID and value");
-    }
-    Ok((select_memory_store(memory, scope)?, id, value))
-}
-
-fn parse_memory_arguments<'a>(command: &'a str, prefix: &str) -> Result<(&'a str, &'a str)> {
-    let arguments = command
-        .strip_prefix(prefix)
-        .context("invalid memory command")?
-        .trim();
-    let boundary = arguments
-        .find(char::is_whitespace)
-        .context("memory command requires a scope and value")?;
-    let (scope, value) = arguments.split_at(boundary);
-    let value = value.trim();
-    if value.is_empty() {
-        bail!("memory command value cannot be empty");
-    }
-    Ok((scope, value))
-}
-
-fn select_memory_store<'a>(memory: &'a MemorySet, scope: &str) -> Result<&'a MemoryStore> {
-    match scope.trim() {
-        "project" => Ok(&memory.project),
-        "user" => Ok(&memory.user),
-        _ => Err(anyhow!("memory scope must be `project` or `user`")),
-    }
-}
-
-const fn memory_scope_name(scope: MemoryScope) -> &'static str {
-    match scope {
-        MemoryScope::Project => "project",
-        MemoryScope::User => "user",
-    }
+    memory_commands::run(command, &place, writer)
 }
 
 fn show_marketplace(command: &str, cwd: &Path, writer: &mut dyn Write) -> Result<()> {
@@ -17694,7 +17321,6 @@ mod tests {
     };
     use crumb_harness_dsh::HarnessActivity;
     use crumb_marketplace::UpdateStatus;
-    use crumb_memory::{MemoryScope, MemorySet, MemoryStore};
     use crumb_profile::{ProfileSelectionStore, ProfileStore};
 
     use super::ExecCommand;
@@ -17722,15 +17348,15 @@ mod tests {
         openrouter_preset, parse_acp_command, parse_cli_skill_run, parse_credential_reference,
         parse_exec_request, parse_interactive_skill_run, parse_paused_submission,
         parse_provider_header, parse_resume_session_argument, read_agent_config,
-        read_bounded_response, register_local_skill, render_skill_discovery_search,
-        resolve_memory_keep, sandbox_status, sanitize_completion_menu_body,
-        sanitize_transcript_output, select_discovery_skill, select_text_model, selecting_text,
-        set_skill_enabled, shell_blast_radius, shell_tool_config, should_auto_enable_rtk,
-        show_graph, show_instance, show_marketplace, show_memory, show_profile_with_stores,
-        status_tone_for_output, stream_event, strip_ansi_sequences, suggestion_width,
-        transcript_activity_row, unregister_local_skill, validate_marketplace_path,
-        validate_marketplace_response, visible_tool_activity, workspace_read_host,
-        write_block_with_line_break, write_bounded_response_delta_for_width, write_stream_event,
+        read_bounded_response, register_local_skill, render_skill_discovery_search, sandbox_status,
+        sanitize_completion_menu_body, sanitize_transcript_output, select_discovery_skill,
+        select_text_model, selecting_text, set_skill_enabled, shell_blast_radius,
+        shell_tool_config, should_auto_enable_rtk, show_graph, show_instance, show_marketplace,
+        show_profile_with_stores, status_tone_for_output, stream_event, strip_ansi_sequences,
+        suggestion_width, transcript_activity_row, unregister_local_skill,
+        validate_marketplace_path, validate_marketplace_response, visible_tool_activity,
+        workspace_read_host, write_block_with_line_break, write_bounded_response_delta_for_width,
+        write_stream_event,
     };
     use super::{
         POLLINATIONS_CONNECTORS_ID, POLLINATIONS_CONNECTORS_SETUP, POLLINATIONS_CONNECTORS_URL,
@@ -17798,6 +17424,7 @@ mod tests {
             "crumb mcp serve",
             "crumb memory serve",
             "crumb memory export",
+            "crumb memory migrate",
             "crumb review export",
             "crumb session export",
             "crumb session import",
@@ -19914,110 +19541,6 @@ mod tests {
         assert!(output.contains("Profile renamed · reviewer → maintainer"));
         assert_eq!(profiles.list().expect("profile list"), Vec::<String>::new());
         std::fs::remove_dir_all(root).expect("temporary profiles can be removed");
-    }
-
-    #[test]
-    fn project_memory_requires_an_explicit_command_and_is_visible() {
-        let suffix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("system clock is valid")
-            .as_nanos();
-        let workspace = std::env::temp_dir().join(format!("crumb-memory-cli-{suffix}"));
-        std::fs::create_dir_all(&workspace).expect("workspace can be created");
-        let mut output = Vec::new();
-
-        show_memory(
-            "/memory remember project Run the workspace merge gate",
-            &workspace,
-            &mut output,
-        )
-        .expect("explicit memory command should persist");
-        show_memory("/memory show project", &workspace, &mut output)
-            .expect("project memory should render");
-
-        let output = String::from_utf8(output).expect("memory output is UTF-8");
-        assert!(output.contains("Run the workspace merge gate"));
-        assert!(workspace.join(".crumb/MEMORY.md").is_file());
-        std::fs::remove_dir_all(workspace).expect("temporary workspace can be removed");
-    }
-
-    #[test]
-    fn memory_commands_inspect_tag_and_replace_by_stable_id() {
-        let suffix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("system clock is valid")
-            .as_nanos();
-        let workspace = std::env::temp_dir().join(format!("crumb-memory-manage-{suffix}"));
-        std::fs::create_dir_all(&workspace).expect("workspace can be created");
-        let mut output = Vec::new();
-        show_memory(
-            "/memory remember project Use tabs for indentation",
-            &workspace,
-            &mut output,
-        )
-        .expect("memory is stored");
-        let store = MemoryStore::new(workspace.join(".crumb/MEMORY.md"), MemoryScope::Project);
-        let id = store.records().expect("records")[0].id.clone();
-
-        for command in [
-            format!("/memory tag project {id} conflict:indentation"),
-            format!("/memory inspect project {id}"),
-            format!("/memory replace project {id} Use four spaces for indentation"),
-        ] {
-            show_memory(&command, &workspace, &mut output).expect("memory command succeeds");
-        }
-
-        let output = String::from_utf8(output).expect("memory output is UTF-8");
-        assert!(output.contains(&id));
-        assert!(output.contains("conflict:indentation"));
-        let records = store.records().expect("replacement records");
-        assert_eq!(records.len(), 2);
-        assert!(
-            records
-                .iter()
-                .any(|record| record.content == "Use four spaces for indentation")
-        );
-        std::fs::remove_dir_all(workspace).expect("temporary workspace can be removed");
-    }
-
-    #[test]
-    fn memory_keep_command_resolves_an_explicit_conflict() {
-        let suffix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("system clock is valid")
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!("crumb-memory-resolve-{suffix}"));
-        let memory = MemorySet {
-            user: MemoryStore::new(root.join("user.json"), MemoryScope::User),
-            project: MemoryStore::new(root.join("project.json"), MemoryScope::Project),
-        };
-        memory
-            .project
-            .remember_approved("Use tabs for indentation")
-            .expect("first memory");
-        memory
-            .project
-            .remember_approved("Use spaces for indentation")
-            .expect("second memory");
-        let records = memory.project.records().expect("records");
-        for record in &records {
-            memory
-                .project
-                .tag_approved(&record.id, "conflict:indentation")
-                .expect("conflict tag");
-        }
-        let kept_id = &records[1].id;
-        let mut output = Vec::new();
-        resolve_memory_keep(
-            &memory,
-            &format!("/memory resolve keep indentation {kept_id}"),
-            &mut output,
-        )
-        .expect("keep command");
-
-        assert_eq!(memory.conflicts().expect("resolved conflicts").len(), 0);
-        assert!(String::from_utf8(output).expect("UTF-8").contains(kept_id));
-        std::fs::remove_dir_all(root).expect("temporary memory can be removed");
     }
 
     #[test]

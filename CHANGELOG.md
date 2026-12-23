@@ -127,6 +127,24 @@ Without the new flags, `crumb exec` behaves as before.
 - The `skill-authoring` skill creates skills in `.crumb/skills/<name>/` or
   `~/.crumb/skills/<name>/` following the skill format.
 
+### Changed
+
+- Memory moved to one store in `~/.crumb/memory/` (#647). The first time
+  Crumb reads memory it moves the old `MEMORY.md` files into it, once, and
+  says how many entries moved. The old files are kept and no longer written.
+  Entries that look like secrets are refused and counted, never printed.
+- `/memory remember` saves to the store, to the project in a git checkout or
+  globally with `global`. It marks instructions as rules and the rest as
+  facts. `/memory show`, `forget`, `inspect`, `replace`, `tag`, `untag`,
+  `search` and `status` work on the store too.
+- `/memory compact`, `conflicts`, `resolve` and `repair` are retired; they
+  worked on the old files only.
+
+### Added
+
+- `crumb memory migrate [--dry-run]` moves the old memory files by hand, or
+  shows what would move.
+
 ## 1.9.0 - 2026-12-21
 
 ### Security

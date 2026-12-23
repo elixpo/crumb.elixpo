@@ -19,6 +19,7 @@ reason to standard error and exits with a non-zero status.
 | [`crumb mcp serve`](#crumb-mcp-serve) | Serve Crumb's tools over MCP |
 | [`crumb mcp add`, `login`, …](#crumb-mcp-add-login-logout-list-enable-disable-remove) | Add remote MCP servers, sign in, and turn them on or off |
 | [`crumb memory serve`](#crumb-memory-serve) | Serve Crumb memory to other agents over MCP |
+| [`crumb memory migrate`](#crumb-memory-migrate) | Move old `MEMORY.md` files into the memory store |
 | [`crumb review export`](#crumb-review-export) | Export edit checkpoints as JSON |
 | [`crumb session export`, `import`](#crumb-session-export-import) | Move a session to another machine as one file |
 | [`crumb --teleport`](#crumb---teleport) | Continue a chat.elixpo session by id, or import a session file from a file, standard input or an HTTPS link |
@@ -266,6 +267,24 @@ crumb mcp remove internal
 ```
 
 See [MCP connectors](../development/mcp-connectors.md).
+
+## `crumb memory migrate`
+
+Moves the old `MEMORY.md` files (`~/.crumb/memory/MEMORY.md` and the
+project's `.crumb/MEMORY.md`) into the memory store in `~/.crumb/memory/`.
+Crumb also does this by itself the first time it reads memory, so you only
+need this command to run it by hand or to look first.
+
+```bash
+crumb memory migrate --dry-run   # show what would move; writes nothing
+crumb memory migrate
+```
+
+It prints counts for each old file: how many entries move, how many are
+refused (they looked like secrets or were invalid; their text is never
+shown) and how many are already in the store. The old files are kept and
+never changed. Each file is moved once; running the command again reports
+`already moved`.
 
 ## `crumb review export`
 

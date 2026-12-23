@@ -4,6 +4,10 @@
 //! source is imported once; the run is recorded in `migrations.json` so it
 //! does not repeat. Imported entries keep their `mem_` ids, tags and
 //! `supersedes` links, so a repeated import can never duplicate them.
+//!
+//! The record of a source in `migrations.json` is the marker that its scope
+//! was migrated: [`EntryStore::legacy_migrated`] reads it, so callers can
+//! stop reading the old file inline once the store holds its entries.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -16,7 +20,7 @@ use sha2::{Digest, Sha256};
 
 use super::entry::{
     Entry, EntryScope, EntryStatus, EntryType, Provenance, Surface, is_valid_tag, normalize_body,
-    now_utc,
+    now_utc, validate_entry,
 };
 use super::{EntryStore, MAX_SUMMARY_CHARS, ProjectId, write_private_file};
 use crate::{MemoryRecord, MemoryScope, MemorySet, read_records_read_only};
@@ -45,7 +49,8 @@ pub struct MigrationReport {
     pub sources_already_done: usize,
     /// Sources with no file on disk (not recorded, so a later run retries).
     pub sources_missing: usize,
-    /// Sources that could not be read; not recorded, so a later run retries.
+    /// Sources that could not be read, or whose entries could not all be
+    /// written; not recorded, so a later run retries.
     pub sources_failed: usize,
     /// Entries written to the new store.
     pub imported: usize,
@@ -53,6 +58,20 @@ pub struct MigrationReport {
     pub already_present: usize,
     /// Entries refused by validation, for example by the secret scanner.
     pub refused: usize,
+    /// Valid entries that could not be written (a disk error, say). Their
+    /// source is not recorded, so a later run retries them.
+    pub write_failures: usize,
+}
+
+impl MigrationReport {
+    /// Whether this run found nothing to import, refuse or retry.
+    #[must_use]
+    pub const fn is_quiet(&self) -> bool {
+        self.imported == 0
+            && self.refused == 0
+            && self.write_failures == 0
+            && self.sources_failed == 0
+    }
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -82,18 +101,55 @@ impl EntryStore {
         set: &MemorySet,
         project: &ProjectId,
     ) -> Result<MigrationReport> {
-        self.migrate_legacy(&[
-            LegacySource {
-                path: set.user.path().to_path_buf(),
-                legacy_scope: MemoryScope::User,
-                target: EntryScope::Global,
-            },
-            LegacySource {
-                path: set.project.path().to_path_buf(),
-                legacy_scope: MemoryScope::Project,
-                target: EntryScope::Project(project.clone()),
-            },
-        ])
+        self.migrate_legacy(&LegacySource::for_memory_set(set, project))
+    }
+
+    /// Whether `source` was imported by an earlier run. This is the
+    /// per-scope marker: once it is set, the store holds that file's
+    /// entries and the old file is no longer read inline.
+    #[must_use]
+    pub fn legacy_migrated(&self, source: &LegacySource) -> bool {
+        self.load_migration_log()
+            .sources
+            .contains_key(&source_key(source))
+    }
+
+    /// What [`Self::migrate_legacy`] would do, without writing anything.
+    /// Counts only, like the real run.
+    #[must_use]
+    pub fn plan_legacy_migration(&self, sources: &[LegacySource]) -> MigrationReport {
+        let log = self.load_migration_log();
+        let mut report = MigrationReport::default();
+        for source in sources {
+            if log.sources.contains_key(&source_key(source)) {
+                report.sources_already_done += 1;
+                continue;
+            }
+            let records = match read_records_read_only(&source.path, source.legacy_scope) {
+                Ok(Some(records)) => records,
+                Ok(None) => {
+                    report.sources_missing += 1;
+                    continue;
+                }
+                Err(_) => {
+                    report.sources_failed += 1;
+                    continue;
+                }
+            };
+            report.sources_imported += 1;
+            let superseded_by = superseded_by(&records);
+            for record in &records {
+                let entry = convert_record(record, &source.target, superseded_by.get(&record.id));
+                if self.entry_path(&entry).exists() {
+                    report.already_present += 1;
+                } else if validate_entry(&entry).is_err() {
+                    report.refused += 1;
+                } else {
+                    report.imported += 1;
+                }
+            }
+        }
+        report
     }
 
     /// Imports each legacy source once. Old files are never modified.
@@ -127,7 +183,14 @@ impl EntryStore {
                     continue;
                 }
             };
-            let (imported, refused) = self.import_records(&records, &source.target, &mut report);
+            let (imported, refused, write_failures) =
+                self.import_records(&records, &source.target, &mut report);
+            if write_failures > 0 {
+                // Entries already written are skipped by the retry.
+                report.sources_failed += 1;
+                changed |= imported > 0;
+                continue;
+            }
             log.sources.insert(
                 key,
                 MigrationRecord {
@@ -150,19 +213,18 @@ impl EntryStore {
         Ok(report)
     }
 
-    /// Writes each record as an entry. Returns `(imported, refused)` for
-    /// this source and adds to the running report.
+    /// Writes each record as an entry. Returns `(imported, refused,
+    /// write_failures)` for this source and adds to the running report.
+    /// A record that fails validation is refused for good; a valid record
+    /// that cannot be written is a failure the next run retries.
     fn import_records(
         &self,
         records: &[MemoryRecord],
         target: &EntryScope,
         report: &mut MigrationReport,
-    ) -> (usize, usize) {
-        let superseded_by = records
-            .iter()
-            .filter_map(|record| Some((record.supersedes.clone()?, record.id.clone())))
-            .collect::<BTreeMap<_, _>>();
-        let (mut imported, mut refused) = (0, 0);
+    ) -> (usize, usize, usize) {
+        let superseded_by = superseded_by(records);
+        let (mut imported, mut refused, mut failures) = (0, 0, 0);
         for record in records {
             let entry = convert_record(record, target, superseded_by.get(&record.id));
             let path = self.entry_path(&entry);
@@ -170,14 +232,19 @@ impl EntryStore {
                 report.already_present += 1;
                 continue;
             }
+            if validate_entry(&entry).is_err() {
+                refused += 1;
+                continue;
+            }
             match self.write_new(&path, &entry) {
                 Ok(()) => imported += 1,
-                Err(_) => refused += 1,
+                Err(_) => failures += 1,
             }
         }
         report.imported += imported;
         report.refused += refused;
-        (imported, refused)
+        report.write_failures += failures;
+        (imported, refused, failures)
     }
 
     fn load_migration_log(&self) -> MigrationLog {
@@ -193,6 +260,34 @@ impl EntryStore {
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default()
     }
+}
+
+impl LegacySource {
+    /// The two files of a pre-v2.5 [`MemorySet`]: user memory goes to the
+    /// global area, project memory to `project`.
+    #[must_use]
+    pub fn for_memory_set(set: &MemorySet, project: &ProjectId) -> [Self; 2] {
+        [
+            Self {
+                path: set.user.path().to_path_buf(),
+                legacy_scope: MemoryScope::User,
+                target: EntryScope::Global,
+            },
+            Self {
+                path: set.project.path().to_path_buf(),
+                legacy_scope: MemoryScope::Project,
+                target: EntryScope::Project(project.clone()),
+            },
+        ]
+    }
+}
+
+/// Maps each superseded record id to the record that replaced it.
+fn superseded_by(records: &[MemoryRecord]) -> BTreeMap<String, String> {
+    records
+        .iter()
+        .filter_map(|record| Some((record.supersedes.clone()?, record.id.clone())))
+        .collect()
 }
 
 /// Identifies a source by a digest of its path and target, so the record
@@ -257,9 +352,11 @@ fn convert_record(
     }
 }
 
-/// Short records become the summary alone; longer ones get a truncated
-/// summary and keep the full text as the body.
-fn split_content(content: &str) -> (String, String) {
+/// Short text becomes the summary alone; longer text gets a truncated
+/// summary and keeps the full text as the body. Used for legacy records and
+/// for `/memory remember`.
+#[must_use]
+pub fn split_content(content: &str) -> (String, String) {
     let content = content.trim();
     if content.chars().count() <= MAX_SUMMARY_CHARS {
         return (content.to_owned(), String::new());
