@@ -26,15 +26,14 @@ use sha2::{Digest, Sha256};
 
 use crate::session_resume::{MAX_SNAPSHOT_BYTES, redact};
 
-pub(crate) const USAGE: &str =
-    "usage: crumb session export <id> [-o <file>|-] [--force] | import <file> [--keep-id]";
+pub(crate) const USAGE: &str = "usage: crumb session export <id> [-o <file>|-] [--force] | import <file> [--keep-id] | open --vscode <id>";
 
 /// The `format` value every session file carries.
 pub(crate) const FORMAT: &str = "crumb-session";
 /// The only `version` this Crumb writes and reads.
 pub(crate) const VERSION: u64 = 1;
 
-const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
+pub(crate) const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_TURNS: usize = 2_000;
 const MAX_TURN_TEXT_BYTES: usize = 1024 * 1024;
 const MAX_RECORDS: usize = 256;
@@ -45,6 +44,15 @@ const MAX_TASKS: usize = 40;
 const MAX_TASK_CHARS: usize = 300;
 const MAX_NAME_BYTES: usize = 256;
 const MAX_LABEL_CHARS: usize = 80;
+/// The longest `session.workspace.git_remote` import keeps, in characters.
+pub(crate) const MAX_GIT_REMOTE_CHARS: usize = 512;
+/// The longest remote URL read from git before it is checked.
+const MAX_GIT_OUTPUT_BYTES: usize = 4 * 1024;
+
+/// Shown when import drops an unusable `git_remote`. The value itself is
+/// untrusted, so it is not repeated.
+pub(crate) const GIT_REMOTE_DROPPED: &str = "Left out session.workspace.git_remote: it must be an \
+     https:// URL without a user name or password, at most 512 characters.";
 
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum SessionCommand {
@@ -57,6 +65,10 @@ pub(crate) enum SessionCommand {
     Import {
         file: PathBuf,
         keep_id: bool,
+    },
+    /// Open the session in the VS Code extension.
+    OpenVscode {
+        id: String,
     },
 }
 
@@ -76,6 +88,9 @@ pub(crate) struct SessionFile {
     pub journal: Vec<Value>,
     #[serde(default)]
     pub tasks: Vec<Task>,
+    /// Fields import left out, as notices for the person. Never written.
+    #[serde(skip)]
+    pub notices: Vec<String>,
 }
 
 /// What the session is, without any machine-specific path.
@@ -115,6 +130,9 @@ pub(crate) struct WorkspaceInfo {
     pub git_branch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git_commit: Option<String>,
+    /// The HTTPS clone URL of the repository, without credentials.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_remote: Option<String>,
 }
 
 /// The result of an import.
@@ -168,6 +186,9 @@ pub(crate) fn parse(arguments: &[std::ffi::OsString]) -> Result<Option<SessionCo
             file: PathBuf::from(file),
             keep_id: true,
         },
+        ["open", "--vscode", id] => SessionCommand::OpenVscode {
+            id: (*id).to_owned(),
+        },
         _ => bail!("{USAGE}"),
     };
     Ok(Some(command))
@@ -197,6 +218,9 @@ pub(crate) fn run(command: SessionCommand, cwd: &Path, writer: &mut dyn Write) -
             let id = imported.id.as_str();
             // The file's own id is untrusted text, so it is not printed.
             writeln!(writer, "◆ Imported {} as session {id}", file.display())?;
+            for notice in &parsed.notices {
+                writeln!(writer, "  {notice}")?;
+            }
             if imported.skipped_events > 0 {
                 writeln!(
                     writer,
@@ -208,6 +232,9 @@ pub(crate) fn run(command: SessionCommand, cwd: &Path, writer: &mut dyn Write) -
                 writer,
                 "  Continue with: crumb --resume {id}\n  Inside Crumb: /session resume {id}"
             )?;
+        }
+        SessionCommand::OpenVscode { id } => {
+            crate::session_teleport::open_in_vscode(cwd, Some(&id), writer)?;
         }
     }
     Ok(())
@@ -270,11 +297,15 @@ pub(crate) fn build_export(workspace: &Path, id: &str) -> Result<SessionFile> {
                     .map(|name| name.to_string_lossy().into_owned()),
                 git_branch,
                 git_commit,
+                git_remote: git_origin(&workspace)
+                    .as_deref()
+                    .and_then(exportable_git_remote),
             },
         },
         conversation: conversation.map(|saved| scrub.conversation(&saved)),
         journal,
         tasks,
+        notices: Vec::new(),
     })
 }
 
@@ -347,9 +378,18 @@ pub(crate) fn parse_session_file(bytes: &[u8]) -> Result<SessionFile> {
         ),
         None => bail!("the session file has no version"),
     }
-    let file: SessionFile = serde_json::from_value(value)
+    let mut file: SessionFile = serde_json::from_value(value)
         .context("the session file does not match version 1 of the format")?;
     validate(&file)?;
+    let workspace = &mut file.session.workspace;
+    if workspace
+        .git_remote
+        .as_deref()
+        .is_some_and(|remote| !valid_git_remote(remote))
+    {
+        workspace.git_remote = None;
+        file.notices.push(GIT_REMOTE_DROPPED.to_owned());
+    }
     Ok(file)
 }
 
@@ -687,24 +727,75 @@ fn replace_path_prefix(text: &str, prefix: &str, replacement: &str) -> String {
     output
 }
 
+/// One line of git output in `workspace`, when git succeeds and prints at
+/// most `limit` bytes.
+fn git_output(workspace: &Path, arguments: &[&str], limit: usize) -> Option<String> {
+    Command::new("git")
+        .arg("-C")
+        .arg(workspace)
+        .args(arguments)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty() && text.len() <= limit)
+}
+
 /// The current branch and commit, when the workspace is a git checkout.
-fn git_head(workspace: &Path) -> (Option<String>, Option<String>) {
-    let run = |arguments: &[&str]| {
-        Command::new("git")
-            .arg("-C")
-            .arg(workspace)
-            .args(arguments)
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .ok()
-            .filter(|output| output.status.success())
-            .and_then(|output| String::from_utf8(output.stdout).ok())
-            .map(|text| text.trim().to_owned())
-            .filter(|text| !text.is_empty() && text.len() <= MAX_NAME_BYTES)
-    };
+pub(crate) fn git_head(workspace: &Path) -> (Option<String>, Option<String>) {
+    let run = |arguments: &[&str]| git_output(workspace, arguments, MAX_NAME_BYTES);
     let branch = run(&["rev-parse", "--abbrev-ref", "HEAD"]).filter(|branch| branch != "HEAD");
     (branch, run(&["rev-parse", "HEAD"]))
+}
+
+/// The URL of the workspace's `origin` remote, as git reports it. It may
+/// hold credentials, so it is only printed or exported after cleaning.
+pub(crate) fn git_origin(workspace: &Path) -> Option<String> {
+    git_output(
+        workspace,
+        &["remote", "get-url", "origin"],
+        MAX_GIT_OUTPUT_BYTES,
+    )
+}
+
+/// The form of a local `origin` URL that an export may carry: only an
+/// `https://` URL, with any user name, password, query and fragment removed.
+/// SSH and other remotes are never exported.
+pub(crate) fn exportable_git_remote(origin: &str) -> Option<String> {
+    let origin = origin.trim();
+    let (scheme, _) = origin.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let mut url = url::Url::parse(origin).ok()?;
+    url.set_username("").ok()?;
+    url.set_password(None).ok()?;
+    url.set_query(None);
+    url.set_fragment(None);
+    let url = String::from(url);
+    valid_git_remote(&url).then_some(url)
+}
+
+/// Whether a `git_remote` from a session file may be kept: an `https://`
+/// URL with a host, no user name or password, no whitespace or control
+/// characters, and at most 512 characters.
+pub(crate) fn valid_git_remote(remote: &str) -> bool {
+    remote.chars().count() <= MAX_GIT_REMOTE_CHARS
+        && !remote
+            .chars()
+            .any(|character| character.is_control() || character.is_whitespace())
+        && remote
+            .get(..8)
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
+        && url::Url::parse(remote).is_ok_and(|url| {
+            url.scheme() == "https"
+                && url.host_str().is_some_and(|host| !host.is_empty())
+                && url.username().is_empty()
+                && url.password().is_none()
+        })
 }
 
 const fn mode_name(mode: AgentMode) -> &'static str {
@@ -737,8 +828,9 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        FORMAT, MAX_FILE_BYTES, MAX_NAME_BYTES, MAX_TASKS, SessionCommand, VERSION, build_export,
-        import_session, parse, parse_session_file, read_session_file,
+        FORMAT, GIT_REMOTE_DROPPED, MAX_FILE_BYTES, MAX_GIT_REMOTE_CHARS, MAX_NAME_BYTES,
+        MAX_TASKS, SessionCommand, VERSION, build_export, exportable_git_remote, import_session,
+        parse, parse_session_file, read_session_file,
     };
 
     const SECRET: &str = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
@@ -977,6 +1069,117 @@ mod tests {
         assert_eq!(summary.label.as_deref(), Some("From the website"));
     }
 
+    fn with_git_remote(remote: &serde_json::Value) -> super::SessionFile {
+        parse_session_file(
+            json!({
+                "format": FORMAT,
+                "version": VERSION,
+                "session": {"id": "a", "workspace": {"name": "demo", "git_remote": remote}},
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .expect("a bad git_remote never refuses the file")
+    }
+
+    #[test]
+    fn a_valid_git_remote_is_read_and_old_files_still_parse() {
+        let file = with_git_remote(&json!("https://github.com/elixpo/crumb.elixpo.git"));
+        assert_eq!(
+            file.session.workspace.git_remote.as_deref(),
+            Some("https://github.com/elixpo/crumb.elixpo.git")
+        );
+        assert!(file.notices.is_empty());
+        let old = parse_session_file(
+            br#"{"format":"crumb-session","version":1,"session":{"id":"a","workspace":{"name":"demo"}}}"#,
+        )
+        .expect("parses");
+        assert_eq!(old.session.workspace.git_remote, None);
+        assert!(old.notices.is_empty());
+    }
+
+    #[test]
+    fn an_unusable_git_remote_is_dropped_with_a_notice() {
+        let long = format!("https://example.com/{}", "a".repeat(MAX_GIT_REMOTE_CHARS));
+        for remote in [
+            "http://github.com/o/r.git",
+            "git@github.com:o/r.git",
+            "ssh://git@github.com/o/r.git",
+            "file:///srv/repo.git",
+            "https://user@github.com/o/r.git",
+            "https://user:token@github.com/o/r.git",
+            "https://github.com/o/r.git\nmore",
+            "",
+            long.as_str(),
+        ] {
+            let file = with_git_remote(&json!(remote));
+            assert_eq!(file.session.workspace.git_remote, None, "{remote} was kept");
+            assert_eq!(file.notices, [GIT_REMOTE_DROPPED], "{remote}");
+        }
+        let at_limit = format!(
+            "https://example.com/{}",
+            "a".repeat(MAX_GIT_REMOTE_CHARS - "https://example.com/".len())
+        );
+        assert_eq!(
+            with_git_remote(&json!(at_limit))
+                .session
+                .workspace
+                .git_remote,
+            Some(at_limit)
+        );
+    }
+
+    #[test]
+    fn exports_keep_only_https_remotes_without_credentials() {
+        assert_eq!(
+            exportable_git_remote("https://user:ghp_token@github.com/o/r.git").as_deref(),
+            Some("https://github.com/o/r.git")
+        );
+        assert_eq!(
+            exportable_git_remote("https://x-access-token@github.com/o/r?token=1#x").as_deref(),
+            Some("https://github.com/o/r")
+        );
+        for refused in [
+            "git@github.com:o/r.git",
+            "ssh://git@github.com/o/r.git",
+            "http://github.com/o/r.git",
+            "/srv/repo.git",
+        ] {
+            assert_eq!(exportable_git_remote(refused), None, "{refused}");
+        }
+
+        let workspace = tempfile::tempdir().expect("workspace");
+        let git = |arguments: &[&str]| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(workspace.path())
+                .args(arguments)
+                .output()
+                .expect("git runs")
+        };
+        git(&["init", "-q"]);
+        git(&[
+            "remote",
+            "add",
+            "origin",
+            "https://user:ghp_secret@github.com/o/r.git",
+        ]);
+        seed(workspace.path(), "chat-session");
+        let exported = build_export(workspace.path(), "chat-session").expect("export");
+        assert_eq!(
+            exported.session.workspace.git_remote.as_deref(),
+            Some("https://github.com/o/r.git")
+        );
+        assert!(
+            !serde_json::to_string(&exported)
+                .expect("encode")
+                .contains("ghp_secret")
+        );
+        git(&["remote", "set-url", "origin", "git@github.com:o/r.git"]);
+        let exported = build_export(workspace.path(), "chat-session").expect("export");
+        assert_eq!(exported.session.workspace.git_remote, None);
+    }
+
     #[test]
     fn command_line_words_parse() {
         let words = |line: &str| line.split(' ').map(OsString::from).collect::<Vec<_>>();
@@ -995,6 +1198,13 @@ mod tests {
                 keep_id: true,
             })
         );
+        assert_eq!(
+            parse(&words("session open --vscode abc")).expect("parses"),
+            Some(SessionCommand::OpenVscode {
+                id: "abc".to_owned()
+            })
+        );
+        assert!(parse(&words("session open abc")).is_err());
         assert!(parse(&words("session export")).is_err());
         assert!(parse(&words("session export abc -o")).is_err());
         assert_eq!(parse(&words("jobs list")).expect("not ours"), None);

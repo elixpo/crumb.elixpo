@@ -34,6 +34,7 @@ Start here if you are new: [Newcomer guide](NEWCOMERS.md).
 - [Release process](development/release-process.md): release staging for the native CLI.
 - [Release checklist](development/release-checklist.md): the gates for v2.0 and v2.5, with a [draft changelog](development/v2.5-changelog-draft.md).
 - [Rewind](development/rewind.md): per-turn checkpoints behind `/rewind` and Esc Esc.
+- [Teleport contract](development/teleport-contract.md): draft API for fetching a chat.elixpo session with `crumb --teleport`.
 - [Terminal input and accessibility](development/terminal-input.md): native programs stay in their PTY, with Reedline for the prompt.
 - [Token optimization](development/token-optimization.md): trimming output sent to an agent while shell output stays exact.
 
@@ -44,7 +45,7 @@ Start here if you are new: [Newcomer guide](NEWCOMERS.md).
 - [Custom agents](reference/custom-agents.md): Markdown-defined helper types for `spawn_agents`.
 - [Environment variables](reference/environment.md): every `CRUMB` environment variable Crumb reads.
 - [Pollinations chat completions](reference/pollinations.md): the OpenAI-compatible response shape.
-- [Session files](reference/session-file.md): the JSON format of `crumb session export` and `import`.
+- [Session files](reference/session-file.md): the JSON format of `crumb session export`, `import` and `crumb --teleport`.
 - [Spawned processes](reference/spawned-processes.md): the child processes Crumb starts and the boundaries around them.
 
 ## Provider material

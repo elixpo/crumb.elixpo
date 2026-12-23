@@ -140,6 +140,7 @@ mod running;
 mod running_panel;
 mod session_file;
 mod session_resume;
+mod session_teleport;
 mod sessions_view;
 mod shell_command;
 mod shell_completion;
@@ -194,7 +195,10 @@ fn main() -> Result<()> {
     {
         return sandbox_exec(std::env::args_os().skip(2).collect());
     }
-    let resume_session = resume_session_argument()?;
+    let mut resume_session = resume_session_argument()?;
+    if resume_session.is_none() {
+        resume_session = session_teleport::from_command_line()?;
+    }
     if resume_session.is_none() && run_command_line_action()? {
         return Ok(());
     }
@@ -286,6 +290,8 @@ Usage:
                                 List a session's rewind checkpoints (JSON)
   crumb session rewind <session-id> <checkpoint-id> [--force] [--dry-run]
                                 Undo Crumb's file edits back to a checkpoint
+  crumb --teleport <file|-|https-url>
+                                Import a session file and continue it
   crumb exec [options] <request>
                                 Run one agent request and exit
   crumb skill <operation>       List, install and run skills
@@ -300,6 +306,8 @@ Usage:
                                 Save a session to one file
   crumb session import <file> [--keep-id]
                                 Add a session from a file to this folder
+  crumb session open --vscode <id>
+                                Open a session in VS Code
   crumb completions <shell>     Print a completion script (bash, zsh, fish, powershell)
   crumb jobs list|tick|run <id> Manage scheduled jobs
   crumb --version, -V           Print the version
@@ -376,6 +384,7 @@ fn parse_acp_command(arguments: &[std::ffi::OsString]) -> Result<Option<AcpComma
 /// The usage line for each command word that takes a fixed set of actions.
 const COMMAND_USAGE: &[(&str, &str)] = &[
     ("--resume", "usage: crumb --resume <session-id>"),
+    ("--teleport", session_teleport::TELEPORT_USAGE),
     ("auth", "usage: crumb auth login|status|logout"),
     (
         "completions",
@@ -11971,6 +11980,10 @@ fn show_sessions(
                 if archived { "archived" } else { "restored" }
             )?;
         }
+        ["vscode"] | ["vscode", _] => {
+            let active = runtime.as_ref().and_then(AgentRuntime::active_session_id);
+            session_teleport::open_in_vscode(cwd, arguments.get(1).copied().or(active), writer)?;
+        }
         ["export", id] => {
             let export = export_session(&root, id)?;
             serde_json::to_writer_pretty(&mut *writer, &export)?;
@@ -11985,7 +11998,7 @@ fn show_sessions(
         }
         _ => writeln!(
             writer,
-            "usage: /session [list | inspect <id> | resume <id> | search <query> | rename <id> <label> | archive <id> | restore <id> | export <id> | delete <id>]"
+            "usage: /session [list | inspect <id> | resume <id> | search <query> | rename <id> <label> | archive <id> | restore <id> | export <id> | vscode [id] | delete <id>]"
         )?,
     }
     Ok(())
@@ -17711,6 +17724,8 @@ mod tests {
             "crumb review export",
             "crumb session export",
             "crumb session import",
+            "crumb session open --vscode",
+            "--teleport",
             "crumb completions",
             "crumb jobs",
             "--version",
