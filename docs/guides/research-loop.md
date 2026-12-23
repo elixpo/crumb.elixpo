@@ -94,6 +94,14 @@ lists it and `/jobs cancel <id>` also stops it after its current step. Its
 output goes to `.crumb/research/loop.log`. In the foreground, Ctrl+C
 interrupts the current step and ends the loop.
 
+Only one loop runs per repository. `.crumb/research/lock` names the loop's
+process (`pid <n>`), or `job <id>` while a background start waits for its
+worker. A new start takes over a lock left behind: on Linux when the named
+process has exited (checked through `/proc`), and on every system when a
+background worker never took the lock within two minutes. On macOS and
+Windows Crumb cannot tell whether a process is still running, so after a
+crash there you delete the lock file yourself; the error message names it.
+
 Loops need the native harness (`/config harness native`), because only it asks
 Crumb before every tool call.
 

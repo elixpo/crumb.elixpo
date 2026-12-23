@@ -191,12 +191,94 @@ pub(crate) fn clear_stop(workspace: &Path) {
 /// The lock file is created with `create_new`, so of two starts only one
 /// gets it. A background start takes it before it creates the job, names
 /// the job in it and hands it over; the worker then adopts it with
-/// [`LoopLock::adopt`]. The file holds the process id of the loop, or
-/// `job <id>` while the lock waits for that job's worker.
+/// [`LoopLock::adopt`]. The file holds `pid <n>`, the process of the loop,
+/// or `job <id>` while the lock waits for that job's worker. A lock whose
+/// holder is gone is taken over (see [`lock_is_stale`]).
 pub(crate) struct LoopLock {
     path: PathBuf,
     /// Whether dropping the lock removes the file.
     release: bool,
+}
+
+/// How long a lock may wait for its job's worker to adopt it before it
+/// counts as stale. A worker adopts it as soon as it starts, well within
+/// a second.
+const HANDOFF_GRACE: Duration = Duration::from_secs(120);
+/// Tries at taking over a stale lock before giving up.
+const TAKEOVER_ATTEMPTS: usize = 3;
+
+/// Who a lock file names.
+#[derive(Debug, Eq, PartialEq)]
+enum Holder {
+    /// `pid <n>`: the process running the loop. A bare number is read the
+    /// same way.
+    Process(u32),
+    /// `job <id>`: waiting for that job's worker.
+    Job,
+    /// Empty (being written) or unreadable.
+    Unknown,
+}
+
+fn parse_holder(text: &str) -> Holder {
+    let text = text.trim();
+    if text.starts_with("job ") {
+        return Holder::Job;
+    }
+    text.strip_prefix("pid ")
+        .unwrap_or(text)
+        .parse()
+        .map_or(Holder::Unknown, Holder::Process)
+}
+
+/// Whether process `pid` is known to have exited. Only Linux can tell
+/// without `unsafe` or a new crate, from `/proc/<pid>`; elsewhere, or when
+/// `/proc` is not mounted, the process is taken to be running. A reused
+/// pid also reads as running, which only keeps a stale lock.
+fn process_exited(pid: u32) -> bool {
+    let procfs = Path::new("/proc");
+    cfg!(target_os = "linux")
+        && procfs.join("self").exists()
+        && !procfs.join(pid.to_string()).exists()
+}
+
+/// Whether the lock file at `path`, holding `holder`, was left behind:
+///
+/// - `pid <n>`: that process has exited (Linux only, see
+///   [`process_exited`]);
+/// - `job <id>`: no worker adopted it within [`HANDOFF_GRACE`] of the
+///   hand-off, judged by the file's modification time, on every system;
+/// - anything else (an empty file being written, unknown text): never.
+fn lock_is_stale(path: &Path, holder: &str) -> bool {
+    match parse_holder(holder) {
+        Holder::Process(pid) => process_exited(pid),
+        Holder::Job => std::fs::metadata(path)
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age > HANDOFF_GRACE),
+        Holder::Unknown => false,
+    }
+}
+
+/// Moves the stale lock at `path` aside so `create_new` can be tried again,
+/// and reports whether that may go ahead. Renaming is atomic, so of two
+/// starts that both found it stale only one moves it. The other may move a
+/// fresh lock the first one just created instead: its text then differs
+/// from `stale`, so it is linked back (only if nothing took its place) and
+/// this start gives up.
+fn move_stale_lock(path: &Path, stale: &str) -> bool {
+    let aside = path.with_extension(format!("stale-{}", std::process::id()));
+    if std::fs::rename(path, &aside).is_err() {
+        // Already gone: `create_new` decides.
+        return true;
+    }
+    let moved = std::fs::read_to_string(&aside).unwrap_or_default();
+    let ours = moved == stale;
+    if !ours {
+        let _ = std::fs::hard_link(&aside, path);
+    }
+    let _ = std::fs::remove_file(&aside);
+    ours
 }
 
 /// What the lock file holds while it waits for the worker of `job_id`.
@@ -205,29 +287,47 @@ fn job_holder(job_id: &str) -> String {
 }
 
 impl LoopLock {
+    /// Takes the lock, taking over a stale one (see [`lock_is_stale`]).
+    ///
     /// # Errors
     ///
     /// Returns an error when another loop holds the lock.
     pub(crate) fn acquire(workspace: &Path) -> Result<Self> {
         std::fs::create_dir_all(state_dir(workspace)).context("cannot create .crumb/research")?;
         let path = lock_path(workspace);
-        let mut file = match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                let holder = std::fs::read_to_string(&path).unwrap_or_default();
-                bail!(
-                    "another research loop is running in this folder (lock holder: {}); see `crumb research status`. If none is, delete {}",
-                    holder.trim(),
-                    path.display()
-                );
+        for _ in 0..TAKEOVER_ATTEMPTS {
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(mut file) => return Self::claim(path, &mut file),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    // Gone since: the loop ended, so try again.
+                    let Ok(holder) = std::fs::read_to_string(&path) else {
+                        continue;
+                    };
+                    if !(lock_is_stale(&path, &holder) && move_stale_lock(&path, &holder)) {
+                        bail!(
+                            "another research loop is running in this folder (lock holder: {}); see `crumb research status`. A lock left by a loop that exited is taken over on Linux, and one whose worker never started after {} seconds on every system; if no loop is running, delete {}",
+                            holder.trim(),
+                            HANDOFF_GRACE.as_secs(),
+                            path.display()
+                        );
+                    }
+                }
+                Err(error) => return Err(error).context("cannot create the research lock"),
             }
-            Err(error) => return Err(error).context("cannot create the research lock"),
-        };
+        }
+        bail!(
+            "cannot take over the stale research lock {}; delete it if no loop is running",
+            path.display()
+        )
+    }
+
+    /// Writes this process into a lock file just created.
+    fn claim(path: PathBuf, file: &mut std::fs::File) -> Result<Self> {
         let lock = Self {
             path,
             release: true,
         };
-        writeln!(file, "{}", std::process::id()).context("cannot write the research lock")?;
+        writeln!(file, "pid {}", std::process::id()).context("cannot write the research lock")?;
         Ok(lock)
     }
 
@@ -267,14 +367,16 @@ impl LoopLock {
             path,
             release: true,
         };
-        std::fs::write(&lock.path, format!("{}\n", std::process::id()))
+        std::fs::write(&lock.path, format!("pid {}\n", std::process::id()))
             .context("cannot write the research lock")?;
         Ok(lock)
     }
 
-    /// Whether a loop holds the lock in `workspace`.
+    /// Whether a loop holds the lock in `workspace`; a stale lock does not
+    /// count.
     pub(crate) fn held(workspace: &Path) -> bool {
-        lock_path(workspace).exists()
+        let path = lock_path(workspace);
+        std::fs::read_to_string(&path).is_ok_and(|holder| !lock_is_stale(&path, &holder))
     }
 }
 
@@ -360,6 +462,61 @@ mod tests {
         let missing = LoopLock::adopt(workspace.path(), "job-1");
         assert!(missing.is_err());
         assert!(!LoopLock::held(workspace.path()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_lock_naming_an_exited_process_is_taken_over() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        std::fs::create_dir_all(super::state_dir(workspace.path())).expect("state folder");
+        let path = super::lock_path(workspace.path());
+        // Above any Linux `pid_max` (at most 2^22), so never running.
+        std::fs::write(&path, "pid 4294967294\n").expect("stale lock");
+        assert!(!LoopLock::held(workspace.path()));
+
+        let lock = LoopLock::acquire(workspace.path()).expect("stale lock taken over");
+        let holder = std::fs::read_to_string(&path).expect("lock file");
+        assert_eq!(holder.trim(), format!("pid {}", std::process::id()));
+        // A lock naming a running process is never taken over.
+        assert!(LoopLock::acquire(workspace.path()).is_err());
+        drop(lock);
+        let leftovers = std::fs::read_dir(super::state_dir(workspace.path()))
+            .expect("state folder")
+            .count();
+        assert_eq!(leftovers, 0);
+    }
+
+    #[test]
+    fn a_hand_off_no_worker_adopted_expires() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let launcher = LoopLock::acquire(workspace.path()).expect("launcher lock");
+        launcher.assign_job("job-1").expect("job named");
+        launcher.hand_off();
+        assert!(LoopLock::acquire(workspace.path()).is_err());
+
+        // Older than `HANDOFF_GRACE` (two minutes).
+        let old = std::time::SystemTime::now()
+            .checked_sub(Duration::from_secs(600))
+            .expect("ten minutes ago");
+        std::fs::File::options()
+            .write(true)
+            .open(super::lock_path(workspace.path()))
+            .and_then(|file| file.set_modified(old))
+            .expect("lock aged");
+        assert!(!LoopLock::held(workspace.path()));
+        let lock = LoopLock::acquire(workspace.path()).expect("expired hand-off taken over");
+        assert!(LoopLock::adopt(workspace.path(), "job-1").is_err());
+        drop(lock);
+    }
+
+    #[test]
+    fn lock_holders_are_parsed() {
+        use super::{Holder, parse_holder};
+        assert_eq!(parse_holder("pid 42\n"), Holder::Process(42));
+        assert_eq!(parse_holder("42"), Holder::Process(42));
+        assert_eq!(parse_holder("job abc"), Holder::Job);
+        assert_eq!(parse_holder(""), Holder::Unknown);
+        assert_eq!(parse_holder("pid x"), Holder::Unknown);
     }
 
     #[test]
