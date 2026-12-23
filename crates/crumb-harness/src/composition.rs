@@ -4,6 +4,8 @@
 //! them, after stale tool results were shortened. They are not tokens: the
 //! caller converts them with its own estimate. Image data is not counted.
 
+use std::cmp::Ordering;
+
 use crumb_llm::{ChatMessage, ChatRequest, ChatRole, ToolDefinition};
 
 use crate::{
@@ -72,12 +74,10 @@ impl RequestComposition {
             .rposition(|message| message.role == ChatRole::User && message.content == user_message)
             .unwrap_or(request.messages.len());
         for (index, message) in request.messages.iter().enumerate() {
-            if index < boundary {
-                composition.add_context(index, message);
-            } else if index == boundary {
-                composition.user_message = message.content.len();
-            } else {
-                composition.add_turn_message(message);
+            match index.cmp(&boundary) {
+                Ordering::Less => composition.add_context(index, message),
+                Ordering::Equal => composition.user_message = message.content.len(),
+                Ordering::Greater => composition.add_turn_message(message),
             }
         }
         for tool in &request.tools {
