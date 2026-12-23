@@ -183,7 +183,9 @@ calls are not replayed. The same session continues in the terminal with
 mode (default, accept edits, plan: the modes Shift+Tab cycles in the
 terminal), the text model or model pack, and the reasoning effort; model and
 effort are saved to the workspace's agent config, as `/model use` and
-`/effort use` do. Add `--approvals always-ask|sensitive-only|full-access`
+`/effort use` do. The agent's task list shows as the editor's plan, and your
+[custom commands](docs/guides/custom-commands.md) are offered as `/` commands.
+Add `--approvals always-ask|sensitive-only|full-access`
 to `args` to override the workspace's approval policy. Crumb speaks ACP v1;
 image and audio prompts, and MCP servers offered by the editor, are not
 supported yet.
