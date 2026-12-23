@@ -3072,7 +3072,11 @@ mod tests {
             HIGHLIGHT_SAMPLE,
             40,
         );
-        assert_eq!(strip_sgr(&coloured), plain);
+        // `strip_sgr` also drops control characters such as newlines, so
+        // compare row by row.
+        let coloured_rows = coloured.lines().map(strip_sgr).collect::<Vec<_>>();
+        let plain_rows = plain.lines().collect::<Vec<_>>();
+        assert_eq!(coloured_rows, plain_rows);
     }
 
     #[test]

@@ -38,6 +38,19 @@ impl Role {
     }
 }
 
+/// A language-specific tokenizer rule beyond names, strings and comments.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Quirk {
+    /// Capitalised names are types.
+    CapitalisedTypes,
+    /// `'a` is a lifetime unless it closes like a character literal.
+    RustLifetimes,
+    /// `$NAME`, `${NAME}` and `$1` are variables.
+    ShellVariables,
+    /// `#include` and friends at the start of a line are directives.
+    Preprocessor,
+}
+
 /// What the tokenizer needs to know about one language.
 #[derive(Debug)]
 struct Language {
@@ -52,14 +65,14 @@ struct Language {
     name_extra: &'static [char],
     /// A name followed by this character is a key (`:` in YAML, `=` in TOML).
     key_before: Option<char>,
-    /// Capitalised names are types.
-    capitalised_types: bool,
-    /// `'a` is a lifetime unless it closes like a character literal.
-    rust_lifetimes: bool,
-    /// `$NAME`, `${NAME}` and `$1` are variables.
-    shell_variables: bool,
-    /// `#include` and friends at the start of a line are directives.
-    preprocessor: bool,
+    /// Extra tokenizer rules this language needs.
+    quirks: &'static [Quirk],
+}
+
+impl Language {
+    fn has(&self, quirk: Quirk) -> bool {
+        self.quirks.contains(&quirk)
+    }
 }
 
 const NO_LANGUAGE: Language = Language {
@@ -70,10 +83,7 @@ const NO_LANGUAGE: Language = Language {
     strings: &[],
     name_extra: &[],
     key_before: None,
-    capitalised_types: false,
-    rust_lifetimes: false,
-    shell_variables: false,
-    preprocessor: false,
+    quirks: &[],
 };
 
 const C_STRINGS: &[(&str, bool)] = &[("\"", false), ("'", false)];
@@ -88,9 +98,9 @@ const RUST: Language = Language {
     literals: &["true", "false", "None", "Some", "Ok", "Err"],
     line_comments: &["//"],
     block_comment: Some(("/*", "*/")),
-    strings: &[("\"", true)],
-    capitalised_types: true,
-    rust_lifetimes: true,
+    // A quote that does not open a lifetime opens a character literal.
+    strings: &[("\"", true), ("'", false)],
+    quirks: &[Quirk::CapitalisedTypes, Quirk::RustLifetimes],
     ..NO_LANGUAGE
 };
 
@@ -207,7 +217,7 @@ const TYPESCRIPT: Language = Language {
         "while",
         "yield",
     ],
-    capitalised_types: true,
+    quirks: &[Quirk::CapitalisedTypes],
     ..JAVASCRIPT
 };
 
@@ -220,7 +230,7 @@ const SHELL: Language = Language {
     line_comments: &["#"],
     strings: &[("\"", true), ("'", true)],
     name_extra: &['-'],
-    shell_variables: true,
+    quirks: &[Quirk::ShellVariables],
     ..NO_LANGUAGE
 };
 
@@ -281,7 +291,7 @@ const GO: Language = Language {
     line_comments: &["//"],
     block_comment: Some(("/*", "*/")),
     strings: &[("`", true), ("\"", false), ("'", false)],
-    capitalised_types: true,
+    quirks: &[Quirk::CapitalisedTypes],
     ..NO_LANGUAGE
 };
 
@@ -340,7 +350,7 @@ const C: Language = Language {
     line_comments: &["//"],
     block_comment: Some(("/*", "*/")),
     strings: C_STRINGS,
-    preprocessor: true,
+    quirks: &[Quirk::Preprocessor],
     ..NO_LANGUAGE
 };
 
@@ -485,7 +495,10 @@ impl Highlighter {
             self.state = State::BlockComment;
             return (start + open.chars().count(), Some(Role::Comment));
         }
-        if language.rust_lifetimes && character == '\'' && !is_char_literal(characters, start) {
+        if language.has(Quirk::RustLifetimes)
+            && character == '\''
+            && !is_char_literal(characters, start)
+        {
             return (name_end(language, characters, start + 1), Some(Role::Type));
         }
         if let Some(&(open, multiline)) = language
@@ -499,10 +512,10 @@ impl Highlighter {
             };
             return (start + open.chars().count(), Some(Role::String));
         }
-        if language.shell_variables && character == '$' {
+        if language.has(Quirk::ShellVariables) && character == '$' {
             return (variable_end(characters, start), Some(Role::Variable));
         }
-        if language.preprocessor
+        if language.has(Quirk::Preprocessor)
             && character == '#'
             && characters[..start].iter().all(|c| c.is_whitespace())
         {
@@ -539,7 +552,7 @@ fn classify(language: &Language, word: &str, characters: &[char], end: usize) ->
     {
         return Some(Role::Key);
     }
-    (language.capitalised_types && word.starts_with(|c: char| c.is_ascii_uppercase()))
+    (language.has(Quirk::CapitalisedTypes) && word.starts_with(|c: char| c.is_ascii_uppercase()))
         .then_some(Role::Type)
 }
 
