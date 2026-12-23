@@ -27,6 +27,7 @@ Start here if you are new: [Newcomer guide](NEWCOMERS.md).
 - [Initial model policy](development/model-policy.md): which models the connector requests and where that list is set.
 - [Terminal-configurable providers](development/provider-configuration.md): providers configured from the terminal, with OpenRouter as a preset.
 - [Release process](development/release-process.md): release staging for the native CLI.
+- [Release checklist](development/release-checklist.md): the gates for v2.0 and v2.5, with a [draft changelog](development/v2.5-changelog-draft.md).
 - [Rewind](development/rewind.md): per-turn checkpoints behind `/rewind` and Esc Esc.
 - [Terminal input and accessibility](development/terminal-input.md): native programs stay in their PTY, with Reedline for the prompt.
 - [Token optimization](development/token-optimization.md): trimming output sent to an agent while shell output stays exact.
