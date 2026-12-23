@@ -162,6 +162,12 @@ same way. `/discord recent` lists the recent mentions and DMs with their ids.
 Connection problems give one quiet notice each, and the terminal keeps
 working. Set `CRUMB_DISCORD=0` to keep the job off for a session.
 
+Only one Crumb runs the bot for a token at a time. If `crumb discord serve`
+or another terminal already runs it, `serve` refuses to start and names that
+process, and the terminal's job shows one notice and stays off. The lock is
+`~/.crumb/discord/bot-<hash>.lock`, keyed by a hash of the token, and the
+system releases it when that process exits, even after a crash.
+
 ## Always on, with systemd
 
 To keep the bot online on a server or a Raspberry Pi, log in once as the user

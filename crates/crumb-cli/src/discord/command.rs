@@ -11,6 +11,7 @@ use super::bot::{self, Project};
 use super::bridge::{AuditLog, RestBridge};
 use super::config::DiscordConfig;
 use super::gateway::{Event, Status, Update};
+use super::instance_lock::{self, Claim};
 use super::rest::{Application, Rest, RestError};
 use super::store::{self, Saved};
 use super::{BotToken, DEVELOPER_PORTAL_URL, invite_permission_names, invite_url};
@@ -350,6 +351,10 @@ fn setup(writer: &mut dyn Write) -> Result<()> {
 fn serve(writer: &mut dyn Write) -> Result<()> {
     let token = store::load_token()?
         .ok_or_else(|| anyhow!("no Discord bot token stored; run `crumb discord login`"))?;
+    let instance = match instance_lock::acquire(&token)? {
+        Claim::Held(instance) => instance,
+        Claim::Busy(holder) => bail!("{}", holder.refusal()),
+    };
     let workspace = std::env::current_dir().context("no current folder")?;
     let (stop_sender, stop) = watch::channel(false);
     if ctrlc::set_handler(move || {
@@ -375,7 +380,7 @@ fn serve(writer: &mut dyn Write) -> Result<()> {
         let time = chrono::Local::now().format("%H:%M:%S");
         let _ = writeln!(io::stdout().lock(), "{time} {}", super::one_line(text, 300));
     });
-    match bot::run(token, stop, &workspace, log, notify) {
+    match bot::run(token, instance, stop, &workspace, log, notify) {
         Ok(()) => {
             writeln!(writer, "Discord: stopped.")?;
             Ok(())

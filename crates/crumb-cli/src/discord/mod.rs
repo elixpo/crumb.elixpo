@@ -15,6 +15,7 @@
 //! - [`command`]: `crumb discord …`.
 //! - [`shell`]: the background job, its notices and `/discord`.
 //! - [`file_lock`]: the lock file for state two processes share.
+//! - [`instance_lock`]: one running bot per token.
 
 pub(crate) mod bot;
 pub(crate) mod bridge;
@@ -24,6 +25,7 @@ pub(crate) mod config;
 mod e2e_tests;
 pub(crate) mod file_lock;
 pub(crate) mod gateway;
+pub(crate) mod instance_lock;
 pub(crate) mod rest;
 pub(crate) mod shell;
 pub(crate) mod store;

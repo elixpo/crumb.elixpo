@@ -30,8 +30,13 @@ fn settings_path() -> Option<PathBuf> {
     Some(crumb_home()?.join("settings.json"))
 }
 
+/// `~/.crumb/discord`: the token file and the bot's instance lock.
+pub(crate) fn discord_dir() -> Option<PathBuf> {
+    Some(crumb_home()?.join("discord"))
+}
+
 fn token_file() -> Option<PathBuf> {
-    Some(crumb_home()?.join("discord").join("bot-token"))
+    Some(discord_dir()?.join("bot-token"))
 }
 
 /// The `"discord"` settings object; empty when missing or unreadable.

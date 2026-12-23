@@ -21,6 +21,7 @@ use super::BotToken;
 use super::bridge::{AuditLog, RestBridge};
 use super::config::DiscordConfig;
 use super::gateway::{self, ChannelObserver, Event, Update};
+use super::instance_lock::InstanceLock;
 use crate::discord_inbound::drafts::DraftStore;
 use crate::discord_inbound::events::{InboundEvent, parse_dispatch};
 use crate::discord_inbound::ports::{CommandRegistry, OwnerOnly, ProjectConfig, SystemClock};
@@ -120,13 +121,16 @@ fn register_commands_once(bridge: &Arc<RestBridge>, application_id: &str, notify
 /// Runs the bot until `stop` fires (`Ok`) or Discord refuses it for good
 /// (`Err` with the reason). `on_update` sees every Gateway update, for the
 /// `serve` log or the shell's notices; `notify` shows the owner what the
-/// inbound service has to say.
+/// inbound service has to say. `instance` is this token's
+/// [`InstanceLock`]: holding it is what makes this the only running bot, and
+/// it is released when `run` returns.
 ///
 /// # Errors
 ///
 /// Returns the reason when the bot cannot start or Discord refuses it.
 pub(crate) fn run(
     token: BotToken,
+    instance: InstanceLock,
     stop: watch::Receiver<bool>,
     start: &Path,
     mut on_update: impl FnMut(&Update) + Send,
@@ -198,5 +202,6 @@ pub(crate) fn run(
     {
         notify(&format!("Discord: {error}"));
     }
+    drop(instance);
     result.map_err(|fatal| fatal.to_string())
 }

@@ -24,6 +24,7 @@ use crumb_ui::Renderer;
 use tokio::sync::watch;
 
 use super::gateway::{Event, Status, Update};
+use super::instance_lock::{self, Claim};
 use super::{Attention, BotToken, attention, bot, command, notice_text, store};
 
 /// How many recent events are kept for later milestones.
@@ -240,12 +241,37 @@ fn start(token: BotToken) {
     }
 }
 
+/// Claims the token's [`instance_lock`]. When another Crumb already runs
+/// the bot, the job stays off with one quiet notice; `None` then.
+fn claim(token: &BotToken) -> Option<instance_lock::InstanceLock> {
+    let claim = instance_lock::acquire(token);
+    let mut state = state();
+    match claim {
+        Ok(Claim::Held(instance)) => return Some(instance),
+        Ok(Claim::Busy(holder)) => {
+            "off (another Crumb runs the bot)".clone_into(&mut state.status);
+            state.notify_failure("instance", format!("Discord: {}", holder.refusal()));
+        }
+        Err(error) => {
+            state.status = format!("stopped: {error:#}");
+            state.notify_failure("fatal", format!("Discord: stopped — {error:#}"));
+        }
+    }
+    state.stop = None;
+    state.repaint = None;
+    None
+}
+
 fn run_job(token: BotToken, stop: watch::Receiver<bool>) {
+    let Some(instance) = claim(&token) else {
+        return;
+    };
     let notify: crate::discord_inbound::Notify =
         std::sync::Arc::new(|text: &str| state().notify(super::one_line(text, 200)));
     let result = match std::env::current_dir() {
         Ok(workspace) => bot::run(
             token,
+            instance,
             stop,
             &workspace,
             |update| state().apply(update),
