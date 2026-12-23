@@ -40,10 +40,10 @@ pub use rewind::{
     restore_code,
 };
 pub use sandbox::{
-    ReadGrants, SANDBOX_EXEC_ARG, SEATBELT_EXEC, SandboxExec, dropped_writable_paths, hidden_paths,
-    looks_blocked, parse_sandbox_exec, prepare_toolchain_caches, read_grants, read_only_paths,
-    restrict_current_thread, sandbox_available, sandboxed_command, seatbelt_profile,
-    writable_paths,
+    ReadGrants, SANDBOX_EXEC_ARG, SEATBELT_EXEC, SandboxExec, dependency_cache_hint,
+    dropped_writable_paths, hidden_paths, looks_blocked, parse_sandbox_exec,
+    prepare_toolchain_caches, read_grants, read_only_paths, restrict_current_thread,
+    sandbox_available, sandboxed_command, seatbelt_profile, writable_paths,
 };
 pub use shell::{
     AgentShellConfig, RUN_SHELL_OUTSIDE_SANDBOX, register_shell_tool,

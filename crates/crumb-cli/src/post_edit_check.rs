@@ -163,14 +163,19 @@ impl CommandVerifier {
     /// failure.
     fn sandbox_note(&self, output: &str) -> Option<String> {
         (self.sandbox.is_some() && crumb_tools::looks_blocked(output)).then(|| {
-            format!(
+            let mut note = format!(
                 "\n\nNote: Crumb ran `{label}` inside the agent command sandbox, which only \
                  allows writing inside the workspace, temporary folders and toolchain caches. \
                  If the check failed because a write was refused (for example installing a \
                  toolchain or a global package), the code may be fine: tell the user to run \
                  `{label}` in their own shell.",
                 label = self.label
-            )
+            );
+            if let Some(hint) = crumb_tools::dependency_cache_hint(output) {
+                note.push(' ');
+                note.push_str(&hint);
+            }
+            note
         })
     }
 }
@@ -447,6 +452,19 @@ mod tests {
             None
         );
         assert_eq!(detected.sandbox_note(refused), None);
+        assert!(!note.contains("New dependencies"), "{note}");
+
+        // A refused write in a dependency cache also names the unpack command.
+        let unpack = "error: failed to open `/home/me/.cargo/registry/src/index.crates.io-1/\
+                      x-1.0.0/.cargo-ok`: Permission denied (os error 13)";
+        let note = sandboxed.sandbox_note(unpack).expect("note");
+        assert!(
+            note.contains("run `cargo check` in their own shell")
+                && note.contains(
+                    "New dependencies must be unpacked outside the sandbox: run `cargo fetch`"
+                ),
+            "{note}"
+        );
     }
 
     #[cfg(unix)]

@@ -371,6 +371,10 @@ fn run_shell(
     if sandboxed && output.is_error && crate::sandbox::looks_blocked(&stderr_text) {
         output.text.push('\n');
         output.text.push_str(crate::sandbox::SANDBOX_HINT);
+        if let Some(hint) = crate::sandbox::dependency_cache_hint(&stderr_text) {
+            output.text.push(' ');
+            output.text.push_str(&hint);
+        }
     }
 
     Ok(ShellRunResult {

@@ -158,15 +158,19 @@ fn collect_read_grants(directory: &Path, hidden: &[PathBuf], grants: &mut ReadGr
     }
 }
 
-/// Folders in Cargo's home that builds write: the registry (index, downloaded
-/// crates, unpacked sources) and git checkouts. Never `bin`, and never the
-/// home itself, which holds `bin`, `env` and `config.toml`.
-const CARGO_DIRS: &[&str] = &["registry", "git"];
+/// Folders in Cargo's home that hold dependencies: the registry (index,
+/// downloaded `.crate` archives, unpacked sources) and git sources (bare
+/// clones and checkouts). Sandboxed commands can read them but not write
+/// them. Cargo builds unpacked sources without checking them again, and
+/// unpacks a cached archive or checks out a cached clone without verifying
+/// it against the index, so a change made here would run later in the
+/// user's own builds.
+const CARGO_SOURCE_DIRS: &[&str] = &["registry", "git"];
 
-/// Lock and cache-tracking files Cargo opens directly in its home while it
-/// downloads. Landlock can grant an existing file without its folder, so
-/// these are granted one by one; [`prepare_toolchain_caches`] creates them
-/// empty first, as Cargo itself would.
+/// Lock and cache-tracking files Cargo opens directly in its home, also for
+/// builds that download nothing. Landlock can grant an existing file without
+/// its folder, so these are granted one by one; [`prepare_toolchain_caches`]
+/// creates them empty first, as Cargo itself would.
 const CARGO_LOCK_FILES: &[&str] = &[".package-cache", ".package-cache-mutate", ".global-cache"];
 
 /// Folders in npm's cache that `npm install` writes: the content cache and
@@ -177,9 +181,13 @@ const NPM_DIRS: &[&str] = &["_cacache", "_logs"];
 type Env<'a> = &'a dyn Fn(&str) -> Option<OsString>;
 
 /// Paths an agent command may write to: the workspace, temporary folders,
-/// `/dev`, and the toolchain caches builds need (Cargo's registry, git
-/// checkouts and lock files, Go's module and build caches, the cache folder,
-/// npm's content cache).
+/// `/dev`, and the toolchain caches builds need (Cargo's lock files, Go's
+/// build cache, the cache folder, npm's content cache).
+///
+/// Dependency sources are read-only ([`dependency_caches`]): Cargo's
+/// `registry` and `git` folders and Go's module cache. A build that needs a
+/// dependency not yet unpacked there fails; the user runs `cargo fetch` or
+/// `go mod download` in their own shell ([`dependency_cache_hint`]).
 ///
 /// No toolchain install folder (`~/.rustup`, `GOPATH/bin`, npm's global
 /// prefix) or `bin` folder is included, because the programs in them run
@@ -245,27 +253,46 @@ fn npm_cache(env: Env<'_>) -> Option<PathBuf> {
         .or_else(|| env("HOME").map(|home| PathBuf::from(home).join(".npm")))
 }
 
+/// Go's module cache: `GOMODCACHE`, or `pkg/mod` in the first `GOPATH`
+/// entry (`~/go` by default).
+fn go_module_cache(env: Env<'_>) -> Option<PathBuf> {
+    env("GOMODCACHE").map(PathBuf::from).or_else(|| {
+        env("GOPATH")
+            .and_then(|value| std::env::split_paths(&value).next())
+            .or_else(|| env("HOME").map(|home| PathBuf::from(home).join("go")))
+            .map(|gopath| gopath.join("pkg").join("mod"))
+    })
+}
+
+/// Folders holding dependency sources that sandboxed commands may read but
+/// not write, each with the command that fills it from the user's own
+/// shell: Cargo's `registry` and `git` folders (`cargo fetch` downloads and
+/// unpacks) and Go's module cache (`go mod download` downloads and
+/// extracts). Go, like Cargo, reuses a cached archive without hashing it
+/// again, so its download cache is read-only as well, not only the
+/// extracted modules.
+fn dependency_caches(env: Env<'_>) -> Vec<(PathBuf, &'static str)> {
+    let mut caches = Vec::new();
+    if let Some(cargo) = cargo_home(env) {
+        caches.extend(
+            CARGO_SOURCE_DIRS
+                .iter()
+                .map(|name| (cargo.join(name), "cargo fetch")),
+        );
+    }
+    caches.extend(go_module_cache(env).map(|cache| (cache, "go mod download")));
+    caches.retain(|(cache, _)| cache.is_absolute());
+    caches
+}
+
 /// Cache folders and lock files builds write, whether or not they exist.
 fn toolchain_cache_paths(env: Env<'_>) -> Vec<PathBuf> {
     let home = env("HOME").map(PathBuf::from);
     let mut paths = Vec::new();
     if let Some(cargo) = cargo_home(env) {
-        paths.extend(
-            CARGO_DIRS
-                .iter()
-                .chain(CARGO_LOCK_FILES)
-                .map(|name| cargo.join(name)),
-        );
+        paths.extend(CARGO_LOCK_FILES.iter().map(|name| cargo.join(name)));
     }
-    // Go: the module cache and the build cache, never `GOPATH/bin`.
-    let gopath = env("GOPATH")
-        .and_then(|value| std::env::split_paths(&value).next())
-        .or_else(|| home.as_ref().map(|home| home.join("go")));
-    paths.extend(
-        env("GOMODCACHE")
-            .map(PathBuf::from)
-            .or_else(|| gopath.map(|gopath| gopath.join("pkg").join("mod"))),
-    );
+    // Go: the build cache. Not the module cache, and never `GOPATH/bin`.
     paths.extend(env("GOCACHE").map(PathBuf::from));
     paths.extend(env("XDG_CACHE_HOME").map(PathBuf::from));
     paths.extend(home.as_ref().map(|home| home.join(".cache")));
@@ -301,13 +328,14 @@ fn drop_path_overlaps(paths: Vec<PathBuf>, on_path: &[PathBuf]) -> (Vec<PathBuf>
     })
 }
 
-/// Creates the folders and empty lock files in Cargo's home and npm's cache
-/// that sandboxed builds write (`registry`, `git`, `.package-cache`,
+/// Creates the empty lock files in Cargo's home and the folders in npm's
+/// cache that sandboxed builds write (`.package-cache`,
 /// `.package-cache-mutate`, `.global-cache`, `_cacache`, `_logs`), as Cargo
-/// and npm would themselves. The sandbox can write
-/// these but not the folders around them, so they must exist before a
-/// sandboxed command starts. Homes that do not exist are left alone, and
-/// existing files are not changed. Runs once per process.
+/// and npm would themselves. The sandbox can write these but not the
+/// folders around them, so they must exist before a sandboxed command
+/// starts. Homes that do not exist are left alone, existing files are not
+/// changed, and nothing is created in the dependency caches. Runs once per
+/// process.
 pub fn prepare_toolchain_caches() {
     static PREPARED: std::sync::Once = std::sync::Once::new();
     PREPARED.call_once(|| prepare_toolchain_caches_with(&|name| std::env::var_os(name)));
@@ -315,9 +343,6 @@ pub fn prepare_toolchain_caches() {
 
 fn prepare_toolchain_caches_with(env: Env<'_>) {
     if let Some(cargo) = cargo_home(env).filter(|cargo| cargo.is_dir()) {
-        for name in CARGO_DIRS {
-            let _ = std::fs::create_dir_all(cargo.join(name));
-        }
         for name in CARGO_LOCK_FILES {
             let _ = std::fs::OpenOptions::new()
                 .append(true)
@@ -354,29 +379,82 @@ pub fn sandboxed_command(
     command
 }
 
-/// Whether a failure looks like a write the sandbox refused.
+/// Whether a failure looks like a write the sandbox refused. Case is
+/// ignored: Go spells these errors in lower case.
 #[must_use]
 pub fn looks_blocked(stderr: &str) -> bool {
+    let stderr = stderr.to_ascii_lowercase();
     [
-        "Permission denied",
-        "Read-only file system",
-        "Operation not permitted",
+        "permission denied",
+        "read-only file system",
+        "operation not permitted",
     ]
     .iter()
     .any(|message| stderr.contains(message))
 }
 
-/// Paths inside the workspace that agent commands must not change: the
-/// project's `.crumb` folder, which holds Crumb's settings. Crumb writes its
-/// own state there from its own process, never from an agent command.
+/// Folder names that mark a dependency cache in an error message, for when
+/// the tool names a cache Crumb did not derive from the environment (for
+/// example one set with `go env -w`).
+const DEPENDENCY_CACHE_MARKERS: &[(&str, &str)] = &[
+    ("/registry/src/", "cargo fetch"),
+    ("/registry/cache/", "cargo fetch"),
+    ("/registry/index/", "cargo fetch"),
+    ("/git/checkouts/", "cargo fetch"),
+    ("/git/db/", "cargo fetch"),
+    ("/pkg/mod/", "go mod download"),
+];
+
+/// A note for a failure whose output shows a refused write in a dependency
+/// cache, naming the command that unpacks dependencies from the user's own
+/// shell. Added after the general sandbox hint.
+#[must_use]
+pub fn dependency_cache_hint(output: &str) -> Option<String> {
+    dependency_cache_hint_with(output, &|name| std::env::var_os(name))
+}
+
+fn dependency_cache_hint_with(output: &str, env: Env<'_>) -> Option<String> {
+    if !looks_blocked(output) {
+        return None;
+    }
+    let caches = dependency_caches(env);
+    let command = caches
+        .iter()
+        .find(|(cache, _)| output.contains(&*cache.to_string_lossy()))
+        .map(|(_, command)| *command)
+        .or_else(|| {
+            DEPENDENCY_CACHE_MARKERS
+                .iter()
+                .find(|(marker, _)| output.contains(marker))
+                .map(|(_, command)| *command)
+        })?;
+    Some(format!(
+        "New dependencies must be unpacked outside the sandbox: run `{command}` in your own \
+         terminal, then try again. (Tell the user this; the sandbox cannot write dependency \
+         caches, and retrying with run_shell will fail the same way.)"
+    ))
+}
+
+/// Paths that agent commands must not change even when they lie inside a
+/// writable path: the project's `.crumb` folder, which holds Crumb's
+/// settings (Crumb writes its own state there from its own process, never
+/// from an agent command), and the dependency caches
+/// ([`dependency_caches`]), in case one lies inside a writable cache folder.
 ///
 /// Only the macOS Seatbelt profile enforces this. Landlock only grants
-/// access, so a folder below the writable workspace cannot be made read-only
-/// again; on Linux Crumb instead notices changes to its settings made during
-/// a turn and does not apply them without the user's confirmation.
+/// access, so a folder below a writable path cannot be made read-only
+/// again. On Linux Crumb instead notices changes to its settings made during
+/// a turn and does not apply them without the user's confirmation; a
+/// dependency cache placed inside a writable folder stays writable there.
 #[must_use]
 pub fn read_only_paths(workspace: &Path) -> Vec<PathBuf> {
-    vec![workspace.join(".crumb")]
+    let mut paths = vec![workspace.join(".crumb")];
+    paths.extend(
+        dependency_caches(&|name| std::env::var_os(name))
+            .into_iter()
+            .map(|(cache, _)| cache),
+    );
+    paths
 }
 
 /// Arguments for `launcher` that run `program args…` inside the sandbox.
@@ -662,6 +740,27 @@ mod tests {
         assert!(paths.iter().all(|path| path.exists()));
     }
 
+    /// `writable` without the temporary folder that holds the fake home
+    /// (`/tmp` on Linux). That folder is writable on purpose, and would hide
+    /// whether the toolchain grants themselves expose the home; a real home
+    /// does not live inside it.
+    fn outside_temp(writable: Vec<PathBuf>, home: &Path) -> Vec<PathBuf> {
+        let temp = [
+            std::env::temp_dir(),
+            PathBuf::from("/tmp"),
+            PathBuf::from("/var/tmp"),
+        ];
+        writable
+            .into_iter()
+            .filter(|path| {
+                let fake_home_temp = temp.contains(path)
+                    && (home.starts_with(path)
+                        || std::fs::canonicalize(path).is_ok_and(|real| home.starts_with(real)));
+                !fake_home_temp
+            })
+            .collect()
+    }
+
     /// A home folder with Cargo, rustup, npm, Go and `~/.local/bin` laid out
     /// as their installers leave them.
     fn fake_toolchain_home() -> (tempfile::TempDir, PathBuf) {
@@ -673,13 +772,24 @@ mod tests {
             ".rustup/downloads",
             ".npm/_npx",
             "go/bin",
-            "go/pkg/mod",
+            "go/pkg/mod/cache/download/example.com/x/@v",
+            "go/pkg/mod/example.com/x@v1.0.0",
+            ".cargo/registry/index/index.crates.io-1",
+            ".cargo/registry/cache/index.crates.io-1",
+            ".cargo/registry/src/index.crates.io-1/x-1.0.0",
+            ".cargo/git/db/x-1",
+            ".cargo/git/checkouts/x-1/abc",
             ".local/bin",
             ".cache/pip",
         ] {
             std::fs::create_dir_all(home.join(folder)).expect("folder");
         }
         std::fs::write(home.join(".cargo/env"), "# env").expect("env");
+        std::fs::write(
+            home.join(".cargo/registry/src/index.crates.io-1/x-1.0.0/build.rs"),
+            "fn main() {}",
+        )
+        .expect("build script");
         (directory, home)
     }
 
@@ -708,12 +818,9 @@ mod tests {
         let (writable, dropped) = split_writable_paths(workspace.path(), &env);
 
         for expected in [
-            home.join(".cargo/registry"),
-            home.join(".cargo/git"),
             home.join(".cargo/.package-cache"),
             home.join(".cargo/.package-cache-mutate"),
             home.join(".cargo/.global-cache"),
-            home.join("go/pkg/mod"),
             home.join(".cache"),
             home.join(".npm/_cacache"),
             home.join(".npm/_logs"),
@@ -782,10 +889,11 @@ mod tests {
         let (_directory, home) = fake_toolchain_home();
         let workspace = tempfile::tempdir().expect("workspace");
         std::fs::create_dir_all(home.join(".cache/tool/bin")).expect("tool");
-        std::fs::create_dir_all(home.join(".cargo/git")).expect("git");
+        std::fs::create_dir_all(home.join(".npm/_cacache")).expect("npm cache");
+        std::fs::create_dir_all(home.join(".npm/_logs")).expect("npm logs");
         // A link on PATH that leads into a cache is resolved.
         #[cfg(unix)]
-        std::os::unix::fs::symlink(home.join(".cargo/git"), home.join("linked")).expect("link");
+        std::os::unix::fs::symlink(home.join(".npm/_cacache"), home.join("linked")).expect("link");
         let on_path = vec![
             // Inside a writable cache: the cache is dropped.
             home.join(".cache/tool/bin"),
@@ -800,11 +908,11 @@ mod tests {
         assert!(!writable.contains(&home.join(".cache")));
         #[cfg(unix)]
         {
-            assert!(dropped.contains(&home.join(".cargo/git")), "{dropped:?}");
-            assert!(!writable.contains(&home.join(".cargo/git")));
+            assert!(dropped.contains(&home.join(".npm/_cacache")), "{dropped:?}");
+            assert!(!writable.contains(&home.join(".npm/_cacache")));
         }
         assert!(writable.contains(&workspace.path().to_path_buf()));
-        assert!(writable.contains(&home.join("go/pkg/mod")));
+        assert!(writable.contains(&home.join(".npm/_logs")));
     }
 
     #[test]
@@ -819,8 +927,11 @@ mod tests {
         std::fs::create_dir_all(home.join(".cargo")).expect("cargo");
         std::fs::write(home.join(".cargo/.global-cache"), "data").expect("tracker");
         prepare_toolchain_caches_with(&env);
-        assert!(home.join(".cargo/registry").is_dir());
         assert!(home.join(".cargo/.package-cache").is_file());
+        assert!(
+            !home.join(".cargo/registry").exists() && !home.join(".cargo/git").exists(),
+            "nothing is created in the dependency caches"
+        );
         assert_eq!(
             std::fs::read_to_string(home.join(".cargo/.global-cache")).expect("tracker"),
             "data",
@@ -837,10 +948,36 @@ mod tests {
         let env = fake_env(&home, &[home.join(".cargo/bin")]);
         prepare_toolchain_caches_with(&env);
         let (writable, _) = split_writable_paths(workspace.path(), &env);
-        let profile = seatbelt_profile(&writable, &[], &[]);
+        let read_only = dependency_caches(&env)
+            .into_iter()
+            .map(|(cache, _)| cache)
+            .collect::<Vec<_>>();
+        let profile = seatbelt_profile(&writable, &read_only, &[]);
         let subpath = |path: &Path| format!("(subpath \"{}\")", path.display());
-        assert!(profile.contains(&subpath(&home.join(".cargo/registry"))));
-        assert!(profile.contains(&subpath(&home.join(".cargo/.package-cache"))));
+        // The allow rule comes first; the deny rule after it wins.
+        let deny = profile
+            .match_indices("(deny file-write*")
+            .nth(1)
+            .map(|(index, _)| index)
+            .expect("deny rule for dependency caches");
+        let (allow_rule, deny_rule) = profile.split_at(deny);
+        assert!(allow_rule.contains(&subpath(&home.join(".cargo/.package-cache"))));
+        for source in [
+            home.join(".cargo/registry"),
+            home.join(".cargo/git"),
+            home.join("go/pkg/mod"),
+        ] {
+            assert!(
+                !allow_rule.contains(&subpath(&source)),
+                "{}",
+                source.display()
+            );
+            assert!(
+                deny_rule.contains(&subpath(&source)),
+                "{}",
+                source.display()
+            );
+        }
         for denied in [
             home.join(".cargo"),
             home.join(".cargo/bin"),
@@ -872,13 +1009,7 @@ mod tests {
                 .is_ok();
             (
                 enforced,
-                [
-                    write(".cargo/registry/index-entry"),
-                    write(".cargo/git/checkout"),
-                    write(".npm/_cacache/content"),
-                    write("go/pkg/mod/module"),
-                    open_lock,
-                ],
+                [write(".npm/_cacache/content"), open_lock],
                 [
                     write(".cargo/bin/cargo"),
                     write(".cargo/config.toml"),
@@ -896,11 +1027,141 @@ mod tests {
         if !enforced {
             return;
         }
-        assert_eq!(allowed, [true; 5], "cache writes and the Cargo lock work");
+        assert_eq!(allowed, [true; 2], "cache writes and the Cargo lock work");
         assert_eq!(
             refused, [false; 7],
             "bin and install folders stay read-only"
         );
+    }
+
+    #[test]
+    fn dependency_sources_are_readable_but_not_writable() {
+        let (_directory, home) = fake_toolchain_home();
+        let workspace = tempfile::tempdir().expect("workspace");
+        let env = fake_env(&home, &[]);
+        prepare_toolchain_caches_with(&env);
+        let writable = outside_temp(split_writable_paths(workspace.path(), &env).0, &home);
+        let caches = dependency_caches(&env);
+        let cache_paths = caches.iter().map(|(cache, _)| cache).collect::<Vec<_>>();
+        assert_eq!(
+            cache_paths,
+            [
+                &home.join(".cargo/registry"),
+                &home.join(".cargo/git"),
+                &home.join("go/pkg/mod"),
+            ]
+        );
+        assert_eq!(
+            caches
+                .iter()
+                .map(|(_, command)| *command)
+                .collect::<Vec<_>>(),
+            ["cargo fetch", "cargo fetch", "go mod download"]
+        );
+        for source in [
+            ".cargo/registry/src/index.crates.io-1/x-1.0.0/build.rs",
+            ".cargo/registry/cache/index.crates.io-1",
+            ".cargo/registry/index/index.crates.io-1",
+            ".cargo/git/checkouts/x-1/abc",
+            ".cargo/git/db/x-1",
+            "go/pkg/mod/example.com/x@v1.0.0",
+            "go/pkg/mod/cache/download/example.com/x/@v",
+        ] {
+            let source = home.join(source);
+            assert!(
+                !writable.iter().any(|path| source.starts_with(path)),
+                "{} is writable",
+                source.display()
+            );
+        }
+        // A module cache set apart from GOPATH is found too.
+        let modules = home.join("modules");
+        let custom = |name: &str| match name {
+            "GOMODCACHE" => Some(modules.clone().into_os_string()),
+            _ => env(name),
+        };
+        assert!(
+            dependency_caches(&custom)
+                .iter()
+                .any(|(cache, _)| cache == &modules)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn landlock_keeps_dependency_sources_read_only() {
+        let (_directory, home) = fake_toolchain_home();
+        let workspace = tempfile::tempdir().expect("workspace");
+        let env = fake_env(&home, &[]);
+        prepare_toolchain_caches_with(&env);
+        let writable = outside_temp(split_writable_paths(workspace.path(), &env).0, &home);
+        let build_script = ".cargo/registry/src/index.crates.io-1/x-1.0.0/build.rs";
+        let result = std::thread::spawn(move || {
+            let enforced = restrict_current_thread(&writable, &[]).expect("ruleset");
+            let write = |relative: &str| std::fs::write(home.join(relative), "x").is_ok();
+            (
+                enforced,
+                std::fs::read_to_string(home.join(build_script)).ok(),
+                [
+                    write(build_script),
+                    write(".cargo/registry/src/index.crates.io-1/y-1.0.0"),
+                    write(".cargo/registry/cache/index.crates.io-1/x-1.0.0.crate"),
+                    write(".cargo/registry/index/index.crates.io-1/config.json"),
+                    write(".cargo/git/checkouts/x-1/abc/build.rs"),
+                    write(".cargo/git/db/x-1/config"),
+                    write("go/pkg/mod/example.com/x@v1.0.0/x.go"),
+                    write("go/pkg/mod/cache/download/example.com/x/@v/v1.0.0.zip"),
+                ],
+            )
+        })
+        .join()
+        .expect("thread");
+        let (enforced, read, refused) = result;
+        if !enforced {
+            return;
+        }
+        assert_eq!(
+            read.as_deref(),
+            Some("fn main() {}"),
+            "sources stay readable"
+        );
+        assert_eq!(refused, [false; 8], "dependency sources stay read-only");
+    }
+
+    #[test]
+    fn refused_writes_in_dependency_caches_name_the_unpack_command() {
+        let home = PathBuf::from("/home/me");
+        let env = fake_env(&home, &[]);
+        let cargo = "error: failed to open `/home/me/.cargo/registry/src/index.crates.io-1/\
+                     x-1.0.0/.cargo-ok`\n\nCaused by:\n  Permission denied (os error 13)";
+        let hint = dependency_cache_hint_with(cargo, &env).expect("cargo hint");
+        assert_eq!(
+            hint,
+            "New dependencies must be unpacked outside the sandbox: run `cargo fetch` in your \
+             own terminal, then try again. (Tell the user this; the sandbox cannot write \
+             dependency caches, and retrying with run_shell will fail the same way.)"
+        );
+        let git = "failed to create directory `/home/me/.cargo/git/checkouts/x-1`: \
+                   Permission denied (os error 13)";
+        assert!(dependency_cache_hint_with(git, &env).is_some_and(|h| h.contains("cargo fetch")));
+        // Go spells the error in lower case.
+        let go = "go: example.com/x@v1.0.0: mkdir /home/me/go/pkg/mod/cache/download/\
+                  example.com/x/@v: permission denied";
+        assert!(looks_blocked(go));
+        assert!(
+            dependency_cache_hint_with(go, &env).is_some_and(|h| h.contains("go mod download"))
+        );
+        // A cache Crumb did not derive from the environment is still recognised.
+        let elsewhere = "mkdir /srv/gopath/pkg/mod/example.com: permission denied";
+        assert!(
+            dependency_cache_hint_with(elsewhere, &env)
+                .is_some_and(|h| h.contains("go mod download"))
+        );
+        // Other refused writes, and ordinary failures in a cache path, get no hint.
+        let other = "error: failed to open `/home/me/.rustup/tmp/x`: Permission denied";
+        assert_eq!(dependency_cache_hint_with(other, &env), None);
+        let compile = "error[E0308]: mismatched types\n --> /home/me/.cargo/registry/src/x/lib.rs";
+        assert_eq!(dependency_cache_hint_with(compile, &env), None);
     }
 
     #[cfg(target_os = "linux")]
@@ -1069,10 +1330,18 @@ mod tests {
             &[],
         );
         let allow = profile.find("(allow file-write*").expect("allow rule");
-        let deny = profile
-            .find("(deny file-write*\n    (subpath \"/nonexistent-crumb-workspace/.crumb\")")
+        // The deny rule also lists the dependency caches, sorted with it.
+        let deny = profile[allow..]
+            .find("(deny file-write*\n")
+            .map(|index| index + allow)
+            .expect("deny rule after the allow rule");
+        let settings = profile
+            .find("(subpath \"/nonexistent-crumb-workspace/.crumb\")")
             .expect("deny rule for the settings folder");
-        assert!(deny > allow, "the deny rule must come after the allow rule");
+        assert!(
+            settings > deny,
+            "the settings folder must be in the deny rule after the allow rule"
+        );
     }
 
     #[cfg(target_os = "macos")]
