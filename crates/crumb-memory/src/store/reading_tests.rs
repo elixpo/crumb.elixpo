@@ -234,7 +234,7 @@ fn recall_returns_quoted_bodies_with_the_guidance_notice() {
 
     let result = memory.recall_ids(&[id.clone(), id.clone()]);
     assert!(!result.is_error);
-    assert_eq!(result.ids, [id.clone()]);
+    assert_eq!(result.ids, std::slice::from_ref(&id));
     assert!(result.text.starts_with(MEMORY_GUIDANCE));
     assert!(
         result
@@ -308,7 +308,7 @@ fn a_query_returns_matching_summaries_of_one_type() {
     assert!(!all.is_error);
     assert!(all.text.contains(&decision) && all.text.contains(&thread));
     assert!(!all.text.contains("Decision body text"));
-    assert!(all.ids.is_empty());
+    assert_eq!(all.ids, Vec::<String>::new());
 
     let decisions = memory.recall_query("discord relay", Some(EntryType::Decision));
     assert!(decisions.text.contains(&decision));
