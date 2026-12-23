@@ -8,6 +8,9 @@
 //!   second. Clients that never ask get none.
 //! - `_crumb/stop {"id"}` stops an item one of the connection's sessions
 //!   started.
+//! - `_crumb/running_output {"id"}` returns `{"text"}`: an item's
+//!   transcript or output, secrets redacted, for an item on the
+//!   connection's board.
 //!
 //! `initialize` advertises them under
 //! `agentCapabilities._meta["com.elixpo.crumb/running"]`.
@@ -25,6 +28,7 @@ pub(crate) const CAPABILITY: &str = "com.elixpo.crumb/running";
 pub(crate) const RUNNING: &str = "_crumb/running";
 pub(crate) const RUNNING_CHANGED: &str = "_crumb/running_changed";
 pub(crate) const STOP: &str = "_crumb/stop";
+pub(crate) const OUTPUT: &str = "_crumb/running_output";
 /// The snapshot is checked, and a change sent, at most this often.
 pub(crate) const INTERVAL: Duration = Duration::from_millis(500);
 
@@ -36,7 +40,7 @@ pub(crate) fn capability_meta() -> Map<String, Value> {
         CAPABILITY.to_owned(),
         json!({
             "version": 1,
-            "methods": [RUNNING, STOP],
+            "methods": [RUNNING, STOP, OUTPUT],
             "notifications": [RUNNING_CHANGED],
         }),
     );
@@ -106,22 +110,30 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
                 Some(Ok(snapshot_params(&snapshot)))
             }
             STOP => Some(self.stop_running(params)),
+            OUTPUT => Some(self.running_output(params)),
             _ => None,
         }
     }
 
     fn stop_running(&mut self, params: &Value) -> Result<Value, (i64, String)> {
-        let id = params
-            .get("id")
-            .and_then(Value::as_str)
-            .filter(|id| !id.is_empty())
-            .ok_or_else(|| (INVALID_PARAMS, "id is required".to_owned()))?;
+        let id = id_param(params)?;
         self.backend
             .running()
             .stop_owned(id, &self.backend.session_ids())
             .map_err(|error| (INVALID_PARAMS, format!("{error:#}")))?;
         self.running.recheck();
         Ok(json!({}))
+    }
+
+    /// Only items on this connection's board are read: its sessions' and its
+    /// workspaces' local jobs.
+    fn running_output(&self, params: &Value) -> Result<Value, (i64, String)> {
+        let id = id_param(params)?;
+        self.backend
+            .running()
+            .output(id)
+            .map(|text| json!({"text": text}))
+            .ok_or_else(|| (INVALID_PARAMS, format!("nothing running has the id `{id}`")))
     }
 
     /// Sends `_crumb/running_changed` when it is due.
@@ -136,6 +148,14 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
             "params": snapshot_params(&snapshot),
         }))
     }
+}
+
+fn id_param(params: &Value) -> Result<&str, (i64, String)> {
+    params
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| (INVALID_PARAMS, "id is required".to_owned()))
 }
 
 #[cfg(test)]

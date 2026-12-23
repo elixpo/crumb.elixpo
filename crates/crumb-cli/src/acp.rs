@@ -1911,7 +1911,10 @@ mod tests {
         let result = initialize_result(&json!({"protocolVersion": 1}));
         let running = &result["agentCapabilities"]["_meta"]["com.elixpo.crumb/running"];
         assert_eq!(running["version"], 1);
-        assert_eq!(running["methods"], json!(["_crumb/running", "_crumb/stop"]));
+        assert_eq!(
+            running["methods"],
+            json!(["_crumb/running", "_crumb/stop", "_crumb/running_output"])
+        );
         assert_eq!(running["notifications"], json!(["_crumb/running_changed"]));
     }
 
@@ -1937,6 +1940,11 @@ mod tests {
             "{refused}"
         );
         editor.request(3, "_crumb/stop", json!({}));
+        assert_eq!(editor.next()["error"]["code"], INVALID_PARAMS);
+
+        editor.request(5, "_crumb/running_output", json!({"id": "agent:theirs"}));
+        assert_eq!(editor.next()["result"]["text"], "output of agent:theirs");
+        editor.request(6, "_crumb/running_output", json!({"id": "agent:gone"}));
         assert_eq!(editor.next()["error"]["code"], INVALID_PARAMS);
 
         editor.request(4, "_crumb/stop", json!({"id": "agent:mine"}));
