@@ -5617,8 +5617,8 @@ fn render_usage_activity(
 /// Most diff rows kept in an edit's transcript block.
 const MAX_TRANSCRIPT_DIFF_ROWS: usize = 400;
 
-/// The diff of a finished `write_file` or `edit_file` call, from the review
-/// checkpoint its output names, as a transcript block body.
+/// The diff of a finished `write_file`, `edit_file` or `notebook_edit` call,
+/// from the review checkpoint its output names, as a transcript block body.
 fn edit_diff_body(
     renderer: Renderer,
     workspace: &Path,
@@ -6159,8 +6159,9 @@ fn approval_prompt_for_request(
     )
 }
 
-/// The path and diff of a `write_file` or `edit_file` call, computed by the
-/// runtime from its arguments and the file on disk, never from model text.
+/// The path and diff of a `write_file`, `edit_file` or `notebook_edit` call,
+/// computed by the runtime from its arguments and the file on disk, never
+/// from model text.
 /// The diff is left out when the file is binary, too large or sensitive.
 fn edit_approval_preview(
     renderer: Renderer,
@@ -6173,7 +6174,11 @@ fn edit_approval_preview(
     }
     let preview = acp::diff::preview(workspace, tool, arguments)?;
     let path = single_line(&preview.relative.display().to_string(), 256);
-    let Some((old_text, new_text)) = preview.texts else {
+    // A notebook shows as cells, so the diff reads as source, not JSON.
+    let texts = preview
+        .texts
+        .map(|texts| acp::diff::readable(&preview.relative, texts));
+    let Some((old_text, new_text)) = texts else {
         return Some((
             format!("write {path} · no preview: binary, too large or sensitive"),
             None,
@@ -7260,6 +7265,7 @@ fn visible_tool_activity(name: &str, detail: Option<&str>) -> String {
             format!("Running outside the sandbox · $ {command}")
         }
         ("write_file", Some(path)) => format!("Editing file · {path}"),
+        ("notebook_edit", Some(path)) => format!("Editing notebook · {path}"),
         ("web_search", Some(query)) => format!("Searching web · {query}"),
         ("jev_decide", _) => "Asking Jev to weigh the options".to_owned(),
         ("web_fetch", Some(url)) => format!("Fetching page · {url}"),
@@ -7301,6 +7307,8 @@ fn finished_tool_activity(
         ("github_write", false) => "GitHub post failed",
         ("write_file", true) => "Edited file",
         ("write_file", false) => "Edit failed",
+        ("notebook_edit", true) => "Edited notebook",
+        ("notebook_edit", false) => "Notebook edit failed",
         ("list_peer_agents", true) => "Listed peer agents",
         ("list_peer_agents", false) => "Peer discovery failed",
         ("send_peer_message", true) => "Sent to peer",
@@ -9305,6 +9313,7 @@ fn show_agent_tools(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
         ("search_code", "workspace read", true),
         ("update_tasks", "task list", true),
         ("write_file", "workspace write", true),
+        ("notebook_edit", "workspace write", true),
         ("run_disposable", "one-shot process", true),
         ("run_shell", "workspace process", true),
         ("start_background", "background process", true),
@@ -18240,6 +18249,7 @@ mod tests {
             ("edit_file", RiskClass::WriteWorkspace),
             ("github_issue", RiskClass::NetworkAccess),
             ("list_directory", RiskClass::ReadOnly),
+            ("notebook_edit", RiskClass::WriteWorkspace),
             ("read_file", RiskClass::ReadOnly),
             ("run_disposable", RiskClass::ProcessExecution),
             ("run_shell", RiskClass::ProcessExecution),

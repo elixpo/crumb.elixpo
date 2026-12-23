@@ -1834,6 +1834,7 @@ mod tests {
         assert_eq!(tool_kind("web_fetch"), "fetch");
         assert_eq!(tool_kind("run_command"), "execute");
         assert_eq!(tool_kind("write_file"), "edit");
+        assert_eq!(tool_kind("notebook_edit"), "edit");
         assert_eq!(tool_kind("read_file"), "read");
     }
 

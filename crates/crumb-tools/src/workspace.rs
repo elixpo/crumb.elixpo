@@ -11,12 +11,16 @@ use crumb_agent::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::notebook::{self, is_notebook};
 use crate::{CheckpointStore, TurnCheckpoints, bounded_text};
 
 const READ_FILE: &str = "read_file";
 const LIST_DIRECTORY: &str = "list_directory";
 const WRITE_FILE: &str = "write_file";
 const EDIT_FILE: &str = "edit_file";
+const NOTEBOOK_EDIT: &str = "notebook_edit";
+/// The largest notebook parsed for the cell view; larger ones read as text.
+const MAX_NOTEBOOK_VIEW_SOURCE: u64 = 32 * 1024 * 1024;
 static NEXT_WRITE: AtomicU64 = AtomicU64::new(0);
 
 /// Runtime ceilings for workspace read tools.
@@ -96,8 +100,8 @@ pub fn register_workspace_write_tool(
     register_workspace_write_tool_with_rewind(host, workspace, limits, TurnCheckpoints::default())
 }
 
-/// Registers the write and edit tools, also saving each file's previous
-/// content into `turns` while an agent turn is recording.
+/// Registers the write, edit and notebook edit tools, also saving each
+/// file's previous content into `turns` while an agent turn is recording.
 ///
 /// # Errors
 ///
@@ -134,7 +138,10 @@ pub fn register_workspace_write_tool_with_dirs(
     let root = fs::canonicalize(workspace)
         .with_context(|| format!("failed to resolve workspace `{}`", workspace.display()))?;
     let checkpoints = CheckpointStore::new(&root, limits.max_file_bytes)?;
-    if host.descriptor(WRITE_FILE).is_some() || host.descriptor(EDIT_FILE).is_some() {
+    if [WRITE_FILE, EDIT_FILE, NOTEBOOK_EDIT]
+        .iter()
+        .any(|name| host.descriptor(name).is_some())
+    {
         bail!("workspace write tool is already registered");
     }
     let added = added_directories(additional)
@@ -159,12 +166,22 @@ pub fn register_workspace_write_tool_with_dirs(
     host.register(
         edit_descriptor(),
         Arc::new(EditFile {
+            root: root.clone(),
+            added: Arc::clone(&added),
+            limits,
+            checkpoints: checkpoints.clone(),
+            turns: turns.clone(),
+        }),
+    )?;
+    host.register(
+        notebook_edit_descriptor(),
+        Arc::new(NotebookEditTool(EditFile {
             root,
             added,
             limits,
             checkpoints,
             turns,
-        }),
+        })),
     )
 }
 
@@ -263,6 +280,15 @@ fn read_file(
     if !resolved.is_file() {
         bail!("path is not a regular file");
     }
+    let raw = optional_bool(arguments, "raw")?.unwrap_or(false);
+    if offset == 0
+        && !raw
+        && is_notebook(path)
+        && let Some(output) = notebook_output(&resolved, path, limit)
+    {
+        ensure_active(cancellation)?;
+        return Ok(output);
+    }
     let mut file = File::open(&resolved).with_context(|| format!("failed to open `{path}`"))?;
     let first_line =
         line_number_at(&mut file, offset).with_context(|| format!("failed to read `{path}`"))?;
@@ -306,6 +332,28 @@ fn read_file(
         ),
         boundary.limits.max_output_bytes,
     )))
+}
+
+/// A notebook shown cell by cell within `limit` bytes, or `None` to read it
+/// as text: too large to parse, or not an nbformat 4 notebook.
+fn notebook_output(resolved: &Path, path: &str, limit: usize) -> Option<ToolOutput> {
+    const TRUNCATED: &str = "\n[output truncated: later cells are not shown; read the JSON \
+                             with raw: true and offset_bytes]";
+    if fs::metadata(resolved).ok()?.len() > MAX_NOTEBOOK_VIEW_SOURCE {
+        return None;
+    }
+    let text = fs::read_to_string(resolved).ok()?;
+    let view = notebook::notebook_view(&text)?;
+    let output = format!(
+        "path: {path}\nshown as cells; edit them with notebook_edit, or read the JSON with \
+         raw: true\n{view}"
+    );
+    if output.len() <= limit {
+        return Some(ToolOutput::text(output));
+    }
+    let mut shortened = bounded_text(output, limit.saturating_sub(TRUNCATED.len()));
+    shortened.push_str(TRUNCATED);
+    Some(ToolOutput::text(bounded_text(shortened, limit)))
 }
 
 /// The 1-based number of the line containing byte `offset`.
@@ -357,6 +405,20 @@ struct EditFile {
 impl ToolHandler for WriteFile {
     fn call(&self, arguments: &Value, cancellation: &CancellationToken) -> Result<ToolOutput> {
         match write_file(self, arguments, cancellation) {
+            Ok(output) => Ok(output),
+            Err(error) if cancellation.is_cancelled() => Err(error),
+            Err(error) => Ok(ToolOutput::error(error.to_string())),
+        }
+    }
+}
+
+/// `notebook_edit`: one cell replaced, inserted or deleted, with the same
+/// workspace confinement and checkpoints as `edit_file`.
+struct NotebookEditTool(EditFile);
+
+impl ToolHandler for NotebookEditTool {
+    fn call(&self, arguments: &Value, cancellation: &CancellationToken) -> Result<ToolOutput> {
+        match notebook_edit(&self.0, arguments, cancellation) {
             Ok(output) => Ok(output),
             Err(error) if cancellation.is_cancelled() => Err(error),
             Err(error) => Ok(ToolOutput::error(error.to_string())),
@@ -510,6 +572,67 @@ fn edit_file(
             "replacements": 1,
             "before_sha256": before_sha256,
             "after_sha256": after_sha256,
+            "checkpoint": checkpoint.id
+        })),
+        is_error: false,
+    })
+}
+
+fn notebook_edit(
+    tool: &EditFile,
+    arguments: &Value,
+    cancellation: &CancellationToken,
+) -> Result<ToolOutput> {
+    ensure_active(cancellation)?;
+    let requested = string_argument(arguments, "path")?;
+    if !is_notebook(requested) {
+        bail!("notebook_edit only edits .ipynb files; use edit_file for other files");
+    }
+    let destination = resolve_destination(&tool.root, &tool.checkpoints, &tool.added, requested)?;
+    let (relative, target) = (&destination.relative, &destination.target);
+    let before = read_optional_bounded(target, tool.limits.max_file_bytes)?
+        .with_context(|| format!("notebook `{requested}` does not exist"))?;
+    let before_text = std::str::from_utf8(&before)
+        .with_context(|| format!("notebook `{requested}` is not valid UTF-8"))?;
+    let edit = notebook::edit_notebook(before_text, arguments)?;
+    if edit.text.len() > tool.limits.max_file_bytes {
+        bail!("edited notebook exceeds the configured write limit");
+    }
+    if edit.text.as_bytes() == before {
+        bail!("edit does not change the notebook");
+    }
+
+    destination
+        .checkpoints
+        .validate_edit(relative, Some(&before), edit.text.as_bytes())?;
+    ensure_active(cancellation)?;
+    ensure_preimage_unchanged(target, &before)?;
+    tool.turns
+        .before_write(destination.root, relative, Some(&before))?;
+    let checkpoint = install_checkpointed_write(
+        target,
+        relative,
+        Some(&before),
+        edit.text.as_bytes(),
+        destination.checkpoints,
+        cancellation,
+    )?;
+    tool.turns
+        .after_write(destination.root, relative, edit.text.as_bytes());
+    let (additions, deletions) = line_change_counts(Some(&before), edit.text.as_bytes());
+    Ok(ToolOutput {
+        text: format!(
+            "{} in {} (+{additions} -{deletions})\ncheckpoint: {}",
+            edit.summary,
+            destination.shown.display(),
+            checkpoint.id
+        ),
+        structured: Some(json!({
+            "path": destination.shown,
+            "bytes": edit.text.len(),
+            "additions": additions,
+            "deletions": deletions,
+            "cell_index": edit.cell_index,
             "checkpoint": checkpoint.id
         })),
         is_error: false,
@@ -881,6 +1004,16 @@ fn optional_u64(arguments: &Value, name: &str) -> Result<Option<u64>> {
     }
 }
 
+fn optional_bool(arguments: &Value, name: &str) -> Result<Option<bool>> {
+    match arguments.get(name) {
+        None => Ok(None),
+        Some(value) => value
+            .as_bool()
+            .map(Some)
+            .with_context(|| format!("{name} must be a boolean")),
+    }
+}
+
 fn optional_string<'a>(arguments: &'a Value, name: &str) -> Result<Option<&'a str>> {
     match arguments.get(name) {
         None => Ok(None),
@@ -896,14 +1029,17 @@ fn read_descriptor() -> ToolDescriptor {
         name: READ_FILE.to_owned(),
         description: "Read a bounded UTF-8 byte range from a file inside the workspace. Each line \
                       starts with its line number and a tab; that prefix is not part of the \
-                      file, so leave it out of edits."
+                      file, so leave it out of edits. A Jupyter notebook (.ipynb) is shown as \
+                      numbered cells with shortened outputs unless raw is true or offset_bytes \
+                      is set."
             .to_owned(),
         input_schema: json!({
             "type":"object",
             "properties":{
                 "path":{"type":"string"},
                 "offset_bytes":{"type":"integer","minimum":0},
-                "limit_bytes":{"type":"integer","minimum":1}
+                "limit_bytes":{"type":"integer","minimum":1},
+                "raw":{"type":"boolean"}
             },
             "required":["path"],
             "additionalProperties":false
@@ -969,6 +1105,35 @@ fn edit_descriptor() -> ToolDescriptor {
                 }
             },
             "required":["path","old_text","new_text"],
+            "additionalProperties":false
+        }),
+        risk: RiskClass::WriteWorkspace,
+        transport: ToolTransport::Native,
+    }
+}
+
+fn notebook_edit_descriptor() -> ToolDescriptor {
+    ToolDescriptor {
+        name: NOTEBOOK_EDIT.to_owned(),
+        description: "Edit one cell of a Jupyter notebook (.ipynb) in the workspace. edit_mode \
+                      replace (the default) sets a cell's source, and may change its cell_type; \
+                      insert adds a cell at cell_index (0 to the cell count; the default \
+                      appends) or after cell_id, and needs cell_type; delete removes a cell. \
+                      Name the cell by cell_index (0-based, as read_file shows) or cell_id. \
+                      Editing a code cell clears its outputs and execution count. The rest of \
+                      the file is kept byte for byte. Creates a mandatory review checkpoint."
+            .to_owned(),
+        input_schema: json!({
+            "type":"object",
+            "properties":{
+                "path":{"type":"string","minLength":1},
+                "edit_mode":{"type":"string","enum":["replace","insert","delete"]},
+                "cell_index":{"type":"integer","minimum":0},
+                "cell_id":{"type":"string","minLength":1},
+                "cell_type":{"type":"string","enum":["code","markdown","raw"]},
+                "new_source":{"type":"string"}
+            },
+            "required":["path"],
             "additionalProperties":false
         }),
         risk: RiskClass::WriteWorkspace,
@@ -1756,5 +1921,163 @@ mod tests {
         );
         assert!(!relative.is_error, "{}", relative.text);
         assert!(app.join("inside.txt").exists());
+    }
+
+    const NOTEBOOK: &str = r#"{
+ "cells": [
+  {
+   "cell_type": "code",
+   "execution_count": 2,
+   "metadata": {},
+   "outputs": [
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "2\n"
+     ]
+    }
+   ],
+   "source": [
+    "print(1 + 1)"
+   ]
+  }
+ ],
+ "metadata": {},
+ "nbformat": 4,
+ "nbformat_minor": 4
+}
+"#;
+
+    fn notebook_host(workspace: &Path) -> ToolHost {
+        let mut host = ToolHost::default();
+        register_workspace_read_tools(
+            &mut host,
+            workspace,
+            WorkspaceToolLimits {
+                max_output_bytes: 64 * 1024,
+                max_directory_entries: 8,
+            },
+        )
+        .expect("read tools are registered");
+        register_workspace_write_tool(
+            &mut host,
+            workspace,
+            WorkspaceWriteLimits {
+                max_file_bytes: 64 * 1024,
+            },
+        )
+        .expect("write tools are registered");
+        host
+    }
+
+    #[test]
+    fn notebooks_read_as_cells_unless_raw_is_asked() {
+        let workspace = TempWorkspace::new();
+        fs::write(workspace.path().join("nb.ipynb"), NOTEBOOK).expect("fixture is written");
+        let host = notebook_host(workspace.path());
+        let read = |arguments: serde_json::Value| {
+            host.call(
+                "read_file",
+                &arguments,
+                AgentMode::Auto,
+                &DenyAllApprovals,
+                &CancellationToken::default(),
+            )
+            .expect("read-only call is authorized")
+        };
+        let cells = read(json!({"path":"nb.ipynb"}));
+        assert!(!cells.is_error, "{}", cells.text);
+        assert!(
+            cells
+                .text
+                .contains("[cell 0] code · In [2]\nprint(1 + 1)\n[output: stdout]\n2\n"),
+            "{}",
+            cells.text
+        );
+        assert!(!cells.text.contains("\"cell_type\""));
+        let raw = read(json!({"path":"nb.ipynb","raw":true}));
+        assert!(
+            raw.text.contains("1\t{\n2\t \"cells\": [\n"),
+            "{}",
+            raw.text
+        );
+        let short = read(json!({"path":"nb.ipynb","limit_bytes":120}));
+        assert!(short.text.len() <= 120, "{}", short.text);
+        assert!(short.text.starts_with("path: nb.ipynb\n"), "{}", short.text);
+        assert!(short.text.ends_with("offset_bytes]"), "{}", short.text);
+    }
+
+    #[test]
+    fn notebook_edits_are_approved_checkpointed_and_rewindable() {
+        let workspace = TempWorkspace::new();
+        let path = workspace.path().join("nb.ipynb");
+        fs::write(&path, NOTEBOOK).expect("fixture is written");
+        let host = notebook_host(workspace.path());
+        let edit = json!({"path":"nb.ipynb","cell_index":0,"new_source":"print(3)"});
+        let denied = host
+            .call(
+                "notebook_edit",
+                &edit,
+                AgentMode::Auto,
+                &DenyAllApprovals,
+                &CancellationToken::default(),
+            )
+            .expect_err("notebook edits need approval");
+        assert_eq!(denied.kind, ToolCallErrorKind::Denied);
+        assert_eq!(fs::read_to_string(&path).expect("readable"), NOTEBOOK);
+
+        let output = host
+            .call(
+                "notebook_edit",
+                &edit,
+                AgentMode::Auto,
+                &AllowOnce,
+                &CancellationToken::default(),
+            )
+            .expect("approved edit succeeds");
+        assert!(!output.is_error, "{}", output.text);
+        assert!(
+            output
+                .text
+                .starts_with("replaced cell 0 (code) in nb.ipynb")
+        );
+        let edited = fs::read_to_string(&path).expect("readable");
+        assert!(edited.contains("\"execution_count\": null"), "{edited}");
+        assert!(edited.contains("\"outputs\": [],"), "{edited}");
+        assert!(edited.contains("\"print(3)\""), "{edited}");
+        let structured = output.structured.expect("edit metadata is returned");
+        assert_eq!(structured["cell_index"], 0);
+        let checkpoint = structured["checkpoint"].as_str().expect("checkpoint id");
+        CheckpointStore::new(workspace.path(), 64 * 1024)
+            .expect("store opens")
+            .decide(checkpoint, CheckpointDecision::Reject)
+            .expect("checkpoint rewinds");
+        assert_eq!(fs::read_to_string(&path).expect("readable"), NOTEBOOK);
+    }
+
+    #[test]
+    fn notebook_edits_stay_in_the_workspace_and_on_notebooks() {
+        let workspace = TempWorkspace::new();
+        fs::write(workspace.path().join("notes.txt"), "text").expect("fixture is written");
+        let host = notebook_host(workspace.path());
+        for (path, message) in [
+            ("../outside.ipynb", "safe workspace-relative"),
+            (".git/nb.ipynb", "safe workspace-relative"),
+            ("notes.txt", "only edits .ipynb"),
+            ("missing.ipynb", "does not exist"),
+        ] {
+            let output = host
+                .call(
+                    "notebook_edit",
+                    &json!({"path":path,"cell_index":0,"new_source":"x"}),
+                    AgentMode::Auto,
+                    &AllowOnce,
+                    &CancellationToken::default(),
+                )
+                .expect("expected refusals are tool output");
+            assert!(output.is_error, "{path}");
+            assert!(output.text.contains(message), "{path}: {}", output.text);
+        }
     }
 }
