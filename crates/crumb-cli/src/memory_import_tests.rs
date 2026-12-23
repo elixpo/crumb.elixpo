@@ -147,7 +147,9 @@ fn sources_are_found_per_tool_in_a_fixed_order() {
         ]
     );
     assert!(
-        memory_label.ends_with("memory/testing.md"),
+        memory_label
+            .replace('\\', "/")
+            .ends_with("memory/testing.md"),
         "{memory_label}"
     );
     assert_eq!(
@@ -263,13 +265,14 @@ fn dry_run_shows_counts_and_summaries_and_writes_nothing() {
         "{output}"
     );
     let scope = EntryScope::Project(fixture.project.clone());
-    assert!(
+    assert_eq!(
         fixture
             .store
             .proposals(&scope)
             .expect("proposals")
             .entries
-            .is_empty()
+            .len(),
+        0
     );
 }
 

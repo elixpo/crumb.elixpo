@@ -141,7 +141,10 @@ fn claude_auto_memory_maps_its_types() {
     }
     let plain = split_import_file("# Uses pnpm\n\nnot npm\n", ImportFormat::ClaudeMemory);
     assert_eq!(plain[0].summary, "Uses pnpm");
-    assert!(split_import_file("---\ntype: user\n---\n", ImportFormat::ClaudeMemory).is_empty());
+    assert_eq!(
+        split_import_file("---\ntype: user\n---\n", ImportFormat::ClaudeMemory).len(),
+        0
+    );
 }
 
 #[test]
@@ -173,8 +176,11 @@ fn screening_refuses_secrets_and_oversized_bodies() {
 
 #[test]
 fn comments_blank_files_and_crlf_are_handled() {
-    assert!(split_import_file("", ImportFormat::Instructions).is_empty());
-    assert!(split_import_file("<!-- note -->\n\n# Empty\n", ImportFormat::Rules).is_empty());
+    assert_eq!(split_import_file("", ImportFormat::Instructions).len(), 0);
+    assert_eq!(
+        split_import_file("<!-- note -->\n\n# Empty\n", ImportFormat::Rules).len(),
+        0
+    );
     let candidates = split_import_file("- one\r\n- two\r\n", ImportFormat::Rules);
     assert_eq!(summaries(&candidates), vec!["one", "two"]);
 }

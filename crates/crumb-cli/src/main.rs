@@ -416,10 +416,7 @@ fn run_command_line_action() -> Result<bool> {
         print_job_list()?;
         return Ok(true);
     }
-    if memory_import::run_cli(&arguments)? {
-        return Ok(true);
-    }
-    if memory_migration::run_cli(&arguments)? {
+    if memory_import::run_cli(&arguments)? || memory_migration::run_cli(&arguments)? {
         return Ok(true);
     }
     if let [group, action, id] = arguments.as_slice()

@@ -630,7 +630,7 @@ mod tests {
         let (proposed, accepted) = memory.save(&answer.expect("candidates"), &session);
         assert_eq!((proposed, accepted), (3, 0), "at most three per compaction");
         let scope = EntryScope::Project(project);
-        assert!(store.list(&scope).expect("list").entries.is_empty());
+        assert_eq!(store.list(&scope).expect("list").entries.len(), 0);
         let proposals = store.proposals(&scope).expect("proposals").entries;
         assert_eq!(proposals.len(), 3);
         assert!(proposals.iter().all(|proposal| {

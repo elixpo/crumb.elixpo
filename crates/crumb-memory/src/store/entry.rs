@@ -713,15 +713,17 @@ pub fn validate_entry(entry: &Entry) -> Result<()> {
     }
     let mut scanned = format!("{}\n{}\n", entry.summary, entry.body);
     for value in entry.tags.iter().chain(
-        [
-            &entry.provenance.session,
-            &entry.provenance.model,
-            &entry.provenance.source,
-        ]
-        .into_iter()
-        .flatten(),
+        [&entry.provenance.session, &entry.provenance.model]
+            .into_iter()
+            .flatten(),
     ) {
         scanned.push_str(value);
+        scanned.push('\n');
+    }
+    // A source is a file path: scan each folder name on its own, so a long
+    // path with mixed case and digits is not mistaken for one random token.
+    if let Some(source) = &entry.provenance.source {
+        scanned.push_str(&source.replace(['/', '\\'], " "));
         scanned.push('\n');
     }
     ensure_no_secrets(&scanned)
