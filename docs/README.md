@@ -12,6 +12,8 @@ Start here if you are new: [Newcomer guide](NEWCOMERS.md).
 
 - [Custom slash commands](guides/custom-commands.md): reusable prompt templates as `/` commands.
 - [Output styles](guides/output-styles.md): `/style`, the built-in styles, and writing your own.
+- [Use Crumb in your editor](guides/editors.md): `crumb acp` in Zed, JetBrains IDEs, Neovim and Emacs.
+- [Crumb builds Crumb](guides/dogfooding.md): develop this repository with Crumb on your own machine.
 
 ## Development
 
