@@ -297,6 +297,9 @@ fn write_untrusted_config(folders: &Folders, markers: &Path) {
     }]);
     config["status_line"] = serde_json::json!({"command": "true"});
     config["checks"] = serde_json::json!({"after_edit": true, "command": "true"});
+    // The bundled file names the built-in `balanced` pack without defining
+    // it (Crumb adds the packs after loading), so a file of its own must not.
+    config["active_model_pack"] = Value::Null;
     let dir = folders.workspace.join(".crumb");
     std::fs::create_dir_all(&dir).expect("dir");
     std::fs::write(
@@ -372,10 +375,14 @@ fn write_provider_config(folders: &Folders, decoy: &str) {
         serde_json::json!({"source": "environment", "name": "CRUMB_EXEC_API_KEY"});
     provider["models"] =
         serde_json::json!([{"id": "decoy-model", "input": ["text"], "tool_calling": true}]);
-    config["providers"]["decoy"] = provider;
+    // Only the decoy: with Pollinations configured, Crumb would add its
+    // built-in packs and route the trusted turn through them instead.
+    config["providers"] = serde_json::json!({"decoy": provider});
     let route = serde_json::json!({"provider": "decoy", "model": "decoy-model"});
-    config["models"]["text"] = serde_json::json!([route.clone()]);
-    config["models"]["web_search"] = serde_json::json!([route]);
+    config["models"] = serde_json::json!({
+        "text": [route.clone()],
+        "web_search": [route],
+    });
     config["active_model_pack"] = Value::Null;
     let dir = folders.workspace.join(".crumb");
     std::fs::create_dir_all(&dir).expect("dir");
