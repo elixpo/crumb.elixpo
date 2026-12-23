@@ -143,6 +143,7 @@ mod status_line;
 mod steering_line;
 mod terminal_setup;
 mod unsandboxed_scripts;
+mod usage_cost;
 mod user_settings;
 mod vim_mode;
 
@@ -9417,6 +9418,18 @@ fn show_provider_usage(
         "  cache     {} hit · {} uncached input",
         compact_token_count(cached),
         compact_token_count(uncached)
+    )?;
+    let pricing = config
+        .providers
+        .get(provider)
+        .map(|provider| &provider.pricing);
+    writeln!(
+        writer,
+        "{}",
+        usage_cost::line(
+            pricing.and_then(|pricing| usage_cost::split(pricing, input, cached, output)),
+            provider
+        )
     )?;
     writeln!(
         writer,
