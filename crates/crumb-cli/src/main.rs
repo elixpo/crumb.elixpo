@@ -2417,29 +2417,9 @@ fn handle_repl_event(
             running_panel::run_command(context).map(|()| None)
         }
         InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
-            if command == "/discord" || command.starts_with("/discord ") =>
+            if panel_command(&command).is_some() =>
         {
-            discord::shell::handle_command(&command, context.writer)?;
-            Ok(None)
-        }
-        InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
-            if command == "/agents" || command.starts_with("/agents ") =>
-        {
-            let text = agents_command_text(&command, context);
-            writeln!(context.writer, "{text}")?;
-            Ok(None)
-        }
-        InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
-            if cache_command::parse(&command).is_some() =>
-        {
-            cache_command::run(&command, context)?;
-            Ok(None)
-        }
-        InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
-            if command == "/compact" || command.starts_with("/compact ") =>
-        {
-            compaction::run_command(&command, context)?;
-            Ok(None)
+            run_panel_command(&command, context).map(|()| None)
         }
         InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
             if clear_command::is_clear(&command) =>
@@ -2451,21 +2431,9 @@ fn handle_repl_event(
             Ok(None)
         }
         InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
-            if command == "/mcp" || command.starts_with("/mcp ") =>
-        {
-            mcp_panel::handle_command(&command, context)?;
-            Ok(None)
-        }
-        InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
             if memory_review::handles(&command) =>
         {
             memory_review::handle_command(&command, context)?;
-            Ok(None)
-        }
-        InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
-            if command == "/sessions" || command == "/sessions all" =>
-        {
-            handle_sessions_command(&command, context)?;
             Ok(None)
         }
         InputEvent::BuiltIn(BuiltInCommand::Auth(action)) => {
@@ -2494,6 +2462,58 @@ fn handle_repl_event(
         }
         InputEvent::NativeInput(command) if command.trim().is_empty() => Ok(None),
         InputEvent::NativeInput(command) => handle_native_input(&command, context),
+    }
+}
+
+/// Slash commands that open a panel or run a small command of their own.
+#[derive(Clone, Copy)]
+enum PanelCommand {
+    Discord,
+    Agents,
+    Cache,
+    Compact,
+    Mcp,
+    Sessions,
+}
+
+fn panel_command(command: &str) -> Option<PanelCommand> {
+    let named = |name: &str| {
+        command == name
+            || command
+                .strip_prefix(name)
+                .is_some_and(|rest| rest.starts_with(' '))
+    };
+    if named("/discord") {
+        Some(PanelCommand::Discord)
+    } else if named("/agents") {
+        Some(PanelCommand::Agents)
+    } else if cache_command::parse(command).is_some() {
+        Some(PanelCommand::Cache)
+    } else if named("/compact") {
+        Some(PanelCommand::Compact)
+    } else if named("/mcp") {
+        Some(PanelCommand::Mcp)
+    } else if command == "/sessions" || command == "/sessions all" {
+        Some(PanelCommand::Sessions)
+    } else {
+        None
+    }
+}
+
+/// Runs a command [`panel_command`] recognised; does nothing for others.
+fn run_panel_command(command: &str, context: &mut InputContext<'_>) -> Result<()> {
+    match panel_command(command) {
+        Some(PanelCommand::Discord) => discord::shell::handle_command(command, context.writer),
+        Some(PanelCommand::Agents) => {
+            let text = agents_command_text(command, context);
+            writeln!(context.writer, "{text}")?;
+            Ok(())
+        }
+        Some(PanelCommand::Cache) => cache_command::run(command, context),
+        Some(PanelCommand::Compact) => compaction::run_command(command, context),
+        Some(PanelCommand::Mcp) => mcp_panel::handle_command(command, context),
+        Some(PanelCommand::Sessions) => handle_sessions_command(command, context),
+        None => Ok(()),
     }
 }
 
