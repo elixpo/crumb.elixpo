@@ -14,6 +14,7 @@ import { setupState } from '@/lib/setup-state'
 
 const REPO = 'https://github.com/elixpo/crumb.elixpo'
 const MANAGE_URL = 'https://enter.pollinations.ai/account#connectors'
+const CHAT_CONNECTORS_URL = 'https://chat.elixpo.com/settings?section=connectors'
 
 /** The coding_cli harness keys from docs/examples/agent-config-codex.json. */
 const CODEX_CONFIG = `{
@@ -253,6 +254,7 @@ export default async function ConnectPage({ searchParams }: { searchParams: Prom
             <div className="connector-row-body"><h3>Many more apps</h3><p>Hundreds more apps are available. Search for the one you need when you connect.</p></div>
             <div className="connector-row-action">{external(MANAGE_URL, 'Browse apps')}</div>
           </li>
+          <Row icon={{ glyph: 'chat' }} name="Connectors on the web" copy="Manage the tools chat.elixpo can use in its connector settings." action={external(CHAT_CONNECTORS_URL, 'Open chat.elixpo')} />
         </ul>
 
         <div className="connector-switch connector-section" id="switch-on">
