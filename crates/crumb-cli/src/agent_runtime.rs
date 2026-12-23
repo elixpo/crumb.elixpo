@@ -4453,7 +4453,7 @@ mod tests {
         }
         let config = AgentConfig {
             skills,
-            harness: Some(HarnessConfig::Native),
+            harness: Some(crumb_agent::HarnessConfig::Native),
             ..AgentConfig::default()
         };
 

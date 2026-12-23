@@ -37,6 +37,7 @@
 //!   with anything nested under it, is ignored.
 
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -396,9 +397,7 @@ pub(crate) fn discover(config: &AgentConfig, workspace: &Path, home: Option<&Pat
     let project = project_root(workspace).join(".crumb").join("skills");
     let user = home.map(|home| home.join(".crumb").join("skills"));
     let same_folder = user.as_ref().is_some_and(|user| {
-        fs::canonicalize(user)
-            .ok()
-            .is_some_and(|user| fs::canonicalize(&project).ok() == Some(user))
+        fs::canonicalize(user).is_ok_and(|user| fs::canonicalize(&project).ok() == Some(user))
     });
     let mut candidates = Vec::new();
     if !same_folder {
@@ -696,10 +695,11 @@ pub(crate) fn render_catalog(
     for index in &shown {
         text.push_str(&lines[*index]);
     }
-    text.push_str(&format!(
-        "({hidden} more skill{} not listed. Call `load_skill` with an exact name; an unknown name returns every name.)\n",
+    let _ = writeln!(
+        text,
+        "({hidden} more skill{} not listed. Call `load_skill` with an exact name; an unknown name returns every name.)",
         if hidden == 1 { " is" } else { "s are" }
-    ));
+    );
     Some(text)
 }
 
@@ -911,7 +911,7 @@ impl TurnSkills {
             names.push_str(&skill.name);
         }
         if left_out > 0 {
-            names.push_str(&format!(" and {left_out} more"));
+            let _ = write!(names, " and {left_out} more");
         }
         format!(
             "No skill named `{}` is available in this turn (skills added during a turn are available from the next one). Available: {names}",
