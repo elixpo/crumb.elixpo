@@ -62,6 +62,11 @@ pub struct PollinationsConfig {
     /// to one origin turn this off, so a redirect is reported as an error
     /// and never sent anywhere.
     pub follow_redirects: bool,
+    /// Whether a streamed answer must end with `[DONE]` and fails on an
+    /// `error` object inside the stream. Off for Pollinations, which may
+    /// end with only a finish reason; on for relays that pass upstream
+    /// errors through mid-stream.
+    pub strict_stream: bool,
 }
 
 impl PollinationsConfig {
@@ -87,6 +92,7 @@ impl PollinationsConfig {
             stream_idle_timeout: Duration::from_mins(3),
             retry: RetryPolicy::default(),
             follow_redirects: true,
+            strict_stream: false,
         })
     }
 
@@ -102,6 +108,7 @@ impl PollinationsConfig {
             stream_idle_timeout: Duration::from_mins(3),
             retry: RetryPolicy::default(),
             follow_redirects: true,
+            strict_stream: false,
         }
     }
 
@@ -150,6 +157,7 @@ impl fmt::Debug for PollinationsConfig {
             .field("stream_idle_timeout", &self.stream_idle_timeout)
             .field("retry", &self.retry)
             .field("follow_redirects", &self.follow_redirects)
+            .field("strict_stream", &self.strict_stream)
             .finish()
     }
 }
@@ -219,6 +227,7 @@ impl PollinationsProvider {
             .await?;
         Ok(Box::new(PollinationsChatStream::new(
             response.bytes_stream(),
+            self.config.strict_stream,
         )))
     }
 
@@ -322,10 +331,17 @@ struct PollinationsChatStream {
 }
 
 impl PollinationsChatStream {
-    fn new(source: impl Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static) -> Self {
+    fn new(
+        source: impl Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
+        strict: bool,
+    ) -> Self {
         Self {
             source: Box::pin(source),
-            decoder: SseDecoder::default(),
+            decoder: if strict {
+                SseDecoder::strict()
+            } else {
+                SseDecoder::default()
+            },
             queued: VecDeque::new(),
             source_finished: false,
         }
