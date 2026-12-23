@@ -259,7 +259,13 @@ fn optional_string<'a>(arguments: &'a Value, name: &str) -> Result<Option<&'a st
 /// `*.rs`, `src/**/*.ts`, `Cargo.?oml`. A glob without `/` matches the
 /// file name anywhere in the tree.
 fn glob_regex(glob: &str) -> Result<Regex> {
-    let mut source = String::from(if glob.contains('/') { "^" } else { "(^|/)" });
+    glob_to_regex(glob, !glob.contains('/'))
+}
+
+/// Translates a `/`-separated glob (`*`, `**/`, `?`) to an anchored regex.
+/// With `anywhere`, the pattern may also match below any folder.
+pub(crate) fn glob_to_regex(glob: &str, anywhere: bool) -> Result<Regex> {
+    let mut source = String::from(if anywhere { "(^|/)" } else { "^" });
     let mut characters = glob.chars().peekable();
     while let Some(character) = characters.next() {
         match character {

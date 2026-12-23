@@ -87,6 +87,118 @@ pub fn register_workspace_write_tool_with_rewind(
     limits: WorkspaceWriteLimits,
     turns: TurnCheckpoints,
 ) -> Result<()> {
+    register_write_tools(host, workspace, limits, turns, None)
+}
+
+/// Registers the write and edit tools limited to `scope`: after the usual
+/// workspace path checks, a write to any other file is refused with a tool
+/// error that names the allowed files. Research loops use this so a model
+/// can change only the files its spec declares.
+///
+/// # Errors
+///
+/// Returns an error when the workspace or limit is invalid, or the tool name
+/// is already registered.
+pub fn register_workspace_write_tool_scoped(
+    host: &mut ToolHost,
+    workspace: &Path,
+    limits: WorkspaceWriteLimits,
+    turns: TurnCheckpoints,
+    scope: EditableScope,
+) -> Result<()> {
+    register_write_tools(host, workspace, limits, turns, Some(scope))
+}
+
+/// Workspace-relative glob patterns naming the only files a write may touch.
+///
+/// Patterns use `/` separators and are anchored at the workspace root:
+/// `train.py` matches only the top-level file, `src/*.rs` the Rust files
+/// directly in `src`, and `src/**/*.rs` those at any depth.
+#[derive(Clone, Debug)]
+pub struct EditableScope {
+    globs: Vec<String>,
+    patterns: Vec<regex::Regex>,
+}
+
+impl EditableScope {
+    /// Builds a scope from glob patterns.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an empty list, or a pattern that is absolute,
+    /// climbs out with `..`, or names `.git` or `.crumb`.
+    pub fn new(globs: &[String]) -> Result<Self> {
+        if globs.is_empty() {
+            bail!("the editable list cannot be empty");
+        }
+        let mut patterns = Vec::with_capacity(globs.len());
+        for glob in globs {
+            let glob = glob.trim();
+            if glob.is_empty()
+                || glob.starts_with('/')
+                || glob.contains('\\')
+                || glob
+                    .split('/')
+                    .any(|part| matches!(part, "" | "." | ".." | ".git" | ".crumb"))
+            {
+                bail!(
+                    "editable pattern `{glob}` must be a workspace-relative path without `..`, `.git` or `.crumb`"
+                );
+            }
+            patterns.push(crate::code_search::glob_to_regex(glob, false)?);
+        }
+        Ok(Self {
+            globs: globs.iter().map(|glob| glob.trim().to_owned()).collect(),
+            patterns,
+        })
+    }
+
+    /// Whether the workspace-relative `path` matches one of the patterns.
+    #[must_use]
+    pub fn allows(&self, path: &Path) -> bool {
+        let Some(text) = relative_slash_path(path) else {
+            return false;
+        };
+        self.patterns.iter().any(|pattern| pattern.is_match(&text))
+    }
+
+    /// The patterns as written in the spec.
+    #[must_use]
+    pub fn globs(&self) -> &[String] {
+        &self.globs
+    }
+
+    fn check(&self, relative: &Path) -> Result<()> {
+        if self.allows(relative) {
+            return Ok(());
+        }
+        bail!(
+            "`{}` is outside the files this research loop may change ({}). Writes anywhere else are refused; change one of those files instead.",
+            relative.display(),
+            self.globs.join(", ")
+        )
+    }
+}
+
+/// `a/b/c` for a relative path made only of normal components.
+fn relative_slash_path(path: &Path) -> Option<String> {
+    let mut parts = Vec::new();
+    for component in path.components() {
+        let std::path::Component::Normal(part) = component else {
+            return None;
+        };
+        parts.push(part.to_str()?);
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+fn register_write_tools(
+    host: &mut ToolHost,
+    workspace: &Path,
+    limits: WorkspaceWriteLimits,
+    turns: TurnCheckpoints,
+    scope: Option<EditableScope>,
+) -> Result<()> {
     if limits.max_file_bytes == 0 {
         bail!("workspace write limit must be positive");
     }
@@ -103,6 +215,7 @@ pub fn register_workspace_write_tool_with_rewind(
             limits,
             checkpoints: checkpoints.clone(),
             turns: turns.clone(),
+            scope: scope.clone(),
         }),
     )?;
     host.register(
@@ -112,6 +225,7 @@ pub fn register_workspace_write_tool_with_rewind(
             limits,
             checkpoints,
             turns,
+            scope,
         }),
     )
 }
@@ -254,6 +368,7 @@ struct WriteFile {
     limits: WorkspaceWriteLimits,
     checkpoints: CheckpointStore,
     turns: TurnCheckpoints,
+    scope: Option<EditableScope>,
 }
 
 struct EditFile {
@@ -261,6 +376,7 @@ struct EditFile {
     limits: WorkspaceWriteLimits,
     checkpoints: CheckpointStore,
     turns: TurnCheckpoints,
+    scope: Option<EditableScope>,
 }
 
 impl ToolHandler for WriteFile {
@@ -295,6 +411,9 @@ fn write_file(
         bail!("file content exceeds the configured write limit");
     }
     let (relative, target) = resolve_write_target(&tool.root, requested)?;
+    if let Some(scope) = &tool.scope {
+        scope.check(&relative)?;
+    }
     let before = read_optional_bounded(&target, tool.limits.max_file_bytes)?;
     tool.checkpoints
         .validate_edit(&relative, before.as_deref(), content.as_bytes())?;
@@ -351,6 +470,9 @@ fn edit_file(
     }
 
     let (relative, target) = resolve_write_target(&tool.root, requested)?;
+    if let Some(scope) = &tool.scope {
+        scope.check(&relative)?;
+    }
     let before = read_optional_bounded(&target, tool.limits.max_file_bytes)?
         .with_context(|| format!("edit target `{requested}` does not exist"))?;
     let before_text = std::str::from_utf8(&before)
@@ -1050,6 +1172,97 @@ mod tests {
             )
             .expect_err("cancelled calls do not reach the handler");
         assert_eq!(error.kind, ToolCallErrorKind::Cancelled);
+    }
+
+    fn scoped_write_host(workspace: &Path, globs: &[&str]) -> ToolHost {
+        let mut host = ToolHost::default();
+        let globs = globs
+            .iter()
+            .map(|glob| (*glob).to_owned())
+            .collect::<Vec<_>>();
+        super::register_workspace_write_tool_scoped(
+            &mut host,
+            workspace,
+            WorkspaceWriteLimits {
+                max_file_bytes: 128,
+            },
+            crate::TurnCheckpoints::default(),
+            super::EditableScope::new(&globs).expect("valid scope"),
+        )
+        .expect("scoped write tools are registered");
+        host
+    }
+
+    #[test]
+    fn scoped_writes_reach_only_the_editable_files() {
+        let workspace = TempWorkspace::new();
+        fs::create_dir(workspace.path().join("src")).expect("src");
+        fs::write(workspace.path().join("train.py"), "lr = 1\n").expect("train");
+        fs::write(workspace.path().join("prepare.py"), "data\n").expect("prepare");
+        let host = scoped_write_host(workspace.path(), &["train.py", "src/**/*.rs"]);
+        let call = |name: &str, arguments: serde_json::Value| {
+            host.call(
+                name,
+                &arguments,
+                AgentMode::Auto,
+                &AllowOnce,
+                &CancellationToken::default(),
+            )
+            .expect("the tool runs")
+        };
+
+        let edited = call(
+            "edit_file",
+            json!({"path":"train.py","old_text":"lr = 1","new_text":"lr = 2"}),
+        );
+        assert!(!edited.is_error, "{}", edited.text);
+        let nested = call("write_file", json!({"path":"src/lib.rs","content":"x"}));
+        assert!(!nested.is_error, "{}", nested.text);
+
+        let refused = call("write_file", json!({"path":"prepare.py","content":"evil"}));
+        assert!(refused.is_error);
+        assert!(
+            refused
+                .text
+                .contains("outside the files this research loop may change")
+        );
+        assert!(refused.text.contains("train.py, src/**/*.rs"));
+        let refused_edit = call(
+            "edit_file",
+            json!({"path":"prepare.py","old_text":"data","new_text":"evil"}),
+        );
+        assert!(refused_edit.is_error);
+        let deeper = call("write_file", json!({"path":"src/train.py","content":"x"}));
+        assert!(
+            deeper.is_error,
+            "a bare name matches only the top-level file"
+        );
+        assert_eq!(
+            fs::read_to_string(workspace.path().join("prepare.py")).expect("prepare"),
+            "data\n"
+        );
+    }
+
+    #[test]
+    fn editable_scopes_reject_escaping_patterns() {
+        for bad in [
+            "",
+            "/etc/passwd",
+            "../x",
+            "a/../b",
+            ".git/config",
+            ".crumb/**",
+        ] {
+            assert!(
+                super::EditableScope::new(&[bad.to_owned()]).is_err(),
+                "{bad} is refused"
+            );
+        }
+        assert!(super::EditableScope::new(&[]).is_err());
+        let scope = super::EditableScope::new(&["*.py".to_owned()]).expect("scope");
+        assert!(scope.allows(Path::new("train.py")));
+        assert!(!scope.allows(Path::new("lib/train.py")));
+        assert!(!scope.allows(Path::new("../train.py")));
     }
 
     #[test]

@@ -41,6 +41,9 @@ pub struct AgentShellConfig {
     /// (`crumb __sandbox-exec`): writes are limited to the workspace,
     /// temporary directories and toolchain caches. `None` runs unconfined.
     pub sandbox: Option<PathBuf>,
+    /// False blocks outgoing network connections inside the sandbox (Linux
+    /// 6.7 or later, and macOS). It has no effect without `sandbox`.
+    pub network: bool,
     pub max_output_bytes: usize,
     pub timeout: Duration,
 }
@@ -382,6 +385,97 @@ fn run_shell(
     })
 }
 
+/// How one experiment command ended, for a research loop.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExperimentRun {
+    /// The last `max_output_bytes` of standard output.
+    pub stdout: String,
+    /// The last `max_output_bytes` of standard error.
+    pub stderr: String,
+    /// The exit code, `signal`, or `timed_out`.
+    pub exit_status: String,
+    pub success: bool,
+    pub timed_out: bool,
+}
+
+/// Runs one fixed command the way `run_shell` does (same environment rules,
+/// sandbox launcher and process-group cleanup) and keeps the end of both
+/// streams, where experiment scripts print their final metric.
+///
+/// # Errors
+///
+/// Returns an error when the command cannot start or is cancelled.
+pub fn run_experiment_command(
+    config: &AgentShellConfig,
+    workspace: &Path,
+    command: &str,
+    cancellation: &CancellationToken,
+) -> Result<ExperimentRun> {
+    ensure_active(cancellation)?;
+    let mut process = shell_command(config, workspace, command);
+    process
+        .current_dir(workspace)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    apply_agent_environment(&mut process, config);
+    configure_process_group(&mut process);
+    let mut child = process
+        .spawn()
+        .context("failed to start the experiment command")?;
+    let stdout = child
+        .stdout
+        .take()
+        .context("experiment stdout unavailable")?;
+    let stderr = child
+        .stderr
+        .take()
+        .context("experiment stderr unavailable")?;
+    let stdout_reader = capture(stdout, config.max_output_bytes, CapturePosition::Tail);
+    let stderr_reader = capture(stderr, config.max_output_bytes, CapturePosition::Tail);
+    let started = Instant::now();
+    let outcome = loop {
+        if cancellation.is_cancelled() {
+            terminate(&mut child);
+            child.wait().context("failed to reap the experiment")?;
+            break ProcessOutcome::Cancelled;
+        }
+        if started.elapsed() >= config.timeout {
+            terminate(&mut child);
+            child.wait().context("failed to reap the experiment")?;
+            break ProcessOutcome::TimedOut;
+        }
+        if let Some(status) = child
+            .try_wait()
+            .context("failed to inspect the experiment")?
+        {
+            break ProcessOutcome::Exited(status);
+        }
+        thread::sleep(POLL_INTERVAL);
+    };
+    wait_for_output(&mut child, [&stdout_reader, &stderr_reader], cancellation);
+    let stdout = finish_capture(stdout_reader)?;
+    let stderr = finish_capture(stderr_reader)?;
+    let (exit_status, success, timed_out) = match outcome {
+        ProcessOutcome::Cancelled => bail!("experiment cancelled"),
+        ProcessOutcome::TimedOut => ("timed_out".to_owned(), false, true),
+        ProcessOutcome::Exited(status) => (
+            status
+                .code()
+                .map_or_else(|| "signal".to_owned(), |code| code.to_string()),
+            status.success(),
+            false,
+        ),
+    };
+    Ok(ExperimentRun {
+        stdout: String::from_utf8_lossy(&stdout.bytes).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr.bytes).into_owned(),
+        exit_status,
+        success,
+        timed_out,
+    })
+}
+
 /// Sets the environment of an agent-started process: nothing but `PATH`
 /// unless the user chose full access, and never a credential variable.
 pub(crate) fn apply_agent_environment(process: &mut Command, config: &AgentShellConfig) {
@@ -442,9 +536,10 @@ pub(crate) fn shell_command(config: &AgentShellConfig, workspace: &Path, command
         .chain(std::iter::once(OsString::from(command)));
     if let Some(launcher) = &config.sandbox {
         let mut process = Command::new(launcher);
-        process.args(crate::sandbox::wrapped_arguments(
+        process.args(crate::sandbox::wrapped_arguments_with(
             &crate::sandbox::writable_paths(workspace),
             &crate::sandbox::hidden_paths(),
+            config.network,
             &config.program,
             arguments,
         ));
@@ -963,6 +1058,7 @@ mod tests {
             command_rewriter: None,
             inherit_environment: false,
             sandbox: None,
+            network: true,
             max_output_bytes: 256,
             timeout,
         }

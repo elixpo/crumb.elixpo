@@ -189,7 +189,8 @@ fn sandbox_exec(arguments: Vec<std::ffi::OsString>) -> Result<()> {
     #[cfg(target_os = "macos")]
     if crumb_tools::sandbox_available() {
         use std::os::unix::process::CommandExt;
-        let profile = crumb_tools::seatbelt_profile(&exec.writable, &exec.hidden);
+        let profile =
+            crumb_tools::seatbelt_profile_with(&exec.writable, &exec.hidden, exec.network);
         let mut command = std::process::Command::new(crumb_tools::SEATBELT_EXEC);
         command
             .arg("-p")
@@ -200,7 +201,7 @@ fn sandbox_exec(arguments: Vec<std::ffi::OsString>) -> Result<()> {
         return Err(error).context("failed to start the sandboxed command");
     }
     #[cfg(not(target_os = "macos"))]
-    crumb_tools::restrict_current_thread(&exec.writable, &exec.hidden)
+    crumb_tools::restrict_current_thread_with(&exec.writable, &exec.hidden, exec.network)
         .map_err(|error| anyhow::anyhow!("could not apply the agent command sandbox: {error}"))?;
     let mut command = std::process::Command::new(&exec.program);
     command.args(&exec.arguments);
@@ -1420,6 +1421,7 @@ fn shell_tool_config(config: &AgentConfig, max_output_bytes: usize) -> AgentShel
         command_rewriter: Some(PathBuf::from("rtk")),
         inherit_environment: config.permissions.mode == ApprovalMode::FullAccess,
         sandbox: sandbox_launcher(config),
+        network: true,
         max_output_bytes: disposable.max_output_bytes,
         timeout: Duration::from_secs(config.limits.max_shell_command_seconds),
     }

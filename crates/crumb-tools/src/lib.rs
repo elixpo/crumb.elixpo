@@ -41,11 +41,12 @@ pub use rewind::{
 };
 pub use sandbox::{
     ReadGrants, SANDBOX_EXEC_ARG, SEATBELT_EXEC, SandboxExec, hidden_paths, parse_sandbox_exec,
-    read_grants, restrict_current_thread, sandbox_available, seatbelt_profile, writable_paths,
+    read_grants, restrict_current_thread, restrict_current_thread_with, sandbox_available,
+    seatbelt_profile, seatbelt_profile_with, writable_paths,
 };
 pub use shell::{
-    AgentShellConfig, RUN_SHELL_OUTSIDE_SANDBOX, register_shell_tool,
-    register_shell_tool_with_optimizer,
+    AgentShellConfig, ExperimentRun, RUN_SHELL_OUTSIDE_SANDBOX, register_shell_tool,
+    register_shell_tool_with_optimizer, run_experiment_command,
 };
 pub use stack_detection::{
     DetectedStack, LanguageDetection, StackConfidence, StackDetectionLimits,
@@ -54,8 +55,9 @@ pub use stack_detection::{
 pub use wait::{WaitToolLimits, register_wait_tool};
 pub use web::{WebFetchLimits, register_web_fetch_tool};
 pub use workspace::{
-    WorkspaceToolLimits, WorkspaceWriteLimits, register_workspace_read_tools,
-    register_workspace_write_tool, register_workspace_write_tool_with_rewind,
+    EditableScope, WorkspaceToolLimits, WorkspaceWriteLimits, register_workspace_read_tools,
+    register_workspace_write_tool, register_workspace_write_tool_scoped,
+    register_workspace_write_tool_with_rewind,
 };
 
 fn bounded_text(mut text: String, limit: usize) -> String {

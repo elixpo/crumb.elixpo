@@ -190,13 +190,29 @@ pub fn writable_paths(workspace: &Path) -> Vec<PathBuf> {
 }
 
 /// Arguments for `launcher` that run `program args…` inside the sandbox.
+#[cfg(test)]
 pub(crate) fn wrapped_arguments(
     writable: &[PathBuf],
     hidden: &[PathBuf],
     program: &Path,
     arguments: impl IntoIterator<Item = OsString>,
 ) -> Vec<OsString> {
+    wrapped_arguments_with(writable, hidden, true, program, arguments)
+}
+
+/// Like [`wrapped_arguments`]; `network: false` also blocks outgoing TCP
+/// connections where the platform can enforce it.
+pub(crate) fn wrapped_arguments_with(
+    writable: &[PathBuf],
+    hidden: &[PathBuf],
+    network: bool,
+    program: &Path,
+    arguments: impl IntoIterator<Item = OsString>,
+) -> Vec<OsString> {
     let mut wrapped = vec![OsString::from(SANDBOX_EXEC_ARG)];
+    if !network {
+        wrapped.push(OsString::from(NO_NETWORK_FLAG));
+    }
     for path in writable {
         wrapped.push(OsString::from("--write"));
         wrapped.push(path.clone().into_os_string());
@@ -211,11 +227,16 @@ pub(crate) fn wrapped_arguments(
     wrapped
 }
 
+/// Flag of `__sandbox-exec` that blocks outgoing network connections.
+const NO_NETWORK_FLAG: &str = "--no-network";
+
 /// Parsed `__sandbox-exec` invocation.
 #[derive(Debug, Eq, PartialEq)]
 pub struct SandboxExec {
     pub writable: Vec<PathBuf>,
     pub hidden: Vec<PathBuf>,
+    /// False when the command may not open network connections.
+    pub network: bool,
     pub program: OsString,
     pub arguments: Vec<OsString>,
 }
@@ -231,8 +252,10 @@ pub fn parse_sandbox_exec(
     let mut arguments = arguments.into_iter();
     let mut writable = Vec::new();
     let mut hidden = Vec::new();
+    let mut network = true;
     loop {
         match arguments.next() {
+            Some(flag) if flag == NO_NETWORK_FLAG => network = false,
             Some(flag) if flag == "--write" => {
                 let path = arguments
                     .next()
@@ -256,6 +279,7 @@ pub fn parse_sandbox_exec(
     Ok(SandboxExec {
         writable,
         hidden,
+        network,
         program,
         arguments: arguments.collect(),
     })
@@ -269,10 +293,25 @@ pub fn parse_sandbox_exec(
 /// # Errors
 ///
 /// Returns an error when Landlock is available but the ruleset fails.
-#[cfg(target_os = "linux")]
 pub fn restrict_current_thread(writable: &[PathBuf], hidden: &[PathBuf]) -> Result<bool, String> {
+    restrict_current_thread_with(writable, hidden, true)
+}
+
+/// Like [`restrict_current_thread`]; `network: false` also blocks outgoing
+/// TCP connections. That needs Landlock ABI 4 (Linux 6.7); older kernels
+/// enforce only the file rules, and the result is `Ok(true)` all the same.
+///
+/// # Errors
+///
+/// Returns an error when Landlock is available but the ruleset fails.
+#[cfg(target_os = "linux")]
+pub fn restrict_current_thread_with(
+    writable: &[PathBuf],
+    hidden: &[PathBuf],
+    network: bool,
+) -> Result<bool, String> {
     use landlock::{
-        ABI, Access, AccessFs, Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetStatus,
+        ABI, Access, AccessFs, AccessNet, Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetStatus,
         path_beneath_rules,
     };
 
@@ -280,6 +319,14 @@ pub fn restrict_current_thread(writable: &[PathBuf], hidden: &[PathBuf]) -> Resu
     let reads = read_grants(Path::new("/"), hidden);
     let status = Ruleset::default()
         .handle_access(AccessFs::from_all(abi))
+        .and_then(|ruleset| {
+            // Handling a right without granting it denies it everywhere.
+            if network {
+                Ok(ruleset)
+            } else {
+                ruleset.handle_access(AccessNet::ConnectTcp)
+            }
+        })
         .and_then(landlock::Ruleset::create)
         .and_then(|ruleset| {
             ruleset.add_rules(path_beneath_rules(&reads.full, AccessFs::from_read(abi)))
@@ -301,7 +348,11 @@ pub fn restrict_current_thread(writable: &[PathBuf], hidden: &[PathBuf]) -> Resu
 ///
 /// Never returns an error on non-Linux targets.
 #[cfg(not(target_os = "linux"))]
-pub fn restrict_current_thread(_writable: &[PathBuf], _hidden: &[PathBuf]) -> Result<bool, String> {
+pub fn restrict_current_thread_with(
+    _writable: &[PathBuf],
+    _hidden: &[PathBuf],
+    _network: bool,
+) -> Result<bool, String> {
     Ok(false)
 }
 
@@ -337,9 +388,18 @@ fn expand_seatbelt_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
 /// `hidden`, and denies writes everywhere except `writable`.
 #[must_use]
 pub fn seatbelt_profile(writable: &[PathBuf], hidden: &[PathBuf]) -> String {
+    seatbelt_profile_with(writable, hidden, true)
+}
+
+/// Like [`seatbelt_profile`]; `network: false` also denies all network use.
+#[must_use]
+pub fn seatbelt_profile_with(writable: &[PathBuf], hidden: &[PathBuf], network: bool) -> String {
     use std::fmt::Write as _;
 
     let mut profile = String::from("(version 1)\n(allow default)\n(deny file-write*)\n");
+    if !network {
+        profile.push_str("(deny network*)\n");
+    }
     let writable = expand_seatbelt_paths(writable);
     if !writable.is_empty() {
         profile.push_str("(allow file-write*\n");
@@ -406,6 +466,28 @@ mod tests {
         assert_eq!(parsed.hidden, hidden);
         assert_eq!(parsed.program, "/bin/sh");
         assert_eq!(parsed.arguments, ["-c", "echo --write -- x"]);
+    }
+
+    #[test]
+    fn the_network_flag_round_trips_and_defaults_to_allowed() {
+        let offline = wrapped_arguments_with(
+            &[PathBuf::from("/work")],
+            &[],
+            false,
+            Path::new("/bin/sh"),
+            [OsString::from("-c"), OsString::from("true")],
+        );
+        let parsed = parse_sandbox_exec(offline.into_iter().skip(1)).expect("parses");
+        assert!(!parsed.network);
+        assert_eq!(parsed.writable, [PathBuf::from("/work")]);
+        let online = wrapped_arguments(&[], &[], Path::new("/bin/sh"), []);
+        assert!(
+            parse_sandbox_exec(online.into_iter().skip(1))
+                .expect("parses")
+                .network
+        );
+        assert!(seatbelt_profile_with(&[], &[], false).contains("(deny network*)"));
+        assert!(!seatbelt_profile(&[], &[]).contains("network"));
     }
 
     #[test]
