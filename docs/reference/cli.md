@@ -18,6 +18,7 @@ reason to standard error and exits with a non-zero status.
 | [`crumb mcp serve`](#crumb-mcp-serve) | Serve Crumb's tools over MCP |
 | [`crumb mcp add`, `login`, …](#crumb-mcp-add-login-logout-list-remove) | Add remote MCP servers and sign in to them |
 | [`crumb memory migrate`](#crumb-memory-migrate) | Move old `MEMORY.md` files into the memory store |
+| [`crumb memory import`](#crumb-memory-import) | Propose memories from `CLAUDE.md`, `AGENTS.md`, Cursor and Windsurf rules |
 | [`crumb review export`](#crumb-review-export) | Export edit checkpoints as JSON |
 | [`crumb completions`](#crumb-completions) | Print a shell completion script |
 | [`crumb jobs`](#crumb-jobs) | List and start background jobs |
@@ -175,6 +176,26 @@ refused (they looked like secrets or were invalid; their text is never
 shown) and how many are already in the store. The old files are kept and
 never changed. Each file is moved once; running the command again reports
 `already moved`.
+
+## `crumb memory import`
+
+Reads the instruction files other agents use in the current repository and files each rule,
+fact or decision in them as a memory proposal for this project. Nothing becomes active until
+you accept it with `/memory review`, and the files are never changed.
+
+```bash
+crumb memory import --dry-run                 # counts and summaries; writes nothing
+crumb memory import                           # all sources
+crumb memory import --from claude             # claude, agents, cursor, windsurf or all
+```
+
+Sources: `CLAUDE.md`, `.claude/CLAUDE.md` and Claude Code's auto memory (`claude`); `AGENTS.md`
+(`agents`); `.cursor/rules/**/*.mdc` and `.cursorrules` (`cursor`); `.devin/rules/*.md`,
+`.windsurf/rules/*.md` and `.windsurfrules` (`windsurf`). It prints counts for each file: how many
+items were found, proposed, already in memory, and refused (they looked like secrets or were
+over the size limits; their text is never shown). See
+[Importing other agents' files](../development/marketplace-and-memory.md#importing-other-agents-files-phase-2)
+for how files are split.
 
 ## `crumb review export`
 

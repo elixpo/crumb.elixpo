@@ -102,6 +102,11 @@ active on its own:
 - When you leave the interactive terminal, one bounded request (15 seconds, about 400 output
   tokens) over the redacted conversation proposes up to 5 entries. Ctrl+C skips it, and so do
   `/memory distill off` and `CRUMB_MEMORY_DISTILL=off`. Any failure is silent.
+- When `/compact` or automatic compaction runs (phase 2), the summary request also asks for up to
+  3 candidate memories after a `MEMORY CANDIDATES:` line. This is the same request, not a second
+  one. The candidates are cut off before the summary is stored, parsed by the same code as the
+  session-end pass, and filed as proposals with the same taint rule. The same switches turn it
+  off, and a failure in this step never changes the compaction.
 - A session that ran `web_fetch`, `web_search`, a GitHub reader or any MCP tool, came from Discord,
   or was restored from disk marks its proposals `tainted`.
 - `/memory review` steps through proposals: accept, edit the summary, reject, or keep for later.
@@ -114,6 +119,53 @@ active on its own:
   table above for the older forms.
 
 Every write runs the full secret scanner and refuses the entry on a hit.
+
+### Importing other agents' files (phase 2)
+
+`crumb memory import` turns the instruction files other agents already use into proposals for
+the current project. Run it from inside the repository:
+
+```bash
+crumb memory import --dry-run          # counts and summaries; writes nothing
+crumb memory import                    # every source below
+crumb memory import --from cursor      # one tool: claude, agents, cursor, windsurf or all
+```
+
+| `--from` | Files read |
+| --- | --- |
+| `claude` | `CLAUDE.md` and `.claude/CLAUDE.md` in the checkout, and Claude Code's auto memory topic files in `~/.claude/projects/<project>/memory/` (`$CLAUDE_CONFIG_DIR` instead of `~/.claude` when set). `MEMORY.md` there is only an index and is skipped. |
+| `agents` | `AGENTS.md` |
+| `cursor` | `.cursor/rules/**/*.mdc` and the legacy `.cursorrules` |
+| `windsurf` | `.devin/rules/*.md`, the legacy `.windsurf/rules/*.md` and `.windsurfrules` |
+
+How a file is split:
+
+- Front matter (as in `.mdc` files) is skipped.
+- Each top-level bullet or numbered item is one candidate: its first line is the summary and
+  its indented lines are the body.
+- Prose under a heading is one candidate: the heading is the summary and the prose the body.
+- A summary over 120 characters is cut at a word, and the full text goes into the body.
+- Each candidate is tagged `imported` and with its heading.
+- Under a heading that mentions a decision, or when the text does ("decided", "chose"), it is a
+  `decision`. Otherwise items in rule files are `rule`s, and in `CLAUDE.md` or `AGENTS.md` text
+  that reads as an instruction (the `/memory remember` test above) is a `rule` and the rest a
+  `fact`.
+- A Claude Code auto memory file is one candidate. Its `description` is the summary, and its
+  `type` maps across: `user` becomes `preference`, `feedback` becomes `rule`, `project` becomes
+  `fact`, and `reference` stays `reference`.
+
+Every candidate becomes a proposal, never an active entry, with provenance `surface: import` and
+the source path. Auto-accept never covers imports. Candidates that the secret scanner flags or that
+are over the size limits are refused and counted, and their text is never printed. A candidate
+whose summary (ignoring case and spacing) matches an entry or proposal already in memory, or an
+earlier candidate, is skipped. The review queue holds at most 50 proposals per project; anything
+beyond that is counted, so you can review and run the import again. The source files are only
+read, never changed. Accept what you want to keep with `/memory review`.
+
+Claude Code names its project folder after the repository path, with every character other than
+a letter or digit replaced by `-`. If that name would be over 200 characters, Claude Code shortens
+it with a hash that Crumb cannot reproduce, so auto memory is skipped. A custom
+`autoMemoryDirectory` setting is not read either.
 
 Session state stays in the existing session journal and bounded recent-command context. It is not
 silently promoted into durable memory. This prevents transient tool output, provider payloads, and
