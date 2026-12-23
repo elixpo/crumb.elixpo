@@ -206,15 +206,44 @@ its other entries get full read access, compared after resolving links.
 Writing is limited to the workspace, the temporary directories, `/dev`, and
 the toolchain caches builds write (`sandbox::writable_paths`):
 
-- Cargo (`CARGO_HOME` or `~/.cargo`): the `registry` and `git` folders, and
-  the files `.package-cache`, `.package-cache-mutate` and `.global-cache`.
-  Cargo locks and tracks its cache through these files directly in its home.
-  Landlock can grant an existing file without its folder, so Crumb creates
-  them empty when they are missing (as Cargo would), together with `registry`
-  and `git`, before it starts sandboxed commands.
-- Go: the module cache (`GOMODCACHE` or `GOPATH/pkg/mod`) and `GOCACHE`.
+- Cargo (`CARGO_HOME` or `~/.cargo`): the files `.package-cache`,
+  `.package-cache-mutate` and `.global-cache`. Cargo locks and tracks its
+  cache through these files directly in its home, even for builds that
+  download nothing. Landlock can grant an existing file without its folder,
+  so Crumb creates them empty when they are missing (as Cargo would) before
+  it starts sandboxed commands.
+- Go: the build cache (`GOCACHE`).
 - `~/.cache` and `XDG_CACHE_HOME`.
 - npm (`npm_config_cache` or `~/.npm`): `_cacache` and `_logs`.
+
+Dependency sources are readable but not writable (`sandbox::dependency_caches`):
+Cargo's `registry` folder (index, downloaded `.crate` archives, unpacked
+sources in `registry/src`) and `git` folder (bare clones in `git/db`,
+checkouts in `git/checkouts`), and Go's module cache (`GOMODCACHE` or
+`GOPATH/pkg/mod`, including `cache/download`). Neither tool checks unpacked
+sources again before building them, and both reuse a cached archive without
+hashing it again before unpacking it, so a change made there by an agent
+command would run later in the user's own builds, outside the sandbox and in
+other projects. On macOS these folders are also in the Seatbelt deny list, so
+they stay read-only even when they lie inside a writable folder; Landlock
+cannot do that, so on Linux keep `CARGO_HOME` and `GOMODCACHE` out of
+`~/.cache` and the other writable folders.
+
+The cost: a sandboxed build that needs a dependency that is not unpacked yet
+fails when Cargo or Go tries to download or unpack it. The tool result then
+says to run `cargo fetch` or `go mod download` in your own terminal and try
+again. Both download and unpack: `cargo fetch` resolves the lock file and
+unpacks every crate into `registry/src` and every git dependency into
+`git/checkouts`; `go mod download` downloads the modules the main module
+needs to build and test and extracts them into the module cache (for a new import, `go mod tidy` or
+`go get` does the same). A normal `cargo build` or `go build` in your own
+shell works as well. Commands that resolve dependencies anew, such as
+`cargo update`, `cargo add` or `go get`, need your own shell for the same
+reason.
+
+npm is not changed: `node_modules` lives in the workspace, which agent
+commands can write by design. Packages installed in a project are project
+content that you run knowingly, like the project's own code.
 
 No toolchain `bin` or install folder is writable: not `~/.cargo/bin`, Cargo's
 home itself (`config.toml`, `env`), `~/.rustup`, `GOPATH/bin`, npm's `_npx`
@@ -232,9 +261,9 @@ Run such installs in your own shell. SQLite cannot create its journal file
 next to `.global-cache` from the sandbox, so Cargo may be unable to record
 when cached crates were last used; Cargo treats that as non-fatal.
 
-Cache folders stay shared with builds outside the sandbox, so a sandboxed
-command can still change cached sources and build outputs there (for example
-unpacked crates in `~/.cargo/registry/src`). That is a known limit.
+Build caches stay shared with builds outside the sandbox, so a sandboxed
+command can still change cached build outputs there (the Go build cache,
+tools cached in `~/.cache`). That is a known limit.
 
 A failed command whose error looks like a refused write gets a note pointing the
 model at `run_shell_outside_sandbox`: the same shell without the sandbox,
