@@ -591,7 +591,8 @@ pub(crate) fn start(
         let (_hello_sender, hello) = watch::channel(Some(hello));
         let (outbox_sender, outbox) = mpsc::channel(256);
         let (inbox, mut relay_messages) = mpsc::channel(256);
-        let (turn_sender, mut turns) = mpsc::unbounded_channel();
+        let (turn_sender, mut turns) =
+            mpsc::unbounded_channel::<(String, Result<String, String>)>();
         let mut client_stop = stop.clone();
         let mut role_stop = stop;
         let client_sink = Arc::clone(&sink);

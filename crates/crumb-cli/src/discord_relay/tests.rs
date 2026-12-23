@@ -424,11 +424,12 @@ fn drive_pings_every_thirty_seconds_and_sends_the_outbox() {
             })
             .await
             .expect("queued");
+        let mut status = |_: RelayStatus| {};
         let driving = drive_with(
             &mut transport,
             &mut harness.pipe,
             &mut stop,
-            &mut |_| {},
+            &mut status,
             Duration::from_millis(30),
         );
         let stopping = async {
@@ -458,7 +459,8 @@ fn drive_sends_hello_again_when_it_changes() {
     let hello = harness.hello.clone();
     let mut transport = FakeTransport::new(&[], true);
     block_on(async {
-        let driving = drive(&mut transport, &mut harness.pipe, &mut stop, &mut |_| {});
+        let mut status = |_: RelayStatus| {};
+        let driving = drive(&mut transport, &mut harness.pipe, &mut stop, &mut status);
         let changing = async {
             tokio::time::sleep(Duration::from_millis(10)).await;
             hello.send_replace(Some(Message::Hello {

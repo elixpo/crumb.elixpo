@@ -222,7 +222,7 @@ pub(crate) fn bot_role(
     crumb_dir: &Path,
     stop: watch::Receiver<bool>,
     report: Box<dyn FnMut(Report) + Send>,
-) -> Option<(BotLink, impl Future<Output = ()>)> {
+) -> Option<(BotLink, impl Future<Output = ()> + use<>)> {
     let settings = RelaySettings::load();
     if !settings.relay {
         return None;
