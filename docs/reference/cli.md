@@ -260,7 +260,7 @@ Crumb builds a link and opens it with `code --open-url`, or with the default
 URL opener when `code` is not on your `PATH`, and prints the link either way:
 
 ```text
-vscode://elixpo.crumb-vscode/session?id=crumb-9930-1766486400000&cwd=%2Fhome%2Fme%2Fproject
+vscode://elixpo.crumb/session?id=crumb-9930-1766486400000&cwd=%2Fhome%2Fme%2Fproject
 ```
 
 Inside Crumb, `/session vscode` does the same for the current session, and

@@ -28,7 +28,7 @@ pub(crate) const TELEPORT_USAGE: &str = "usage: crumb --teleport <file | - | htt
 
 /// The VS Code extension's `publisher.name` from `editors/vscode/package.json`.
 /// VS Code hands `vscode://<publisher>.<name>/…` links to that extension.
-pub(crate) const VSCODE_EXTENSION_ID: &str = "elixpo.crumb-vscode";
+pub(crate) const VSCODE_EXTENSION_ID: &str = "elixpo.crumb";
 
 const MAX_REDIRECTS: usize = 5;
 const MAX_BRANCH_BYTES: usize = 200;
@@ -775,12 +775,12 @@ mod tests {
         let id = SessionId::new("crumb-41-1766400000000").expect("id");
         assert_eq!(
             vscode_link(&id, Path::new("/home/me/my project&co/100%")),
-            "vscode://elixpo.crumb-vscode/session?id=crumb-41-1766400000000\
+            "vscode://elixpo.crumb/session?id=crumb-41-1766400000000\
              &cwd=%2Fhome%2Fme%2Fmy%20project%26co%2F100%25"
         );
         assert_eq!(
             vscode_link(&id, Path::new("/tmp/é")),
-            "vscode://elixpo.crumb-vscode/session?id=crumb-41-1766400000000&cwd=%2Ftmp%2F%C3%A9"
+            "vscode://elixpo.crumb/session?id=crumb-41-1766400000000&cwd=%2Ftmp%2F%C3%A9"
         );
     }
 
