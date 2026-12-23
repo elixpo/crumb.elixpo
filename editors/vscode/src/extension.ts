@@ -1,5 +1,6 @@
 import * as vscode from "vscode";
 import { ChatViewProvider } from "./chatView";
+import { RunningView } from "./runningView";
 
 export function activate(context: vscode.ExtensionContext): void {
   const log = vscode.window.createOutputChannel("Crumb");
@@ -14,6 +15,7 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand("crumb.cancel", () => chat.cancel()),
     vscode.commands.registerCommand("crumb.signIn", () => chat.signIn()),
     vscode.commands.registerCommand("crumb.showLog", () => log.show()),
+    new RunningView(chat, log).register(),
   );
 }
 

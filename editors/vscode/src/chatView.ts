@@ -4,6 +4,7 @@ import * as os from "os";
 import * as vscode from "vscode";
 import {
   AgentConnection,
+  InitializeResult,
   PermissionAnswer,
   PermissionRequest,
   SessionUpdate,
@@ -28,6 +29,12 @@ type FromWebview =
   | { type: "cancel" }
   | { type: "newSession" };
 
+/** A running `crumb acp` and what it advertised. */
+export interface AgentStarted {
+  connection: AgentConnection;
+  info: InitializeResult;
+}
+
 /** Tool output kept for the view; the agent's own context is not limited. */
 const MAX_TOOL_OUTPUT = 20_000;
 /** Messages held while the view is not showing yet. */
@@ -43,6 +50,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   private starting?: Promise<AgentConnection>;
   private sessionId?: string;
   private busy = false;
+  private readonly agentChanged = new vscode.EventEmitter<AgentStarted | undefined>();
+  private readonly agentNotified = new vscode.EventEmitter<{ method: string; params: unknown }>();
+  /** Fires when `crumb acp` has started (with its initialize result) and when it goes away. */
+  readonly onDidChangeAgent = this.agentChanged.event;
+  /** Crumb's `_`-prefixed notifications. */
+  readonly onAgentNotification = this.agentNotified.event;
 
   constructor(
     private readonly context: vscode.ExtensionContext,
@@ -91,9 +104,21 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     terminal.show();
   }
 
+  /** Starts `crumb acp` if it is not running. */
+  connect(): Promise<AgentConnection> {
+    return this.agent();
+  }
+
+  /** Whether the chat is on screen. */
+  get visible(): boolean {
+    return this.view?.visible ?? false;
+  }
+
   dispose(): void {
     this.connection?.dispose();
     this.connection = undefined;
+    this.agentChanged.dispose();
+    this.agentNotified.dispose();
   }
 
   private receive(message: FromWebview): void {
@@ -172,12 +197,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       requestPermission: (request) => askPermission(request),
       log: (line) => this.log.appendLine(line),
       exited: (reason) => this.exited(connection, reason),
+      extensionNotification: (method, params) => this.agentNotified.fire({ method, params }),
     });
     this.connection = connection;
     try {
       const version = String(this.context.extension.packageJSON.version ?? "0.0.0");
       const info = await connection.initialize(version);
       this.log.appendLine(`Connected to ${info.agentInfo?.title ?? "Crumb"} ${info.agentInfo?.version ?? ""}`.trim());
+      this.agentChanged.fire({ connection, info });
       return connection;
     } catch (error) {
       connection.dispose();
@@ -192,6 +219,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     }
     this.connection = undefined;
     this.sessionId = undefined;
+    this.agentChanged.fire(undefined);
     // A failed start is reported by the prompt that tried it.
     if (this.busy) {
       return;

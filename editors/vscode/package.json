@@ -42,6 +42,11 @@
           "type": "webview",
           "id": "crumb.chat",
           "name": "Chat"
+        },
+        {
+          "id": "crumb.running",
+          "name": "Running",
+          "when": "crumb.running"
         }
       ]
     },
@@ -67,6 +72,30 @@
         "command": "crumb.showLog",
         "title": "Show Log",
         "category": "Crumb"
+      },
+      {
+        "command": "crumb.running.refresh",
+        "title": "Refresh Running",
+        "category": "Crumb",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "crumb.running.stop",
+        "title": "Stop",
+        "category": "Crumb",
+        "icon": "$(debug-stop)"
+      },
+      {
+        "command": "crumb.running.openOutput",
+        "title": "Open Output",
+        "category": "Crumb",
+        "icon": "$(output)"
+      },
+      {
+        "command": "crumb.running.revealApproval",
+        "title": "Show Pending Approval",
+        "category": "Crumb",
+        "icon": "$(bell-dot)"
       }
     ],
     "menus": {
@@ -75,6 +104,46 @@
           "command": "crumb.newSession",
           "when": "view == crumb.chat",
           "group": "navigation"
+        },
+        {
+          "command": "crumb.running.refresh",
+          "when": "view == crumb.running",
+          "group": "navigation"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "crumb.running.revealApproval",
+          "when": "view == crumb.running && viewItem == runningItem.approval",
+          "group": "inline@1"
+        },
+        {
+          "command": "crumb.running.openOutput",
+          "when": "view == crumb.running",
+          "group": "inline@2"
+        },
+        {
+          "command": "crumb.running.stop",
+          "when": "view == crumb.running && viewItem =~ /^runningItem\\.(active|approval)$/",
+          "group": "inline@3"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "crumb.running.refresh",
+          "when": "crumb.running"
+        },
+        {
+          "command": "crumb.running.stop",
+          "when": "false"
+        },
+        {
+          "command": "crumb.running.openOutput",
+          "when": "false"
+        },
+        {
+          "command": "crumb.running.revealApproval",
+          "when": "false"
         }
       ]
     },
