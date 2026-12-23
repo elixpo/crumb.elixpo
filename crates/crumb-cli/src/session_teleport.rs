@@ -268,6 +268,9 @@ pub(crate) fn teleport(
             imported.skipped_events
         )?;
     }
+    for notice in &file.notices {
+        writeln!(writer, "  {notice}")?;
+    }
     if let Some(mode) = file
         .session
         .mode
@@ -280,6 +283,10 @@ pub(crate) fn teleport(
         )?;
     }
     let (local_branch, local_commit) = session_file::git_head(&workspace);
+    let local_origin = session_file::git_origin(&workspace);
+    if let Some(warning) = remote_mismatch(&file.session.workspace, local_origin.as_deref()) {
+        writeln!(writer, "  {warning}")?;
+    }
     let check = branch_check(
         &file.session.workspace,
         local_branch.as_deref(),
@@ -333,6 +340,81 @@ pub(crate) fn branch_check(
             BranchCheck::OtherCommit { branch, commit }
         }
         _ => BranchCheck::Nothing,
+    }
+}
+
+/// A warning when the session's `git_remote` names another repository than
+/// this folder's `origin`. Nothing is changed either way. No warning when
+/// either side is missing or cannot be read.
+pub(crate) fn remote_mismatch(file: &WorkspaceInfo, local_origin: Option<&str>) -> Option<String> {
+    let remote = file.git_remote.as_deref()?;
+    let origin = local_origin?;
+    let expected = normalize_remote_url(remote)?;
+    if normalize_remote_url(origin)? == expected {
+        return None;
+    }
+    Some(format!(
+        "This session came from {remote}, but this folder's origin is {}.",
+        printable_remote(origin)
+    ))
+}
+
+/// Normalises a git remote URL so that https, ssh and scp-style spellings of
+/// one repository compare equal: `host/owner/repo`, lowercased, without
+/// scheme, credentials, port, trailing slash or `.git` suffix.
+///
+/// The same rules as `normalize_remote_url` in the memory store (#667);
+/// use that one once it is merged.
+pub(crate) fn normalize_remote_url(url: &str) -> Option<String> {
+    let url = url.trim();
+    if url.is_empty() {
+        return None;
+    }
+    let (host, path) = if let Some((_, rest)) = url.split_once("://") {
+        let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+        let host = authority
+            .rsplit_once('@')
+            .map_or(authority, |(_, host)| host);
+        let host = host.split_once(':').map_or(host, |(host, _)| host);
+        (host, path)
+    } else if let Some((authority, path)) = url.split_once(':')
+        && !authority.contains('/')
+        && authority.len() > 1
+    {
+        let host = authority
+            .rsplit_once('@')
+            .map_or(authority, |(_, host)| host);
+        (host, path)
+    } else {
+        ("local", url)
+    };
+    let path = path.trim_matches('/');
+    let path = path
+        .strip_suffix(".git")
+        .unwrap_or(path)
+        .trim_end_matches('/');
+    if host.is_empty() || path.is_empty() {
+        return None;
+    }
+    Some(format!("{host}/{path}").to_lowercase())
+}
+
+/// The local origin as it may be printed: a URL loses its user name,
+/// password, query and fragment, which could hold a token.
+fn printable_remote(origin: &str) -> String {
+    let origin = origin.trim();
+    if !origin.contains("://") {
+        return origin.to_owned();
+    }
+    match url::Url::parse(origin) {
+        Ok(mut url) => {
+            let _ = url.set_username("");
+            let _ = url.set_password(None);
+            url.set_query(None);
+            url.set_fragment(None);
+            url.into()
+        }
+        Err(_) => normalize_remote_url(origin).unwrap_or_else(|| "an unreadable URL".to_owned()),
     }
 }
 
@@ -533,7 +615,7 @@ mod tests {
 
     use super::{
         BranchCheck, TeleportSource, branch_check, confirm, parse_source, parse_teleport_argument,
-        read_capped, report_branch, teleport, vscode_link,
+        read_capped, remote_mismatch, report_branch, teleport, vscode_link,
     };
     use crate::session_file::{MAX_FILE_BYTES, WorkspaceInfo};
 
@@ -561,7 +643,68 @@ mod tests {
             name: None,
             git_branch: branch.map(str::to_owned),
             git_commit: commit.map(str::to_owned),
+            git_remote: None,
         }
+    }
+
+    fn with_remote(remote: &str) -> WorkspaceInfo {
+        WorkspaceInfo {
+            git_remote: Some(remote.to_owned()),
+            ..workspace_info(None, None)
+        }
+    }
+
+    #[test]
+    fn a_different_origin_is_warned_about() {
+        let file = with_remote("https://github.com/elixpo/crumb.elixpo.git");
+        for same in [
+            "https://github.com/elixpo/crumb.elixpo",
+            "git@github.com:elixpo/crumb.elixpo.git",
+            "ssh://git@github.com:22/Elixpo/Crumb.Elixpo.git/",
+            "https://user:token@github.com/elixpo/crumb.elixpo.git",
+        ] {
+            assert_eq!(remote_mismatch(&file, Some(same)), None, "{same}");
+        }
+        let warning = remote_mismatch(
+            &file,
+            Some("https://me:ghp_secret@github.com/someone/fork.git?x=1"),
+        )
+        .expect("warns");
+        assert_eq!(
+            warning,
+            "This session came from https://github.com/elixpo/crumb.elixpo.git, but this \
+             folder's origin is https://github.com/someone/fork.git."
+        );
+        assert!(!warning.contains("ghp_secret"));
+        assert!(remote_mismatch(&file, Some("git@gitlab.com:elixpo/crumb.elixpo.git")).is_some());
+        assert_eq!(remote_mismatch(&file, None), None);
+        assert_eq!(
+            remote_mismatch(&workspace_info(None, None), Some("git@x.com:a/b.git")),
+            None
+        );
+    }
+
+    #[test]
+    fn teleport_reports_a_dropped_git_remote() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let file = json!({
+            "format": "crumb-session",
+            "version": 1,
+            "session": {"id": "web-43", "workspace": {"git_remote": "git@github.com:o/r.git"}},
+        })
+        .to_string();
+        let mut output = Vec::new();
+        teleport(
+            &TeleportSource::Stdin,
+            workspace.path(),
+            &mut Cursor::new(file.into_bytes()),
+            false,
+            &mut output,
+        )
+        .expect("teleports");
+        let output = String::from_utf8(output).expect("utf-8");
+        assert!(output.contains("Left out session.workspace.git_remote"));
+        assert!(!output.contains("git@github.com"));
     }
 
     #[test]

@@ -21,6 +21,15 @@ opens on the website.
   exists.
 - The session file format, version 1, is itself a draft in
   `docs/reference/session-file.md`.
+- Crumb reads the optional `session.workspace.git_remote`. It keeps the value
+  only if it is an `https://` URL with no user name or password and at most
+  512 characters; otherwise it drops it and says so. When this folder's
+  `origin` names another repository (compared as `host/owner/repo`, so the
+  HTTPS and SSH spellings of one repository match), teleport warns: "This
+  session came from <remote>, but this folder's origin is <origin>." It does
+  nothing else about it. `crumb session export` writes `git_remote` when the
+  local `origin` is an HTTPS URL, without any user name, password or query;
+  SSH remotes are never exported.
 
 ## Web to terminal: fetching a session
 
@@ -45,7 +54,7 @@ Accept: application/json
   `session.workspace.git_commit` (full 40- or 64-character hex SHA) name what
   the website's sandbox was on at export time. If the sandbox pushed the
   branch, add `session.workspace.git_remote` with the HTTPS clone URL
-  (proposed new optional field; no credentials in it). Crumb compares these
+  (optional; no credentials in it; Crumb reads it, see above). Crumb compares these
   with the local checkout and only fetches or switches after the person says
   yes. `workspace.name` is the repository's name, not a path.
 - **Size**: the body must be at most 32 MiB; the conversation inside it at
