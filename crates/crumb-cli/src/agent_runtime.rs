@@ -555,14 +555,28 @@ pub struct AgentRuntime {
     jobs_slot: Arc<Mutex<Option<crumb_tools::BackgroundJobs>>>,
     /// Saves files' previous content per turn so `/rewind` can restore them.
     turn_checkpoints: crumb_tools::TurnCheckpoints,
-    /// Narrows every turn's tools for a background runtime, such as Discord
-    /// inbound turns. Such a runtime keeps its own interrupt slot, so Ctrl-C
-    /// in the terminal never cancels it.
-    tool_filter: Option<ToolFilter>,
+    /// Set for unattended turns (Discord): their tools, approvals and
+    /// context. Such a runtime keeps its own interrupt slot, so Ctrl-C in the
+    /// terminal never cancels it.
+    unattended: Option<UnattendedTurn>,
 }
 
 /// Narrows a turn's final tool set after every registration.
 pub(crate) type ToolFilter = Arc<dyn Fn(&ToolHost) -> ToolHost + Send + Sync>;
+
+/// How an unattended turn (a Discord mention, command or rule) differs from
+/// a terminal turn.
+#[derive(Clone)]
+pub(crate) struct UnattendedTurn {
+    /// Narrows the tools after every registration, helpers included.
+    pub(crate) filter: ToolFilter,
+    /// Used as is: no session permission mode and no interactive prompt is
+    /// put in front of it, so its denial message reaches the model.
+    pub(crate) approvals: Arc<dyn ApprovalBroker>,
+    /// Whether the owner's memory, persona and skills, and the project
+    /// memory, are part of the turn.
+    pub(crate) personal_context: bool,
+}
 
 /// Live state behind the agent map, safe to read from the terminal thread
 /// while a turn runs.
@@ -1022,7 +1036,7 @@ impl AgentRuntime {
             team: crumb_harness::TeamRegistry::default(),
             jobs_slot: std::sync::Arc::default(),
             turn_checkpoints: crumb_tools::TurnCheckpoints::default(),
-            tool_filter: None,
+            unattended: None,
         })
     }
 
@@ -1944,28 +1958,84 @@ impl AgentRuntime {
         Ok(jobs)
     }
 
-    /// Restricts every later turn of this runtime to the tools `filter`
-    /// keeps, applied after all tools are registered (helpers included), and
-    /// detaches its turns from the terminal's Ctrl-C. Only the native harness
-    /// can run such turns.
-    #[must_use]
-    #[allow(
-        dead_code,
-        reason = "Discord inbound turns use it; wired in a follow-up"
-    )]
-    pub(crate) fn with_tool_filter(mut self, filter: ToolFilter) -> Self {
-        self.tool_filter = Some(filter);
-        self
+    /// Makes every later turn of this runtime unattended: its tools are
+    /// narrowed by the filter after all registrations (helpers included), it
+    /// uses the given approvals as they are, it leaves personal context out
+    /// unless allowed, and it is detached from the terminal's Ctrl-C. Only
+    /// the native harness can run such turns.
+    pub(crate) fn set_unattended(&mut self, unattended: UnattendedTurn) {
+        self.unattended = Some(unattended);
     }
 
     fn restrict_tools(&self, tools: &mut ToolHost) {
-        if let Some(filter) = &self.tool_filter {
-            *tools = filter(tools);
+        if let Some(unattended) = &self.unattended {
+            *tools = (unattended.filter)(tools);
         }
     }
 
+    /// The approvals for a turn: an unattended turn's own broker, untouched;
+    /// otherwise the session mode in front of the configured policy and the
+    /// interactive prompt.
+    fn approvals_for(
+        &self,
+        config: &AgentConfig,
+        interactive: Option<InteractiveApprovalBroker>,
+        workspace: &Path,
+    ) -> Arc<dyn ApprovalBroker> {
+        match &self.unattended {
+            Some(unattended) => Arc::clone(&unattended.approvals),
+            None => turn_approvals(config, interactive, workspace),
+        }
+    }
+
+    /// Whether the owner's memory, persona and skills belong in this turn.
+    fn personal_context(&self) -> bool {
+        self.unattended
+            .as_ref()
+            .is_none_or(|unattended| unattended.personal_context)
+    }
+
+    /// The persona profile for a turn; none for an unattended turn without
+    /// personal context.
+    fn turn_profile(&self, config: &AgentConfig, workspace: &Path) -> Result<ProfileApplication> {
+        if self.personal_context() {
+            return apply_selected_profile(config, workspace);
+        }
+        Ok(ProfileApplication {
+            profile: None,
+            config: config.clone(),
+            model_source: "project",
+            effort_source: "project",
+            skill_source: "project",
+        })
+    }
+
+    /// Approved memory for a turn; none (user or project) for an unattended
+    /// turn without personal context.
+    fn turn_memory(
+        &self,
+        request: &str,
+        retrieval_query: &str,
+        workspace: &Path,
+        application: &ProfileApplication,
+    ) -> MemoryAttachment {
+        if !self.personal_context() {
+            return MemoryAttachment {
+                request: request.to_owned(),
+                context: None,
+                audit: None,
+            };
+        }
+        attach_approved_memory(
+            request,
+            retrieval_query,
+            workspace,
+            application.profile.as_ref(),
+        )
+    }
+
     fn turn_cancellation_slot(&self) -> Arc<Mutex<Option<CancellationToken>>> {
-        if self.tool_filter.is_some() {
+        if self.unattended.is_some() {
             Arc::default()
         } else {
             Arc::clone(&self.active_cancellation)
@@ -2014,14 +2084,15 @@ impl AgentRuntime {
         // Settings the agent changes during this turn are held back until
         // the user applies them; see `config_guard`.
         let _settings_guard = crate::config_guard::TurnScope::begin(&workspace);
-        let application = apply_selected_profile(config, &workspace)
+        let application = self
+            .turn_profile(config, &workspace)
             .context("selected persona profile could not be applied")?;
         let config = &application.config;
         config.validate()?;
         let mut tools = self.turn_tool_host(&workspace, config, interaction.questions)?;
         let mut on_activity = on_activity;
         connect_native_mcp_servers(&mut tools, &workspace, config, &mut on_activity)?;
-        let approvals = turn_approvals(config, interaction.interactive, &workspace);
+        let approvals = self.approvals_for(config, interaction.interactive, &workspace);
         self.ensure_session(&workspace, config.mode)?;
         let background = self.background_jobs(&workspace, config)?;
         crumb_tools::register_background_tools(&mut tools, background.clone())?;
@@ -2039,12 +2110,7 @@ impl AgentRuntime {
             || request.to_owned(),
             |profile| attach_profile_context(request, profile),
         );
-        let memory = attach_approved_memory(
-            &profiled_request,
-            request,
-            &workspace,
-            application.profile.as_ref(),
-        );
+        let memory = self.turn_memory(&profiled_request, request, &workspace, &application);
         if let Some(audit) = memory.audit {
             self.session
                 .as_mut()
@@ -2065,7 +2131,7 @@ impl AgentRuntime {
         );
         trusted_context.extend(background.context_summary());
         trusted_context.extend(self.resume_brief.take());
-        trusted_context.extend(crate::permission_mode::turn_context());
+        trusted_context.extend(crate::permission_mode::turn_context().filter(|_| self.unattended.is_none()));
         let dispatched_request = if native {
             request
         } else {
@@ -2206,6 +2272,9 @@ impl AgentRuntime {
         request: &str,
     ) -> Result<LoadedSkillContext> {
         let selected = self.take_selected_skills_for_turn();
+        if !self.personal_context() {
+            return Ok(LoadedSkillContext::default());
+        }
         let mut context =
             load_skill_context(&config.skills, workspace, request, selected.is_some())?;
         if let Some(selected) = selected {
@@ -2220,7 +2289,7 @@ impl AgentRuntime {
         resources: TurnResources,
         on_activity: &mut dyn FnMut(HarnessActivity) -> Result<()>,
     ) -> Result<RunResult> {
-        if self.tool_filter.is_some() && !matches!(turn.config.harness, Some(HarnessConfig::Native))
+        if self.unattended.is_some() && !matches!(turn.config.harness, Some(HarnessConfig::Native))
         {
             bail!("restricted background turns need the native harness");
         }
@@ -4104,19 +4173,24 @@ mod tests {
             team: crumb_harness::TeamRegistry::default(),
             jobs_slot: std::sync::Arc::default(),
             turn_checkpoints: crumb_tools::TurnCheckpoints::default(),
-            tool_filter: None,
+            unattended: None,
         }
     }
 
     #[test]
-    fn a_tool_filter_narrows_tools_and_detaches_from_ctrl_c() {
-        let runtime = isolated_runtime();
+    fn an_unattended_turn_narrows_tools_and_detaches_from_ctrl_c() {
+        let mut runtime = isolated_runtime();
         assert!(std::sync::Arc::ptr_eq(
             &runtime.turn_cancellation_slot(),
             &runtime.active_cancellation
         ));
-        let runtime =
-            runtime.with_tool_filter(std::sync::Arc::new(|_: &ToolHost| ToolHost::default()));
+        assert!(runtime.personal_context());
+        runtime.set_unattended(UnattendedTurn {
+            filter: std::sync::Arc::new(|_: &ToolHost| ToolHost::default()),
+            approvals: std::sync::Arc::new(crumb_agent::DenyAllApprovals),
+            personal_context: false,
+        });
+        assert!(!runtime.personal_context());
         let mut tools = ToolHost::default();
         crumb_tools::register_current_time_tool(&mut tools).expect("clock tool");
         runtime.restrict_tools(&mut tools);

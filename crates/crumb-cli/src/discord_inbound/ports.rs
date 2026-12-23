@@ -1,29 +1,134 @@
 //! The small surfaces inbound turns need from the rest of the Discord work.
 //!
-//! Milestone 1 (the Gateway and REST client) provides [`InboundSource`],
-//! [`DraftChannel`] and [`CommandRegistry`]; milestone 2 (the tools) provides
-//! [`ContextReader`] through its read API and [`PostAudit`] through its audit
-//! log. Tests use fakes, so nothing here touches the network.
+//! The Gateway client feeds [`InboundSource`]; the REST client
+//! (`discord::bridge::RestBridge`) implements [`DraftChannel`],
+//! [`ContextReader`] and [`CommandRegistry`]; the Discord tools' audit log
+//! backs [`PostAudit`]; the single `.crumb/discord.json` loader backs
+//! [`InboundConfigSource`]. [`RouteDecision`] is the hook for people the
+//! owner's Crumb does not serve itself. Tests use fakes, so nothing here
+//! touches the network.
 
-use std::sync::mpsc::Receiver;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::events::{InboundEvent, InteractionHandle};
+use super::events::{Author, InboundEvent, InteractionHandle};
+use crate::discord::config::DiscordConfig;
+
+/// What [`InboundSource::next_event`] found.
+#[derive(Debug)]
+pub enum Next {
+    Event(InboundEvent),
+    /// Nothing arrived in time; the service uses the pause for digests.
+    Idle,
+    /// The connection is closed for good.
+    Closed,
+}
 
 /// Yields decoded Gateway events until the connection is closed for good.
 pub trait InboundSource {
-    /// Blocks for the next event. `None` ends the service.
-    fn next_event(&mut self) -> Option<InboundEvent>;
+    /// Waits up to `timeout` for the next event.
+    fn next_event(&mut self, timeout: Duration) -> Next;
 }
 
 /// The Gateway task can hand events over a channel; this is the whole adapter.
 impl InboundSource for Receiver<InboundEvent> {
-    fn next_event(&mut self) -> Option<InboundEvent> {
-        self.recv().ok()
+    fn next_event(&mut self, timeout: Duration) -> Next {
+        match self.recv_timeout(timeout) {
+            Ok(event) => Next::Event(event),
+            Err(RecvTimeoutError::Timeout) => Next::Idle,
+            Err(RecvTimeoutError::Disconnected) => Next::Closed,
+        }
+    }
+}
+
+/// Reads `.crumb/discord.json`, fresh for every event, so edits apply
+/// without a restart.
+pub trait InboundConfigSource: Send + Sync {
+    /// `Ok(None)` when there is no file: then the bot does nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the file exists but is invalid; the bot then
+    /// does nothing either.
+    fn load(&self) -> Result<Option<DiscordConfig>>;
+}
+
+/// The project's `.crumb/discord.json`, through the one strict loader.
+pub struct ProjectConfig {
+    start: PathBuf,
+}
+
+impl ProjectConfig {
+    #[must_use]
+    pub fn new(start: &Path) -> Self {
+        Self {
+            start: start.to_path_buf(),
+        }
+    }
+}
+
+impl InboundConfigSource for ProjectConfig {
+    fn load(&self) -> Result<Option<DiscordConfig>> {
+        Ok(DiscordConfig::find(&self.start)?.map(|(config, _)| config))
+    }
+}
+
+/// Someone the owner's Crumb does not serve: not the owner and not in the
+/// server's `allowed_users`.
+#[derive(Clone, Debug)]
+pub struct RouteRequest {
+    /// `None` for a DM.
+    pub guild_id: Option<String>,
+    pub channel_id: String,
+    pub author: Author,
+    pub kind: RouteKind,
+}
+
+/// How they reached the bot.
+#[derive(Clone, Debug)]
+pub enum RouteKind {
+    /// A mention in a server channel, or a DM. The text is untrusted.
+    Message { message_id: String, content: String },
+    /// `/ask` or `/summarize`.
+    Command { name: String },
+}
+
+/// What happens to a [`RouteRequest`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RouteOutcome {
+    /// Handled elsewhere (for example forwarded to that person's own
+    /// Crumb); the bot says nothing.
+    Handled,
+    /// Tell them this, privately for a command and as a reply otherwise.
+    Reply(String),
+    /// Say nothing.
+    Ignore,
+}
+
+/// Decides what happens when someone other than the owner, who is not in
+/// `allowed_users`, mentions the bot, DMs it or uses its commands.
+///
+/// The per-user relay (#572 Part II) implements this to forward the event to
+/// that person's own Crumb, so their turn runs on their connectors, memory
+/// and balance. [`OwnerOnly`] is the default.
+pub trait RouteDecision: Send + Sync {
+    fn route(&self, request: &RouteRequest) -> RouteOutcome;
+}
+
+/// The default: tell them only the owner can use this bot for now.
+pub struct OwnerOnly;
+
+/// What [`OwnerOnly`] answers.
+pub const OWNER_ONLY_REPLY: &str = "Only the bot owner can use this bot for now.";
+
+impl RouteDecision for OwnerOnly {
+    fn route(&self, _request: &RouteRequest) -> RouteOutcome {
+        RouteOutcome::Reply(OWNER_ONLY_REPLY.to_owned())
     }
 }
 
@@ -114,6 +219,13 @@ pub trait ContextReader: Send + Sync {
     fn channel_name(&self, _channel_id: &str) -> Option<String> {
         None
     }
+
+    /// The parent channel of a thread, so a thread follows its channel's
+    /// allowlist, rules and auto-post setting. `None` for a channel that is
+    /// not a thread, or when unknown.
+    fn parent_of(&self, _channel_id: &str) -> Option<String> {
+        None
+    }
 }
 
 /// One post the bot made. Ids and a content hash only, never content.
@@ -123,14 +235,15 @@ pub struct PostRecord {
     pub channel_id: String,
     pub message_id: Option<String>,
     /// What allowed the post: `draft-approved`, `draft-edited`,
-    /// `terminal-approved` or `auto-post`.
+    /// `terminal-approved`, `auto-post`, `rule-auto-post` or `route-reply`.
     pub rule: &'static str,
     /// Lowercase hex SHA-256 of the posted text.
     pub content_sha256: String,
     pub at_unix: u64,
 }
 
-/// The local audit log milestone 2 defines.
+/// The local audit log, `.crumb/discord-audit.jsonl`, shared with the
+/// `discord_post` tool.
 pub trait PostAudit: Send + Sync {
     /// Appends one record. Failures are the log's own to report; a post that
     /// already happened is never undone.

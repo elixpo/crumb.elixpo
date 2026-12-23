@@ -6,68 +6,43 @@
 //! never waits for it. Each Discord channel gets its own runtime and session,
 //! labelled `discord: #channel`, so these turns show up in `/sessions`
 //! without mixing into the terminal conversation.
+//!
+//! The tools and approvals are those of every unattended turn:
+//! [`UnattendedToolPolicy`] (clock, web reads, the Discord read tools and
+//! the read-only tools of the connectors listed in `.crumb/discord.json`)
+//! and [`UnattendedApprovals`], which never asks anyone. The owner's
+//! personal memory, persona and skills, and the project memory, stay out
+//! unless `include_personal_memory` is true.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use crumb_agent::{
-    AgentConfig, AgentMode, CancellationToken, HarnessConfig, RiskClass, ToolDescriptor, ToolHost,
-    ToolTransport, set_session_label,
+    AgentConfig, AgentMode, ApprovalBroker, CancellationToken, HarnessConfig, ToolHost,
+    UnattendedApprovals, UnattendedToolPolicy, set_session_label, usable_connectors,
 };
 
-use crate::agent_runtime::AgentRuntime;
+use crate::agent_runtime::{AgentRuntime, UnattendedTurn};
 
 /// Channel sessions kept warm at once; the least recently created goes first.
 const MAX_CHANNEL_SESSIONS: usize = 32;
 
-/// Which tools an inbound turn may use. There is one policy on purpose:
-/// nothing from Discord can widen it.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ToolPolicy {
-    /// Discord read tools, web reads and connector (MCP) reads. No file
-    /// access, no shell, no writes, no helpers, no posting.
-    DiscordReadOnly,
-}
-
-impl ToolPolicy {
-    /// Whether the policy keeps a tool.
-    #[must_use]
-    pub fn allows(self, tool: &ToolDescriptor) -> bool {
-        let Self::DiscordReadOnly = self;
-        match tool.name.as_str() {
-            "web_fetch" | "web_search" | "current_time" => true,
-            name if name.starts_with("discord_") => tool.risk == RiskClass::ReadOnly,
-            _ => {
-                matches!(tool.transport, ToolTransport::Mcp { .. })
-                    && tool.risk == RiskClass::ReadOnly
-            }
-        }
-    }
-
-    /// `host` narrowed to the tools the policy keeps.
-    #[must_use]
-    pub fn restrict(self, host: &ToolHost) -> ToolHost {
-        let dropped: Vec<&str> = host
-            .tools()
-            .filter(|tool| !self.allows(tool))
-            .map(|tool| tool.name.as_str())
-            .collect();
-        host.without(&dropped)
-    }
-}
-
 /// One turn to run.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TurnRequest {
-    /// Groups turns into one session: the Discord channel id.
+    /// Groups turns into one session: the Discord channel id, or the rule.
     pub session_key: String,
     /// Shown in `/sessions`, such as `discord: #general`.
     pub session_label: String,
     /// The fenced prompt.
     pub prompt: String,
-    pub tools: ToolPolicy,
+    /// Connectors `.crumb/discord.json` allows (`connectors`); the runner
+    /// keeps those that are configured, enabled and signed in.
+    pub connectors: BTreeSet<String>,
+    /// `include_personal_memory` from `.crumb/discord.json`.
+    pub personal_context: bool,
 }
 
 /// Runs a turn and returns the model's reply text.
@@ -82,6 +57,7 @@ pub trait TurnRunner {
 pub struct CrumbAgentTurns {
     workspace: PathBuf,
     config: AgentConfig,
+    approvals: Arc<dyn ApprovalBroker>,
     sessions: BTreeMap<String, (u64, AgentRuntime)>,
     created: u64,
 }
@@ -90,7 +66,7 @@ impl CrumbAgentTurns {
     /// Loads the owner's agent configuration for `workspace`. Inbound turns
     /// always use the native harness, whose tools Crumb controls, in auto
     /// mode: the tool set is already read-only, and network reads still
-    /// follow the owner's approval settings.
+    /// follow the owner's approval settings without asking anyone.
     ///
     /// # Errors
     ///
@@ -101,12 +77,29 @@ impl CrumbAgentTurns {
         let mut config = crate::read_agent_config(&workspace)?;
         config.harness = Some(HarnessConfig::Native);
         config.mode = AgentMode::Auto;
+        let approvals: Arc<dyn ApprovalBroker> =
+            Arc::new(UnattendedApprovals::new(&config.permissions));
         Ok(Self {
             workspace,
             config,
+            approvals,
             sessions: BTreeMap::new(),
             created: 0,
         })
+    }
+
+    /// The tool policy for this turn: web reads, Discord reads, and the
+    /// allowed connectors that are configured, enabled and signed in.
+    fn policy(&self, allowed: &BTreeSet<String>) -> UnattendedToolPolicy {
+        if allowed.is_empty() {
+            return UnattendedToolPolicy::default();
+        }
+        let store = crate::mcp_command::token_store();
+        UnattendedToolPolicy::new(usable_connectors(
+            allowed,
+            &self.config.mcp_servers,
+            |server| crate::mcp_panel::signed_in(server, store.as_ref()),
+        ))
     }
 
     fn runtime_for(&mut self, request: &TurnRequest) -> Result<&mut AgentRuntime> {
@@ -120,9 +113,7 @@ impl CrumbAgentTurns {
             {
                 self.sessions.remove(&oldest);
             }
-            let policy = request.tools;
-            let mut runtime = AgentRuntime::new()?
-                .with_tool_filter(Arc::new(move |host: &ToolHost| policy.restrict(host)));
+            let mut runtime = AgentRuntime::new()?;
             let session = runtime.prepare_local_job(self.config.mode, &self.workspace)?;
             // A label is a convenience: a failure leaves the session unnamed.
             let _ = set_session_label(
@@ -134,10 +125,19 @@ impl CrumbAgentTurns {
             self.sessions
                 .insert(request.session_key.clone(), (self.created, runtime));
         }
-        self.sessions
+        let policy = self.policy(&request.connectors);
+        let unattended = UnattendedTurn {
+            filter: Arc::new(move |host: &ToolHost| policy.apply(host)),
+            approvals: Arc::clone(&self.approvals),
+            personal_context: request.personal_context,
+        };
+        let runtime = self
+            .sessions
             .get_mut(&request.session_key)
             .map(|(_, runtime)| runtime)
-            .context("inbound session is unavailable")
+            .context("inbound session is unavailable")?;
+        runtime.set_unattended(unattended);
+        Ok(runtime)
     }
 }
 
@@ -154,7 +154,9 @@ impl TurnRunner for CrumbAgentTurns {
 
 #[cfg(test)]
 mod tests {
-    use crumb_agent::{ToolHandler, ToolOutput};
+    use crumb_agent::{
+        RiskClass, ToolDescriptor, ToolHandler, ToolOutput, ToolTransport, UnattendedToolPolicy,
+    };
     use serde_json::{Value, json};
 
     use super::*;
@@ -171,68 +173,52 @@ mod tests {
         }
     }
 
-    fn register(host: &mut ToolHost, name: &str, risk: RiskClass, transport: ToolTransport) {
+    fn register(host: &mut ToolHost, name: &str, risk: RiskClass) {
         host.register(
             ToolDescriptor {
                 name: name.to_owned(),
                 description: name.to_owned(),
                 input_schema: json!({"type": "object"}),
                 risk,
-                transport,
+                transport: ToolTransport::Native,
             },
             Arc::new(Noop),
         )
         .expect("registers");
     }
 
+    /// Discord turns use the one unattended policy: Discord and web reads
+    /// stay, posting and everything local goes.
     #[test]
-    fn read_only_policy_keeps_discord_web_and_connector_reads() {
-        let mcp = || ToolTransport::Mcp {
-            server_id: "gmail".to_owned(),
-        };
+    fn discord_turns_keep_reads_and_drop_posting() {
         let mut host = ToolHost::default();
         for (name, risk) in [
             ("read_file", RiskClass::ReadOnly),
-            ("list_directory", RiskClass::ReadOnly),
             ("write_file", RiskClass::WriteWorkspace),
             ("run_command", RiskClass::ProcessExecution),
             ("spawn_agents", RiskClass::ReadOnly),
-            ("update_tasks", RiskClass::ReadOnly),
-            ("ask_user", RiskClass::ReadOnly),
             ("web_fetch", RiskClass::NetworkAccess),
             ("current_time", RiskClass::ReadOnly),
-            ("discord_read_channel", RiskClass::ReadOnly),
-            ("discord_search", RiskClass::ReadOnly),
+            ("discord_read_channel", RiskClass::NetworkAccess),
+            ("discord_thread", RiskClass::NetworkAccess),
+            ("discord_search", RiskClass::NetworkAccess),
+            ("discord_list_channels", RiskClass::NetworkAccess),
             ("discord_post", RiskClass::OutwardWrite),
-            ("a2a_send", RiskClass::PeerCommunication),
         ] {
-            register(&mut host, name, risk, ToolTransport::Native);
+            register(&mut host, name, risk);
         }
-        register(&mut host, "gmail_search", RiskClass::ReadOnly, mcp());
-        register(&mut host, "gmail_send", RiskClass::OutwardWrite, mcp());
-        register(&mut host, "fs_write", RiskClass::WriteWorkspace, mcp());
-
-        let restricted = ToolPolicy::DiscordReadOnly.restrict(&host);
-        let kept: Vec<&str> = restricted.tools().map(|tool| tool.name.as_str()).collect();
+        let kept = UnattendedToolPolicy::default().apply(&host);
+        let names: Vec<&str> = kept.tools().map(|tool| tool.name.as_str()).collect();
         assert_eq!(
-            kept,
+            names,
             [
                 "current_time",
+                "discord_list_channels",
                 "discord_read_channel",
                 "discord_search",
-                "gmail_search",
+                "discord_thread",
                 "web_fetch"
             ]
         );
-        for tool in restricted.tools() {
-            assert!(!matches!(
-                tool.risk,
-                RiskClass::WriteWorkspace
-                    | RiskClass::ProcessExecution
-                    | RiskClass::OutwardWrite
-                    | RiskClass::Destructive
-                    | RiskClass::SystemMutation
-            ));
-        }
     }
 }
