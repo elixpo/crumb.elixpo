@@ -18,6 +18,7 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand("crumb.showLog", () => log.show()),
     vscode.commands.registerCommand("crumb.addSelection", () => addSelection(chat)),
     vscode.commands.registerCommand("crumb.addFile", (uri?: vscode.Uri, uris?: vscode.Uri[]) => addFiles(chat, uri, uris)),
+    vscode.commands.registerCommand("crumb.showTasks", () => chat.showTasks()),
   );
 }
 

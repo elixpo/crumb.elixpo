@@ -94,6 +94,11 @@
         "command": "crumb.addFile",
         "title": "Add File to Crumb",
         "category": "Crumb"
+      },
+      {
+        "command": "crumb.showTasks",
+        "title": "Show Tasks",
+        "category": "Crumb"
       }
     ],
     "keybindings": [

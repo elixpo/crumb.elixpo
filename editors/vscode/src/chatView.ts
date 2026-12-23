@@ -13,6 +13,7 @@ import { ApprovalFromWebview, ApprovalToWebview, Approvals } from "./approvals";
 import { ContextChip, ContextItem, ContextStore, contextBlocks, pickContext } from "./context";
 import { linkTarget, openLink } from "./links";
 import { PickerView, SessionPickers } from "./pickers";
+import { CommandLists, PlanEntry, SlashCommand, planEntries, slashCommands } from "./plan";
 
 /** Messages the extension posts to the webview. */
 type ToWebview =
@@ -27,7 +28,10 @@ type ToWebview =
   | ApprovalToWebview
   | { type: "context"; items: ContextChip[] }
   | { type: "contextPicked"; picked: boolean }
-  | { type: "focusInput" };
+  | { type: "focusInput" }
+  | { type: "plan"; entries: PlanEntry[] }
+  | { type: "commands"; commands: SlashCommand[] }
+  | { type: "showPlan" };
 
 /** Messages the webview posts to the extension. */
 type FromWebview =
@@ -65,6 +69,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   /** Selections and files attached to the next prompt. */
   readonly attachments = new ContextStore();
   private readonly pickers = new SessionPickers();
+  private readonly commandLists = new CommandLists();
 
   constructor(
     private readonly context: vscode.ExtensionContext,
@@ -115,6 +120,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     if (this.busy && this.sessionId && this.connection && !this.connection.isClosed) {
       this.connection.cancel(this.sessionId);
     }
+  }
+
+  /** Shows the chat with its task list open. */
+  showTasks(): void {
+    void vscode.commands.executeCommand(`${ChatViewProvider.viewType}.focus`).then(() => this.post({ type: "showPlan" }));
   }
 
   signIn(): void {
@@ -256,6 +266,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         const created = await agent.newSession(workspaceFolder());
         this.sessionId = created.sessionId;
         this.resetPickers(created);
+        this.post({ type: "plan", entries: [] });
+        this.post({ type: "commands", commands: this.commandLists.get(this.sessionId) });
       }
       sent = true;
       const stopReason = await agent.prompt(this.sessionId, blocks);
@@ -315,6 +327,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     this.sessionId = undefined;
     this.approvals.cancelAll();
     this.resetPickers();
+    this.commandLists.clear();
+    this.post({ type: "commands", commands: [] });
     // A failed start is reported by the prompt that tried it.
     if (this.busy) {
       return;
@@ -323,6 +337,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   }
 
   private update(sessionId: string, update: SessionUpdate): void {
+    if (update.sessionUpdate === "available_commands_update") {
+      // This can arrive before session/new answers, so keep it by session.
+      const commands = slashCommands(update);
+      this.commandLists.set(sessionId, commands);
+      if (sessionId === this.sessionId) {
+        this.post({ type: "commands", commands });
+      }
+      return;
+    }
     if (sessionId !== this.sessionId) {
       return;
     }
@@ -362,8 +385,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         this.approvals.toolUpdate(update);
         break;
       }
+      case "plan":
+        this.post({ type: "plan", entries: planEntries(update) });
+        break;
       default:
-        // Plans and command lists come in a later version.
         break;
     }
   }
@@ -376,6 +401,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     const style = webview.asWebviewUri(vscode.Uri.joinPath(media, "chat.css"));
     const approvalScript = webview.asWebviewUri(vscode.Uri.joinPath(media, "approvals.js"));
     const approvalStyle = webview.asWebviewUri(vscode.Uri.joinPath(media, "approvals.css"));
+    const planScript = webview.asWebviewUri(vscode.Uri.joinPath(media, "plan.js"));
+    const commandsScript = webview.asWebviewUri(vscode.Uri.joinPath(media, "commands.js"));
+    const planStyle = webview.asWebviewUri(vscode.Uri.joinPath(media, "plan.css"));
     const csp = [
       "default-src 'none'",
       `style-src ${webview.cspSource}`,
@@ -390,6 +418,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <link rel="stylesheet" href="${style}">
 <link rel="stylesheet" href="${approvalStyle}">
+<link rel="stylesheet" href="${planStyle}">
 <title>Crumb</title>
 </head>
 <body>
@@ -406,6 +435,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
 <script nonce="${nonce}" src="${pickers}"></script>
 <script nonce="${nonce}" src="${script}"></script>
 <script nonce="${nonce}" src="${approvalScript}"></script>
+<script nonce="${nonce}" src="${planScript}"></script>
+<script nonce="${nonce}" src="${commandsScript}"></script>
 </body>
 </html>`;
   }

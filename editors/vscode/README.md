@@ -31,6 +31,14 @@ send it and Shift+Enter for a new line.
   mode. These need a Crumb with session modes in `crumb acp` (after 1.9);
   older versions offer none and the footer stays empty.
 - **Crumb: Show Log** shows what `crumb acp` wrote to stderr.
+- When Crumb works from a plan, its tasks show above the message box with
+  a mark for each one (to do, in progress, done) and an "N of M done"
+  count. Click the header to fold the list. **Crumb: Show Tasks** opens it.
+  A new session clears it.
+- When Crumb offers slash commands, typing `/` at the start of a message
+  opens a list of them. ↑ and ↓ move, Enter or Tab fills in the command,
+  and Esc closes the list. If a command takes input, a hint shows what to
+  type next. Without commands from Crumb, `/` is plain text.
 - File references in replies and tool output, such as `src/main.rs`,
   `src/main.rs:42` or `src/main.rs:42:7`, are links. Click one to open the
   file at that line. Relative paths are looked up in the workspace; paths
