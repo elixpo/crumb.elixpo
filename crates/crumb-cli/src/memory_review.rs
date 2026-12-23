@@ -3,8 +3,8 @@
 //!
 //! - `/memory review` opens a panel of pending proposals: accept, edit,
 //!   reject, or keep for later. Without a terminal UI it lists them, and
-//!   `/memory review accept|reject <id>` and `/memory review edit <id>
-//!   <summary>` do the same work.
+//!   `/memory review accept|reject <id>` and
+//!   `/memory review edit <id> <summary>` do the same work.
 //! - `/memory list`, `/memory show <id>` and `/memory forget <id>` read and
 //!   forget entries in the global area and the current project.
 //! - `/memory auto-accept [off | <types>]` and `/memory distill on|off`

@@ -251,8 +251,8 @@ mod tests {
 
     use super::{AUTO_ACCEPT_TYPES, AUTO_APPROVER, MemorySettings, ProposalOutcome};
     use crate::store::{
-        EntryDraft, EntryScope, EntryStatus, EntryStore, EntryType, ProjectId, Provenance, Surface,
-        auto_accepts, needs_second_confirmation,
+        Entry, EntryDraft, EntryScope, EntryStatus, EntryStore, EntryType, ProjectId, Provenance,
+        Surface, auto_accepts, needs_second_confirmation,
     };
 
     fn store() -> (TempDir, EntryStore) {
@@ -298,7 +298,10 @@ mod tests {
         assert_eq!(proposal.status, EntryStatus::Proposed);
         assert!(proposal.provenance.approved_by.is_none());
         let scope = EntryScope::Project(project());
-        assert!(store.list(&scope).expect("list").entries.is_empty());
+        assert_eq!(
+            store.list(&scope).expect("list").entries,
+            Vec::<Entry>::new()
+        );
         assert_eq!(
             store
                 .pending(Some(&project()))
@@ -312,12 +315,9 @@ mod tests {
         let accepted = store.accept(&proposal.id).expect("accept");
         assert_eq!(accepted.provenance.approved_by.as_deref(), Some("user"));
         assert_eq!(store.list(&scope).expect("list").entries.len(), 1);
-        assert!(
-            store
-                .pending(Some(&project()))
-                .expect("pending")
-                .entries
-                .is_empty()
+        assert_eq!(
+            store.pending(Some(&project())).expect("pending").entries,
+            Vec::<Entry>::new()
         );
     }
 
@@ -335,7 +335,10 @@ mod tests {
         };
         store.reject(&proposal.id).expect("reject");
         let scope = EntryScope::Project(project());
-        assert!(store.list(&scope).expect("list").entries.is_empty());
+        assert_eq!(
+            store.list(&scope).expect("list").entries,
+            Vec::<Entry>::new()
+        );
         assert!(store.read_proposal(&proposal.id).expect("read").is_none());
         assert!(store.accept(&proposal.id).is_err());
     }
