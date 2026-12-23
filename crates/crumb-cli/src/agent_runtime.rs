@@ -551,8 +551,8 @@ pub struct AgentRuntime {
     resume_brief: Option<String>,
     /// Helper agents of this runtime, for the agent map.
     team: crumb_harness::TeamRegistry,
-    /// The active session's background jobs, readable while a turn runs.
-    jobs_slot: Arc<Mutex<Option<crumb_tools::BackgroundJobs>>>,
+    /// The active session's id and background jobs, readable while a turn runs.
+    jobs_slot: crate::running::SessionJobsSlot,
     /// Saves files' previous content per turn so `/rewind` can restore them.
     turn_checkpoints: crumb_tools::TurnCheckpoints,
 }
@@ -563,7 +563,7 @@ pub struct AgentRuntime {
 pub struct AgentMapSource {
     main: String,
     team: crumb_harness::TeamRegistry,
-    jobs: Arc<Mutex<Option<crumb_tools::BackgroundJobs>>>,
+    jobs: crate::running::SessionJobsSlot,
 }
 
 impl AgentMapSource {
@@ -571,7 +571,19 @@ impl AgentMapSource {
         self.jobs
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+            .as_ref()
+            .map(|(_, jobs)| jobs.clone())
+    }
+
+    /// Read-only views of this runtime's helpers and background commands
+    /// for the running view; see [`crate::running`].
+    pub(crate) fn running_sources(&self) -> Vec<Arc<dyn crate::running::RunningSource>> {
+        let helpers: Arc<dyn crate::running::RunningSource> = Arc::new(
+            crate::running::HelperSource::new(self.team.clone(), Arc::clone(&self.jobs)),
+        );
+        let commands: Arc<dyn crate::running::RunningSource> =
+            Arc::new(crate::running::CommandSource::new(Arc::clone(&self.jobs)));
+        vec![helpers, commands]
     }
 
     #[must_use]
@@ -1928,11 +1940,12 @@ impl AgentRuntime {
                 .join(session_id.as_str())
                 .join("jobs"),
         )?;
-        self.background = Some((session_id, jobs.clone()));
         *self
             .jobs_slot
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(jobs.clone());
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((session_id.as_str().to_owned(), jobs.clone()));
+        self.background = Some((session_id, jobs.clone()));
         Ok(jobs)
     }
 

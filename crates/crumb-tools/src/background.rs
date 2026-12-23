@@ -168,6 +168,29 @@ impl BackgroundJobs {
         Some(log_tail(&record.log, lines))
     }
 
+    /// The last non-empty line of job `id`'s output, secrets redacted.
+    #[must_use]
+    pub fn last_output_line(&self, id: u32) -> Option<String> {
+        let record = self.records().into_iter().find(|record| record.id == id)?;
+        let tail = log_tail_window(&record.log, 4, 4 * 1024);
+        tail.lines()
+            .rev()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .map(str::to_owned)
+    }
+
+    /// Stops job `id` at the user's request, as `stop_background` does for
+    /// the agent.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when there is no such job or the manifest cannot be
+    /// saved.
+    pub fn stop_by_user(&self, id: u32) -> Result<JobRecord> {
+        self.stop(id, "stopped by the user")
+    }
+
     /// One line per job for the agent's runtime context; `None` when there
     /// are no jobs.
     #[must_use]
@@ -245,7 +268,7 @@ impl BackgroundJobs {
         Ok(record)
     }
 
-    fn stop(&self, id: u32) -> Result<JobRecord> {
+    fn stop(&self, id: u32, reason: &str) -> Result<JobRecord> {
         let mut jobs = self.lock();
         refresh(&mut jobs);
         let job = jobs
@@ -256,7 +279,7 @@ impl BackgroundJobs {
             terminate(&mut child);
             let _ = child.wait();
             job.record.status = JobStatus::Stopped {
-                reason: "stopped by the agent".to_owned(),
+                reason: reason.to_owned(),
             };
             job.record.finished_unix = Some(unix_now());
         }
@@ -351,12 +374,16 @@ fn unix_now() -> u64 {
 
 /// The last `lines` lines of a log, reading at most its final 256 KB.
 fn log_tail(path: &Path, lines: usize) -> String {
-    const WINDOW: u64 = 256 * 1024;
+    log_tail_window(path, lines, 256 * 1024)
+}
+
+/// The last `lines` lines of a log, reading at most its final `window` bytes.
+fn log_tail_window(path: &Path, lines: usize, window: u64) -> String {
     let Ok(mut file) = File::open(path) else {
         return String::new();
     };
     let length = file.metadata().map_or(0, |meta| meta.len());
-    let _ = file.seek(SeekFrom::Start(length.saturating_sub(WINDOW)));
+    let _ = file.seek(SeekFrom::Start(length.saturating_sub(window)));
     let mut bytes = Vec::new();
     let _ = file.read_to_end(&mut bytes);
     let text = String::from_utf8_lossy(&bytes);
@@ -486,7 +513,7 @@ impl ToolHandler for StopBackground {
         else {
             return Ok(ToolOutput::error("job must be a job number"));
         };
-        Ok(match self.0.stop(id) {
+        Ok(match self.0.stop(id, "stopped by the agent") {
             Ok(record) => {
                 ToolOutput::text(format!("job {} · {}", record.id, record.status.describe()))
             }
@@ -683,6 +710,29 @@ mod tests {
                 .expect("summary")
                 .contains("job 2: watch")
         );
+    }
+
+    #[test]
+    fn the_user_can_stop_a_job_and_read_its_last_line() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let board = jobs(workspace.path(), workspace.path().join("j"));
+        let mut host = ToolHost::default();
+        register_background_tools(&mut host, board.clone()).expect("tools");
+        call(
+            &host,
+            "start_background",
+            &json!({"command": "echo first; echo second; sleep 30"}),
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while board.last_output_line(1).as_deref() != Some("second") {
+            assert!(std::time::Instant::now() < deadline, "no output");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let stopped = board.stop_by_user(1).expect("stop");
+        assert!(
+            matches!(stopped.status, JobStatus::Stopped { ref reason } if reason == "stopped by the user")
+        );
+        assert!(board.stop_by_user(7).is_err());
     }
 
     #[test]

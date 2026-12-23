@@ -13,6 +13,7 @@
 //! tested without a model; [`RuntimeBackend`] runs real Crumb turns.
 
 pub(crate) mod diff;
+pub(crate) mod running;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, Write};
@@ -192,6 +193,14 @@ pub(crate) trait AcpBackend {
     fn session_cwd(&self, session: &str) -> Option<PathBuf>;
     fn start_turn(&mut self, session: &str, prompt: String) -> Result<Self::Turn>;
     fn finish_turn(&mut self, session: &str, turn: Self::Turn, cancelled: bool) -> TurnEnd;
+    /// What this connection's sessions are running, for `_crumb/running`.
+    fn running(&self) -> crate::running::RunningBoard {
+        crate::running::RunningBoard::default()
+    }
+    /// This connection's sessions: `_crumb/stop` stops only their items.
+    fn session_ids(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// The protocol side of `crumb acp`: one editor connection.
@@ -199,6 +208,7 @@ pub(crate) struct AcpServer<B: AcpBackend, W: Write> {
     backend: B,
     out: W,
     next_request: u64,
+    running: running::RunningWatch,
 }
 
 impl<B: AcpBackend, W: Write> AcpServer<B, W> {
@@ -207,15 +217,20 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
             backend,
             out,
             next_request: 0,
+            running: running::RunningWatch::default(),
         }
     }
 
     /// Serves messages until the editor closes the connection.
     pub(crate) fn run(&mut self, incoming: &Receiver<Incoming>) -> Result<()> {
-        while let Ok(message) = incoming.recv() {
-            self.handle(message, incoming)?;
+        loop {
+            match incoming.recv_timeout(running::INTERVAL) {
+                Ok(message) => self.handle(message, incoming)?,
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Ok(()),
+            }
+            self.notify_running()?;
         }
-        Ok(())
     }
 
     fn handle(&mut self, message: Incoming, incoming: &Receiver<Incoming>) -> Result<()> {
@@ -235,6 +250,9 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
     }
 
     fn request(&mut self, method: &str, params: &Value) -> Result<Value, (i64, String)> {
+        if let Some(reply) = self.running_request(method, params) {
+            return reply;
+        }
         match method {
             "initialize" => Ok(initialize_result(params)),
             "authenticate" => authenticate(params),
@@ -348,6 +366,7 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
                     Incoming::Notification { .. } => {}
                 }
             }
+            self.notify_running()?;
             match turn.poll(TURN_POLL) {
                 TurnSignal::Activity(activity) => {
                     for update in tools.updates(&activity) {
@@ -561,6 +580,7 @@ pub(crate) fn initialize_result(params: &Value) -> Value {
             "promptCapabilities": {"image": false, "audio": false, "embeddedContext": true},
             "mcpCapabilities": {"http": false, "sse": false},
             "sessionCapabilities": {"resume": {}, "list": {}, "close": {}},
+            "_meta": running::capability_meta(),
         },
         "agentInfo": {"name": "crumb", "title": "Crumb", "version": env!("CARGO_PKG_VERSION")},
         "authMethods": auth_methods,
@@ -879,6 +899,8 @@ struct Session {
     cwd: PathBuf,
     config: AgentConfig,
     runtime: Option<AgentRuntime>,
+    /// The runtime's helpers and commands, readable while a turn has it.
+    map: crate::agent_runtime::AgentMapSource,
 }
 
 pub(crate) struct RuntimeTurn {
@@ -920,6 +942,7 @@ impl AcpBackend for RuntimeBackend {
             Session {
                 cwd,
                 config,
+                map: runtime.agent_map(String::new()),
                 runtime: Some(runtime),
             },
         );
@@ -936,6 +959,7 @@ impl AcpBackend for RuntimeBackend {
             Session {
                 cwd,
                 config,
+                map: runtime.agent_map(String::new()),
                 runtime: Some(runtime),
             },
         );
@@ -1030,6 +1054,30 @@ impl AcpBackend for RuntimeBackend {
             open.runtime = Some(runtime);
         }
         turn_end(result.map(|result| result.finish_reason), cancelled)
+    }
+
+    fn running(&self) -> crate::running::RunningBoard {
+        let mut board = crate::running::RunningBoard::default();
+        for open in self.sessions.values() {
+            for source in open.map.running_sources() {
+                board.register(source);
+            }
+        }
+        let workspaces = self
+            .sessions
+            .values()
+            .map(|open| open.cwd.clone())
+            .collect::<std::collections::BTreeSet<_>>();
+        for workspace in workspaces {
+            board.register(std::sync::Arc::new(crate::running::LocalJobSource::new(
+                workspace,
+            )));
+        }
+        board
+    }
+
+    fn session_ids(&self) -> Vec<String> {
+        self.sessions.keys().cloned().collect()
     }
 }
 
@@ -1157,6 +1205,8 @@ mod tests {
         sessions: usize,
         cancelled: Arc<Mutex<bool>>,
         cwd: Option<PathBuf>,
+        board: crate::running::RunningBoard,
+        session_ids: Vec<String>,
     }
 
     impl AcpBackend for FakeBackend {
@@ -1202,6 +1252,14 @@ mod tests {
 
         fn finish_turn(&mut self, _session: &str, _turn: ScriptedTurn, cancelled: bool) -> TurnEnd {
             turn_end(Ok(None), cancelled)
+        }
+
+        fn running(&self) -> crate::running::RunningBoard {
+            self.board.clone()
+        }
+
+        fn session_ids(&self) -> Vec<String> {
+            self.session_ids.clone()
         }
     }
 
@@ -1823,5 +1881,97 @@ mod tests {
         });
         assert_eq!(changed[0]["toolCallId"], "call-1");
         assert_eq!(changed[0]["locations"], json!([{"path": path}]));
+    }
+
+    /// A backend whose sessions `s1` run one helper, and whose board also
+    /// shows an item of another connection's session `s9`.
+    fn running_backend() -> (FakeBackend, Arc<crate::running::tests::FakeSource>) {
+        use crate::running::RunningStatus;
+        use crate::running::tests::{fake, item};
+        let source = fake(vec![
+            item("agent:mine", RunningStatus::Running, Some("s1")),
+            item(
+                "agent:theirs",
+                RunningStatus::WaitingForApproval,
+                Some("s9"),
+            ),
+        ]);
+        let mut board = crate::running::RunningBoard::default();
+        board.register(Arc::clone(&source) as Arc<dyn crate::running::RunningSource>);
+        let backend = FakeBackend {
+            board,
+            session_ids: vec!["s1".to_owned()],
+            ..FakeBackend::default()
+        };
+        (backend, source)
+    }
+
+    #[test]
+    fn initialize_advertises_the_running_extension() {
+        let result = initialize_result(&json!({"protocolVersion": 1}));
+        let running = &result["agentCapabilities"]["_meta"]["com.elixpo.crumb/running"];
+        assert_eq!(running["version"], 1);
+        assert_eq!(running["methods"], json!(["_crumb/running", "_crumb/stop"]));
+        assert_eq!(running["notifications"], json!(["_crumb/running_changed"]));
+    }
+
+    #[test]
+    fn the_running_view_lists_items_and_stops_only_this_connections_own() {
+        let (backend, source) = running_backend();
+        let editor = Editor::start(backend);
+        editor.request(1, "_crumb/running", json!({}));
+        let result = editor.next()["result"].clone();
+        assert_eq!(result["active"], 2);
+        assert_eq!(result["items"][0]["id"], "agent:theirs", "approvals first");
+        assert_eq!(result["items"][0]["status"], "waiting_for_approval");
+        assert_eq!(result["items"][1]["sessionId"], "s1");
+
+        editor.request(2, "_crumb/stop", json!({"id": "agent:theirs"}));
+        let refused = editor.next();
+        assert_eq!(refused["error"]["code"], INVALID_PARAMS);
+        assert!(
+            refused["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("not started by this connection"),
+            "{refused}"
+        );
+        editor.request(3, "_crumb/stop", json!({}));
+        assert_eq!(editor.next()["error"]["code"], INVALID_PARAMS);
+
+        editor.request(4, "_crumb/stop", json!({"id": "agent:mine"}));
+        assert_eq!(editor.next()["result"], json!({}));
+        assert_eq!(*source.stopped.lock().unwrap(), ["agent:mine"]);
+
+        // The stop changed the snapshot, so a change notification follows.
+        let changed = editor.next();
+        assert_eq!(changed["method"], "_crumb/running_changed");
+        let mine = changed["params"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == "agent:mine")
+            .unwrap()
+            .clone();
+        assert_eq!(mine["status"], "cancelled");
+        assert_eq!(changed["params"]["active"], 1);
+        editor.close();
+    }
+
+    #[test]
+    fn changes_are_announced_only_after_the_client_asks() {
+        let (backend, source) = running_backend();
+        let editor = Editor::start(backend);
+        source.items.lock().unwrap()[0].activity = "Editing".to_owned();
+        // Unsubscribed: the next message is the answer to this request.
+        editor.request(1, "session/list", json!({}));
+        assert_eq!(editor.next()["id"], 1);
+        std::thread::sleep(running::INTERVAL + Duration::from_millis(100));
+        editor.request(2, "_crumb/running", json!({}));
+        assert_eq!(editor.next()["id"], 2);
+        source.items.lock().unwrap()[0].activity = "Testing".to_owned();
+        let changed = editor.next();
+        assert_eq!(changed["method"], "_crumb/running_changed");
+        editor.close();
     }
 }

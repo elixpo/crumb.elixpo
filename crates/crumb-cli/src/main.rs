@@ -124,6 +124,8 @@ mod project_instructions;
 mod provider_discovery;
 mod provider_projection;
 mod rewind;
+mod running;
+mod running_panel;
 mod session_resume;
 mod sessions_view;
 mod shell_command;
@@ -1676,14 +1678,15 @@ fn handle_repl_event(
             Ok(None)
         }
         InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
+            if running_panel::opens(&command, context.interactive) =>
+        {
+            running_panel::run_command(context).map(|()| None)
+        }
+        InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
             if command == "/agents" || command.starts_with("/agents ") =>
         {
-            if command == "/agents" && context.interactive {
-                show_agent_map_panel(context)?;
-            } else {
-                let text = agents_command_text(&command, context);
-                writeln!(context.writer, "{text}")?;
-            }
+            let text = agents_command_text(&command, context);
+            writeln!(context.writer, "{text}")?;
             Ok(None)
         }
         InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
@@ -1779,118 +1782,6 @@ fn agents_command_text(command: &str, context: &InputContext<'_>) -> String {
         runtime.token_usage().0,
     ));
     agent_map_text(&map, command, context.renderer)
-}
-
-/// The agent map as a panel: helpers and jobs as rows; Enter or a click
-/// opens one entry's details, and Esc closes.
-fn show_agent_map_panel(context: &mut InputContext<'_>) -> Result<()> {
-    let hint = custom_agents::hint(context.cwd);
-    let Some(runtime) = context.agent_runtime.as_ref() else {
-        writeln!(context.writer, "◆ No agents have run in this session yet.")?;
-        if let Some(hint) = hint {
-            writeln!(context.writer, "{hint}")?;
-        }
-        return Ok(());
-    };
-    let config = read_agent_config(context.cwd).unwrap_or_default();
-    let map = runtime.agent_map(agent_map_main_label(
-        context.cwd,
-        &config,
-        runtime.token_usage().0,
-    ));
-    if !run_agent_map_dialog(&map, context.renderer, context.fullscreen)? {
-        writeln!(
-            context.writer,
-            "◆ Agent map · {} · no helpers or background jobs yet",
-            map.view().main
-        )?;
-        if let Some(hint) = hint {
-            writeln!(context.writer, "{hint}")?;
-        }
-    }
-    if context.fullscreen {
-        // The panel drew over the bottom of the screen.
-        let state = context
-            .transcript
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        render_transcript_view(&state, context.renderer, context.header_rows)?;
-    }
-    Ok(())
-}
-
-/// The agent map as a modal dialog: helpers and background jobs to pick
-/// from, Enter for one's details, Esc to close. Each opening shows a fresh
-/// snapshot. Returns `false` when there is nothing to show.
-fn run_agent_map_dialog(
-    map: &agent_runtime::AgentMapSource,
-    renderer: Renderer,
-    fullscreen: bool,
-) -> Result<bool> {
-    loop {
-        let view = map.view();
-        let mut entries = Vec::new();
-        let mut rows = Vec::new();
-        for (index, helper) in view.helpers.iter().enumerate() {
-            let state = match helper.state {
-                crumb_ui::AgentMapState::Working => "working",
-                crumb_ui::AgentMapState::Done => "done",
-                crumb_ui::AgentMapState::Failed => "failed",
-            };
-            rows.push(choice_dialog::DialogRow {
-                label: format!("{} · {state}", helper.name),
-                detail: format!(
-                    "{} · {} · {} tokens · {}",
-                    helper.task,
-                    elapsed_label(helper.elapsed),
-                    compact_token_count(helper.tokens),
-                    helper.activity
-                ),
-                checked: None,
-            });
-            entries.push((index + 1).to_string());
-        }
-        for job in &view.jobs {
-            rows.push(choice_dialog::DialogRow {
-                label: format!("job {} · {}", job.id, job.status),
-                detail: format!("{} · {}", job.label, elapsed_label(job.elapsed)),
-                checked: None,
-            });
-            entries.push(format!("job {}", job.id));
-        }
-        if rows.is_empty() {
-            return Ok(false);
-        }
-        let notes = vec![view.main.clone()];
-        let dialog = choice_dialog::ChoiceDialog {
-            title: "Agent map",
-            notes: &notes,
-            hint: "↑/↓ choose · Enter or click for details · Esc close",
-            actions: &[],
-        };
-        let outcome = choice_dialog::run_choice_dialog(renderer, &dialog, &mut rows, fullscreen)?;
-        let choice_dialog::DialogOutcome::Chosen(index) = outcome else {
-            return Ok(true);
-        };
-        let detail = map.detail(&entries[index]);
-        let lines = detail
-            .lines()
-            .take(16)
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        let mut back = vec![choice_dialog::DialogRow {
-            label: "Back to the agent map".to_owned(),
-            detail: String::new(),
-            checked: None,
-        }];
-        let detail_dialog = choice_dialog::ChoiceDialog {
-            title: &rows[index].label,
-            notes: &lines,
-            hint: "Enter or Esc to go back",
-            actions: &[],
-        };
-        choice_dialog::run_choice_dialog(renderer, &detail_dialog, &mut back, fullscreen)?;
-    }
 }
 
 /// `41s` or `3m 50s`.
@@ -6387,6 +6278,28 @@ impl SteeringInput {
         Ok(SteeringInputAction::Continue)
     }
 
+    /// The running view during a turn. Leaving it for a pending approval
+    /// just closes it: the turn's approval prompt shows next.
+    fn show_running_panel(
+        &self,
+        task: &agent_runtime::AgentTurnTask,
+        writer: &mut dyn Write,
+    ) -> Result<()> {
+        let workspace = current_process_dir().unwrap_or_default();
+        let board = running::terminal_board(Some(task.agent_map()), &workspace);
+        let note = task.agent_map().view().main;
+        match running_panel::run(&board, &note, self.renderer, self.fullscreen)? {
+            running_panel::PanelExit::Empty => {
+                self.note(writer, format_args!("Nothing is running yet"))?;
+            }
+            running_panel::PanelExit::Approval => {
+                self.note(writer, format_args!("Showing the pending approval"))?;
+            }
+            running_panel::PanelExit::Closed => {}
+        }
+        Ok(())
+    }
+
     fn submit(
         &mut self,
         requested_action: SteeringAction,
@@ -6403,14 +6316,13 @@ impl SteeringInput {
         if input == "/cancel" {
             return self.request_cancel(task, steering, writer);
         }
-        if input == "/agents" || input.starts_with("/agents ") {
+        if input == "/agents" || input.starts_with("/agents ") || running_panel::opens(&input, true)
+        {
             self.line.clear();
             self.clear_line(writer)?;
-            // The map opens as a modal; `/agents N` still prints one entry.
-            if input == "/agents" {
-                if !run_agent_map_dialog(task.agent_map(), self.renderer, self.fullscreen)? {
-                    self.note(writer, format_args!("No helpers or background jobs yet"))?;
-                }
+            // The running view opens as a modal; `/agents N` still prints one entry.
+            if running_panel::opens(&input, true) {
+                self.show_running_panel(task, writer)?;
             } else {
                 self.note(
                     writer,
@@ -7508,6 +7420,7 @@ fn show_slash_help(writer: &mut dyn Write) -> Result<()> {
                 "/rewind",
                 "/compact",
                 "/review",
+                "/running",
                 "/jobs",
                 "/background",
                 "/pause",
