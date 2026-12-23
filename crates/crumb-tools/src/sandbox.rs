@@ -740,6 +740,27 @@ mod tests {
         assert!(paths.iter().all(|path| path.exists()));
     }
 
+    /// `writable` without the temporary folder that holds the fake home
+    /// (`/tmp` on Linux). That folder is writable on purpose, and would hide
+    /// whether the toolchain grants themselves expose the home; a real home
+    /// does not live inside it.
+    fn outside_temp(writable: Vec<PathBuf>, home: &Path) -> Vec<PathBuf> {
+        let temp = [
+            std::env::temp_dir(),
+            PathBuf::from("/tmp"),
+            PathBuf::from("/var/tmp"),
+        ];
+        writable
+            .into_iter()
+            .filter(|path| {
+                let fake_home_temp = temp.contains(path)
+                    && (home.starts_with(path)
+                        || std::fs::canonicalize(path).is_ok_and(|real| home.starts_with(real)));
+                !fake_home_temp
+            })
+            .collect()
+    }
+
     /// A home folder with Cargo, rustup, npm, Go and `~/.local/bin` laid out
     /// as their installers leave them.
     fn fake_toolchain_home() -> (tempfile::TempDir, PathBuf) {
@@ -1017,7 +1038,7 @@ mod tests {
         let workspace = tempfile::tempdir().expect("workspace");
         let env = fake_env(&home, &[]);
         prepare_toolchain_caches_with(&env);
-        let (writable, _) = split_writable_paths(workspace.path(), &env);
+        let writable = outside_temp(split_writable_paths(workspace.path(), &env).0, &home);
         let caches = dependency_caches(&env);
         let cache_paths = caches.iter().map(|(cache, _)| cache).collect::<Vec<_>>();
         assert_eq!(
@@ -1071,7 +1092,7 @@ mod tests {
         let workspace = tempfile::tempdir().expect("workspace");
         let env = fake_env(&home, &[]);
         prepare_toolchain_caches_with(&env);
-        let (writable, _) = split_writable_paths(workspace.path(), &env);
+        let writable = outside_temp(split_writable_paths(workspace.path(), &env).0, &home);
         let build_script = ".cargo/registry/src/index.crates.io-1/x-1.0.0/build.rs";
         let result = std::thread::spawn(move || {
             let enforced = restrict_current_thread(&writable, &[]).expect("ruleset");
