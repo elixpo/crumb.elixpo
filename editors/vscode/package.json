@@ -18,7 +18,10 @@
     "Chat"
   ],
   "main": "./out/extension.js",
-  "activationEvents": [],
+  "activationEvents": [
+    "onUri",
+    "workspaceContains:.crumb/sessions/crumb"
+  ],
   "capabilities": {
     "untrustedWorkspaces": {
       "supported": false,
@@ -59,6 +62,12 @@
         "icon": "$(history)"
       },
       {
+        "command": "crumb.continueInTerminal",
+        "title": "Continue in Terminal",
+        "category": "Crumb",
+        "icon": "$(terminal)"
+      },
+      {
         "command": "crumb.cancel",
         "title": "Stop the Current Turn",
         "category": "Crumb",
@@ -86,6 +95,11 @@
           "command": "crumb.resumeSession",
           "when": "view == crumb.chat",
           "group": "navigation@2"
+        },
+        {
+          "command": "crumb.continueInTerminal",
+          "when": "view == crumb.chat",
+          "group": "navigation@3"
         }
       ]
     },

@@ -6,6 +6,7 @@ import {
   AgentConnection,
   PermissionAnswer,
   PermissionRequest,
+  SessionInfo,
   SessionUpdate,
   TextContent,
   ToolCallContent,
@@ -50,6 +51,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   private connection?: AgentConnection;
   private starting?: Promise<AgentConnection>;
   private sessionId?: string;
+  /** The folder the current session belongs to. */
+  private sessionCwd?: string;
   private busy = false;
 
   constructor(
@@ -78,6 +81,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     }
     const previous = this.sessionId;
     this.sessionId = undefined;
+    this.sessionCwd = undefined;
     this.post({ type: "reset" });
     if (previous && this.connection && !this.connection.isClosed) {
       this.connection.closeSession(previous).catch((error: unknown) => this.log.appendLine(describe(error)));
@@ -91,31 +95,90 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       return;
     }
     const cwd = workspaceFolder();
+    let picked: SessionInfo | undefined;
+    try {
+      picked = await pickSession(await this.agent(), cwd, this.sessionId);
+    } catch (error) {
+      this.post({ type: "notice", level: "error", text: withHint(describe(error)) });
+      return;
+    }
+    if (picked) {
+      await this.openSessionById(picked.sessionId, cwd);
+    }
+  }
+
+  /**
+   * Opens a session by id in `cwd`, from the picker or a `vscode://` link.
+   * `cwd` must be a workspace folder the caller has checked.
+   */
+  async openSessionById(sessionId: string, cwd: string): Promise<void> {
+    void vscode.commands.executeCommand("crumb.chat.focus");
+    if (this.busy) {
+      void vscode.window.showInformationMessage("Crumb is running a turn. Stop it or wait for it to end first.");
+      return;
+    }
+    if (sessionId === this.sessionId && cwd === this.sessionCwd) {
+      return;
+    }
     try {
       const agent = await this.agent();
-      const picked = await pickSession(agent, cwd, this.sessionId);
-      if (!picked || this.busy) {
+      if (this.busy) {
         return;
       }
       const previous = this.sessionId;
-      // Replayed messages are for the picked session, so take it first.
-      this.sessionId = picked.sessionId;
+      // Replayed messages are for the new session, so take it first.
+      this.sessionId = sessionId;
+      this.sessionCwd = cwd;
       this.post({ type: "reset" });
-      void vscode.commands.executeCommand("crumb.chat.focus");
       this.setBusy(true);
-      if (previous && previous !== picked.sessionId) {
+      if (previous && previous !== sessionId) {
         await agent.closeSession(previous).catch((error: unknown) => this.log.appendLine(describe(error)));
       }
-      if (!(await openSession(agent, picked.sessionId, cwd))) {
+      if (!(await openSession(agent, sessionId, cwd))) {
         const text = "Resumed the session. This crumb cannot show earlier messages; update Crumb to see them.";
         this.post({ type: "notice", level: "info", text });
       }
     } catch (error) {
       this.sessionId = undefined;
+      this.sessionCwd = undefined;
       this.post({ type: "notice", level: "error", text: withHint(describe(error)) });
     } finally {
       this.setBusy(false);
     }
+  }
+
+  /**
+   * Closes the session here and continues it with `crumb --resume <id>` in
+   * an integrated terminal in the session's folder.
+   */
+  async continueInTerminal(): Promise<void> {
+    const sessionId = this.sessionId;
+    if (!sessionId) {
+      void vscode.window.showInformationMessage(
+        "There is no session to continue yet. Send a message or resume a session first.",
+      );
+      return;
+    }
+    if (this.busy) {
+      void vscode.window.showInformationMessage("Crumb is running a turn. Stop it or wait for it to end first.");
+      return;
+    }
+    const cwd = this.sessionCwd ?? workspaceFolder();
+    this.sessionId = undefined;
+    this.sessionCwd = undefined;
+    this.post({ type: "reset" });
+    this.post({ type: "notice", level: "info", text: `Session ${sessionId} continues in the terminal.` });
+    // Close it here first so the terminal is the only place it runs.
+    if (this.connection && !this.connection.isClosed) {
+      await this.connection.closeSession(sessionId).catch((error: unknown) => this.log.appendLine(describe(error)));
+    }
+    const terminal = vscode.window.createTerminal({
+      name: "Crumb",
+      cwd,
+      shellPath: crumbCommand(),
+      shellArgs: ["--resume", sessionId],
+    });
+    terminal.show();
   }
 
   cancel(): void {
@@ -182,7 +245,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     try {
       const agent = await this.agent();
       if (!this.sessionId) {
-        this.sessionId = await agent.newSession(workspaceFolder());
+        const cwd = workspaceFolder();
+        this.sessionId = await agent.newSession(cwd);
+        this.sessionCwd = cwd;
       }
       const stopReason = await agent.prompt(this.sessionId, text);
       this.post({ type: "turnEnd", stopReason });
@@ -236,6 +301,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     }
     this.connection = undefined;
     this.sessionId = undefined;
+    this.sessionCwd = undefined;
     // A failed start is reported by the prompt that tried it.
     if (this.busy) {
       return;
