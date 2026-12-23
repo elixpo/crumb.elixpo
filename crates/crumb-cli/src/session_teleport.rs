@@ -336,6 +336,13 @@ pub(crate) fn branch_check(
     }
 }
 
+/// Whether `name` ends in `.lock`, in any letter case, which git reserves.
+fn ends_with_lock(name: &str) -> bool {
+    const SUFFIX: &[u8] = b".lock";
+    let bytes = name.as_bytes();
+    bytes.len() >= SUFFIX.len() && bytes[bytes.len() - SUFFIX.len()..].eq_ignore_ascii_case(SUFFIX)
+}
+
 /// A branch name made only of characters that need no quoting and that git
 /// cannot read as an option or a revision expression.
 fn safe_branch(name: &str) -> bool {
@@ -343,7 +350,7 @@ fn safe_branch(name: &str) -> bool {
         && name.len() <= MAX_BRANCH_BYTES
         && !name.starts_with(['-', '/', '.'])
         && !name.ends_with(['/', '.'])
-        && !name.ends_with(".lock")
+        && !ends_with_lock(name)
         && !name.contains("..")
         && !name.contains("//")
         && name.chars().all(|character| {
@@ -459,7 +466,10 @@ fn percent_encode(text: &str) -> String {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
             encoded.push(char::from(byte));
         } else {
-            encoded.push_str(&format!("%{byte:02X}"));
+            const HEX: &[u8; 16] = b"0123456789ABCDEF";
+            encoded.push('%');
+            encoded.push(char::from(HEX[usize::from(byte >> 4)]));
+            encoded.push(char::from(HEX[usize::from(byte & 0x0F)]));
         }
     }
     encoded
