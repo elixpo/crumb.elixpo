@@ -20,6 +20,8 @@ pub(crate) mod bot;
 pub(crate) mod bridge;
 pub(crate) mod command;
 pub(crate) mod config;
+#[cfg(test)]
+mod e2e_tests;
 pub(crate) mod file_lock;
 pub(crate) mod gateway;
 pub(crate) mod rest;

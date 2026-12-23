@@ -6,22 +6,26 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 
-use super::allowlist::{InboundConfig, InboundConfigSource};
 use super::drafts::{DraftStore, content_hash};
 use super::events::{
     Author, InboundEvent, InboundMessage, Interaction, InteractionHandle, InteractionKind,
 };
 use super::ports::{
-    Clock, ContextMessage, ContextReader, DraftChannel, PostAudit, PostRecord, SentMessage,
+    Clock, ContextMessage, ContextReader, DraftChannel, InboundConfigSource, OWNER_ONLY_REPLY,
+    OwnerOnly, PostAudit, PostRecord, SentMessage,
 };
-use super::runner::{ToolPolicy, TurnRequest, TurnRunner};
+use super::runner::{TurnRequest, TurnRunner};
 use super::terminal::{DraftDesk, discord_subcommand};
-use super::{BotIdentity, InboundParts, InboundService, TurnJob, callback};
+use super::{BotIdentity, InboundParts, InboundService, TurnJob, Work, callback};
+use crate::discord::config::DiscordConfig;
 
-const OWNER: &str = "100";
-const MEMBER: &str = "200";
-const STRANGER: &str = "300";
-const BOT: &str = "900";
+const OWNER: &str = "100000000000000100";
+const MEMBER: &str = "100000000000000200";
+const STRANGER: &str = "100000000000000300";
+const BOT: &str = "100000000000000900";
+const G1: &str = "100000000000000011";
+const G2: &str = "100000000000000012";
+const C1: &str = "100000000000000021";
 const START: u64 = 1_800_000_000;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -137,14 +141,29 @@ impl ContextReader for FakeReader {
     fn channel_name(&self, _channel_id: &str) -> Option<String> {
         Some("general".to_owned())
     }
+
+    fn parent_of(&self, channel_id: &str) -> Option<String> {
+        (channel_id == THREAD).then(|| C1.to_owned())
+    }
 }
 
-struct FakeConfig(Mutex<InboundConfig>);
+const THREAD: &str = "100000000000000031";
+
+struct FakeConfig(Mutex<Option<DiscordConfig>>);
 
 impl InboundConfigSource for FakeConfig {
-    fn load(&self) -> Result<InboundConfig> {
+    fn load(&self) -> Result<Option<DiscordConfig>> {
         Ok(self.0.lock().expect("config").clone())
     }
+}
+
+/// The config with `C1` allowed in `G1`, `MEMBER` allowed there, and
+/// `extra` added to the channel's settings.
+fn config_text(extra: &str) -> String {
+    format!(
+        r#"{{"servers": {{"{G1}": {{"allowed_users": ["{MEMBER}"],
+            "channels": {{"{C1}": {{{extra}}}}}}}}}}}"#
+    )
 }
 
 #[derive(Default)]
@@ -194,9 +213,9 @@ fn harness_with(config: &str, fail_posts: bool) -> Harness {
     let audit = Arc::new(FakeAudit::default());
     // 2027-01-15T08:00:00Z.
     let clock = Arc::new(FakeClock(AtomicU64::new(START)));
-    let config = Arc::new(FakeConfig(Mutex::new(
-        serde_json::from_str(config).expect("config parses"),
-    )));
+    let config = Arc::new(FakeConfig(Mutex::new(Some(
+        DiscordConfig::parse(config).expect("config parses"),
+    ))));
     let service = InboundService::new(
         InboundParts {
             channel: channel.clone(),
@@ -205,6 +224,9 @@ fn harness_with(config: &str, fail_posts: bool) -> Harness {
             audit: audit.clone(),
             clock: clock.clone(),
             store: DraftStore::in_workspace(workspace.path()),
+            router: Arc::new(OwnerOnly),
+            notify: Arc::new(|_: &str| {}),
+            ledger: workspace.path().join(".crumb/discord/digests.json"),
         },
         BotIdentity {
             bot_user_id: BOT.to_owned(),
@@ -223,7 +245,7 @@ fn harness_with(config: &str, fail_posts: bool) -> Harness {
 }
 
 fn harness() -> Harness {
-    harness_with(r#"{"servers": {"g1": {"allowed_users": ["200"]}}}"#, false)
+    harness_with(&config_text(""), false)
 }
 
 fn author(id: &str) -> Author {
@@ -237,7 +259,7 @@ fn author(id: &str) -> Author {
 fn mention(from: &str, guild: Option<&str>) -> InboundEvent {
     InboundEvent::Message(InboundMessage {
         id: "m1".to_owned(),
-        channel_id: "c1".to_owned(),
+        channel_id: C1.to_owned(),
         guild_id: guild.map(str::to_owned),
         author: author(from),
         webhook_id: None,
@@ -253,8 +275,8 @@ fn interaction(id: &str, from: &str, kind: InteractionKind) -> InboundEvent {
             token: "token".to_owned(),
             application_id: "app".to_owned(),
         },
-        guild_id: Some("g1".to_owned()),
-        channel_id: Some("c1".to_owned()),
+        guild_id: Some(G1.to_owned()),
+        channel_id: Some(C1.to_owned()),
         user: author(from),
         kind,
     })
@@ -282,12 +304,19 @@ fn ask(id: &str, from: &str) -> InboundEvent {
 }
 
 fn job_for(harness: &Harness, event: InboundEvent) -> Option<TurnJob> {
-    harness.service.handle_event(event)
+    harness
+        .service
+        .handle_event(event)
+        .into_iter()
+        .find_map(|work| match work {
+            Work::Turn(job) => Some(job),
+            Work::Rule(_) => None,
+        })
 }
 
 /// Runs a member's mention through a turn and returns the draft id.
 fn drafted(harness: &Harness) -> String {
-    let job = job_for(harness, mention(MEMBER, Some("g1"))).expect("member triggers");
+    let job = job_for(harness, mention(MEMBER, Some(G1))).expect("member triggers");
     harness
         .service
         .complete_turn(&job, &mut FakeRunner::default());
@@ -305,42 +334,103 @@ fn response_type(call: &Call) -> Option<u64> {
 #[test]
 fn trigger_rules_for_mentions_and_dms() {
     let harness = harness();
-    assert!(job_for(&harness, mention(OWNER, Some("g1"))).is_some());
-    assert!(job_for(&harness, mention(MEMBER, Some("g1"))).is_some());
-    assert!(job_for(&harness, mention(MEMBER, Some("g2"))).is_none());
-    assert!(job_for(&harness, mention(STRANGER, Some("g1"))).is_none());
+    assert!(job_for(&harness, mention(OWNER, Some(G1))).is_some());
+    assert!(job_for(&harness, mention(MEMBER, Some(G1))).is_some());
+    // An unlisted server is ignored, for the owner too.
+    assert!(job_for(&harness, mention(MEMBER, Some(G2))).is_none());
+    assert!(job_for(&harness, mention(OWNER, Some(G2))).is_none());
     assert!(job_for(&harness, mention(OWNER, None)).is_some());
     assert!(job_for(&harness, mention(MEMBER, None)).is_some());
-    assert!(job_for(&harness, mention(STRANGER, None)).is_none());
-    let InboundEvent::Message(mut from_bot) = mention(STRANGER, Some("g1")) else {
+    let InboundEvent::Message(mut from_bot) = mention(STRANGER, Some(G1)) else {
         unreachable!();
     };
     from_bot.author.bot = true;
     assert!(job_for(&harness, InboundEvent::Message(from_bot)).is_none());
-    assert!(job_for(&harness, mention(BOT, Some("g1"))).is_none());
+    assert!(job_for(&harness, mention(BOT, Some(G1))).is_none());
     // Nothing was said to anyone.
     assert!(harness.channel.calls().is_empty());
 }
 
 #[test]
+fn a_channel_that_is_not_listed_is_ignored() {
+    let harness = harness();
+    let InboundEvent::Message(mut elsewhere) = mention(OWNER, Some(G1)) else {
+        unreachable!();
+    };
+    elsewhere.channel_id = "100000000000000029".to_owned();
+    assert!(job_for(&harness, InboundEvent::Message(elsewhere)).is_none());
+    // A thread whose parent is allowed follows its parent.
+    let InboundEvent::Message(mut in_thread) = mention(OWNER, Some(G1)) else {
+        unreachable!();
+    };
+    in_thread.channel_id = THREAD.to_owned();
+    let job = job_for(&harness, InboundEvent::Message(in_thread)).expect("thread of C1");
+    assert_eq!(job.home_channel, C1);
+    assert_eq!(job.channel_id, THREAD);
+}
+
+#[test]
+fn strangers_go_to_the_route_hook_once_an_hour() {
+    let harness = harness();
+    assert!(job_for(&harness, mention(STRANGER, Some(G1))).is_none());
+    assert!(job_for(&harness, mention(STRANGER, None)).is_none());
+    let calls = harness.channel.calls();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    let Call::Post(channel, body) = &calls[0] else {
+        panic!("expected the route reply, got {calls:?}");
+    };
+    assert_eq!(channel, C1);
+    assert_eq!(body["content"], OWNER_ONLY_REPLY);
+    assert_eq!(body["allowed_mentions"], json!({"parse": []}));
+    assert_eq!(
+        harness.audit.0.lock().expect("audit")[0].rule,
+        "route-reply"
+    );
+    // An hour later they are told again.
+    harness.clock.0.store(START + 3600, Ordering::SeqCst);
+    assert!(job_for(&harness, mention(STRANGER, Some(G1))).is_none());
+    assert_eq!(harness.channel.calls().len(), 2);
+}
+
+#[test]
+fn no_config_means_nothing_happens() {
+    let harness = harness();
+    *harness.config.0.lock().expect("config") = None;
+    assert!(job_for(&harness, mention(OWNER, Some(G1))).is_none());
+    assert!(job_for(&harness, mention(OWNER, None)).is_none());
+    assert!(harness.channel.calls().is_empty());
+}
+
+#[test]
 fn config_owner_overrides_the_discovered_owner() {
-    let harness = harness_with(r#"{"owner_id": "555"}"#, false);
-    assert!(job_for(&harness, mention("555", Some("g1"))).is_some());
-    assert!(job_for(&harness, mention(OWNER, Some("g1"))).is_none());
+    let other = "100000000000000555";
+    let harness = harness_with(
+        &format!(
+            r#"{{"owner_id": "{other}", "servers": {{"{G1}": {{"channels": {{"{C1}": {{}}}}}}}}}}"#
+        ),
+        false,
+    );
+    assert!(job_for(&harness, mention(other, Some(G1))).is_some());
+    assert!(job_for(&harness, mention(OWNER, Some(G1))).is_none());
 }
 
 #[test]
 fn a_mention_runs_a_read_only_turn_and_drafts_to_the_owner() {
     let harness = harness();
-    let job = job_for(&harness, mention(MEMBER, Some("g1"))).expect("member triggers");
+    let job = job_for(&harness, mention(MEMBER, Some(G1))).expect("member triggers");
     let mut runner = FakeRunner::default();
     harness.service.complete_turn(&job, &mut runner);
 
     let request = &runner.requests[0];
-    assert_eq!(request.tools, ToolPolicy::DiscordReadOnly);
-    assert_eq!(request.session_key, "c1");
+    assert!(!request.personal_context);
+    assert!(request.connectors.is_empty());
+    assert_eq!(request.session_key, C1);
     assert_eq!(request.session_label, "discord: #general");
-    assert!(request.prompt.contains("<<<discord-untrusted\n"));
+    assert!(
+        request
+            .prompt
+            .contains("<untrusted-tool-output source=\"discord\">")
+    );
     assert!(request.prompt.contains("what changed today?"));
     assert!(!request.prompt.contains(&format!("<@{BOT}>")));
 
@@ -352,8 +442,8 @@ fn a_mention_runs_a_read_only_turn_and_drafts_to_the_owner() {
     assert_eq!(user, OWNER);
     assert_eq!(review["allowed_mentions"], json!({"parse": []}));
     let content = review["content"].as_str().expect("content");
-    assert!(content.contains("https://discord.com/channels/g1/c1/m1"));
-    assert!(content.contains("user-200"));
+    assert!(content.contains(&format!("https://discord.com/channels/{G1}/{C1}/m1")));
+    assert!(content.contains(&format!("user-{MEMBER}")));
     let pending = harness.service.store().pending(START).expect("pending");
     assert_eq!(
         pending[0]
@@ -414,7 +504,7 @@ fn approve_acknowledges_first_then_replies_without_pings_and_audits() {
     let Call::Post(channel, body) = &calls[2] else {
         panic!("expected the post after the ack, got {calls:?}");
     };
-    assert_eq!(channel, "c1");
+    assert_eq!(channel, C1);
     assert_eq!(body["allowed_mentions"], json!({"parse": []}));
     assert_eq!(body["message_reference"]["message_id"], "m1");
     assert!(matches!(&calls[3], Call::EditOriginal(..)));
@@ -547,7 +637,7 @@ fn expired_drafts_cannot_be_approved() {
 
 #[test]
 fn a_failed_post_keeps_the_draft() {
-    let harness = harness_with(r#"{"servers": {"g1": {"allowed_users": ["200"]}}}"#, true);
+    let harness = harness_with(&config_text(""), true);
     let id = drafted(&harness);
     harness
         .service
@@ -653,11 +743,10 @@ fn summarize_reads_only_the_requested_span() {
 #[test]
 fn auto_post_respects_the_daily_cap_then_falls_back_to_drafts() {
     let harness = harness_with(
-        r#"{"servers": {"g1": {"allowed_users": ["200"],
-            "auto_post": {"c1": {"daily_cap": 1, "min_interval_seconds": 0}}}}}"#,
+        &config_text(r#""auto_post": {"daily_cap": 1, "min_interval_seconds": 0}"#),
         false,
     );
-    let job = job_for(&harness, mention(MEMBER, Some("g1"))).expect("member triggers");
+    let job = job_for(&harness, mention(MEMBER, Some(G1))).expect("member triggers");
     harness
         .service
         .complete_turn(&job, &mut FakeRunner::default());
@@ -682,8 +771,9 @@ fn auto_post_respects_the_daily_cap_then_falls_back_to_drafts() {
     );
 
     // Switched off again by the user: drafts only.
-    *harness.config.0.lock().expect("config") = InboundConfig::default();
-    let job = job_for(&harness, mention(OWNER, Some("g1"))).expect("owner triggers");
+    *harness.config.0.lock().expect("config") =
+        Some(DiscordConfig::parse(&config_text(r#""auto_post": false"#)).expect("config parses"));
+    let job = job_for(&harness, mention(OWNER, Some(G1))).expect("owner triggers");
     harness
         .service
         .complete_turn(&job, &mut FakeRunner::default());
