@@ -1,5 +1,6 @@
 import * as vscode from "vscode";
 import { ChatViewProvider } from "./chatView";
+import { activeEditor, fileItem, selectionItem } from "./context";
 
 export function activate(context: vscode.ExtensionContext): void {
   const log = vscode.window.createOutputChannel("Crumb");
@@ -14,7 +15,44 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand("crumb.cancel", () => chat.cancel()),
     vscode.commands.registerCommand("crumb.signIn", () => chat.signIn()),
     vscode.commands.registerCommand("crumb.showLog", () => log.show()),
+    vscode.commands.registerCommand("crumb.addSelection", () => addSelection(chat)),
+    vscode.commands.registerCommand("crumb.addFile", (uri?: vscode.Uri, uris?: vscode.Uri[]) => addFiles(chat, uri, uris)),
   );
+}
+
+async function addSelection(chat: ChatViewProvider): Promise<void> {
+  const item = selectionItem(activeEditor());
+  if (typeof item === "string") {
+    void vscode.window.showWarningMessage(item);
+    return;
+  }
+  chat.attachments.add(item);
+  await chat.reveal();
+}
+
+/** From the explorer (one or more files), an editor tab, or the palette. */
+async function addFiles(chat: ChatViewProvider, uri?: vscode.Uri, uris?: vscode.Uri[]): Promise<void> {
+  const targets = uris?.length ? uris : uri instanceof vscode.Uri ? [uri] : [];
+  if (!targets.length && vscode.window.activeTextEditor) {
+    targets.push(vscode.window.activeTextEditor.document.uri);
+  }
+  if (!targets.length) {
+    void vscode.window.showWarningMessage("Open or select a file to attach it to Crumb.");
+    return;
+  }
+  let added = 0;
+  for (const target of targets) {
+    const item = await fileItem(target);
+    if (typeof item === "string") {
+      void vscode.window.showWarningMessage(item);
+    } else {
+      chat.attachments.add(item);
+      added++;
+    }
+  }
+  if (added) {
+    await chat.reveal();
+  }
 }
 
 export function deactivate(): void {
