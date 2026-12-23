@@ -52,6 +52,12 @@ Without the new flags, `crumb exec` behaves as before.
   opened, and the workspace config cannot widen the launcher's
   `--approvals`. Copying both folders to a new machine is enough for
   `--resume`.
+- Hosted mode does not start the programs the workspace's config names
+  (hooks, status line, post-edit check, external harness, MCP servers,
+  optimizers), since they run outside the sandbox and the repository may be
+  anyone's. A `notice` event (`code: workspace_commands_ignored`) lists
+  them. `--trust-workspace-config` runs them; `--allow-remote-mcp` keeps
+  only remote MCP servers.
 - `--stream-json` writes a new `sandbox` event after `started`, with
   `available`, `mechanism` and `policy`. In hosted mode without an OS
   sandbox, shell tools are refused with a clear tool error unless the mode

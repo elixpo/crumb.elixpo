@@ -68,9 +68,27 @@ pub(crate) struct ExecHosting {
     pub(crate) state_dir: Option<PathBuf>,
     /// `--allow-unconfined`: run shell tools even without an OS sandbox.
     pub(crate) allow_unconfined: bool,
+    /// `--allow-remote-mcp` or `--trust-workspace-config`: which commands
+    /// from the workspace's config hosted mode still starts.
+    pub(crate) workspace_trust: crate::hosted::WorkspaceTrust,
 }
 
 impl ExecHosting {
+    /// Applies a hosted-mode switch (an option without a value). Returns
+    /// false when `flag` is not one.
+    pub(crate) fn set_switch(&mut self, flag: &str) -> bool {
+        use crate::hosted::WorkspaceTrust;
+        match flag {
+            "--allow-unconfined" => self.allow_unconfined = true,
+            "--allow-remote-mcp" => {
+                self.workspace_trust = self.workspace_trust.max(WorkspaceTrust::RemoteMcp);
+            }
+            "--trust-workspace-config" => self.workspace_trust = WorkspaceTrust::Full,
+            _ => return false,
+        }
+        true
+    }
+
     /// Applies one value option from [`VALUE_OPTIONS`].
     pub(crate) fn set(&mut self, option: &str, value: &str) -> Result<()> {
         match option {

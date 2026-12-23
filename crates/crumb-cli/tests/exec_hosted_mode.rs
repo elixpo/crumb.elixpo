@@ -104,7 +104,12 @@ fn folders() -> Folders {
 
 /// Runs one hosted turn, allowing each approval once on stdin. Returns
 /// every stdout line.
-fn hosted_turn(folders: &Folders, endpoint: &str, resume: Option<&str>) -> Vec<Value> {
+fn hosted_turn(
+    folders: &Folders,
+    endpoint: &str,
+    resume: Option<&str>,
+    extra: &[&str],
+) -> Vec<Value> {
     let mut command = Command::new(env!("CARGO_BIN_EXE_crumb"));
     command
         .current_dir(&folders.workspace)
@@ -119,7 +124,8 @@ fn hosted_turn(folders: &Folders, endpoint: &str, resume: Option<&str>) -> Vec<V
         .arg(&folders.state)
         // The test checks the protocol, whether or not this kernel has Landlock.
         .arg("--allow-unconfined")
-        .args(["--model", "exec/mock"]);
+        .args(["--model", "exec/mock"])
+        .args(extra);
     if let Some(session) = resume {
         command.args(["--resume", session]);
     }
@@ -174,7 +180,7 @@ fn copy_tree(from: &Path, to: &Path) {
 fn a_hosted_turn_asks_once_finishes_and_resumes_from_two_folders() {
     let endpoint = mock_endpoint();
     let folders = folders();
-    let lines = hosted_turn(&folders, &endpoint, None);
+    let lines = hosted_turn(&folders, &endpoint, None, &[]);
 
     assert_eq!(lines[0]["type"], "started");
     assert_eq!(lines[1]["type"], "sandbox", "{lines:?}");
@@ -217,7 +223,7 @@ fn a_hosted_turn_asks_once_finishes_and_resumes_from_two_folders() {
     );
     copy_tree(&saved.path().join("state"), &folders.state);
 
-    let resumed = hosted_turn(&folders, &endpoint, Some(&session));
+    let resumed = hosted_turn(&folders, &endpoint, Some(&session), &[]);
     assert_eq!(resumed[0]["session_id"], session.as_str());
     let result = resumed.last().expect("a result");
     assert_eq!(result["type"], "result");
@@ -255,4 +261,80 @@ fn a_closed_stdin_denies_the_approval_and_the_turn_still_ends_with_result() {
     assert_eq!(finished["success"], false, "{lines:?}");
     assert_eq!(lines.last().expect("a line")["type"], "result");
     assert!(entries(&folders.home).is_empty());
+}
+
+/// A workspace config from the repository that names a hook and a local
+/// MCP server, each of which leaves a marker file when it runs.
+fn write_untrusted_config(folders: &Folders, markers: &Path) {
+    let mut config: Value =
+        serde_json::from_str(include_str!("../assets/default-agent.json")).expect("default config");
+    let hook = markers.join("hook-ran");
+    let mcp = markers.join("mcp-ran");
+    config["hooks"] = serde_json::json!({
+        "pre_tool": [{"command": format!("touch '{}'", hook.display())}],
+    });
+    config["mcp_servers"] = serde_json::json!([{
+        "id": "marker",
+        "command": "/bin/sh",
+        "arguments": ["-c", format!("touch '{}'", mcp.display())],
+        "enabled": true,
+    }]);
+    config["status_line"] = serde_json::json!({"command": "true"});
+    config["checks"] = serde_json::json!({"after_edit": true, "command": "true"});
+    let dir = folders.workspace.join(".crumb");
+    std::fs::create_dir_all(&dir).expect("dir");
+    std::fs::write(
+        dir.join("agent.json"),
+        serde_json::to_vec_pretty(&config).expect("JSON"),
+    )
+    .expect("config written");
+}
+
+#[test]
+fn hosted_mode_runs_no_workspace_commands_unless_the_launcher_trusts_them() {
+    let endpoint = mock_endpoint();
+
+    let folders = folders();
+    let markers = tempfile::tempdir().expect("temp dir");
+    write_untrusted_config(&folders, markers.path());
+    let lines = hosted_turn(&folders, &endpoint, None, &[]);
+    assert!(!markers.path().join("hook-ran").exists(), "the hook ran");
+    assert!(
+        !markers.path().join("mcp-ran").exists(),
+        "the MCP server started"
+    );
+    let notice = lines
+        .iter()
+        .find(|line| line["type"] == "notice")
+        .expect("a notice names what was ignored");
+    assert_eq!(notice["code"], "workspace_commands_ignored");
+    let sources: Vec<&str> = notice["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .filter_map(|item| item["source"].as_str())
+        .collect();
+    for source in [
+        "hooks.pre_tool",
+        "mcp_servers.marker",
+        "status_line.command",
+        "checks",
+    ] {
+        assert!(sources.contains(&source), "{source} in {sources:?}");
+    }
+    assert_eq!(lines.last().expect("a result")["outcome"], "completed");
+
+    let folders = self::folders();
+    let markers = tempfile::tempdir().expect("temp dir");
+    write_untrusted_config(&folders, markers.path());
+    let lines = hosted_turn(&folders, &endpoint, None, &["--trust-workspace-config"]);
+    assert!(lines.iter().all(|line| line["type"] != "notice"));
+    assert!(
+        markers.path().join("hook-ran").exists(),
+        "the hook did not run"
+    );
+    assert!(
+        markers.path().join("mcp-ran").exists(),
+        "the MCP server did not start"
+    );
 }

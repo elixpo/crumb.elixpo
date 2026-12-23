@@ -292,6 +292,8 @@ exec options:
   --approval-timeout <secs>     Deny an unanswered approval after secs (default 300)
   --state-dir <dir>             Hosted mode: keep state in the workspace and dir only
   --allow-unconfined            Hosted mode: run commands even without an OS sandbox
+  --trust-workspace-config      Hosted mode: run hooks, MCP servers and other workspace commands
+  --allow-remote-mcp            Hosted mode: keep the workspace's remote MCP servers
 
 Project settings live in .crumb/agent.json; Crumb also follows AGENTS.md.
 Docs and issues: https://github.com/elixpo/crumb.elixpo
@@ -492,7 +494,8 @@ const EXEC_USAGE: &str = "usage: crumb exec [--json | --stream-json] [--resume <
                           [--approvals always-ask|sensitive-only|full-access] \
                           [--max-steps <n>] [--max-seconds <n>] [--max-output-tokens <n>] \
                           [--input-format stream-json] [--approval-timeout <secs>] \
-                          [--state-dir <dir>] [--allow-unconfined] [--] <request>";
+                          [--state-dir <dir>] [--allow-unconfined] \
+                          [--trust-workspace-config] [--allow-remote-mcp] [--] <request>";
 
 /// Environment variables that point `crumb exec` at an OpenAI-compatible
 /// endpoint for one turn, as harness runners do with a local relay. The key
@@ -559,7 +562,7 @@ fn parse_exec_request(arguments: &[OsString]) -> Result<Option<ExecCommand>> {
             "--help" | "-h" if inline_value.is_none() => return Ok(Some(ExecCommand::Help)),
             "--json" => exec.output = ExecOutput::Json,
             "--stream-json" => exec.output = ExecOutput::StreamJson,
-            "--allow-unconfined" => exec.hosting.allow_unconfined = true,
+            switch if exec.hosting.set_switch(switch) => {}
             option if exec_option_takes_value(option) => {
                 let value = inline_value
                     .or_else(|| rest.next().and_then(|value| value.to_str()))
@@ -751,9 +754,12 @@ fn run_exec_turn(
     }
     let mut config = read_agent_config(cwd)?;
     apply_exec_overrides(&mut config, exec, &env)?;
+    let mut ignored = Vec::new();
     if hosted::active() {
         hosted::harden_permissions(&mut config, exec.approvals);
+        ignored = hosted::drop_workspace_commands(&mut config, exec.hosting.workspace_trust);
     }
+    let notice = hosted::ignored_notice(&ignored);
     if selected_text_route(&config).is_some_and(|route| route.provider == "pollinations")
         && let Some(message) = pollinations_access_message(&ensure_pollinations(&config))
     {
@@ -770,6 +776,9 @@ fn run_exec_turn(
         let identity = runtime.prepare_turn_identity(cwd, &config, request)?;
         progress.start(&identity, writer)?;
         write_stream_event(writer, &sandbox)?;
+        if let Some(notice) = &notice {
+            write_stream_event(writer, notice)?;
+        }
     }
     if exec.hosting.needs_driver() {
         return exec_hosted::run_driven_turn(

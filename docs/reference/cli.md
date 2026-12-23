@@ -43,7 +43,8 @@ crumb exec [--json | --stream-json] [--resume <session-id>] \
   [--approvals always-ask|sensitive-only|full-access] \
   [--max-steps <n>] [--max-seconds <n>] [--max-output-tokens <n>] \
   [--input-format stream-json] [--approval-timeout <secs>] \
-  [--state-dir <dir>] [--allow-unconfined] [--] <request>
+  [--state-dir <dir>] [--allow-unconfined] \
+  [--trust-workspace-config] [--allow-remote-mcp] [--] <request>
 ```
 
 ```bash
@@ -70,6 +71,8 @@ settings.
 | `--approval-timeout <secs>` | Deny an approval (dismiss a question) left unanswered this long. Default 300. |
 | `--state-dir <dir>` | Hosted mode: keep state only in the workspace's `.crumb/` and `dir`, with no keyring and no writes to the home folder. `CRUMB_STATE_DIR` does the same. |
 | `--allow-unconfined` | Hosted mode: run shell tools even without an OS sandbox. |
+| `--trust-workspace-config` | Hosted mode: run the hooks, MCP servers, checks, status line, harness and optimizers the workspace's config names. Without it they are skipped and listed in a `notice` event. |
+| `--allow-remote-mcp` | Hosted mode: keep the workspace's remote (HTTP) MCP servers. |
 
 A turn stopped by `--max-seconds` or `--max-output-tokens` ends with
 `outcome: limit` and the answer so far, like `--max-steps`.

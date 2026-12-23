@@ -31,6 +31,8 @@ A follow-up adds `--resume <session_id>`.
 | `--max-output-tokens <n>` | Stop the turn once it has written about `n` output tokens (provider usage, plus 4 characters per token for text not yet reported). Each model response is also capped at `n`. |
 | `--state-dir <dir>` | Hosted mode (below). `CRUMB_STATE_DIR=<dir>` does the same; the flag wins. |
 | `--allow-unconfined` | In hosted mode, run shell tools even when there is no OS sandbox. |
+| `--trust-workspace-config` | In hosted mode, run the commands the workspace's config names (see below). Only for repositories the launcher trusts. |
+| `--allow-remote-mcp` | In hosted mode, keep the workspace's remote (HTTP) MCP servers, and nothing else from that list. |
 
 All value flags also accept `--flag=value`. A value of 0 is an error.
 
@@ -129,6 +131,38 @@ In hosted mode Crumb also:
   Crumb's default mode when it is not given.
 
 Crumb has no update check, telemetry or first-run questions, in any mode.
+
+### Commands from the workspace's config
+
+The repository may be anyone's, so in hosted mode Crumb does not start any
+program that its `.crumb/agent.json` names, because those run outside the
+agent sandbox:
+
+- hooks (`hooks.pre_tool`, `hooks.post_tool`, `hooks.on_stop`);
+- `status_line.command`;
+- the post-edit check: `checks.command`, and also the detected project
+  check (such as `cargo check`), which builds the repository's code;
+- an external harness (`harness` of kind `process` or `coding_cli`); Crumb's
+  own harness runs instead;
+- MCP servers: local (stdio) servers always, and remote (HTTP) servers too
+  unless `--allow-remote-mcp` is given, because a remote server could send
+  the workspace elsewhere. The graph command from `.crumb/graph.json` only
+  reaches `crumb exec` as the `graphify` MCP server, so it is covered here;
+- token optimizers.
+
+When anything was dropped, Crumb prints one line on stderr and, with
+`--stream-json`, this event right after `sandbox`:
+
+```json
+{"type":"notice","code":"workspace_commands_ignored","items":[{"source":"hooks.pre_tool","command":"./hooks/pre.sh"},{"source":"mcp_servers.linear","command":"npx linear-mcp"}]}
+```
+
+`source` names the setting. `command` is what it would have run, at most 240
+characters, and is left out if the secret scanner flags it.
+
+`--trust-workspace-config` runs all of them, for a launcher that trusts the
+repository. It does not change the approval rules: those still come only
+from `--approvals`.
 
 Temporary files (for example helper-agent worktrees) still go to the
 system temp folder; they are not needed to resume. The agent's own shell

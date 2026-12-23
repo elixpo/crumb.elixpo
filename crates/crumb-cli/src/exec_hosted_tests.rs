@@ -22,6 +22,7 @@ use crate::exec_hosted::{
     Decision, Driver, ExecHosting, InputMessage, TurnChannels, approval_event, parse_input_line,
     question_answer, question_event, report_limit, spawn_input_reader,
 };
+use crate::hosted::WorkspaceTrust;
 use crate::{
     ExecCommand, ExecOutput, ExecProgress, ExecRequest, parse_exec_request, report_exec_turn,
 };
@@ -661,6 +662,8 @@ fn hosted_flags_parse_in_both_forms_and_reject_bad_values() {
         "--state-dir",
         "/state",
         "--allow-unconfined",
+        "--trust-workspace-config",
+        "--allow-remote-mcp",
         "--",
         "fix it",
     ])
@@ -675,8 +678,11 @@ fn hosted_flags_parse_in_both_forms_and_reject_bad_values() {
             max_output_tokens: Some(4000),
             state_dir: Some("/state".into()),
             allow_unconfined: true,
+            workspace_trust: WorkspaceTrust::Full,
         }
     );
+    let exec = parse(&["exec", "--allow-remote-mcp", "--", "x"]).expect("parses");
+    assert_eq!(exec.hosting.workspace_trust, WorkspaceTrust::RemoteMcp);
     assert!(exec.hosting.needs_driver());
     assert_eq!(exec.request, "fix it");
     for bad in [

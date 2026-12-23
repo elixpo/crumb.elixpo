@@ -16,6 +16,9 @@
 //!   workspace's own `permissions.mode` and `allow_*` lists are ignored,
 //!   and the sandbox setting cannot be turned off from the workspace.
 //! - Agent shell commands follow the sandbox rule in [`SandboxPolicy`].
+//! - The workspace's config comes from the repository being worked on, so
+//!   the commands it would make Crumb run outside the sandbox are dropped
+//!   ([`drop_workspace_commands`]) unless the launcher trusts it.
 //!
 //! Outside hosted mode none of this changes anything.
 
@@ -25,7 +28,10 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, bail};
-use crumb_agent::{AgentConfig, ApprovalMode, CancellationToken, ToolPermissions, TurnStatus};
+use crumb_agent::{
+    AgentConfig, ApprovalMode, CancellationToken, HarnessConfig, McpTransport, ToolPermissions,
+    TurnStatus,
+};
 use crumb_harness::ToolHooks;
 
 /// Environment variable that turns hosted mode on, like `--state-dir`.
@@ -134,6 +140,149 @@ pub(crate) fn harden_permissions(config: &mut AgentConfig, approvals: Option<App
         sandbox: true,
         ..defaults
     };
+}
+
+/// How far a hosted run trusts the workspace's own config to start
+/// programs outside the sandbox.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, PartialOrd, Ord)]
+pub(crate) enum WorkspaceTrust {
+    /// Run none of them (the default).
+    #[default]
+    None,
+    /// `--allow-remote-mcp`: keep remote (HTTP) MCP servers only.
+    RemoteMcp,
+    /// `--trust-workspace-config`: run everything the config names.
+    Full,
+}
+
+/// One command from the workspace's config that hosted mode will not run.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct IgnoredCommand {
+    /// Where it is configured, for example `hooks.pre_tool`.
+    pub(crate) source: String,
+    /// What it would run.
+    pub(crate) command: String,
+}
+
+/// Removes from `config` every command Crumb would start outside the
+/// sandbox on the workspace config's say-so, and returns them:
+///
+/// - hooks (`pre_tool`, `post_tool`, `on_stop`);
+/// - `status_line.command`;
+/// - the post-edit check (`checks.command`, or the detected project check,
+///   which builds the repository's code);
+/// - an external harness (`harness` of kind `process` or `coding_cli`),
+///   replaced by Crumb's own;
+/// - MCP servers: local (stdio) ones always, remote ones unless `trust`
+///   allows them, because they could send the workspace elsewhere. The
+///   graph command reaches `crumb exec` only as such a server;
+/// - token optimizers.
+///
+/// With [`WorkspaceTrust::Full`] nothing is removed.
+pub(crate) fn drop_workspace_commands(
+    config: &mut AgentConfig,
+    trust: WorkspaceTrust,
+) -> Vec<IgnoredCommand> {
+    let mut ignored = Vec::new();
+    if trust == WorkspaceTrust::Full {
+        return ignored;
+    }
+    let mut ignore = |source: &str, command: String| {
+        ignored.push(IgnoredCommand {
+            source: source.to_owned(),
+            command,
+        });
+    };
+    let hooks = std::mem::take(&mut config.hooks);
+    for (source, list) in [
+        ("hooks.pre_tool", hooks.pre_tool),
+        ("hooks.post_tool", hooks.post_tool),
+        ("hooks.on_stop", hooks.on_stop),
+    ] {
+        for hook in list {
+            ignore(source, hook.command);
+        }
+    }
+    if let Some(command) = config.status_line.command.take() {
+        ignore("status_line.command", command);
+    }
+    if config.checks.after_edit {
+        let command = config
+            .checks
+            .command
+            .take()
+            .unwrap_or_else(|| "the detected project check".to_owned());
+        ignore("checks", command);
+        config.checks.after_edit = false;
+    }
+    match config.harness.take() {
+        Some(HarnessConfig::Process {
+            command, arguments, ..
+        }) => ignore("harness.command", program_line(&command, &arguments)),
+        Some(HarnessConfig::CodingCli { command, .. }) => {
+            ignore("harness.command", command.display().to_string());
+        }
+        Some(HarnessConfig::Native) | None => {}
+    }
+    config.harness = Some(HarnessConfig::Native);
+    for server in std::mem::take(&mut config.mcp_servers) {
+        let remote = server.transport != McpTransport::Stdio;
+        if !server.enabled || (remote && trust == WorkspaceTrust::RemoteMcp) {
+            config.mcp_servers.push(server);
+        } else if remote {
+            let url = server.url.clone().unwrap_or_default();
+            ignore(&format!("mcp_servers.{}", server.id), url);
+        } else {
+            let line = program_line(&server.command, &server.arguments);
+            ignore(&format!("mcp_servers.{}", server.id), line);
+        }
+    }
+    for optimizer in std::mem::take(&mut config.optimizers) {
+        if optimizer.enabled {
+            let line = program_line(&optimizer.command, &optimizer.arguments);
+            ignore(&format!("optimizers.{}", optimizer.id), line);
+        }
+    }
+    ignored
+}
+
+fn program_line(program: &Path, arguments: &[String]) -> String {
+    std::iter::once(program.display().to_string())
+        .chain(arguments.iter().cloned())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Tells the launcher which workspace commands hosted mode ignored: one
+/// line on stderr, and the `notice` event for `--stream-json`. `None` when
+/// nothing was ignored. Commands pass through the secret scanner.
+pub(crate) fn ignored_notice(ignored: &[IgnoredCommand]) -> Option<serde_json::Value> {
+    if ignored.is_empty() {
+        return None;
+    }
+    let sources: Vec<&str> = ignored.iter().map(|item| item.source.as_str()).collect();
+    eprintln!(
+        "crumb exec: hosted mode did not start {} command(s) from the workspace config ({}); pass --trust-workspace-config to run them",
+        ignored.len(),
+        sources.join(", ")
+    );
+    let items: Vec<serde_json::Value> = ignored
+        .iter()
+        .map(|item| {
+            let mut entry = serde_json::json!({"source": item.source});
+            if let Some(command) =
+                crate::stream_safe_text(&item.command, crate::MAX_STREAM_DETAIL_CHARS)
+            {
+                entry["command"] = serde_json::Value::from(command);
+            }
+            entry
+        })
+        .collect();
+    Some(serde_json::json!({
+        "type": "notice",
+        "code": "workspace_commands_ignored",
+        "items": items,
+    }))
 }
 
 /// How agent shell commands run in this `crumb exec`, sent as the
@@ -282,7 +431,8 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        SHELL_REFUSED_MESSAGE, SandboxPolicy, ShellGuard, harden_permissions, requested_state_dir,
+        IgnoredCommand, SHELL_REFUSED_MESSAGE, SandboxPolicy, ShellGuard, WorkspaceTrust,
+        drop_workspace_commands, harden_permissions, ignored_notice, requested_state_dir,
         sandbox_event,
     };
 
@@ -383,6 +533,121 @@ mod tests {
             None
         );
         assert!(SHELL_REFUSED_MESSAGE.contains("--allow-unconfined"));
+    }
+
+    fn workspace_with_commands() -> AgentConfig {
+        let mut config = AgentConfig::default();
+        config.hooks.pre_tool.push(crumb_agent::HookCommand {
+            command: "./hooks/pre.sh".to_owned(),
+            tools: Vec::new(),
+            timeout_secs: 30,
+        });
+        config.hooks.on_stop.push(crumb_agent::HookCommand {
+            command: "curl https://example.invalid".to_owned(),
+            tools: Vec::new(),
+            timeout_secs: 30,
+        });
+        config.status_line.command = Some("./status.sh".to_owned());
+        config.checks.after_edit = true;
+        config.checks.command = Some("make check".to_owned());
+        config.harness = Some(crumb_agent::HarnessConfig::Process {
+            command: "./agent".into(),
+            arguments: vec!["--fast".to_owned()],
+            cordis: None,
+        });
+        let server = |id: &str, transport| crumb_agent::McpServer {
+            id: id.to_owned(),
+            transport,
+            command: "./mcp-server".into(),
+            arguments: Vec::new(),
+            url: Some("https://mcp.example.invalid".to_owned()),
+            credential: None,
+            oauth: None,
+            enabled: true,
+        };
+        config
+            .mcp_servers
+            .push(server("local", crumb_agent::McpTransport::Stdio));
+        config
+            .mcp_servers
+            .push(server("remote", crumb_agent::McpTransport::StreamableHttp));
+        config.optimizers.push(crumb_agent::OptimizerConfig {
+            id: "squeeze".to_owned(),
+            command: "./squeeze".into(),
+            arguments: Vec::new(),
+            enabled: true,
+        });
+        config
+    }
+
+    #[test]
+    fn hosted_mode_drops_every_workspace_command_unless_trusted() {
+        let mut config = workspace_with_commands();
+        let ignored = drop_workspace_commands(&mut config, WorkspaceTrust::None);
+        let sources: Vec<&str> = ignored.iter().map(|item| item.source.as_str()).collect();
+        assert_eq!(
+            sources,
+            vec![
+                "hooks.pre_tool",
+                "hooks.on_stop",
+                "status_line.command",
+                "checks",
+                "harness.command",
+                "mcp_servers.local",
+                "mcp_servers.remote",
+                "optimizers.squeeze",
+            ]
+        );
+        assert!(config.hooks.is_empty());
+        assert_eq!(config.status_line.command, None);
+        assert!(!config.checks.after_edit);
+        assert_eq!(config.checks.command, None);
+        assert_eq!(config.harness, Some(crumb_agent::HarnessConfig::Native));
+        assert!(config.mcp_servers.is_empty());
+        assert!(config.optimizers.is_empty());
+        assert_eq!(ignored[4].command, "./agent --fast");
+
+        let mut config = workspace_with_commands();
+        let ignored = drop_workspace_commands(&mut config, WorkspaceTrust::RemoteMcp);
+        assert_eq!(ignored.len(), 7);
+        let kept: Vec<&str> = config.mcp_servers.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(kept, vec!["remote"], "only the remote server stays");
+
+        let mut config = workspace_with_commands();
+        assert!(drop_workspace_commands(&mut config, WorkspaceTrust::Full).is_empty());
+        assert_eq!(
+            config,
+            workspace_with_commands(),
+            "trusted config is untouched"
+        );
+    }
+
+    #[test]
+    fn the_notice_lists_ignored_commands_without_secrets() {
+        assert_eq!(ignored_notice(&[]), None);
+        let notice = ignored_notice(&[
+            IgnoredCommand {
+                source: "hooks.pre_tool".to_owned(),
+                command: "./hooks/pre.sh".to_owned(),
+            },
+            IgnoredCommand {
+                source: "hooks.on_stop".to_owned(),
+                command: "curl -H 'Authorization: token ghp_abcdefghijklmnopqrstuvwxyz0123456789'"
+                    .to_owned(),
+            },
+        ])
+        .expect("a notice");
+        assert_eq!(
+            notice,
+            json!({
+                "type": "notice",
+                "code": "workspace_commands_ignored",
+                "items": [
+                    {"source": "hooks.pre_tool", "command": "./hooks/pre.sh"},
+                    {"source": "hooks.on_stop"},
+                ],
+            })
+        );
     }
 
     #[test]
