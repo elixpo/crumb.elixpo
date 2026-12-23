@@ -127,10 +127,10 @@ fn deliver(session: &mut Session, service: &InboundService, frame: &Value) -> Ve
     work
 }
 
-#[test]
-fn a_mention_becomes_an_approved_post_with_an_audit_line() {
-    let workspace = tempfile::tempdir().expect("workspace");
-    let crumb = workspace.path().join(".crumb");
+/// A project with one allowed channel and a mention rule, and the inbound
+/// service wired to `RestBridge` over a fake Discord.
+fn setup(workspace: &std::path::Path) -> (InboundService, BotToken, Arc<Mutex<Vec<Seen>>>) {
+    let crumb = workspace.join(".crumb");
     std::fs::create_dir_all(&crumb).expect("dir");
     std::fs::write(
         crumb.join("discord.json"),
@@ -144,7 +144,6 @@ fn a_mention_becomes_an_approved_post_with_an_audit_line() {
         .to_string(),
     )
     .expect("config");
-
     let (base, seen) = fake_discord();
     let token = BotToken::parse("fake.bot.token").expect("token");
     let bridge = Arc::new(RestBridge::from_rest(
@@ -154,16 +153,24 @@ fn a_mention_becomes_an_approved_post_with_an_audit_line() {
         InboundParts {
             channel: bridge.clone(),
             reader: bridge,
-            config: Arc::new(ProjectConfig::new(workspace.path())),
+            config: Arc::new(ProjectConfig::new(workspace)),
             audit: Arc::new(AuditLog::new(crumb.clone())),
             clock: Arc::new(SystemClock),
-            store: DraftStore::in_workspace(workspace.path()),
+            store: DraftStore::in_workspace(workspace),
             router: Arc::new(OwnerOnly),
             notify: Arc::new(|_: &str| {}),
             ledger: crumb.join("discord/digests.json"),
         },
         BotIdentity::default(),
     );
+    (service, token, seen)
+}
+
+#[test]
+fn a_mention_becomes_an_approved_post_with_an_audit_line() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let crumb = workspace.path().join(".crumb");
+    let (service, token, seen) = setup(workspace.path());
     let mut session = Session::new(token);
 
     // READY tells the service who the bot is.
