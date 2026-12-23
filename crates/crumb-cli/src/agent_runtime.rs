@@ -555,6 +555,8 @@ pub struct AgentRuntime {
     jobs_slot: Arc<Mutex<Option<crumb_tools::BackgroundJobs>>>,
     /// Saves files' previous content per turn so `/rewind` can restore them.
     turn_checkpoints: crumb_tools::TurnCheckpoints,
+    /// Taint, provenance and notices for memory proposals from this runtime.
+    memory: crate::memory_proposals::SessionMemory,
 }
 
 /// Live state behind the agent map, safe to read from the terminal thread
@@ -1015,6 +1017,7 @@ impl AgentRuntime {
             team: crumb_harness::TeamRegistry::default(),
             jobs_slot: std::sync::Arc::default(),
             turn_checkpoints: crumb_tools::TurnCheckpoints::default(),
+            memory: crate::memory_proposals::SessionMemory::default(),
         })
     }
 
@@ -1550,6 +1553,9 @@ impl AgentRuntime {
                     HarnessLimits::default().max_history_turns,
                     snapshot,
                 ));
+                // What the restored turns read is not recorded, so memory
+                // proposals from a restored session are treated as tainted.
+                self.memory.mark_tainted();
                 ResumeContinuity::Restored
             }
             None => ResumeContinuity::MetadataOnly,
@@ -1898,6 +1904,7 @@ impl AgentRuntime {
             config.limits.max_file_write_bytes,
             &self.turn_checkpoints,
         )?;
+        crate::memory_proposals::register_tool(&mut tools, workspace, &self.memory)?;
         Ok(tools)
     }
 
@@ -1980,7 +1987,7 @@ impl AgentRuntime {
         let config = &application.config;
         config.validate()?;
         let mut tools = self.turn_tool_host(&workspace, config, interaction.questions)?;
-        let mut on_activity = on_activity;
+        let mut on_activity = self.memory.observe(on_activity);
         connect_native_mcp_servers(&mut tools, &workspace, config, &mut on_activity)?;
         let approvals = turn_approvals(config, interaction.interactive, &workspace);
         self.ensure_session(&workspace, config.mode)?;
@@ -2137,6 +2144,38 @@ impl AgentRuntime {
     /// The notice from the last automatic compaction, once.
     pub(crate) fn take_compaction_notice(&mut self) -> Option<CompactionNotice> {
         self.compaction_notice.take()
+    }
+
+    /// The line about memory proposals made since the last call, once.
+    pub(crate) fn take_memory_notice(&self) -> Option<String> {
+        self.memory.take_notice()
+    }
+
+    /// Sets the surface memory proposals are recorded from, such as VS Code.
+    pub(crate) fn set_memory_surface(&self, surface: crumb_memory::store::Surface) {
+        self.memory.set_surface(surface);
+    }
+
+    /// Distills the active session into memory proposals as the user
+    /// leaves. Ctrl+C skips it, and every failure is silent.
+    pub(crate) fn distill_memory_on_exit(&self, writer: &mut dyn std::io::Write) {
+        let (Some(session), Some(conversation)) =
+            (self.session.as_ref(), self.native_conversation.as_ref())
+        else {
+            return;
+        };
+        let cancellation = CancellationToken::default();
+        let Ok(_active) = ActiveCancellation::new(&self.active_cancellation, cancellation.clone())
+        else {
+            return;
+        };
+        crate::memory_proposals::distill_on_exit(
+            session.workspace(),
+            &conversation.snapshot(),
+            &self.memory,
+            &cancellation,
+            writer,
+        );
     }
 
     fn compact_conversation(
@@ -2303,6 +2342,8 @@ impl AgentRuntime {
             session.set_mode(mode)?;
         }
         session.record_model_selection(route.provider.clone(), route.model.clone(), effort)?;
+        self.memory
+            .start_turn(session.id().as_str(), &route.provider, &route.model);
         Ok(session.id().as_str().to_owned())
     }
 

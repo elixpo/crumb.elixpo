@@ -51,6 +51,12 @@ two is an error.
 | --- | --- | --- | --- | --- |
 | `CRUMB_CORDIS_CONFIG` | Path to the harness composition file. A relative path is resolved against the workspace. A path passed in code takes priority over this variable. | A file path. | `config/harness/crumb.cordis.yml` | `crates/crumb-cli/src/agent_runtime.rs` (`resolve_composition`) |
 
+### Memory
+
+| Variable | What it does | Accepted values | Default | Read in |
+| --- | --- | --- | --- | --- |
+| `CRUMB_MEMORY_DISTILL` | Skips the session-end request that turns a session into memory proposals. `/memory distill off` does the same and is saved. | `0`, `off`, `false` or `no` (case-insensitive) skips it. Any other value, or unset, leaves it on. | On. | `crates/crumb-cli/src/memory_proposals.rs` (`distill_disabled_by_env`) |
+
 ## Set by Crumb
 
 Crumb sets these for the processes it starts. They are not settings.

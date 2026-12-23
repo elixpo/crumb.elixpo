@@ -992,6 +992,7 @@ impl RuntimeBackend {
             config.permissions.mode = mode;
         }
         let runtime = crate::exec_runtime(&cwd)?;
+        runtime.set_memory_surface(crumb_memory::store::Surface::Vscode);
         Ok((cwd, config, runtime))
     }
 }

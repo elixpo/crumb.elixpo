@@ -532,6 +532,22 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         description: "deduplicate approved memory",
     },
     SlashCommand {
+        usage: "/memory review",
+        description: "review memory proposals: accept, edit or reject",
+    },
+    SlashCommand {
+        usage: "/memory list",
+        description: "list active memory for this project and global",
+    },
+    SlashCommand {
+        usage: "/memory auto-accept ",
+        description: "auto-accept reference, thread or fact proposals (off by default)",
+    },
+    SlashCommand {
+        usage: "/memory distill ",
+        description: "turn session-end memory proposals on or off",
+    },
+    SlashCommand {
         usage: "/graph",
         description: "show local project graph status",
     },

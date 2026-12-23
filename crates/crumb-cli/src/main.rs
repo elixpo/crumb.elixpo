@@ -115,6 +115,8 @@ mod hooks;
 mod init_command;
 mod mcp_command;
 mod mcp_panel;
+mod memory_proposals;
+mod memory_review;
 mod next_reply;
 mod next_reply_model;
 mod notify;
@@ -1703,6 +1705,12 @@ fn handle_repl_event(
             Ok(None)
         }
         InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
+            if memory_review::handles(&command) =>
+        {
+            memory_review::handle_command(&command, context)?;
+            Ok(None)
+        }
+        InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
             if command == "/sessions" || command == "/sessions all" =>
         {
             handle_sessions_command(&command, context)?;
@@ -3074,6 +3082,9 @@ fn finish_managed_repl(
         .map(str::to_owned);
     let session_tokens = runtime.map_or(0, |runtime| runtime.token_usage().1);
     drop(screen);
+    if let Some(runtime) = runtime {
+        runtime.distill_memory_on_exit(&mut io::stdout());
+    }
     writeln!(
         io::stdout(),
         "\n{}\n",
@@ -4464,6 +4475,7 @@ fn execute_agent_sequence(
                 writer,
                 terminal,
                 compaction_notice: active_runtime.take_compaction_notice(),
+                memory_notice: active_runtime.take_memory_notice(),
             },
         )? {
             AgentSequenceStep::Continue(next_request) => {
@@ -4514,6 +4526,8 @@ struct AgentTurnUi<'a> {
     terminal: &'a AgentTerminal,
     /// Shown after the answer when the turn compacted the conversation.
     compaction_notice: Option<compaction::CompactionNotice>,
+    /// Shown after the answer when the turn proposed memory.
+    memory_notice: Option<String>,
 }
 
 impl AgentTurnUi<'_> {
@@ -4587,6 +4601,9 @@ fn write_compaction_notice(ui: &mut AgentTurnUi<'_>) -> Result<()> {
         let text = notice.text();
         let message = text.trim_start_matches("◇ ");
         record_turn_notice(message, ui.renderer, ui.writer, ui.terminal)?;
+    }
+    if let Some(notice) = ui.memory_notice.take() {
+        record_turn_notice(&notice, ui.renderer, ui.writer, ui.terminal)?;
     }
     Ok(())
 }

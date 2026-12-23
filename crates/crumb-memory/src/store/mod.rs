@@ -29,10 +29,12 @@
 //! The pre-v2.5 stores (`MemorySet`) are not changed by this module; see
 //! [`EntryStore::migrate_memory_set`].
 
+mod distill;
 mod entry;
 mod index;
 mod migrate;
 mod project;
+mod review;
 
 #[cfg(test)]
 mod tests;
@@ -50,6 +52,9 @@ use directories::BaseDirs;
 use sha2::{Digest, Sha256};
 use tempfile::Builder;
 
+pub use distill::{
+    Candidate, DISTILL_SYSTEM_PROMPT, DistillInput, MAX_DISTILLED, distill_prompt, parse_candidates,
+};
 pub use entry::{
     Entry, EntryDraft, EntryScope, EntryStatus, EntryType, MAX_BODY_BYTES, MAX_SUMMARY_CHARS,
     Provenance, Surface, Writer, ensure_no_secrets, is_valid_entry_id, validate_entry,
@@ -57,6 +62,10 @@ pub use entry::{
 pub use index::{IndexEntry, MemoryIndex};
 pub use migrate::{LegacySource, MigrationReport};
 pub use project::{ProjectId, normalize_remote_url};
+pub use review::{
+    AUTO_ACCEPT_TYPES, AUTO_APPROVER, MemorySettings, ProposalOutcome, auto_accepts,
+    needs_second_confirmation,
+};
 
 use entry::{MAX_ENTRY_FILE_BYTES, now_utc};
 
@@ -285,11 +294,17 @@ impl EntryStore {
     /// Returns an error when the proposal is missing, no longer valid, or
     /// cannot be saved.
     pub fn accept(&self, proposal_id: &str) -> Result<Entry> {
+        self.accept_as(proposal_id, "user")
+    }
+
+    /// Accepts a proposal, recording `approver` (`user`, or
+    /// [`AUTO_APPROVER`] for the opt-in auto-accept rule).
+    pub(crate) fn accept_as(&self, proposal_id: &str, approver: &str) -> Result<Entry> {
         let (path, proposal) = self
             .locate_proposal(proposal_id)?
             .with_context(|| format!("memory proposal `{proposal_id}` was not found"))?;
         let mut provenance = proposal.provenance;
-        provenance.approved_by = Some("user".to_owned());
+        provenance.approved_by = Some(approver.to_owned());
         let draft = EntryDraft {
             entry_type: proposal.entry_type,
             scope: proposal.scope,

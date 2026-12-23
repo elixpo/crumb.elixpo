@@ -55,6 +55,29 @@ credentials. Agent turns receive a bounded read-only projection labeled as user-
 never as permission. `/memory show`, `/memory forget`, `/memory compact`, and `/memory status` keep
 the state inspectable and reversible.
 
+### Unified memory proposals (v2.5, #647)
+
+The unified store in `~/.crumb/memory/` adds a write path for agents that never makes anything
+active on its own:
+
+- The `propose_memory` tool writes only into `proposals/`. It is a workspace-write tool, so it
+  follows the current mode's approval rules, and helper agents do not get it.
+- When you leave the interactive terminal, one bounded request (15 seconds, about 400 output
+  tokens) over the redacted conversation proposes up to 5 entries. Ctrl+C skips it, and so do
+  `/memory distill off` and `CRUMB_MEMORY_DISTILL=off`. Any failure is silent.
+- A session that ran `web_fetch`, `web_search`, a GitHub reader or any MCP tool, came from Discord,
+  or was restored from disk marks its proposals `tainted`.
+- `/memory review` steps through proposals: accept, edit the summary, reject, or keep for later.
+  Tainted proposals are listed after the others. An agent `rule` that mentions tools, permissions,
+  network or credentials asks a second time.
+- `/memory auto-accept reference thread fact` is an opt-in user setting, off by default, saved in
+  `~/.crumb/memory/settings.json`. It never covers other types, tainted proposals, MCP or Discord
+  proposals, or corrections (`supersedes`). No tool can change it.
+- `/memory list`, `/memory show <id>` and `/memory forget <id>` read and forget unified entries.
+  The older `/memory show project|user` and `/memory forget <scope> <id>` forms are unchanged.
+
+Every write runs the full secret scanner and refuses the entry on a hit.
+
 Session state stays in the existing session journal and bounded recent-command context. It is not
 silently promoted into durable memory. This prevents transient tool output, provider payloads, and
 secrets from becoming long-lived preferences.
