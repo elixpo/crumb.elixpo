@@ -15,7 +15,12 @@ execs `/usr/bin/sandbox-exec` on macOS) so it can
 only write inside the workspace, temporary directories, `/dev`, and toolchain
 caches, then replaces itself with the real program. The sandbox is best
 effort: on kernels without Landlock, on macOS without `sandbox-exec`, and on
-other platforms, the command runs unconfined.
+other platforms, the command runs unconfined. With `permissions.network` set to
+`none` or `allowlist`, the launcher also limits outgoing connections
+(`--no-network`, or `--network-proxy <port>` for the session's loopback
+allowlist proxy, whose variables `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` and
+an empty `NO_PROXY` are set on the command); see
+[Limiting the network for agent commands](../guides/agent-network.md).
 
 | Crate | File | What it runs | Environment cleared | In the sandbox | User approves first |
 | --- | --- | --- | --- | --- | --- |

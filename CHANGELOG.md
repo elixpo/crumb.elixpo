@@ -26,6 +26,21 @@ release, behavior and interfaces may change without compatibility guarantees.
   reports whether network-off is actually enforced on the machine (older
   Linux kernels cannot block it) and warns in its status and summary when it
   is not; `require_network_off: true` makes it refuse to start instead.
+- `permissions.network` limits where agent shell commands and background
+  jobs can connect (#489). `"any"` is the default and changes nothing;
+  `"none"` blocks outgoing connections; `"allowlist"` allows only the hosts in
+  `allow` (`host`, `*.domain` or an IP, with an optional `:port`) through a
+  proxy Crumb runs on `127.0.0.1` for the session. The proxy checks the
+  CONNECT host, the Host header for plain HTTP and the TLS server name, and
+  refuses names that resolve to private, loopback, link-local or cloud
+  metadata addresses unless that address is listed. Landlock (Linux 6.7+)
+  allows outgoing TCP only to the proxy port, and Seatbelt on macOS only to
+  `localhost` on that port, so tools that ignore proxy variables fail.
+  `/permissions` shows the mode, the allowed hosts, the destinations refused
+  this session and whether the machine enforces it, saying "not enforced"
+  when it cannot; `/permissions network …` changes it, and models cannot.
+  UDP and DNS stay open on Linux, and Windows is not enforced. See
+  `docs/guides/agent-network.md`.
 
 ## 1.9.0 - 2026-12-21
 

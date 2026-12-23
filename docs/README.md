@@ -11,6 +11,7 @@ Start here if you are new: [Newcomer guide](NEWCOMERS.md).
 ## Guides
 
 - [Custom slash commands](guides/custom-commands.md): reusable prompt templates as `/` commands.
+- [Limiting the network for agent commands](guides/agent-network.md): `permissions.network`, its host allowlist, and its limits.
 
 ## Development
 

@@ -173,8 +173,13 @@ The sandbox is skipped in full-access mode, with
 `"permissions": {"sandbox": false}`, on Linux kernels without Landlock, on
 macOS without `sandbox-exec`, and on other platforms. On macOS,
 `crumb __sandbox-exec` generates a Seatbelt profile from `writable_paths()` and
-`hidden_paths()` and executes `/usr/bin/sandbox-exec -p <profile>`. Network
-access is not restricted yet. The interactive shell is never sandboxed.
+`hidden_paths()` and executes `/usr/bin/sandbox-exec -p <profile>`. Outgoing
+connections follow `permissions.network` (`any`, `none` or `allowlist`): Landlock
+handles `ConnectTcp` and allows no port or only the port of the session's
+loopback allowlist proxy (`crumb-tools/src/network_proxy.rs`), and Seatbelt
+denies network use or allows only `localhost:<proxy port>`. See
+[the guide](../guides/agent-network.md) for the limits. The interactive shell
+is never sandboxed.
 ## GitHub write actions
 
 `github_write` posts to GitHub as the signed-in user: `create_pr` (head, base,
