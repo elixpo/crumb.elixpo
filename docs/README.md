@@ -45,6 +45,7 @@ Start here if you are new: [Newcomer guide](NEWCOMERS.md).
 - [Authentication](reference/authentication.md): connecting an Elixpo account to Pollinations.
 - [Custom agents](reference/custom-agents.md): Markdown-defined helper types for `spawn_agents`.
 - [Environment variables](reference/environment.md): every `CRUMB` environment variable Crumb reads.
+- [Skill format](reference/skill-format.md): the `SKILL.md` contract shared by Crumb and chat.elixpo, version 1.
 - [Pollinations chat completions](reference/pollinations.md): the OpenAI-compatible response shape.
 - [Session files](reference/session-file.md): the JSON format of `crumb session export`, `import` and `crumb --teleport`.
 - [Spawned processes](reference/spawned-processes.md): the child processes Crumb starts and the boundaries around them.

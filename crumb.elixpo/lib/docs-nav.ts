@@ -42,6 +42,7 @@ export const DOCS_GROUPS: DocsGroup[] = [
     title: 'Extending Crumb',
     pages: [
       { href: '/docs/skills', title: 'Skills', description: 'Teach the agent a way of working, from the marketplace or your own.', keywords: 'marketplace skill.md instructions', art: 'recipe' },
+      { href: '/docs/write-a-skill', title: 'Write a skill', description: 'Write a SKILL.md, try it, and share it with everyone.', keywords: 'author create contribute submit skill-request pull request', art: 'recipe' },
       { href: '/docs/mcp', title: 'MCP servers', description: 'Give the agent tools through the Model Context Protocol.', keywords: 'plugins tools mcp server', art: 'tools' },
       { href: '/docs/hooks', title: 'Hooks', description: 'Run your own commands when the agent edits files.', keywords: 'post edit check lint format', art: 'checklist' },
     ],
@@ -73,6 +74,7 @@ export const DOCS_GROUPS: DocsGroup[] = [
     pages: [
       { href: '/docs/reference/cli', title: 'CLI reference', description: 'Every crumb subcommand and flag.', keywords: 'flags arguments usage', art: 'book' },
       { href: '/docs/configuration', title: 'Configuration', description: 'Project and user settings in .crumb/agent.json.', keywords: 'agent.json settings config', art: 'tools' },
+      { href: '/docs/reference/skill-format', title: 'Skill format', description: 'Version 1 of the SKILL.md contract shared with chat.elixpo.', keywords: 'skill.md front matter name description zip chat.elixpo limits', art: 'book' },
       { href: '/docs/reference/environment', title: 'Environment variables', description: 'Every CRUMB_* variable and what it does.', keywords: 'env CRUMB_INLINE CRUMB_PLAIN', art: 'book' },
       { href: '/docs/troubleshooting', title: 'Troubleshooting', description: 'Fixes for the problems people hit most.', keywords: 'error help doctor problem', art: 'checklist' },
     ],
