@@ -291,9 +291,12 @@ fn fit(text: &str, width: usize) -> String {
 /// `/running` outside an interactive terminal.
 pub(crate) fn plain_list(snapshot: &RunningSnapshot, width: usize) -> String {
     if snapshot.items.is_empty() {
-        return "◆ Nothing is running".to_owned();
+        return fit("◆ Nothing is running", width);
     }
-    let mut lines = vec![format!("◆ Running · {}", summary_line(snapshot))];
+    let mut lines = vec![fit(
+        &format!("◆ Running · {}", summary_line(snapshot)),
+        width,
+    )];
     for item in &snapshot.items {
         lines.push(format!("  {}", item_row(item, width.saturating_sub(2))));
     }
