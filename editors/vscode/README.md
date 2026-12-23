@@ -1,28 +1,50 @@
 # Crumb for VS Code
 
-Chat with Crumb's coding agent from the VS Code sidebar. The extension runs
-the `crumb` CLI that is already on your machine (`crumb acp`), so the agent
-keeps Crumb's own permissions, tools, memory and sessions. The extension adds
-no telemetry and makes no network requests of its own.
+Chat with [Crumb](https://crumb.elixpo.com)'s coding agent from the VS Code
+sidebar. The extension is a thin client: it starts the `crumb` CLI that is
+already installed on your machine (`crumb acp`) and talks to it over the
+Agent Client Protocol. The agent keeps Crumb's own permissions, tools, memory
+and sessions, so it behaves the same in VS Code as in your terminal.
+
+<!--
+Screenshot placeholder: add media/screenshot.png (the chat view with a reply,
+a tool call and an approval) before the first Marketplace release, and link
+it here with an absolute https://raw.githubusercontent.com/... URL. The
+Marketplace does not show relative or SVG images in a README.
+-->
 
 ## Requirements
 
-- Crumb installed and on your `PATH`, or the `crumb.path` setting pointing
-  at the executable.
-- A crumb.elixpo account for Pollinations models. Run **Crumb: Sign In**
+- **Crumb 1.4.1 or later**, installed and on your `PATH`, or the `crumb.path`
+  setting pointing at the executable. See
+  [crumb.elixpo.com](https://crumb.elixpo.com) for install options. Check
+  with `crumb --version`.
+- **A crumb.elixpo account** for Pollinations models. Run **Crumb: Sign In**
   from the Command Palette, or `crumb auth login` in a terminal.
-- A trusted workspace. Crumb's agent reads, edits and runs code, so the
+- **A trusted workspace.** Crumb's agent reads, edits and runs code, so the
   extension stays off in Restricted Mode.
 
-## Use
+This extension also works in VS Code forks that install from Open VSX, such
+as VSCodium, Cursor and Windsurf.
 
-Open the Crumb view in the activity bar and type a message. Press Enter to
-send it and Shift+Enter for a new line.
+## Setup
 
-- The reply streams in as Markdown. Crumb's reasoning and each tool call
-  appear as collapsible blocks.
-- **Stop**, or Esc in the message box, stops the current turn.
-- **New Session** (the `+` in the view title) starts a fresh conversation.
+1. Install Crumb and check that `crumb --version` works in a terminal.
+2. Install this extension.
+3. Open the Crumb view in the activity bar.
+4. If Crumb asks you to sign in, run **Crumb: Sign In**.
+
+## Features
+
+- **Chat in the sidebar.** Type a message and press Enter to send it;
+  Shift+Enter adds a new line.
+- **Streaming replies.** The answer streams in as Markdown. Crumb's
+  reasoning and each tool call appear as collapsible blocks.
+- **You approve changes.** Crumb asks before it edits files or runs
+  commands, with an approval card in the chat (see [Approvals](#approvals)).
+- **Stop a turn.** Press **Stop**, or Esc in the message box.
+- **New sessions.** The `+` in the view title starts a fresh conversation.
+- **Logs.** **Crumb: Show Log** shows what `crumb acp` wrote to stderr.
 - Once a session starts, the composer footer shows the pickers Crumb offers:
   the permission mode (default, accept edits, plan), the model or model pack,
   and the reasoning effort when the model has levels. Model and effort are
@@ -39,7 +61,6 @@ send it and Shift+Enter for a new line.
   `crumb --resume <session-id>` or the `/sessions` picker.
 - When a turn ends while the Crumb view is hidden, a notification says so;
   **Show** opens the chat.
-- **Crumb: Show Log** shows what `crumb acp` wrote to stderr.
 - When Crumb works from a plan, its tasks show above the message box with
   a mark for each one (to do, in progress, done) and an "N of M done"
   count. Click the header to fold the list. **Crumb: Show Tasks** opens it.
@@ -130,11 +151,42 @@ current step, time and tokens. It updates as they change.
 - The status bar counts what is running. When the Crumb views are hidden,
   a notification says when something needs approval or finishes.
 
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| Crumb: New Session | Start a fresh conversation. |
+| Crumb: Stop the Current Turn | Cancel the reply in progress. |
+| Crumb: Sign In | Run `crumb auth login` in a terminal. |
+| Crumb: Show Log | Open the extension's output channel. |
+| Crumb: Resume Session | Continue an earlier session of this workspace. |
+| Crumb: Cycle Mode | Switch to the next permission mode (also Shift+Tab). |
+| Crumb: Add Selection to Crumb | Attach the selected text to the next message. |
+| Crumb: Add File to Crumb | Attach a file to the next message. |
+| Crumb: Show Tasks | Show the agent's task list. |
+| Crumb: Accept Edit / Reject Edit | Answer an edit request from its diff editor. |
+| Crumb: Refresh Checkpoints | Reload the Checkpoints view. |
+| Crumb: Refresh Running | Reload the Running view. |
+
 ## Settings
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `crumb.path` | empty | Path to the `crumb` executable. Empty uses `crumb` from `PATH`. |
+
+## Privacy
+
+- The extension collects no telemetry and makes no network requests of its
+  own.
+- It runs your local `crumb` binary. Whatever Crumb sends to a model
+  provider follows your Crumb configuration, exactly as in the terminal.
+- Credentials stay in Crumb's own store. The extension never reads or
+  stores them.
+
+## Feedback
+
+Report bugs and ask questions at
+[github.com/elixpo/crumb.elixpo/issues](https://github.com/elixpo/crumb.elixpo/issues).
 
 ## Build from source
 
@@ -147,3 +199,7 @@ npx vsce package
 
 Install the `.vsix` with **Extensions: Install from VSIX…**. To try changes,
 open `editors/vscode` in VS Code and press F5.
+
+## License
+
+MIT
