@@ -324,6 +324,18 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         description: "discard one exact fetched peer file and receipt",
     },
     SlashCommand {
+        usage: "/add-dir",
+        description: "list the extra directories the agent may use",
+    },
+    SlashCommand {
+        usage: "/add-dir ",
+        description: "let the agent work in another directory this session",
+    },
+    SlashCommand {
+        usage: "/add-dir remove ",
+        description: "stop the agent using an added directory",
+    },
+    SlashCommand {
         usage: "/rewind",
         description: "go back to before an earlier message (or press Esc twice)",
     },

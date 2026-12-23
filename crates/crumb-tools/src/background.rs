@@ -88,6 +88,8 @@ struct Job {
 struct Inner {
     workspace: PathBuf,
     shell: AgentShellConfig,
+    /// The user's current `/add-dir` directories; new jobs use them.
+    additional_directories: Mutex<Vec<PathBuf>>,
     folder: PathBuf,
     jobs: Mutex<Vec<Job>>,
 }
@@ -146,11 +148,23 @@ impl BackgroundJobs {
         Ok(Self {
             inner: Arc::new(Inner {
                 workspace,
+                additional_directories: Mutex::new(shell.additional_directories.clone()),
                 shell,
                 folder,
                 jobs: Mutex::new(jobs),
             }),
         })
+    }
+
+    /// Replaces the directories the user added with `/add-dir`. Jobs started
+    /// afterwards may write there; jobs already running keep the sandbox
+    /// they started with.
+    pub fn set_additional_directories(&self, directories: Vec<PathBuf>) {
+        *self
+            .inner
+            .additional_directories
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = directories;
     }
 
     /// Every job, with finished ones brought up to date.
@@ -215,7 +229,15 @@ impl BackgroundJobs {
         fs::create_dir_all(&self.inner.folder).context("failed to create the job folder")?;
         let log = self.inner.folder.join(format!("job-{id}.log"));
         let output = File::create(&log).context("failed to create the job log")?;
-        let shell = &self.inner.shell;
+        let shell = &AgentShellConfig {
+            additional_directories: self
+                .inner
+                .additional_directories
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+            ..self.inner.shell.clone()
+        };
         let mut process = crate::shell::shell_command(shell, &self.inner.workspace, command);
         process
             .current_dir(&self.inner.workspace)
@@ -567,6 +589,7 @@ mod tests {
                 command_rewriter: None,
                 inherit_environment: false,
                 sandbox: None,
+                additional_directories: Vec::new(),
                 max_output_bytes: 4096,
                 timeout: Duration::from_secs(30),
             },

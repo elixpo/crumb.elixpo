@@ -41,6 +41,10 @@ pub struct AgentShellConfig {
     /// (`crumb __sandbox-exec`): writes are limited to the workspace,
     /// temporary directories and toolchain caches. `None` runs unconfined.
     pub sandbox: Option<PathBuf>,
+    /// Directories the user added with `/add-dir` (canonical). The sandbox
+    /// lets commands write there just as in the workspace; nothing else
+    /// about the command changes.
+    pub additional_directories: Vec<PathBuf>,
     pub max_output_bytes: usize,
     pub timeout: Duration,
 }
@@ -452,7 +456,13 @@ pub(crate) fn shell_command(config: &AgentShellConfig, workspace: &Path, command
         .cloned()
         .chain(std::iter::once(OsString::from(command)));
     if let Some(launcher) = &config.sandbox {
-        crate::sandbox::sandboxed_command(launcher, workspace, &config.program, arguments)
+        crate::sandbox::sandboxed_command_with(
+            launcher,
+            workspace,
+            &config.additional_directories,
+            &config.program,
+            arguments,
+        )
     } else {
         let mut process = Command::new(&config.program);
         process.args(arguments);
@@ -956,6 +966,7 @@ mod tests {
             command_rewriter: None,
             inherit_environment: false,
             sandbox: None,
+            additional_directories: Vec::new(),
             max_output_bytes: 256,
             timeout,
         }

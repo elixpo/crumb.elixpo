@@ -2,12 +2,14 @@
 //!
 //! On Linux, agent commands run under a Landlock ruleset. On macOS, agent
 //! commands run under a Seatbelt (`sandbox-exec`) profile. Writes are limited
-//! to the workspace, temporary directories, `/dev` and the toolchain caches
-//! builds need, so an agent command cannot change the user's other files (for
-//! example `~/.bashrc`). Toolchain `bin` and install folders, and anything on
-//! `PATH`, stay read-only: the programs there run outside the sandbox later. Everything else stays readable and executable except
-//! credential stores such as `~/.ssh`, `~/.gnupg`, `~/.config/gh` and Crumb's
-//! own sign-ins ([`hidden_paths`]).
+//! to the workspace, the directories the user added with `/add-dir`,
+//! temporary directories, `/dev` and the toolchain caches builds need, so an
+//! agent command cannot change the user's other files (for example
+//! `~/.bashrc`). Toolchain `bin` and install folders, and anything on `PATH`,
+//! stay read-only: the programs there run outside the sandbox later.
+//! Everything else stays readable and executable except credential stores
+//! such as `~/.ssh`, `~/.gnupg`, `~/.config/gh` and Crumb's own sign-ins
+//! ([`hidden_paths`]).
 //!
 //! Landlock only grants access, so hiding works as a read allowlist: the
 //! directories leading to a hidden path keep only the right to list entries,
@@ -40,7 +42,7 @@ pub const SEATBELT_EXEC: &str = "/usr/bin/sandbox-exec";
 
 /// Appended to failed command output when the sandbox was active, so the
 /// model asks for approval instead of retrying blocked writes.
-pub(crate) const SANDBOX_HINT: &str = "Note: agent commands run in a sandbox that only allows writing inside the workspace, temporary directories and toolchain caches, and cannot read credential stores such as ~/.ssh, ~/.gnupg or ~/.config/gh (so git over SSH and the gh CLI fail there; prefer the github tools). Installing programs (cargo install, npm install -g, go install, rustup toolchain install) fails there on purpose, because installed programs later run outside the sandbox; ask the user to run such installs in their own shell. If the user really wants this command to write elsewhere or use those credentials, run it with run_shell_outside_sandbox, which asks the user to approve it; do not retry it with run_shell.";
+pub(crate) const SANDBOX_HINT: &str = "Note: agent commands run in a sandbox that only allows writing inside the workspace, directories the user added with /add-dir, temporary directories and toolchain caches, and cannot read credential stores such as ~/.ssh, ~/.gnupg or ~/.config/gh (so git over SSH and the gh CLI fail there; prefer the github tools). Installing programs (cargo install, npm install -g, go install, rustup toolchain install) fails there on purpose, because installed programs later run outside the sandbox; ask the user to run such installs in their own shell. If the user really wants this command to write elsewhere or use those credentials, run it with run_shell_outside_sandbox, which asks the user to approve it; do not retry it with run_shell.";
 
 /// Credential stores under the home directory hidden from agent commands.
 const HIDDEN_IN_HOME: &[&str] = &[
@@ -197,7 +199,48 @@ type Env<'a> = &'a dyn Fn(&str) -> Option<OsString>;
 /// it from outside the sandbox anyway.
 #[must_use]
 pub fn writable_paths(workspace: &Path) -> Vec<PathBuf> {
-    split_writable_paths(workspace, &|name| std::env::var_os(name)).0
+    writable_paths_with(workspace, &[])
+}
+
+/// The credential store in `hidden` that `path` is inside of, or that lies
+/// inside `path`, if any. Paths are compared after resolving symbolic links,
+/// falling back to the path as given when it cannot be resolved.
+///
+/// A directory that holds a credential store must never be granted as a
+/// whole: on Linux a write grant also allows reading everything below it,
+/// which would undo the read allowlist built by [`read_grants`].
+#[must_use]
+pub fn credential_overlap(path: &Path, hidden: &[PathBuf]) -> Option<PathBuf> {
+    let resolve = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let path = resolve(path);
+    hidden.iter().find_map(|store| {
+        let resolved = resolve(store);
+        (path.starts_with(&resolved) || resolved.starts_with(&path)).then(|| store.clone())
+    })
+}
+
+/// Directories an agent command may write to: [`writable_paths`] plus the
+/// directories the user added with `/add-dir`. An added directory that is,
+/// holds or sits inside a credential store from [`hidden_paths`] is left
+/// out, so it can never widen access to those stores. An added directory
+/// that overlaps a folder on `PATH` is left out too, like a toolchain cache
+/// would be ([`dropped_writable_paths`]).
+#[must_use]
+pub fn writable_paths_with(workspace: &Path, additional: &[PathBuf]) -> Vec<PathBuf> {
+    let hidden = if additional.is_empty() {
+        Vec::new()
+    } else {
+        hidden_paths()
+    };
+    writable_with_hidden(workspace, additional, &hidden)
+}
+
+fn writable_with_hidden(
+    workspace: &Path,
+    additional: &[PathBuf],
+    hidden: &[PathBuf],
+) -> Vec<PathBuf> {
+    split_writable_paths_with(workspace, additional, hidden, &|name| std::env::var_os(name)).0
 }
 
 /// Toolchain and temporary paths left out of [`writable_paths`] because they
@@ -210,12 +253,28 @@ pub fn dropped_writable_paths(workspace: &Path) -> Vec<PathBuf> {
 /// The writable paths for `workspace`, and the ones dropped for overlapping
 /// a folder on `PATH`, reading the environment through `env`.
 fn split_writable_paths(workspace: &Path, env: Env<'_>) -> (Vec<PathBuf>, Vec<PathBuf>) {
-    let mut paths = vec![
+    split_writable_paths_with(workspace, &[], &[], env)
+}
+
+/// [`split_writable_paths`] with the `/add-dir` directories in `additional`;
+/// those overlapping a credential store in `hidden` are never granted.
+fn split_writable_paths_with(
+    workspace: &Path,
+    additional: &[PathBuf],
+    hidden: &[PathBuf],
+    env: Env<'_>,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut paths = additional
+        .iter()
+        .filter(|path| path.is_absolute() && credential_overlap(path, hidden).is_none())
+        .cloned()
+        .collect::<Vec<_>>();
+    paths.extend([
         std::env::temp_dir(),
         PathBuf::from("/tmp"),
         PathBuf::from("/var/tmp"),
         PathBuf::from("/dev"),
-    ];
+    ]);
     paths.extend(toolchain_cache_paths(env));
     // Paths that do not exist cannot be granted, and would let a command
     // create them where Crumb did not intend.
@@ -368,9 +427,22 @@ pub fn sandboxed_command(
     program: &Path,
     arguments: impl IntoIterator<Item = OsString>,
 ) -> std::process::Command {
+    sandboxed_command_with(launcher, workspace, &[], program, arguments)
+}
+
+/// [`sandboxed_command`] that may also write the directories the user added
+/// with `/add-dir` ([`writable_paths_with`]).
+#[must_use]
+pub fn sandboxed_command_with(
+    launcher: &Path,
+    workspace: &Path,
+    additional: &[PathBuf],
+    program: &Path,
+    arguments: impl IntoIterator<Item = OsString>,
+) -> std::process::Command {
     let mut command = std::process::Command::new(launcher);
     command.args(wrapped_arguments(
-        &writable_paths(workspace),
+        &writable_paths_with(workspace, additional),
         &read_only_paths(workspace),
         &hidden_paths(),
         program,
@@ -1162,6 +1234,59 @@ mod tests {
         assert_eq!(dependency_cache_hint_with(other, &env), None);
         let compile = "error[E0308]: mismatched types\n --> /home/me/.cargo/registry/src/x/lib.rs";
         assert_eq!(dependency_cache_hint_with(compile, &env), None);
+    }
+
+    #[test]
+    fn added_directories_are_writable_and_reach_both_sandboxes() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let library = tempfile::tempdir().expect("library");
+        let library = library.path().canonicalize().expect("canonical library");
+        let sibling = library.parent().expect("parent").join("not-added");
+        let paths = writable_paths_with(workspace.path(), std::slice::from_ref(&library));
+        assert!(paths.contains(&workspace.path().to_path_buf()));
+        assert!(paths.contains(&library), "the added directory is writable");
+        assert!(!paths.contains(&sibling));
+
+        // Linux: the helper's Landlock write rules come from these arguments.
+        let wrapped = wrapped_arguments(&paths, &[], &[], Path::new("/bin/sh"), std::iter::empty());
+        let parsed = parse_sandbox_exec(wrapped.into_iter().skip(1)).expect("parses");
+        assert!(parsed.writable.contains(&library));
+
+        // macOS: the Seatbelt profile allows writes below the added directory.
+        let profile = seatbelt_profile(&parsed.writable, &[], &[]);
+        let rule = format!(
+            "(subpath \"{}\")",
+            escape_seatbelt_string(&library.to_string_lossy())
+        );
+        let allow = profile.find("(allow file-write*").expect("write allowlist");
+        assert!(profile[allow..].contains(&rule), "{profile}");
+    }
+
+    #[test]
+    fn added_directories_overlapping_credentials_are_never_writable() {
+        let (_directory, home, hidden) = fake_home();
+        assert!(
+            credential_overlap(&home, &hidden).is_some(),
+            "home holds credential stores"
+        );
+        assert!(credential_overlap(&home.join(".config"), &hidden).is_some());
+        assert!(credential_overlap(&home.join(".ssh"), &hidden).is_some());
+        // `keys` is a symbolic link to `.ssh`, which `fake_home` makes on Unix only.
+        #[cfg(unix)]
+        assert!(credential_overlap(&home.join("keys"), &hidden).is_some());
+        assert!(credential_overlap(&home.join("project"), &hidden).is_none());
+        assert!(credential_overlap(&home.join(".config/git"), &hidden).is_none());
+
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut additional = vec![home.join(".config"), home.join("project")];
+        if cfg!(unix) {
+            additional.push(home.join("keys"));
+        }
+        let paths = writable_with_hidden(workspace.path(), &additional, &hidden);
+        assert!(paths.contains(&home.join("project")));
+        assert!(!paths.contains(&home.join(".config")));
+        assert!(!paths.contains(&home.join("keys")));
+        assert!(!paths.iter().any(|path| path.starts_with(home.join(".ssh"))));
     }
 
     #[cfg(target_os = "linux")]

@@ -30,7 +30,9 @@ pub use checkpoint::{
     CheckpointDecision, CheckpointFile, CheckpointStatus, CheckpointStore, WorkspaceCheckpoint,
 };
 pub use clock::register_current_time_tool;
-pub use code_search::{CodeSearchLimits, register_code_search_tool};
+pub use code_search::{
+    CodeSearchLimits, register_code_search_tool, register_code_search_tool_with_dirs,
+};
 pub use disposable::{DisposableToolConfig, register_disposable_tool};
 pub use github::{GitHubIssueLimits, register_github_issue_tool};
 pub use github_graphql::github_graphql;
@@ -42,10 +44,11 @@ pub use rewind::{
     restore_code,
 };
 pub use sandbox::{
-    ReadGrants, SANDBOX_EXEC_ARG, SEATBELT_EXEC, SandboxExec, dependency_cache_hint,
-    dropped_writable_paths, hidden_paths, looks_blocked, parse_sandbox_exec,
-    prepare_toolchain_caches, read_grants, read_only_paths, restrict_current_thread,
-    sandbox_available, sandboxed_command, seatbelt_profile, writable_paths,
+    ReadGrants, SANDBOX_EXEC_ARG, SEATBELT_EXEC, SandboxExec, credential_overlap,
+    dependency_cache_hint, dropped_writable_paths, hidden_paths, looks_blocked,
+    parse_sandbox_exec, prepare_toolchain_caches, read_grants, read_only_paths,
+    restrict_current_thread, sandbox_available, sandboxed_command, sandboxed_command_with,
+    seatbelt_profile, writable_paths, writable_paths_with,
 };
 pub use shell::{
     AgentShellConfig, RUN_SHELL_OUTSIDE_SANDBOX, register_shell_tool,
@@ -59,7 +62,8 @@ pub use wait::{WaitToolLimits, register_wait_tool};
 pub use web::{WebFetchLimits, register_web_fetch_tool};
 pub use workspace::{
     WorkspaceToolLimits, WorkspaceWriteLimits, register_workspace_read_tools,
-    register_workspace_write_tool, register_workspace_write_tool_with_rewind,
+    register_workspace_read_tools_with_dirs, register_workspace_write_tool,
+    register_workspace_write_tool_with_dirs, register_workspace_write_tool_with_rewind,
 };
 
 fn bounded_text(mut text: String, limit: usize) -> String {

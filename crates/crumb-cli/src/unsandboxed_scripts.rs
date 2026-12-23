@@ -164,7 +164,8 @@ pub(crate) fn for_turn(config: &AgentConfig, workspace: &Path) -> Watched {
     watched(
         &configured_commands(config, graph.as_ref()),
         workspace,
-        &crumb_tools::writable_paths(workspace),
+        // Agent commands can also write the `/add-dir` directories.
+        &crumb_tools::writable_paths_with(workspace, &crate::add_dir::effective(config)),
     )
 }
 

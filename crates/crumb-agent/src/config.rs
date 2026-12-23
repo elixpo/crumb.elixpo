@@ -466,6 +466,13 @@ pub struct AgentConfig {
     pub status_line: StatusLineSettings,
     pub checks: CheckSettings,
     pub hooks: HookSettings,
+    /// Directories outside the workspace the agent may use like the
+    /// workspace, for every session in this project (`/add-dir` adds more
+    /// for one session). Relative entries are relative to the folder that
+    /// holds `.crumb`. Crumb checks each entry before every turn and skips
+    /// refused ones; no Crumb tool writes this list.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub additional_directories: Vec<PathBuf>,
 }
 
 /// Commands run around agent tool calls and at the end of each turn.
