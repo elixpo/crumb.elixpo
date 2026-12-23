@@ -773,7 +773,7 @@ mod tests {
     }
 
     /// An environment with only `HOME` and `PATH` set.
-    fn fake_env(home: &Path, on_path: &[PathBuf]) -> impl Fn(&str) -> Option<OsString> {
+    fn fake_env(home: &Path, on_path: &[PathBuf]) -> impl Fn(&str) -> Option<OsString> + use<> {
         let home = home.as_os_str().to_owned();
         let on_path = std::env::join_paths(on_path).expect("PATH");
         move |name: &str| match name {

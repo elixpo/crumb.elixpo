@@ -468,7 +468,7 @@ fn file_fingerprint(path: &Path) -> Option<Fingerprint> {
     }
     let hashed = fs::File::open(path).and_then(|mut file| {
         let mut hasher = Sha256::new();
-        let mut buffer = [0_u8; 64 * 1024];
+        let mut buffer = vec![0_u8; 64 * 1024];
         loop {
             let read = file.read(&mut buffer)?;
             if read == 0 {
