@@ -184,6 +184,14 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         description: "list recent Discord mentions and DMs",
     },
     SlashCommand {
+        usage: "/discord bots",
+        description: "list, allow or remove bots that may route mentions to your Crumb",
+    },
+    SlashCommand {
+        usage: "/discord drafts",
+        description: "review routed Discord replies waiting for your approval",
+    },
+    SlashCommand {
         usage: "/agents",
         description: "show the agent map: helpers and background jobs",
     },

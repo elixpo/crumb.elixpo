@@ -115,6 +115,7 @@ mod device_auth;
 mod discord;
 mod discord_inbound;
 mod discord_init;
+mod discord_relay;
 mod discord_rules;
 mod hooks;
 mod init_command;
@@ -383,6 +384,8 @@ fn run_command_line_action() -> Result<bool> {
         return Ok(true);
     }
     if let Some(command) = parse_acp_command(&arguments)? {
+        // Routed Discord mentions (`discord.receive`); returns at once.
+        discord_relay::shell::start_user_role("acp", false);
         acp::serve(command.approvals)?;
         return Ok(true);
     }
@@ -1643,6 +1646,8 @@ fn dispatch_repl_event(
     let result = handle_repl_event(event, context);
     // Discord notices that arrived while the prompt was up.
     discord::shell::write_pending_notices(context.renderer, context.writer)?;
+    // Relay consent questions and new drafts, between commands.
+    discord_relay::shell::prompt_pending(context.writer)?;
     match result {
         Ok(outcome) => Ok(outcome),
         Err(error) => {

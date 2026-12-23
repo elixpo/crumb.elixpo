@@ -169,12 +169,42 @@ pub(crate) fn connect(
 /// Returns an error when the network or Accounts fails, or the saved sign-in
 /// has expired or been revoked.
 pub(crate) fn refresh_connector(account_store: &dyn CredentialStore) -> Result<Option<Connector>> {
+    let crumb = crumb_origin()?;
+    let client = http_client()?;
+    let Some(access_token) = refresh_access_token(&client, &crumb, account_store)? else {
+        return Ok(None);
+    };
+    exchange(&client, &crumb, access_token.expose()).map(Some)
+}
+
+/// A fresh accounts.elixpo access token from the saved sign-in, for the
+/// Discord relay, which takes the same token `/api/terminal/exchange` does.
+/// `None` when no account is signed in on this computer. The token is never
+/// stored.
+///
+/// # Errors
+///
+/// Returns an error when the network or Accounts fails, or the saved sign-in
+/// has expired or been revoked.
+pub(crate) fn account_access_token(
+    account_store: &dyn CredentialStore,
+) -> Result<Option<SecretString>> {
+    let crumb = crumb_origin()?;
+    let client = http_client()?;
+    refresh_access_token(&client, &crumb, account_store)
+}
+
+/// Trades the saved refresh token for an access token, keeping the rotated
+/// refresh token. `None` when no account is signed in.
+fn refresh_access_token(
+    client: &Client,
+    crumb: &Url,
+    account_store: &dyn CredentialStore,
+) -> Result<Option<SecretString>> {
     let Some(refresh_token) = account_store.get()? else {
         return Ok(None);
     };
-    let crumb = crumb_origin()?;
-    let client = http_client()?;
-    let config = terminal_config(&client, &crumb)?;
+    let config = terminal_config(client, crumb)?;
     let accounts = trusted_origin(&config.accounts_origin, "Accounts origin")?;
     let response = client
         .post(accounts.join("/api/auth/token")?)
@@ -203,7 +233,7 @@ pub(crate) fn refresh_connector(account_store: &dyn CredentialStore) -> Result<O
     {
         account_store.set(&SecretString::new(next))?;
     }
-    exchange(&client, &crumb, &access_token).map(Some)
+    Ok(Some(SecretString::new(access_token)))
 }
 
 /// Asks Crumb for the account's Pollinations connector.
