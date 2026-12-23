@@ -564,13 +564,36 @@ fn provider_errors_name_credits_plans_size_and_rate_limits() {
         None,
     );
     assert_eq!(signed_out.message, SIGN_IN_AGAIN);
-    let other = map_error(
-        &error(ProviderErrorKind::Unavailable, "503 Service Unavailable"),
+    let limit = map_error(
+        &error(
+            ProviderErrorKind::Other,
+            "402 Payment Required (credit_limit)",
+        ),
+        Some("free"),
+    );
+    assert!(limit.message.contains("spending limit is reached"));
+    for status in [
+        "502 Bad Gateway (upstream_error)",
+        "503 Service Unavailable",
+    ] {
+        let upstream = map_error(&error(ProviderErrorKind::Unavailable, status), None);
+        assert!(
+            upstream.message.contains("model provider failed"),
+            "{}",
+            upstream.message
+        );
+        assert_eq!(upstream.kind, ProviderErrorKind::Unavailable);
+    }
+    let invalid = map_error(
+        &error(
+            ProviderErrorKind::InvalidRequest,
+            "400 Bad Request (invalid_model)",
+        ),
         None,
     );
     assert_eq!(
-        other.message,
-        "chat.elixpo request failed with HTTP 503 Service Unavailable"
+        invalid.message,
+        "chat.elixpo request failed with HTTP 400 Bad Request (invalid_model)"
     );
 }
 
@@ -656,6 +679,66 @@ fn the_chat_provider_tells_out_of_credits_from_upgrade_required_and_signs_out_on
     assert!(message(provider.as_ref()).contains("needs a higher plan than free"));
     assert_eq!(message(provider.as_ref()), SIGN_IN_AGAIN);
     assert!(store.load().expect("load").is_none(), "a 401 signs out");
+    server.finish();
+}
+
+fn stream(body: &str) -> String {
+    format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}")
+}
+
+#[test]
+fn an_error_inside_the_stream_fails_the_answer_but_never_signs_out() {
+    let server = Server::spawn(vec![
+        stream(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hel\"},\"finish_reason\":null}]}\n\n\
+             data: {\"error\":{\"code\":\"401\",\"message\":\"invalid api key\"}}\n\n",
+        ),
+        stream("data: {\"error\":{\"code\":401,\"type\":\"auth\"}}\n\ndata: [DONE]\n\n"),
+        // A 5xx is retried before it is reported: three attempts.
+        api_error("502 Bad Gateway", "", "upstream_error"),
+        api_error("502 Bad Gateway", "", "upstream_error"),
+        api_error("502 Bad Gateway", "", "upstream_error"),
+    ]);
+    let (store, _dir) = store_with(Some("crumb_test"));
+    let store = Arc::new(store);
+    let provider = chat_provider(&server, &store);
+    for _ in 0..2 {
+        let error = ask(provider.as_ref()).expect_err("the answer fails");
+        assert_ne!(error.message, SIGN_IN_AGAIN);
+        assert!(
+            error.message.contains("failed during the answer"),
+            "{}",
+            error.message
+        );
+        assert!(
+            store.load().expect("load").is_some(),
+            "a mid-stream 401 signed out"
+        );
+    }
+    let upstream = ask(provider.as_ref()).expect_err("upstream failed");
+    assert!(
+        upstream.message.contains("model provider failed"),
+        "{}",
+        upstream.message
+    );
+    assert!(store.load().expect("load").is_some(), "a 502 signed out");
+    server.finish();
+}
+
+#[test]
+fn a_stream_without_done_is_a_failed_answer() {
+    let server = Server::spawn(vec![stream(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"half an ans\"},\"finish_reason\":\"stop\"}]}\n\n",
+    )]);
+    let (store, _dir) = store_with(Some("crumb_test"));
+    let store = Arc::new(store);
+    let error = ask(chat_provider(&server, &store).as_ref()).expect_err("incomplete");
+    assert!(
+        error.message.contains("stopped before it was complete"),
+        "{}",
+        error.message
+    );
+    assert!(store.load().expect("load").is_some());
     server.finish();
 }
 

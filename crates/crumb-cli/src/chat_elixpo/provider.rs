@@ -4,8 +4,11 @@
 //! Requests go through the same `OpenAI` chat-completions client as every
 //! other native provider, with redirects turned off so the token cannot be
 //! sent anywhere else. Errors are reworded for chat.elixpo: 401 signs out,
-//! 402 is "out of credits" or, with `upgrade_required`, "needs a higher
-//! plan", 413 "too large", 429 "rate limited".
+//! 402 is "out of credits", "needs a higher plan" or "spending limit" by
+//! its code, 413 "too large", 429 "rate limited", and 502 or another 5xx
+//! (`upstream_error`) "the model provider failed". Only a 401 before the
+//! answer starts signs out; an error inside the stream is a failed answer,
+//! whatever its code says.
 
 use std::sync::Arc;
 
@@ -64,6 +67,9 @@ pub(crate) fn build(
     }
     let mut client = PollinationsConfig::new(token.expose())?.with_base_url(root)?;
     client.follow_redirects = false;
+    // chat.elixpo relays upstream SSE as written: an error inside the
+    // stream, or a stream without `[DONE]`, is a failed answer.
+    client.strict_stream = true;
     crate::agent_runtime::apply_client_settings(&mut client, settings);
     Ok(Arc::new(ChatProvider {
         inner: PollinationsProvider::new(client)?,
@@ -139,6 +145,11 @@ pub(crate) fn map_error(error: &ProviderError, plan: Option<&str>) -> ProviderEr
                  with /model, or upgrade on chat.elixpo."
             )
         }
+        Some(402) if error.message.contains("(credit_limit)") => {
+            "This key's spending limit is reached. Ask whoever issued it for a higher limit, \
+             or choose another model with /model."
+                .to_owned()
+        }
         Some(402) => {
             let plan = plan.map_or_else(String::new, |plan| format!(" on the {plan} plan"));
             format!(
@@ -153,6 +164,9 @@ pub(crate) fn map_error(error: &ProviderError, plan: Option<&str>) -> ProviderEr
         Some(429) => "chat.elixpo is rate limiting this sign-in (120 requests a minute). Crumb \
                       already waited and retried; wait a minute, then try again."
             .to_owned(),
+        // `upstream_error`: the provider behind chat.elixpo failed. Never a
+        // sign-out.
+        Some(500..=599) => "chat.elixpo's model provider failed; try again in a moment.".to_owned(),
         _ => error.message.replace("Pollinations", "chat.elixpo"),
     };
     ProviderError::new(error.kind, message, error.retryable)
