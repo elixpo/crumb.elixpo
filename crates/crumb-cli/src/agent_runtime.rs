@@ -249,10 +249,19 @@ pub(crate) fn native_chat_provider(
     if retry.base_delay_ms > 0 {
         client.retry.base_delay = Duration::from_millis(retry.base_delay_ms);
     }
-    Ok(Arc::new(PollinationsProvider::new(client)?))
+    let provider: Arc<dyn crumb_llm::LlmProvider> = Arc::new(PollinationsProvider::new(client)?);
+    // A local server's failures name the fix: start it, pull the model, or
+    // pick one that can call tools.
+    Ok(
+        if crate::local_models::is_local_provider(name, provider_config) {
+            crate::local_models::LocalErrors::wrap(provider, name, provider_config)
+        } else {
+            provider
+        },
+    )
 }
 
-fn is_loopback_endpoint(base_url: &str) -> bool {
+pub(crate) fn is_loopback_endpoint(base_url: &str) -> bool {
     url::Url::parse(base_url).is_ok_and(|endpoint| {
         endpoint
             .host_str()

@@ -113,6 +113,7 @@ mod custom_commands;
 mod device_auth;
 mod hooks;
 mod init_command;
+mod local_models;
 mod mcp_command;
 mod mcp_panel;
 mod next_reply;
@@ -268,6 +269,9 @@ Usage:
   crumb mcp serve               Run Crumb as an MCP server (stdio)
   crumb mcp list|add|login|logout|remove
                                 Manage remote MCP servers and their sign-ins
+  crumb provider add <server> [--url <url>] [--model <model>] [--yes]
+                                Set up a model that runs on this machine
+                                (ollama, lmstudio, llamacpp or vllm)
   crumb review export <id|all>  Export edit checkpoints for review
   crumb completions <shell>     Print a completion script (bash, zsh, fish, powershell)
   crumb jobs list|tick|run <id> Manage scheduled jobs
@@ -343,6 +347,7 @@ const COMMAND_USAGE: &[(&str, &str)] = &[
     ),
     ("jobs", "usage: crumb jobs list|tick|run <id>"),
     ("mcp", mcp_command::USAGE),
+    ("provider", local_models::USAGE),
     ("review", "usage: crumb review export <id|all>"),
 ];
 
@@ -393,24 +398,17 @@ fn run_command_line_action() -> Result<bool> {
         write_completion(CompletionShell::parse(shell)?, &mut io::stdout().lock())?;
         return Ok(true);
     }
-    if let [group, action, id] = arguments.as_slice()
-        && group == "jobs"
-        && action == "run"
-    {
-        let id = id.to_str().context("job identifier must be UTF-8")?;
-        run_job_worker(&current_process_dir()?, id, &mut io::stdout().lock())?;
+    if run_jobs_command(&arguments)? {
         return Ok(true);
     }
-    if matches!(arguments.as_slice(), [group, action] if group == "jobs" && action == "tick") {
-        launch_due_jobs(&current_process_dir()?, &mut io::stdout().lock())?;
-        return Ok(true);
-    }
-    if matches!(arguments.as_slice(), [group, action] if group == "jobs" && action == "list") {
-        serde_json::to_writer(
+    if let Some(command) = local_models::parse(&arguments)? {
+        let mut input = io::stdin().lock();
+        local_models::run(
+            &command,
+            &current_process_dir()?,
+            &mut input,
             &mut io::stdout().lock(),
-            &JobStore::new(current_process_dir()?).list()?,
         )?;
-        writeln!(io::stdout().lock())?;
         return Ok(true);
     }
     if let [group, action, id] = arguments.as_slice()
@@ -460,6 +458,31 @@ fn run_command_line_action() -> Result<bool> {
     };
     handle_auth(action, &mut io::stdout().lock())?;
     Ok(true)
+}
+
+/// `crumb jobs list|tick|run <id>`; false when the command is something else.
+fn run_jobs_command(arguments: &[std::ffi::OsString]) -> Result<bool> {
+    if let [group, action, id] = arguments
+        && group == "jobs"
+        && action == "run"
+    {
+        let id = id.to_str().context("job identifier must be UTF-8")?;
+        run_job_worker(&current_process_dir()?, id, &mut io::stdout().lock())?;
+        return Ok(true);
+    }
+    if matches!(arguments, [group, action] if group == "jobs" && action == "tick") {
+        launch_due_jobs(&current_process_dir()?, &mut io::stdout().lock())?;
+        return Ok(true);
+    }
+    if matches!(arguments, [group, action] if group == "jobs" && action == "list") {
+        serde_json::to_writer(
+            &mut io::stdout().lock(),
+            &JobStore::new(current_process_dir()?).list()?,
+        )?;
+        writeln!(io::stdout().lock())?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 /// How `crumb exec` reports its turn.
@@ -1367,6 +1390,10 @@ fn workspace_read_host(
     register_github_issue_tool(&mut host, github_limits)?;
     register_github_read_tool(&mut host, github_limits)?;
     crumb_tools::register_github_write_tool(&mut host, github_limits)?;
+    // With a model on this machine, a turn makes no remote call of its own:
+    // Pollinations web search and Jev decisions stay off. Tools that reach
+    // the network (web_fetch, GitHub) still ask before they run.
+    let search_api_key = search_api_key.filter(|_| !local_models::text_route_is_local(config));
     let search_route = config
         .models
         .get(&Modality::WebSearch)
@@ -3112,7 +3139,8 @@ fn render_startup(
     let config = read_agent_config(&cwd).unwrap_or_default();
     let instance = instance_store(&cwd).load().ok();
     let text_route = selected_text_route(&config);
-    let pack = text_route.map(|_| active_pack_label(&config));
+    let model_label = text_route.map(|route| footer_model_label(&config, route));
+    let pack = model_label.as_deref();
     let startup = StartupContext {
         version: env!("CARGO_PKG_VERSION"),
         platform,
@@ -3254,7 +3282,8 @@ fn context_footer_items(
     let config = read_agent_config(cwd).unwrap_or_default();
     let instance = instance_store(cwd).load().ok();
     let text_route = selected_text_route(&config);
-    let pack = text_route.map(|_| active_pack_label(&config));
+    let model_label = text_route.map(|route| footer_model_label(&config, route));
+    let pack = model_label.as_deref();
     let startup = StartupContext {
         version: env!("CARGO_PKG_VERSION"),
         platform,
@@ -11329,13 +11358,24 @@ fn show_models(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
                     .as_deref()
                     .or(config.reasoning_effort.as_deref())
                     .map_or(String::new(), |effort| format!(" · effort {effort}"));
+                let local = config
+                    .providers
+                    .get(&route.provider)
+                    .is_some_and(|provider| {
+                        local_models::is_local_provider(&route.provider, provider)
+                    });
                 writeln!(
                     writer,
-                    "  {marker} {:<13} {}/{}{}",
+                    "  {marker} {:<13} {}/{}{}{}",
                     modality_name(*modality),
                     route.provider,
                     route.model,
-                    effort
+                    effort,
+                    if local {
+                        format!(" · {}", local_models::LOCAL_LABEL)
+                    } else {
+                        String::new()
+                    }
                 )?;
             }
         }
@@ -11345,8 +11385,13 @@ fn show_models(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
     for (provider_id, provider) in &config.providers {
         writeln!(
             writer,
-            "  {provider_id:<18} {} models{}",
+            "  {provider_id:<18} {} models{}{}",
             provider.models.len(),
+            if local_models::is_local_provider(provider_id, provider) {
+                format!(" · local · {}", local_models::LOCAL_LABEL)
+            } else {
+                String::new()
+            },
             if provider.models.is_empty() {
                 format!(" · run `/config provider discover {provider_id}`")
             } else {
@@ -11354,6 +11399,8 @@ fn show_models(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
             }
         )?;
     }
+    // Asked for, so a short local probe is fine here; never at startup.
+    local_models::write_local_servers(&config, writer)?;
     Ok(())
 }
 
@@ -15759,6 +15806,21 @@ fn active_pack_label(config: &AgentConfig) -> &str {
         .map_or("Custom", |pack| pack.label.as_str())
 }
 
+/// The model shown in the footer: the pack's name, or for a model on this
+/// machine its id and the local label. Connected providers are never shown
+/// as local.
+fn footer_model_label(config: &AgentConfig, route: &ModelRoute) -> String {
+    let local = config
+        .providers
+        .get(&route.provider)
+        .is_some_and(|provider| local_models::is_local_provider(&route.provider, provider));
+    if local {
+        format!("{} · {}", route.model, local_models::LOCAL_LABEL)
+    } else {
+        active_pack_label(config).to_owned()
+    }
+}
+
 pub(crate) fn selected_text_route(config: &AgentConfig) -> Option<&ModelRoute> {
     config
         .active_model_pack
@@ -16774,6 +16836,7 @@ mod tests {
             "crumb auth",
             "crumb acp",
             "crumb mcp serve",
+            "crumb provider add",
             "crumb review export",
             "crumb completions",
             "crumb jobs",
