@@ -17,6 +17,7 @@ reason to standard error and exits with a non-zero status.
 | [`crumb acp`](#crumb-acp) | Serve editors over the Agent Client Protocol |
 | [`crumb mcp serve`](#crumb-mcp-serve) | Serve Crumb's tools over MCP |
 | [`crumb mcp add`, `login`, …](#crumb-mcp-add-login-logout-list-remove) | Add remote MCP servers and sign in to them |
+| [`crumb provider add`](#crumb-provider-add) | Set up a model that runs on this machine |
 | [`crumb review export`](#crumb-review-export) | Export edit checkpoints as JSON |
 | [`crumb completions`](#crumb-completions) | Print a shell completion script |
 | [`crumb jobs`](#crumb-jobs) | List and start background jobs |
@@ -156,6 +157,20 @@ with `--scope`. Tokens go to the system keyring, or to owner-only files under
 `logout` deletes the local token, `list` shows each server and whether it is
 signed in, and `remove` deletes the server and its token. See
 [MCP connectors](../development/mcp-connectors.md).
+
+## `crumb provider add`
+
+Sets up a local model server as a provider and makes one of its models the
+text model.
+
+```bash
+crumb provider add <ollama|lmstudio|llamacpp|vllm> [--url <url>] [--model <model>] [--yes]
+```
+
+It looks for the server at its default local address, lists its models,
+warns about models without tool calling or with less than 16k tokens of
+context, and writes `.crumb/agent.json`. It asks before replacing the current
+text model unless `--yes` is given. See [Local models](../guides/local-models.md).
 
 ## `crumb review export`
 

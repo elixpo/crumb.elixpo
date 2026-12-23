@@ -22,6 +22,7 @@ export default function CliReferencePage() {
       [<code key="5">crumb auth login|status|logout</code>, <>Sign in to your crumb.elixpo account so the agent can use Pollinations. See <Link key="l" href="/docs/authentication">Signing in</Link>.</>],
       [<code key="6">crumb acp</code>, <>Run as an Agent Client Protocol agent for editors. See <Link key="l" href="/docs/editors">Editor integration</Link>.</>],
       [<code key="7">crumb mcp serve</code>, <>Run Crumb itself as an MCP server over stdio. See <Link key="l" href="/docs/mcp">MCP servers</Link>.</>],
+      [<code key="7b">crumb provider add &lt;server&gt; [--url &lt;url&gt;] [--model &lt;model&gt;] [--yes]</code>, <>Set up a model that runs on this machine: <code>ollama</code>, <code>lmstudio</code>, <code>llamacpp</code> or <code>vllm</code>. See <Link key="l" href="/docs/local-models">Local models</Link>.</>],
       [<code key="8">crumb review export &lt;id|all&gt;</code>, 'Export edit checkpoints so you can review what the agent changed.'],
       [<code key="9">crumb completions &lt;shell&gt;</code>, <>Print a completion script for <code>bash</code>, <code>zsh</code>, <code>fish</code> or <code>powershell</code>.</>],
       [<code key="10">crumb jobs list|tick|run &lt;id&gt;</code>, 'Manage scheduled jobs.'],

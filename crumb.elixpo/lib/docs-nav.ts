@@ -58,6 +58,7 @@ export const DOCS_GROUPS: DocsGroup[] = [
     pages: [
       { href: '/docs/authentication', title: 'Signing in', description: 'The website, your terminal and Pollinations: three separate sign-ins.', keywords: 'login auth device', art: 'key' },
       { href: '/docs/pollinations', title: 'Connect Pollinations', description: 'Give the agent its AI models without copying a key.', keywords: 'models provider oauth', art: 'plug' },
+      { href: '/docs/local-models', title: 'Local models', description: 'Run the agent on Ollama, LM Studio, llama.cpp or vLLM on your own machine.', keywords: 'ollama lm studio llama.cpp llama-server vllm offline local model num_ctx context tools', art: 'plug' },
     ],
   },
   {

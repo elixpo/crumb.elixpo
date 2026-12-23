@@ -85,9 +85,18 @@ any other local server that implements the OpenAI chat-completions API:
 }
 ```
 
+`crumb provider add <ollama|lmstudio|llamacpp|vllm> [--url <url>] [--model <model>] [--yes]`
+writes this entry for you: it finds the running server with a 500 ms probe,
+lists its models, records each model's `tool_calling` and `context_window`,
+and selects the text route, asking before it replaces the current one. A
+non-loopback `--url` must use HTTPS. See [Local models](../guides/local-models.md).
+
 The agent loop depends on tool calling, so choose a local model that supports
-it. A local model's answers are generated on this machine; connected providers
-such as Pollinations remain remote services.
+it. A local model's answers are generated on this machine and it is labelled
+"runs on this machine" in the footer, `/model` and the picker; connected
+providers such as Pollinations remain remote services and are never labelled
+local. With a local text route, Pollinations web search and Jev decisions are
+not registered, so a turn makes no remote call of its own.
 
 For process Harnesses, Crumb projects only the selected provider dictionary.
 Credential and secret-header values are resolved at the child boundary, while
