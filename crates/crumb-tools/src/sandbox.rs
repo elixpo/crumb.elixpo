@@ -505,16 +505,17 @@ mod tests {
         );
         assert!(credential_overlap(&home.join(".config"), &hidden).is_some());
         assert!(credential_overlap(&home.join(".ssh"), &hidden).is_some());
+        // `keys` is a symbolic link to `.ssh`, which `fake_home` makes on Unix only.
+        #[cfg(unix)]
         assert!(credential_overlap(&home.join("keys"), &hidden).is_some());
         assert!(credential_overlap(&home.join("project"), &hidden).is_none());
         assert!(credential_overlap(&home.join(".config/git"), &hidden).is_none());
 
         let workspace = tempfile::tempdir().expect("workspace");
-        let additional = [
-            home.join(".config"),
-            home.join("keys"),
-            home.join("project"),
-        ];
+        let mut additional = vec![home.join(".config"), home.join("project")];
+        if cfg!(unix) {
+            additional.push(home.join("keys"));
+        }
         let paths = writable_with_hidden(workspace.path(), &additional, &hidden);
         assert!(paths.contains(&home.join("project")));
         assert!(!paths.contains(&home.join(".config")));

@@ -31,14 +31,14 @@ export default function PermissionsPage() {
 
     <h2 id="add-dir">Extra directories</h2>
     <p>The agent works inside the folder you started Crumb in. To let it use another folder too, such as a library checked out next to your app, add it:</p>
-    <Code>{'/add-dir ../library          # for this session
+    <Code>{`/add-dir ../library          # for this session
 /add-dir                     # list added folders
-/add-dir remove ../library'}</Code>
+/add-dir remove ../library`}</Code>
     <p>An added folder gets the same rights as the project and nothing more: the agent can read, search and edit files there (naming them by full path), and with the <Link href="/docs/sandbox">sandbox</Link> on, its commands can write there. Approval prompts show the full path of a file in an added folder. Edits there are checkpointed in that folder&apos;s own <code>.crumb</code> folder; <code>/review</code> and <code>/rewind</code> cover the project only. <code>/permissions</code> lists the added folders.</p>
     <p>To add folders for every session, list them in <Link href="/docs/configuration">.crumb/agent.json</Link>; relative paths are relative to the folder holding <code>.crumb</code>:</p>
-    <Code title=".crumb/agent.json">{'{
+    <Code title=".crumb/agent.json">{`{
   "additional_directories": ["../library"]
-}'}</Code>
+}`}</Code>
     <p>Crumb refuses a folder, and says why, when it doesn&apos;t exist, is the filesystem root, is your home folder or lies outside it, sits inside a <code>.git</code>, <code>.crumb</code> or <code>.ssh</code> folder, or is, holds or sits inside a credential store such as <code>~/.ssh</code>, <code>~/.gnupg</code>, <code>~/.aws</code> or <code>~/.config/gh</code>. Folders are checked again before every turn. Only you can add folders; the agent has no tool for it.</p>
 
     <h2 id="grants">Per-tool grants</h2>
