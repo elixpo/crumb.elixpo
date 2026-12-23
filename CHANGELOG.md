@@ -3,6 +3,33 @@
 This file records notable public changes to Crumb. Until the first stable
 release, behavior and interfaces may change without compatibility guarantees.
 
+## Unreleased
+
+### Headless mode
+
+These changes to `crumb exec --stream-json` only add fields and events, so
+existing readers keep working. They are aimed at `chat.elixpo`, which runs
+Crumb in a sandbox and reads this stream.
+
+- `started` is now always the first line and carries `session_id`, `model`
+  and `protocol: 1`, so a client can resume even if the process dies
+  mid-turn.
+- `tool_started`, `tool_output`, `tool_finished` and tool `progress` carry
+  the tool call's `id`, so parallel calls to one tool can be told apart.
+- `tool_finished` carries an optional `detail`: a short summary of at most
+  240 characters, such as `exit 1`, `12 lines` or `+3 -1`. It never
+  contains tool output and is left out when the secret scanner flags it.
+- New `sources` event before a `web_search` or `web_fetch` call finishes,
+  listing the pages it used as `{title, url}`.
+- New `artifact` event when the agent writes an `.html` or `.svg` file, and
+  `asset` event when it writes an image, video, audio or PDF file. Paths
+  are relative to the workspace.
+- `result` is always the last line, also after a failure or Ctrl+C, and
+  carries `outcome`: `completed`, `cancelled`, `limit` or `failed`.
+  `finish_reason` keeps its `stop`/`limit` values. A failed `result` adds a
+  short `error` when it is safe to show. `--json` output also gains
+  `outcome`.
+
 ## 1.9.0 - 2026-12-21
 
 ### Security
