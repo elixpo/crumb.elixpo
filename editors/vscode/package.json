@@ -53,6 +53,12 @@
         "icon": "$(add)"
       },
       {
+        "command": "crumb.resumeSession",
+        "title": "Resume Session",
+        "category": "Crumb",
+        "icon": "$(history)"
+      },
+      {
         "command": "crumb.cancel",
         "title": "Stop the Current Turn",
         "category": "Crumb",
@@ -140,7 +146,12 @@
         {
           "command": "crumb.newSession",
           "when": "view == crumb.chat",
-          "group": "navigation"
+          "group": "navigation@1"
+        },
+        {
+          "command": "crumb.resumeSession",
+          "when": "view == crumb.chat",
+          "group": "navigation@2"
         }
       ],
       "editor/context": [

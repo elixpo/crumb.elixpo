@@ -9,8 +9,8 @@ import {
   AgentConnection,
   ConfigOption,
   ConfigOptionValue,
-  NewSessionResult,
   SessionModeState,
+  SessionSetup,
   SessionUpdate,
 } from "./acpClient";
 
@@ -40,7 +40,7 @@ export class SessionPickers {
   private options?: ConfigOption[];
 
   /** Takes the pickers of a new session, or clears them. */
-  reset(setup?: NewSessionResult): void {
+  reset(setup?: SessionSetup): void {
     this.modes = validModes(setup?.modes);
     this.options = validOptions(setup?.configOptions);
   }

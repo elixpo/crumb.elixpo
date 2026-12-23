@@ -90,6 +90,10 @@
   }
 
   function addChunk(kind, text) {
+    if (kind === "user") {
+      addUserChunk(text);
+      return;
+    }
     if (!current || current.kind !== kind) {
       if (kind === "thought") {
         const details = element("details", "thought");
@@ -107,6 +111,17 @@
     current.text += text;
     dirty.add(current);
     scheduleRender();
+  }
+
+  /** A replayed user message; consecutive chunks join into one bubble. */
+  function addUserChunk(text) {
+    if (current && current.kind === "user") {
+      current.text += text;
+      current.body.textContent = current.text;
+      return;
+    }
+    addUser(text);
+    current = { kind: "user", body: log.lastElementChild, text };
   }
 
   function scheduleRender() {

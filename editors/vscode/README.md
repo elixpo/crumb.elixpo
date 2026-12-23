@@ -30,6 +30,15 @@ send it and Shift+Enter for a new line.
   Shift+Tab in the message box, or **Crumb: Cycle Mode**, moves to the next
   mode. These need a Crumb with session modes in `crumb acp` (after 1.9);
   older versions offer none and the footer stays empty.
+- **Resume Session** (the history button in the view title, or
+  **Crumb: Resume Session**) lists this workspace's sessions, newest first,
+  and continues the one you pick. Its earlier messages are shown again when
+  Crumb supports `session/load`; Crumb 1.9 continues the session without
+  showing them. A session started in the terminal can be resumed here, and a
+  session from the editor continues in the terminal with
+  `crumb --resume <session-id>` or the `/sessions` picker.
+- When a turn ends while the Crumb view is hidden, a notification says so;
+  **Show** opens the chat.
 - **Crumb: Show Log** shows what `crumb acp` wrote to stderr.
 - When Crumb works from a plan, its tasks show above the message box with
   a mark for each one (to do, in progress, done) and an "N of M done"

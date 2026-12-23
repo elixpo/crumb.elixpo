@@ -75,6 +75,9 @@ export interface NewSessionResult {
   configOptions?: ConfigOption[] | null;
 }
 
+/** What `session/resume` and `session/load` answer: the session's modes and options, when Crumb offers them. */
+export type SessionSetup = Omit<NewSessionResult, "sessionId">;
+
 /** The `update` of a `session/update` notification. */
 export interface SessionUpdate {
   sessionUpdate: string;
@@ -112,8 +115,17 @@ export interface AuthMethod {
 
 export interface InitializeResult {
   protocolVersion: number;
+  agentCapabilities?: { loadSession?: boolean };
   agentInfo?: { name?: string; title?: string; version?: string };
   authMethods?: AuthMethod[];
+}
+
+/** One entry of a `session/list` result. */
+export interface SessionInfo {
+  sessionId: string;
+  cwd: string;
+  title?: string | null;
+  updatedAt?: string | null;
 }
 
 export interface AgentHandlers {
@@ -155,6 +167,7 @@ export class AgentConnection {
   private stdout = "";
   private stderr = "";
   private closed = false;
+  private loadSessions = false;
 
   constructor(
     command: string,
@@ -199,7 +212,13 @@ export class AgentConnection {
         0,
       );
     }
+    this.loadSessions = result.agentCapabilities?.loadSession === true;
     return result;
+  }
+
+  /** Whether the agent replays a session's conversation on `session/load`. */
+  get canLoadSessions(): boolean {
+    return this.loadSessions;
   }
 
   async newSession(cwd: string): Promise<NewSessionResult> {
@@ -229,6 +248,20 @@ export class AgentConnection {
 
   async closeSession(sessionId: string): Promise<void> {
     await this.request("session/close", { sessionId });
+  }
+
+  async listSessions(cwd: string): Promise<SessionInfo[]> {
+    const result = (await this.request("session/list", { cwd })) as { sessions?: SessionInfo[] };
+    return result.sessions ?? [];
+  }
+
+  /** Opens a session; its conversation arrives as `session/update`s first. */
+  async loadSession(sessionId: string, cwd: string): Promise<SessionSetup> {
+    return ((await this.request("session/load", { sessionId, cwd, mcpServers: [] })) ?? {}) as SessionSetup;
+  }
+
+  async resumeSession(sessionId: string, cwd: string): Promise<SessionSetup> {
+    return ((await this.request("session/resume", { sessionId, cwd, mcpServers: [] })) ?? {}) as SessionSetup;
   }
 
   dispose(): void {

@@ -4,7 +4,7 @@ import * as os from "os";
 import * as vscode from "vscode";
 import {
   AgentConnection,
-  NewSessionResult,
+  SessionSetup,
   SessionUpdate,
   TextContent,
   ToolCallContent,
@@ -14,11 +14,12 @@ import { ContextChip, ContextItem, ContextStore, contextBlocks, pickContext } fr
 import { linkTarget, openLink } from "./links";
 import { PickerView, SessionPickers } from "./pickers";
 import { CommandLists, PlanEntry, SlashCommand, planEntries, slashCommands } from "./plan";
+import { announceTurnEnd, openSession, pickSession } from "./sessions";
 
 /** Messages the extension posts to the webview. */
 type ToWebview =
   | { type: "user"; text: string; attachments?: string[] }
-  | { type: "chunk"; kind: "message" | "thought"; text: string }
+  | { type: "chunk"; kind: "message" | "thought" | "user"; text: string }
   | { type: "tool"; id: string; title?: string; kind?: string; status?: string; output?: string; files?: string[] }
   | { type: "turnEnd"; stopReason: string }
   | { type: "notice"; level: "info" | "error"; text: string }
@@ -45,6 +46,13 @@ type FromWebview =
   | { type: "openFile"; path?: unknown; line?: unknown; col?: unknown; endLine?: unknown }
   | { type: "pick"; id: string; value: string }
   | { type: "cycleMode" };
+
+/** The chat block each kind of message chunk goes to. */
+const CHUNK_KINDS = {
+  user_message_chunk: "user",
+  agent_message_chunk: "message",
+  agent_thought_chunk: "thought",
+} as const;
 
 /** Tool output kept for the view; the agent's own context is not limited. */
 const MAX_TOOL_OUTPUT = 20_000;
@@ -114,6 +122,45 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     }
   }
 
+  /** Continues an earlier session, showing its conversation when Crumb can replay it. */
+  async resumeSession(): Promise<void> {
+    if (this.busy) {
+      void vscode.window.showInformationMessage("Crumb is running a turn. Stop it or wait for it to end first.");
+      return;
+    }
+    const cwd = workspaceFolder();
+    try {
+      const agent = await this.agent();
+      const picked = await pickSession(agent, cwd, this.sessionId);
+      if (!picked || this.busy) {
+        return;
+      }
+      const previous = this.sessionId;
+      // Replayed messages are for the picked session, so take it first.
+      this.sessionId = picked.sessionId;
+      this.approvals.reset();
+      this.post({ type: "reset" });
+      this.resetPickers();
+      void vscode.commands.executeCommand("crumb.chat.focus");
+      this.setBusy(true);
+      if (previous && previous !== picked.sessionId) {
+        await agent.closeSession(previous).catch((error: unknown) => this.log.appendLine(describe(error)));
+      }
+      const opened = await openSession(agent, picked.sessionId, cwd);
+      // The resumed session's own mode, model and effort.
+      this.resetPickers(opened.setup);
+      if (!opened.replayed) {
+        const text = "Resumed the session. This crumb cannot show earlier messages; update Crumb to see them.";
+        this.post({ type: "notice", level: "info", text });
+      }
+    } catch (error) {
+      this.sessionId = undefined;
+      this.post({ type: "notice", level: "error", text: withHint(describe(error)) });
+    } finally {
+      this.setBusy(false);
+    }
+  }
+
   cancel(): void {
     // Crumb drops its waiting approvals on cancel; close their cards too.
     this.approvals.cancelAll();
@@ -163,7 +210,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   }
 
   /** Takes a new session's pickers, or clears them without one. */
-  private resetPickers(setup?: NewSessionResult): void {
+  private resetPickers(setup?: SessionSetup): void {
     this.pickers.reset(setup);
     this.showPickers();
   }
@@ -272,11 +319,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       sent = true;
       const stopReason = await agent.prompt(this.sessionId, blocks);
       this.post({ type: "turnEnd", stopReason });
+      announceTurnEnd(this.view?.visible === true, stopReason);
     } catch (error) {
       if (!sent) {
         this.attachments.restore(items);
       }
       this.post({ type: "notice", level: "error", text: withHint(describe(error)) });
+      announceTurnEnd(this.view?.visible === true, describe(error), true);
     } finally {
       this.approvals.cancelAll();
       this.setBusy(false);
@@ -354,11 +403,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       return;
     }
     switch (update.sessionUpdate) {
+      case "user_message_chunk":
       case "agent_message_chunk":
       case "agent_thought_chunk": {
         const text = (update.content as TextContent | undefined)?.text;
         if (text) {
-          const kind = update.sessionUpdate === "agent_message_chunk" ? "message" : "thought";
+          const kind = CHUNK_KINDS[update.sessionUpdate as keyof typeof CHUNK_KINDS];
           this.post({ type: "chunk", kind, text });
         }
         break;
