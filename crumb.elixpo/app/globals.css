@@ -1144,6 +1144,13 @@ kbd { padding: 1px 6px; border: 1px solid var(--line-strong); border-bottom-widt
   border-radius: 999px; background: var(--soft); color: var(--muted); font-size: var(--text-xs); font-weight: 500;
 }
 .connector-tag.soon { border-color: #f3d9a4; background: #fdf6e7; color: #8a5a00; }
+.agent-row { align-items: start; }
+.agent-row.is-found { border-color: #c4e6d4; }
+.agent-recs { display: grid; gap: 16px; margin-top: 10px; }
+.agent-rec { display: grid; gap: 4px; min-width: 0; padding-top: 14px; border-top: 1px solid var(--line); }
+.agent-rec h4 { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0; font-size: var(--text-sm); }
+.agent-rec p a { color: var(--ink); text-decoration: underline; text-underline-offset: 3px; }
+#your-agents .connector-switch { margin: 18px 0 0; }
 
 .brand-icon {
   --brand: var(--ink);
