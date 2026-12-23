@@ -1,0 +1,105 @@
+{
+  "name": "crumb",
+  "displayName": "Crumb",
+  "description": "Chat with Crumb's coding agent in VS Code. Runs the crumb CLI you already have installed.",
+  "version": "0.1.0",
+  "publisher": "elixpo",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/elixpo/crumb.elixpo",
+    "directory": "editors/vscode"
+  },
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "AI",
+    "Chat"
+  ],
+  "main": "./out/extension.js",
+  "activationEvents": [],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false,
+      "description": "Crumb's agent reads, edits and runs code in the workspace, so it needs a trusted workspace."
+    },
+    "virtualWorkspaces": false
+  },
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "crumb",
+          "title": "Crumb",
+          "icon": "media/crumb.svg"
+        }
+      ]
+    },
+    "views": {
+      "crumb": [
+        {
+          "type": "webview",
+          "id": "crumb.chat",
+          "name": "Chat"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "crumb.newSession",
+        "title": "New Session",
+        "category": "Crumb",
+        "icon": "$(add)"
+      },
+      {
+        "command": "crumb.cancel",
+        "title": "Stop the Current Turn",
+        "category": "Crumb",
+        "icon": "$(debug-stop)"
+      },
+      {
+        "command": "crumb.signIn",
+        "title": "Sign In",
+        "category": "Crumb"
+      },
+      {
+        "command": "crumb.showLog",
+        "title": "Show Log",
+        "category": "Crumb"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "crumb.newSession",
+          "when": "view == crumb.chat",
+          "group": "navigation"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Crumb",
+      "properties": {
+        "crumb.path": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "markdownDescription": "Path to the `crumb` executable. Leave empty to use `crumb` from your `PATH`."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p .",
+    "watch": "tsc -watch -p .",
+    "check": "tsc -p . --noEmit",
+    "package": "vsce package"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "@types/vscode": "~1.90.0",
+    "@vscode/vsce": "^3.2.0",
+    "typescript": "^5.6.0"
+  }
+}

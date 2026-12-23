@@ -1,0 +1,295 @@
+// A small client for the Agent Client Protocol that `crumb acp` speaks:
+// newline-delimited JSON-RPC 2.0 over the child's stdin and stdout.
+
+import { ChildProcessWithoutNullStreams, spawn } from "child_process";
+
+/** The ACP version this extension was written against. */
+export const PROTOCOL_VERSION = 1;
+
+export interface TextContent {
+  type: string;
+  text?: string;
+}
+
+/** One `content` entry of a tool call: text output or a file diff. */
+export interface ToolCallContent {
+  type: string;
+  content?: TextContent;
+  path?: string;
+  oldText?: string | null;
+  newText?: string;
+}
+
+export interface ToolCallLocation {
+  path: string;
+  line?: number;
+}
+
+/** The `update` of a `session/update` notification. */
+export interface SessionUpdate {
+  sessionUpdate: string;
+  content?: TextContent | ToolCallContent[];
+  toolCallId?: string;
+  title?: string;
+  kind?: string;
+  status?: string;
+  rawInput?: unknown;
+  locations?: ToolCallLocation[];
+}
+
+export interface PermissionOption {
+  optionId: string;
+  name: string;
+  kind: string;
+}
+
+export interface PermissionRequest {
+  sessionId: string;
+  toolCall: SessionUpdate;
+  options: PermissionOption[];
+}
+
+/** The editor's answer: an offered option, or `undefined` to cancel. */
+export type PermissionAnswer = string | undefined;
+
+export interface AuthMethod {
+  id: string;
+  name: string;
+  description?: string;
+}
+
+export interface InitializeResult {
+  protocolVersion: number;
+  agentInfo?: { name?: string; title?: string; version?: string };
+  authMethods?: AuthMethod[];
+}
+
+export interface AgentHandlers {
+  update(sessionId: string, update: SessionUpdate): void;
+  requestPermission(request: PermissionRequest): Promise<PermissionAnswer>;
+  log(line: string): void;
+  exited(reason: string): void;
+}
+
+export class AgentError extends Error {
+  constructor(
+    message: string,
+    readonly code: number,
+  ) {
+    super(message);
+  }
+}
+
+const METHOD_NOT_FOUND = -32601;
+
+interface Pending {
+  resolve(value: unknown): void;
+  reject(error: Error): void;
+}
+
+interface Message {
+  jsonrpc?: string;
+  id?: number | string | null;
+  method?: string;
+  params?: unknown;
+  result?: unknown;
+  error?: { code?: number; message?: string };
+}
+
+export class AgentConnection {
+  private readonly child: ChildProcessWithoutNullStreams;
+  private readonly pending = new Map<number, Pending>();
+  private nextId = 1;
+  private stdout = "";
+  private stderr = "";
+  private closed = false;
+
+  constructor(
+    command: string,
+    cwd: string,
+    private readonly handlers: AgentHandlers,
+  ) {
+    this.child = spawn(command, ["acp"], { cwd, stdio: "pipe", windowsHide: true });
+    this.child.stdout.setEncoding("utf8");
+    this.child.stderr.setEncoding("utf8");
+    this.child.stdout.on("data", (chunk: string) => this.readStdout(chunk));
+    this.child.stderr.on("data", (chunk: string) => this.readStderr(chunk));
+    this.child.on("error", (error: NodeJS.ErrnoException) => {
+      this.close(
+        error.code === "ENOENT"
+          ? `Crumb was not found at "${command}". Install Crumb, or set crumb.path to the crumb executable.`
+          : `Crumb could not start: ${error.message}`,
+      );
+    });
+    this.child.on("exit", (code, signal) => {
+      this.close(signal ? `Crumb stopped (${signal}).` : `Crumb exited with code ${code ?? "?"}.`);
+    });
+    // A write after the child is gone must not crash the extension host.
+    this.child.stdin.on("error", () => undefined);
+  }
+
+  get isClosed(): boolean {
+    return this.closed;
+  }
+
+  async initialize(version: string): Promise<InitializeResult> {
+    const result = (await this.request("initialize", {
+      protocolVersion: PROTOCOL_VERSION,
+      clientCapabilities: {
+        fs: { readTextFile: false, writeTextFile: false },
+        terminal: false,
+      },
+      clientInfo: { name: "crumb-vscode", title: "Crumb for VS Code", version },
+    })) as InitializeResult;
+    if (result.protocolVersion !== PROTOCOL_VERSION) {
+      throw new AgentError(
+        `This crumb speaks ACP version ${result.protocolVersion}; the extension needs version ${PROTOCOL_VERSION}. Update Crumb or the extension.`,
+        0,
+      );
+    }
+    return result;
+  }
+
+  async newSession(cwd: string): Promise<string> {
+    const result = (await this.request("session/new", { cwd, mcpServers: [] })) as {
+      sessionId: string;
+    };
+    return result.sessionId;
+  }
+
+  async prompt(sessionId: string, text: string): Promise<string> {
+    const result = (await this.request("session/prompt", {
+      sessionId,
+      prompt: [{ type: "text", text }],
+    })) as { stopReason?: string };
+    return result.stopReason ?? "end_turn";
+  }
+
+  cancel(sessionId: string): void {
+    this.notify("session/cancel", { sessionId });
+  }
+
+  async closeSession(sessionId: string): Promise<void> {
+    await this.request("session/close", { sessionId });
+  }
+
+  dispose(): void {
+    if (!this.closed) {
+      this.child.kill();
+    }
+  }
+
+  private request(method: string, params: unknown): Promise<unknown> {
+    if (this.closed) {
+      return Promise.reject(new AgentError("Crumb is not running.", 0));
+    }
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+      this.write({ jsonrpc: "2.0", id, method, params });
+    });
+  }
+
+  private notify(method: string, params: unknown): void {
+    if (!this.closed) {
+      this.write({ jsonrpc: "2.0", method, params });
+    }
+  }
+
+  private write(message: Message): void {
+    this.child.stdin.write(JSON.stringify(message) + "\n");
+  }
+
+  private readStdout(chunk: string): void {
+    this.stdout += chunk;
+    let newline = this.stdout.indexOf("\n");
+    while (newline >= 0) {
+      const line = this.stdout.slice(0, newline).trim();
+      this.stdout = this.stdout.slice(newline + 1);
+      if (line) {
+        this.receive(line);
+      }
+      newline = this.stdout.indexOf("\n");
+    }
+  }
+
+  private readStderr(chunk: string): void {
+    this.stderr += chunk;
+    const lines = this.stderr.split("\n");
+    this.stderr = lines.pop() ?? "";
+    for (const line of lines) {
+      this.handlers.log(line);
+    }
+  }
+
+  private receive(line: string): void {
+    let message: Message;
+    try {
+      message = JSON.parse(line) as Message;
+    } catch {
+      this.handlers.log(`ignored a line that is not JSON: ${line.slice(0, 200)}`);
+      return;
+    }
+    if (message.method !== undefined) {
+      if (message.id !== undefined && message.id !== null) {
+        void this.answer(message.id, message.method, message.params);
+      } else if (message.method === "session/update") {
+        const params = message.params as { sessionId: string; update: SessionUpdate };
+        this.handlers.update(params.sessionId, params.update);
+      }
+      return;
+    }
+    if (typeof message.id !== "number") {
+      return;
+    }
+    const pending = this.pending.get(message.id);
+    if (!pending) {
+      return;
+    }
+    this.pending.delete(message.id);
+    if (message.error) {
+      pending.reject(new AgentError(message.error.message ?? "Crumb reported an error.", message.error.code ?? 0));
+    } else {
+      pending.resolve(message.result ?? {});
+    }
+  }
+
+  /** Requests from Crumb to the editor. */
+  private async answer(id: number | string, method: string, params: unknown): Promise<void> {
+    if (method !== "session/request_permission") {
+      this.write({
+        jsonrpc: "2.0",
+        id,
+        error: { code: METHOD_NOT_FOUND, message: `method not found: ${method}` },
+      });
+      return;
+    }
+    let choice: PermissionAnswer;
+    try {
+      choice = await this.handlers.requestPermission(params as PermissionRequest);
+    } catch {
+      choice = undefined;
+    }
+    const outcome = choice === undefined ? { outcome: "cancelled" } : { outcome: "selected", optionId: choice };
+    if (!this.closed) {
+      this.write({ jsonrpc: "2.0", id, result: { outcome } });
+    }
+  }
+
+  private close(reason: string): void {
+    if (this.closed) {
+      return;
+    }
+    this.closed = true;
+    if (this.stderr) {
+      this.handlers.log(this.stderr);
+      this.stderr = "";
+    }
+    const error = new AgentError(reason, 0);
+    for (const pending of this.pending.values()) {
+      pending.reject(error);
+    }
+    this.pending.clear();
+    this.handlers.exited(reason);
+  }
+}
