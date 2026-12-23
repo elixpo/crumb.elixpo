@@ -89,6 +89,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     }
   }
 
+  /** Whether the chat is on screen. */
+  get visible(): boolean {
+    return this.view?.visible ?? false;
+  }
+
   cancel(): void {
     if (this.busy && this.sessionId && this.connection && !this.connection.isClosed) {
       this.connection.cancel(this.sessionId);
@@ -107,11 +112,6 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   /** Starts `crumb acp` if it is not running. */
   connect(): Promise<AgentConnection> {
     return this.agent();
-  }
-
-  /** Whether the chat is on screen. */
-  get visible(): boolean {
-    return this.view?.visible ?? false;
   }
 
   dispose(): void {
