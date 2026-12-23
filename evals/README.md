@@ -26,10 +26,29 @@ cargo build --release -p crumb-cli
 python3 evals/run.py                      # all scenarios
 python3 evals/run.py --only fix-failing-test exact-count
 python3 evals/run.py --keep               # keep workspaces for inspection
+python3 evals/run.py --repeat 3           # run each scenario three times
 ```
 
-Results go to `evals/results/<timestamp>.json` (ignored by git) with each
-answer, token use, and failed checks.
+Results go to `evals/results/<timestamp>.json` (ignored by git). Each file
+records `crumb_version` (from `crumb --version`), `model` (the text model chain
+the scenarios use), `commit`, `date` (UTC) and `repeat`, then totals (`runs`,
+`passes`, `tokens`) and one entry per scenario with its `runs`, `passes`,
+`passed` (every run passed) and an `attempts` list holding each run's answer,
+token use, and failed checks.
+
+One run is noisy: models vary between calls. Use `--repeat` to measure pass
+rates; the token cap (`--max-total-tokens`, default 600000 per repeat) covers
+the whole run.
+
+## Compare two runs
+
+```sh
+python3 evals/compare.py evals/results/v1.9.0.json evals/results/v2.5.0-rc.1.json
+```
+
+prints both files' version, model and commit, then each scenario's pass rate
+side by side and the totals over scenarios present in both. Result files from
+before runs were stamped are read as one run each.
 
 ## Add a scenario
 
