@@ -2187,7 +2187,22 @@ impl AgentRuntime {
         workspace: &Path,
     ) -> Option<CompactionNotice> {
         let conversation = self.native_conversation.as_mut()?;
-        let notice = crate::compaction::compact(conversation, summariser, keep, focus, automatic)?;
+        // Candidate memories ride on the summary request (#647, phase 2).
+        // Without a summariser there is no answer to read them from.
+        let memory =
+            summariser.and_then(|_| crate::memory_proposals::CompactionMemory::prepare(workspace));
+        let (notice, candidates) = crate::compaction::compact_with_memory(
+            conversation,
+            summariser,
+            (keep, focus, automatic),
+            memory
+                .as_ref()
+                .map(crate::memory_proposals::CompactionMemory::known),
+        )?;
+        if let (Some(memory), Some(candidates)) = (memory.as_ref(), candidates.as_deref()) {
+            // Best effort: refused or unparseable candidates are dropped.
+            memory.save(candidates, &self.memory);
+        }
         if config.sessions.save_conversation
             && let Some(session) = self.active_session_id()
         {

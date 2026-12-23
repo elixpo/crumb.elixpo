@@ -31,6 +31,7 @@
 
 mod distill;
 mod entry;
+mod import;
 mod index;
 mod migrate;
 mod project;
@@ -53,15 +54,22 @@ use sha2::{Digest, Sha256};
 use tempfile::Builder;
 
 pub use distill::{
-    Candidate, DISTILL_SYSTEM_PROMPT, DistillInput, MAX_DISTILLED, distill_prompt, parse_candidates,
+    COMPACTION_MEMORY_INSTRUCTION, Candidate, DISTILL_SYSTEM_PROMPT, DistillInput,
+    MAX_COMPACTION_CANDIDATES, MAX_DISTILLED, compaction_memory_prompt, distill_prompt,
+    parse_candidates, split_compaction_answer, summary_key,
 };
 pub use entry::{
-    Entry, EntryDraft, EntryScope, EntryStatus, EntryType, MAX_BODY_BYTES, MAX_SUMMARY_CHARS,
-    Provenance, Surface, Writer, ensure_no_secrets, is_valid_entry_id, validate_entry,
+    Entry, EntryDraft, EntryScope, EntryStatus, EntryType, MAX_BODY_BYTES, MAX_SOURCE_BYTES,
+    MAX_SUMMARY_CHARS, Provenance, Surface, Writer, ensure_no_secrets, is_valid_entry_id,
+    validate_entry,
+};
+pub use import::{
+    IMPORT_TAG, ImportCandidate, ImportFormat, ImportRefusal, MAX_IMPORT_CANDIDATES,
+    MAX_IMPORT_FILE_BYTES, infer_entry_type, screen_candidate, split_import_file,
 };
 pub use index::{IndexEntry, MemoryIndex};
 pub use migrate::{LegacySource, MigrationReport, split_content};
-pub use project::{ProjectId, normalize_remote_url};
+pub use project::{ProjectId, git_checkout_root, git_main_root, normalize_remote_url};
 pub use review::{
     AUTO_ACCEPT_TYPES, AUTO_APPROVER, MemorySettings, ProposalOutcome, auto_accepts,
     needs_second_confirmation,

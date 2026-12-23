@@ -113,6 +113,7 @@ mod init_command;
 mod mcp_command;
 mod mcp_panel;
 mod memory_commands;
+mod memory_import;
 mod memory_migration;
 mod memory_proposals;
 mod memory_review;
@@ -271,6 +272,8 @@ Usage:
                                 Manage remote MCP servers and their sign-ins
   crumb memory migrate [--dry-run]
                                 Move old MEMORY.md files into the memory store
+  crumb memory import [--from claude|agents|cursor|windsurf|all] [--dry-run]
+                                Propose memories from CLAUDE.md, AGENTS.md and rules
   crumb review export <id|all>  Export edit checkpoints for review
   crumb completions <shell>     Print a completion script (bash, zsh, fish, powershell)
   crumb jobs list|tick|run <id> Manage scheduled jobs
@@ -411,6 +414,9 @@ fn run_command_line_action() -> Result<bool> {
     }
     if matches!(arguments.as_slice(), [group, action] if group == "jobs" && action == "list") {
         print_job_list()?;
+        return Ok(true);
+    }
+    if memory_import::run_cli(&arguments)? {
         return Ok(true);
     }
     if memory_migration::run_cli(&arguments)? {
@@ -16416,6 +16422,7 @@ mod tests {
             "crumb acp",
             "crumb mcp serve",
             "crumb memory migrate",
+            "crumb memory import",
             "crumb review export",
             "crumb completions",
             "crumb jobs",

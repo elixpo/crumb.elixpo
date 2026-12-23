@@ -107,6 +107,30 @@ pub fn normalize_remote_url(url: &str) -> Option<String> {
     Some(format!("{host}/{path}").to_lowercase())
 }
 
+/// The folder of the git checkout that holds `workspace`: the nearest
+/// ancestor with a `.git` entry. For a linked worktree this is the worktree
+/// itself, where its own CLAUDE.md or AGENTS.md lives.
+#[must_use]
+pub fn git_checkout_root(workspace: &Path) -> Option<PathBuf> {
+    workspace
+        .ancestors()
+        .find(|directory| directory.join(".git").exists())
+        .map(Path::to_path_buf)
+}
+
+/// The main working tree of the repository that holds `workspace`, shared
+/// by all its linked worktrees: the parent of the common `.git` directory.
+/// `None` outside git, or for a bare repository.
+#[must_use]
+pub fn git_main_root(workspace: &Path) -> Option<PathBuf> {
+    let common = find_git_common_dir(workspace)?;
+    let common = fs::canonicalize(&common).unwrap_or(common);
+    if common.file_name()? != ".git" {
+        return None;
+    }
+    common.parent().map(Path::to_path_buf)
+}
+
 /// Finds the shared git directory for `workspace`, following worktree
 /// `.git` files and their `commondir`.
 fn find_git_common_dir(workspace: &Path) -> Option<PathBuf> {

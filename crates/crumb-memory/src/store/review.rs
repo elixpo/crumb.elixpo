@@ -52,7 +52,9 @@ pub struct MemorySettings {
     /// Entry types whose proposals become active without review. Empty by
     /// default, and limited to [`AUTO_ACCEPT_TYPES`].
     pub auto_accept: BTreeSet<EntryType>,
-    /// Whether leaving a session distills it into proposals. On by default.
+    /// Whether leaving a session, and compacting one, distills it into
+    /// proposals. On by default. The name predates compaction distillation
+    /// and is kept so existing settings files still load.
     pub distill_on_exit: bool,
 }
 
@@ -105,8 +107,8 @@ impl ProposalOutcome {
 
 /// Whether the auto-accept setting covers `proposal`.
 ///
-/// It never covers tainted proposals, proposals from MCP clients or
-/// Discord, corrections of existing entries (`supersedes`), or any type
+/// It never covers tainted proposals, proposals from MCP clients,
+/// Discord or `crumb memory import`, corrections of existing entries (`supersedes`), or any type
 /// outside [`AUTO_ACCEPT_TYPES`], whatever the settings file says.
 #[must_use]
 pub fn auto_accepts(settings: &MemorySettings, proposal: &Entry) -> bool {
@@ -115,7 +117,10 @@ pub fn auto_accepts(settings: &MemorySettings, proposal: &Entry) -> bool {
         && settings.auto_accept.contains(&proposal.entry_type)
         && !provenance.tainted
         && provenance.writer == Writer::Agent
-        && !matches!(provenance.surface, Surface::Mcp(_) | Surface::Discord)
+        && !matches!(
+            provenance.surface,
+            Surface::Mcp(_) | Surface::Discord | Surface::Import
+        )
         && proposal.supersedes.is_none()
 }
 
