@@ -88,7 +88,6 @@ use crumb_ui::{
     FooterItem, GitSegment, PeerActivity, PeerActivityState, PromptContext, Renderer,
     StartupContext, StatusTone, UiSettings, display_path, footer_item_at, footer_items,
 };
-use directories::BaseDirs;
 use nu_ansi_term::{Color, Style};
 use reedline::{
     Completer, DefaultHinter, EditCommand, EditMode, Editor, FileBackedHistory, Highlighter,
@@ -111,7 +110,9 @@ mod context;
 mod custom_agents;
 mod custom_commands;
 mod device_auth;
+mod exec_hosted;
 mod hooks;
+mod hosted;
 mod init_command;
 mod mcp_command;
 mod mcp_panel;
@@ -133,6 +134,8 @@ mod steering_line;
 mod terminal_setup;
 mod vim_mode;
 
+#[cfg(test)]
+mod exec_hosted_tests;
 #[cfg(test)]
 mod exec_stream_tests;
 
@@ -282,6 +285,13 @@ exec options:
   --resume <session-id>         Continue a saved session
   --model <provider>/<model>    Use a configured model for this turn
   --approvals always-ask|sensitive-only|full-access
+  --max-steps <n>               Stop the turn after at most n model steps
+  --max-seconds <n>             Stop the turn after n seconds, keeping its text
+  --max-output-tokens <n>       Stop the turn after n output tokens, keeping its text
+  --input-format stream-json    Answer approvals and questions on stdin (with --stream-json)
+  --approval-timeout <secs>     Deny an unanswered approval after secs (default 300)
+  --state-dir <dir>             Hosted mode: keep state in the workspace and dir only
+  --allow-unconfined            Hosted mode: run commands even without an OS sandbox
 
 Project settings live in .crumb/agent.json; Crumb also follows AGENTS.md.
 Docs and issues: https://github.com/elixpo/crumb.elixpo
@@ -479,7 +489,10 @@ enum ExecOutput {
 
 const EXEC_USAGE: &str = "usage: crumb exec [--json | --stream-json] [--resume <session-id>] \
                           [--model <provider>/<model>] \
-                          [--approvals always-ask|sensitive-only|full-access] [--] <request>";
+                          [--approvals always-ask|sensitive-only|full-access] \
+                          [--max-steps <n>] [--max-seconds <n>] [--max-output-tokens <n>] \
+                          [--input-format stream-json] [--approval-timeout <secs>] \
+                          [--state-dir <dir>] [--allow-unconfined] [--] <request>";
 
 /// Environment variables that point `crumb exec` at an OpenAI-compatible
 /// endpoint for one turn, as harness runners do with a local relay. The key
@@ -500,6 +513,10 @@ struct ExecRequest {
     model: Option<(String, String)>,
     /// The approval mode for this turn, set by whoever launches Crumb.
     approvals: Option<ApprovalMode>,
+    /// Lower the step limit for this turn, as CI runs do to bound cost.
+    max_steps: Option<u32>,
+    /// stdin input, time and output limits, and hosted mode.
+    hosting: exec_hosted::ExecHosting,
     request: String,
 }
 
@@ -518,10 +535,15 @@ fn parse_exec_request(arguments: &[OsString]) -> Result<Option<ExecCommand>> {
     if command != "exec" {
         return Ok(None);
     }
-    let mut output = ExecOutput::Text;
-    let mut resume = None;
-    let mut model = None;
-    let mut approvals = None;
+    let mut exec = ExecRequest {
+        output: ExecOutput::Text,
+        resume: None,
+        model: None,
+        approvals: None,
+        max_steps: None,
+        hosting: exec_hosted::ExecHosting::default(),
+        request: String::new(),
+    };
     let mut rest = arguments[1..].iter();
     let mut request = Vec::new();
     while let Some(argument) = rest.next() {
@@ -530,36 +552,21 @@ fn parse_exec_request(arguments: &[OsString]) -> Result<Option<ExecCommand>> {
             .context("exec request arguments must be UTF-8")?;
         // `--option=value` is the same as `--option value`.
         let (argument, inline_value) = match argument.split_once('=') {
-            Some((option @ ("--resume" | "--model" | "--approvals"), value)) => {
-                (option, Some(value))
-            }
+            Some((option, value)) if exec_option_takes_value(option) => (option, Some(value)),
             _ => (argument, None),
         };
         match argument {
             "--help" | "-h" if inline_value.is_none() => return Ok(Some(ExecCommand::Help)),
-            "--json" => output = ExecOutput::Json,
-            "--stream-json" => output = ExecOutput::StreamJson,
-            "--resume" | "--model" | "--approvals" => {
+            "--json" => exec.output = ExecOutput::Json,
+            "--stream-json" => exec.output = ExecOutput::StreamJson,
+            "--allow-unconfined" => exec.hosting.allow_unconfined = true,
+            option if exec_option_takes_value(option) => {
                 let value = inline_value
                     .or_else(|| rest.next().and_then(|value| value.to_str()))
                     .map(str::trim)
                     .filter(|value| !value.is_empty())
                     .with_context(|| format!("{argument} requires a value; {EXEC_USAGE}"))?;
-                if argument == "--resume" {
-                    resume = Some(value.to_owned());
-                } else if argument == "--approvals" {
-                    approvals = Some(parse_approval_flag(value).with_context(|| {
-                        format!("unknown approval mode `{value}`; {EXEC_USAGE}")
-                    })?);
-                } else {
-                    let (provider, name) = value
-                        .split_once('/')
-                        .filter(|(provider, name)| !provider.is_empty() && !name.is_empty())
-                        .with_context(|| {
-                            format!("--model expects <provider>/<model>; {EXEC_USAGE}")
-                        })?;
-                    model = Some((provider.to_owned(), name.to_owned()));
-                }
+                set_exec_option(&mut exec, option, value)?;
             }
             // `--` ends the options and is not part of the request.
             "--" => {
@@ -573,28 +580,65 @@ fn parse_exec_request(arguments: &[OsString]) -> Result<Option<ExecCommand>> {
             }
         }
     }
-    let request = request
+    exec.request = request
         .into_iter()
         .collect::<Option<Vec<_>>>()
         .context("exec request arguments must be UTF-8")?
         .join(" ");
-    if request.trim().is_empty() {
+    if exec.request.trim().is_empty() {
         bail!(EXEC_USAGE);
     }
-    Ok(Some(ExecCommand::Run(ExecRequest {
-        output,
-        resume,
-        model,
-        approvals,
-        request,
-    })))
+    exec.hosting.validate(exec.output)?;
+    Ok(Some(ExecCommand::Run(exec)))
+}
+
+/// Whether a `crumb exec` option takes a value.
+fn exec_option_takes_value(option: &str) -> bool {
+    matches!(
+        option,
+        "--resume" | "--model" | "--approvals" | "--max-steps"
+    ) || exec_hosted::VALUE_OPTIONS.contains(&option)
+}
+
+/// Applies one `crumb exec` option that takes a value.
+fn set_exec_option(exec: &mut ExecRequest, option: &str, value: &str) -> Result<()> {
+    match option {
+        "--resume" => exec.resume = Some(value.to_owned()),
+        "--approvals" => {
+            exec.approvals = Some(
+                parse_approval_flag(value)
+                    .with_context(|| format!("unknown approval mode `{value}`; {EXEC_USAGE}"))?,
+            );
+        }
+        "--max-steps" => {
+            exec.max_steps = Some(
+                value
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|steps| *steps > 0)
+                    .with_context(|| {
+                        format!("--max-steps expects a positive number; {EXEC_USAGE}")
+                    })?,
+            );
+        }
+        "--model" => {
+            let (provider, name) = value
+                .split_once('/')
+                .filter(|(provider, name)| !provider.is_empty() && !name.is_empty())
+                .with_context(|| format!("--model expects <provider>/<model>; {EXEC_USAGE}"))?;
+            exec.model = Some((provider.to_owned(), name.to_owned()));
+        }
+        _ => exec.hosting.set(option, value)?,
+    }
+    Ok(())
 }
 
 fn run_exec_command(command: &ExecCommand) -> Result<()> {
     match command {
         ExecCommand::Help => writeln!(io::stdout().lock(), "{EXEC_USAGE}")?,
         ExecCommand::Run(exec) => {
-            run_agent_exec(&current_process_dir()?, exec, &mut io::stdout().lock())?;
+            // Unlocked: a driven turn's worker may print a notification.
+            run_agent_exec(&current_process_dir()?, exec, &mut io::stdout())?;
         }
     }
     Ok(())
@@ -607,7 +651,10 @@ fn exec_runtime(cwd: &Path) -> Result<AgentRuntime> {
         .load_or_create()
         .context("Crumb instance identity could not be initialized")?;
     let mut runtime = AgentRuntime::new()?;
-    if let (Ok(workspace), Ok(bus_root)) = (instance_workspace(cwd), local_a2a_bus_root()) {
+    // A hosted run has no peers on its machine.
+    if !hosted::active()
+        && let (Ok(workspace), Ok(bus_root)) = (instance_workspace(cwd), local_a2a_bus_root())
+    {
         let _ = runtime.initialize_peer_runtime(&workspace, &bus_root);
     }
     Ok(runtime)
@@ -635,6 +682,11 @@ fn report_exec_turn(
     let mut progress = ExecProgress::new(output);
     let result = match turn(&cancellation, &mut progress, &mut *writer) {
         Ok(result) => result,
+        // A turn stopped at --max-seconds or --max-output-tokens keeps its
+        // text so far and still succeeds.
+        Err(_) if progress.limit_reached => {
+            return exec_hosted::report_limit(output, &mut progress, writer);
+        }
         Err(error) => {
             if output == ExecOutput::StreamJson {
                 let outcome = if cancellation.is_cancelled() {
@@ -693,8 +745,15 @@ fn run_exec_turn(
     writer: &mut dyn Write,
 ) -> Result<crumb_harness_dsh::RunResult> {
     let request = exec.request.as_str();
+    let env = |name: &str| std::env::var(name).ok();
+    if let Some(dir) = hosted::requested_state_dir(exec.hosting.state_dir.as_deref(), &env) {
+        hosted::activate(&dir)?;
+    }
     let mut config = read_agent_config(cwd)?;
-    apply_exec_overrides(&mut config, exec, &|name| std::env::var(name).ok())?;
+    apply_exec_overrides(&mut config, exec, &env)?;
+    if hosted::active() {
+        hosted::harden_permissions(&mut config, exec.approvals);
+    }
     if selected_text_route(&config).is_some_and(|route| route.provider == "pollinations")
         && let Some(message) = pollinations_access_message(&ensure_pollinations(&config))
     {
@@ -706,9 +765,22 @@ fn run_exec_turn(
             .resume(cwd, session)
             .with_context(|| format!("session `{session}` could not be resumed"))?;
     }
+    let sandbox = hosted::apply_sandbox_rule(&config.permissions, exec.hosting.allow_unconfined);
     if progress.stream_json {
         let identity = runtime.prepare_turn_identity(cwd, &config, request)?;
         progress.start(&identity, writer)?;
+        write_stream_event(writer, &sandbox)?;
+    }
+    if exec.hosting.needs_driver() {
+        return exec_hosted::run_driven_turn(
+            runtime,
+            exec,
+            config,
+            cwd,
+            cancellation,
+            progress,
+            writer,
+        );
     }
     let result = runtime.run_local_job_with_events(request, &config, cwd, cancellation, |event| {
         progress.handle(&event, writer).map_err(Into::into)
@@ -825,6 +897,12 @@ fn apply_exec_overrides(
     }
     if let Some(mode) = exec.approvals {
         config.permissions.mode = mode;
+    }
+    if let Some(steps) = exec.max_steps {
+        config.limits.max_steps = steps;
+    }
+    if let Some(tokens) = exec.hosting.max_output_tokens {
+        exec_hosted::cap_output_tokens(config, tokens);
     }
     Ok(())
 }
@@ -1015,6 +1093,16 @@ struct ExecProgress {
     session_id: Option<String>,
     /// How often each artifact path has been written this turn.
     artifact_versions: BTreeMap<String, u32>,
+    /// The answer's text so far, kept for a turn stopped at a limit.
+    partial_text: String,
+    /// Tokens the provider reported so far this turn.
+    input_tokens: u64,
+    output_tokens: u64,
+    /// Characters of model output since the provider last reported usage.
+    unreported_chars: usize,
+    /// Set when the driver stopped the turn at `--max-seconds` or
+    /// `--max-output-tokens`.
+    limit_reached: bool,
 }
 
 /// Where `crumb exec` may show live output.
@@ -1037,7 +1125,44 @@ impl ExecProgress {
             mid_line: false,
             session_id: None,
             artifact_versions: BTreeMap::new(),
+            partial_text: String::new(),
+            input_tokens: 0,
+            output_tokens: 0,
+            unreported_chars: 0,
+            limit_reached: false,
         }
+    }
+
+    /// Keeps the answer so far and the turn's token use, for limits.
+    fn track(&mut self, event: &HarnessActivity) {
+        match event {
+            HarnessActivity::ResponseDelta { text } => {
+                self.partial_text.push_str(text);
+                self.unreported_chars = self.unreported_chars.saturating_add(text.len());
+            }
+            HarnessActivity::ReasoningDelta { text } => {
+                self.unreported_chars = self.unreported_chars.saturating_add(text.len());
+            }
+            // The draft is being rewritten against tool results.
+            HarnessActivity::ResponseRevised => self.partial_text.clear(),
+            HarnessActivity::ResponseCorrected { text } => self.partial_text.clone_from(text),
+            HarnessActivity::Usage {
+                input_tokens,
+                output_tokens,
+            } => {
+                self.input_tokens = self.input_tokens.saturating_add(*input_tokens);
+                self.output_tokens = self.output_tokens.saturating_add(*output_tokens);
+                self.unreported_chars = 0;
+            }
+            _ => {}
+        }
+    }
+
+    /// Output tokens so far: what the provider reported, plus about one
+    /// token per four characters written since its last report.
+    fn output_tokens_estimate(&self) -> u64 {
+        let unreported = u64::try_from(self.unreported_chars / 4).unwrap_or(u64::MAX);
+        self.output_tokens.saturating_add(unreported)
     }
 
     /// Writes `started` with the session and model, before any other event.
@@ -1112,6 +1237,7 @@ impl ExecProgress {
     }
 
     fn handle(&mut self, event: &HarnessActivity, writer: &mut dyn Write) -> io::Result<()> {
+        self.track(event);
         if self.stream_json {
             return self.write_stream(event, writer);
         }
@@ -4397,11 +4523,7 @@ fn instance_workspace(cwd: &Path) -> Result<PathBuf> {
 }
 
 fn local_a2a_bus_root() -> Result<PathBuf> {
-    Ok(BaseDirs::new()
-        .context("home directory is unavailable")?
-        .home_dir()
-        .join(".crumb")
-        .join("a2a"))
+    hosted::user_crumb_path("a2a")
 }
 
 fn initialize_optional_peer_runtime(
@@ -8108,10 +8230,7 @@ fn verify_discovery_index_payload(
 }
 
 fn discovery_cache_root() -> Result<PathBuf> {
-    Ok(BaseDirs::new()
-        .context("home directory is unavailable")?
-        .home_dir()
-        .join(".crumb/marketplace/discovery"))
+    hosted::user_crumb_path("marketplace/discovery")
 }
 
 fn cache_discovery_index(index_bytes: &[u8], bundle: &[u8]) -> Result<()> {
@@ -13090,10 +13209,7 @@ fn show_marketplace_catalog(command: &str, cwd: &Path, writer: &mut dyn Write) -
 }
 
 fn remote_marketplace_cache() -> Result<RemoteCatalogCache> {
-    let root = BaseDirs::new()
-        .context("home directory is unavailable")?
-        .home_dir()
-        .join(".crumb/marketplace/catalogs");
+    let root = hosted::user_crumb_path("marketplace/catalogs")?;
     Ok(RemoteCatalogCache::new(root))
 }
 
@@ -13511,10 +13627,7 @@ fn marketplace_install_store(
 ) -> Result<InstallationStore> {
     let root = match scope {
         InstallScope::Project => project_root.join(".crumb/marketplace"),
-        InstallScope::User => BaseDirs::new()
-            .context("home directory is unavailable")?
-            .home_dir()
-            .join(".crumb/marketplace"),
+        InstallScope::User => hosted::user_crumb_path("marketplace")?,
     };
     Ok(InstallationStore::new(root))
 }
@@ -17207,6 +17320,8 @@ mod tests {
                 resume: None,
                 model: None,
                 approvals: None,
+                max_steps: None,
+                hosting: crate::exec_hosted::ExecHosting::default(),
                 request: text.to_owned(),
             }))
         };
@@ -17249,6 +17364,8 @@ mod tests {
                 resume: resume.map(str::to_owned),
                 model: model.map(|(provider, name)| (provider.to_owned(), name.to_owned())),
                 approvals: None,
+                max_steps: None,
+                hosting: crate::exec_hosted::ExecHosting::default(),
                 request: text.to_owned(),
             })
         };
@@ -17343,6 +17460,8 @@ mod tests {
             resume: None,
             model: model.map(|(provider, name)| (provider.to_owned(), name.to_owned())),
             approvals,
+            max_steps: None,
+            hosting: crate::exec_hosted::ExecHosting::default(),
             request: "task".to_owned(),
         };
         let env = |name: &str| match name {

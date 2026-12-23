@@ -6,11 +6,10 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use crumb_harness::CustomAgentSet;
-use directories::BaseDirs;
 
 /// `~/.crumb/agents`, next to Crumb's other per-user folders.
 fn user_dir() -> Option<PathBuf> {
-    BaseDirs::new().map(|dirs| dirs.home_dir().join(".crumb").join("agents"))
+    crate::hosted::user_crumb_path("agents").ok()
 }
 
 fn project_dir(workspace: &Path) -> PathBuf {

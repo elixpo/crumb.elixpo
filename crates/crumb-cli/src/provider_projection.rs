@@ -253,8 +253,8 @@ fn resolve_environment_credential(name: &str) -> Result<SecretString> {
 const HARNESS_KEY_FILE: &str = ".crumb/pollinations.key";
 
 pub(crate) fn harness_key() -> Result<Option<SecretString>> {
-    match directories::BaseDirs::new() {
-        Some(dirs) => harness_key_at(&dirs.home_dir().join(HARNESS_KEY_FILE)),
+    match crate::hosted::user_home() {
+        Some(home) => harness_key_at(&home.join(HARNESS_KEY_FILE)),
         None => Ok(None),
     }
 }

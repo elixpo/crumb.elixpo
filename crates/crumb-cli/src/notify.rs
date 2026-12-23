@@ -30,7 +30,7 @@ pub(crate) fn turn_finished(started: std::time::Instant, succeeded: bool) {
 /// Raises a notification if enabled and stdout is a terminal.
 pub(crate) fn notify(message: &str) {
     let stdout = std::io::stdout();
-    if !stdout.is_terminal() {
+    if crate::hosted::active() || !stdout.is_terminal() {
         return;
     }
     let Some(sequence) = sequence(&|name| std::env::var(name).ok(), message) else {
