@@ -403,7 +403,7 @@ fn servers_and_channels_outside_the_allowlist_are_refused() {
     let output = call(&host, DISCORD_READ_CHANNEL, &json!({"channel_id": GENERAL}));
     assert!(output.is_error);
     assert!(output.text.contains(".crumb/discord.json does not exist"));
-    assert!(fake.calls().is_empty());
+    assert_eq!(fake.calls(), Vec::<String>::new());
 
     // An invalid file reaches the model as the loader's error.
     let invalid = Project {
@@ -416,7 +416,7 @@ fn servers_and_channels_outside_the_allowlist_are_refused() {
     let output = call(&host, DISCORD_READ_CHANNEL, &json!({"channel_id": GENERAL}));
     assert!(output.is_error);
     assert!(output.text.contains("unknown key"), "{}", output.text);
-    assert!(fake.calls().is_empty());
+    assert_eq!(fake.calls(), Vec::<String>::new());
 }
 
 #[test]
@@ -479,16 +479,18 @@ fn threads_follow_their_parent_channel() {
 
 #[test]
 fn search_uses_discord_and_keeps_only_allowed_channels() {
-    let mut fake = Fake::default();
-    fake.search = Some(SearchOutcome::Found {
-        messages: vec![
-            message("33", GENERAL, "deploy today"),
-            message("32", PRIVATE, "deploy secret"),
-            message("31", THREAD, "deploy in thread"),
-        ],
-        threads: vec![channel(THREAD, Some(SERVER), "a thread", 11, Some(GENERAL))],
-        total: 3,
-    });
+    let fake = Fake {
+        search: Some(SearchOutcome::Found {
+            messages: vec![
+                message("33", GENERAL, "deploy today"),
+                message("32", PRIVATE, "deploy secret"),
+                message("31", THREAD, "deploy in thread"),
+            ],
+            threads: vec![channel(THREAD, Some(SERVER), "a thread", 11, Some(GENERAL))],
+            total: 3,
+        }),
+        ..Fake::default()
+    };
     let directory = project(Some(ALLOW_GENERAL));
     let (host, fake) = setup(fake, &directory, 4096);
     let output = call(
@@ -551,8 +553,10 @@ fn search_falls_back_to_recent_messages_when_discord_cannot_search() {
     // Only the allowed channels are scanned; the server's channel list is
     // never used to widen the scan.
     let directory = allow(&[(SERVER, &[GENERAL, PRIVATE])]);
-    let mut fake = Fake::default();
-    fake.search = Some(SearchOutcome::Unavailable);
+    let fake = Fake {
+        search: Some(SearchOutcome::Unavailable),
+        ..Fake::default()
+    };
     let (host, fake) = setup(fake, &directory, 4096);
     call(
         &host,
