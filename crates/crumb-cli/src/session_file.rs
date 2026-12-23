@@ -624,12 +624,15 @@ impl Scrubber {
         Self { prefixes }
     }
 
+    /// Paths are replaced before redaction: a random-looking folder name
+    /// (such as a macOS temporary folder) would otherwise make the redactor
+    /// drop the whole line before the path could be shortened.
     fn text(&self, text: &str) -> String {
-        let mut text = redact(text);
+        let mut text = text.to_owned();
         for (prefix, replacement) in &self.prefixes {
             text = replace_path_prefix(&text, prefix, replacement);
         }
-        text
+        redact(&text)
     }
 
     fn conversation(&self, saved: &ConversationSnapshot) -> ConversationSnapshot {
