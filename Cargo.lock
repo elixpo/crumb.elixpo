@@ -841,6 +841,8 @@ name = "crumb-memory"
 version = "1.9.0"
 dependencies = [
  "anyhow",
+ "chrono",
+ "crumb-core",
  "directories",
  "serde",
  "serde_json",
