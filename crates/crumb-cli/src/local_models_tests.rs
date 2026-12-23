@@ -758,10 +758,12 @@ impl ApprovalBroker for AllowAll {
 }
 
 fn sse(chunks: &[serde_json::Value]) -> String {
-    let mut body = chunks
-        .iter()
-        .map(|chunk| format!("data: {chunk}\n\n"))
-        .collect::<String>();
+    let mut body = String::new();
+    for chunk in chunks {
+        body.push_str("data: ");
+        body.push_str(&chunk.to_string());
+        body.push_str("\n\n");
+    }
     body.push_str("data: [DONE]\n\n");
     body
 }
@@ -823,8 +825,7 @@ fn a_local_model_turn_registers_no_automatic_remote_tools() {
         .filter(|tool| tool.risk == RiskClass::NetworkAccess)
     {
         assert!(
-            ["web_fetch", "github_issue", "github_read", "github_write"]
-                .contains(&tool.name.as_str()),
+            ["web_fetch", "github_issue", "github", "github_write"].contains(&tool.name.as_str()),
             "{} reaches the network",
             tool.name
         );
