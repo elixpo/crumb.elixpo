@@ -108,7 +108,10 @@ mod tests {
         };
         thread::sleep(Duration::from_millis(100));
         drop(lock);
-        waiter.join().expect("thread").expect("second after release");
+        waiter
+            .join()
+            .expect("thread")
+            .expect("second after release");
         assert!(!directory.path().join("state.json.lock").exists());
     }
 

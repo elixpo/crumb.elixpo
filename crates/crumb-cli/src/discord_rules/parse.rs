@@ -25,7 +25,14 @@ const MAX_DAILY_CAP: u64 = 500;
 /// Most keywords one rule may list.
 const MAX_KEYWORDS: usize = 50;
 
-const RULE_KEYS: &[&str] = &["name", "trigger", "action", "continue", "cooldown", "daily_cap"];
+const RULE_KEYS: &[&str] = &[
+    "name",
+    "trigger",
+    "action",
+    "continue",
+    "cooldown",
+    "daily_cap",
+];
 
 /// One validated rule.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -173,9 +180,11 @@ fn parse_rule(
 ) -> Result<Rule, String> {
     let object = value.as_object().ok_or("a rule must be an object")?;
     if object.contains_key("from") {
-        return Err("\"from\" was removed: only the owner and the server's allowed_users \
+        return Err(
+            "\"from\" was removed: only the owner and the server's allowed_users \
                     trigger rules; narrow a mention rule with {\"mention\": {\"from\": [ids]}}"
-            .to_owned());
+                .to_owned(),
+        );
     }
     reject_unknown(object, RULE_KEYS, "rule")?;
     let name = match object.get("name") {
@@ -464,7 +473,10 @@ mod tests {
         let set = parse_rules(&with_rules(&json!([rule])));
         assert!(set.rules.is_empty(), "rule should be skipped: {rule}");
         assert_eq!(set.errors.len(), 1);
-        assert_eq!(set.errors[0].location, "servers.100000000000000100.channels.100000000000000200.rules[0]");
+        assert_eq!(
+            set.errors[0].location,
+            "servers.100000000000000100.channels.100000000000000200.rules[0]"
+        );
         set.errors[0].message.clone()
     }
 
@@ -559,7 +571,9 @@ mod tests {
     fn ignores_documents_without_rules() {
         assert_eq!(parse_rules(&json!({})), RuleSet::default());
         assert_eq!(
-            parse_rules(&json!({"servers": {"100000000000000001": {"channels": {"100000000000000002": {"auto_post": true}}}}})),
+            parse_rules(
+                &json!({"servers": {"100000000000000001": {"channels": {"100000000000000002": {"auto_post": true}}}}})
+            ),
             RuleSet::default()
         );
     }

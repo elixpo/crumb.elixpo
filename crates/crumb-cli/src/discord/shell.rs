@@ -9,7 +9,8 @@
 //! shows a `Discord ●` badge at once, and the notices are printed with the
 //! next output. Failures give one quiet notice per kind, and the terminal
 //! stays usable whatever happens. The last [`RECENT_EVENTS`] events are kept
-//! in memory only; Discord text never reaches a model in this milestone.
+//! in memory only. The job runs the whole bot ([`bot::run`]): inbound turns,
+//! drafts, rules and digests for the folder the shell started in.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -20,10 +21,10 @@ use std::time::Instant;
 
 use anyhow::Result;
 use crumb_ui::Renderer;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 
-use super::gateway::{self, ChannelObserver, Event, Status, Update};
-use super::{Attention, BotToken, attention, command, notice_text, store};
+use super::gateway::{Event, Status, Update};
+use super::{Attention, BotToken, attention, bot, command, notice_text, store};
 
 /// How many recent events are kept for later milestones.
 pub(crate) const RECENT_EVENTS: usize = 20;
@@ -163,7 +164,7 @@ impl State {
                 });
                 self.notify(notice);
             }
-            Event::Resumed | Event::Interaction { .. } => {}
+            Event::Resumed | Event::Interaction { .. } | Event::Raw(_) => {}
         }
     }
 }
@@ -240,22 +241,16 @@ fn start(token: BotToken) {
 }
 
 fn run_job(token: BotToken, stop: watch::Receiver<bool>) {
-    let result = match command::runtime() {
-        Ok(runtime) => runtime.block_on(async {
-            let (sender, mut updates) = mpsc::channel(256);
-            let client = async {
-                let mut observer = ChannelObserver(sender);
-                gateway::run(token, stop, &mut observer).await
-            };
-            let consume = async {
-                while let Some(update) = updates.recv().await {
-                    state().apply(&update);
-                }
-            };
-            tokio::join!(client, consume)
-                .0
-                .map_err(|fatal| fatal.to_string())
-        }),
+    let notify: crate::discord_inbound::Notify =
+        std::sync::Arc::new(|text: &str| state().notify(super::one_line(text, 200)));
+    let result = match std::env::current_dir() {
+        Ok(workspace) => bot::run(
+            token,
+            stop,
+            &workspace,
+            |update| state().apply(update),
+            notify,
+        ),
         Err(error) => Err(error.to_string()),
     };
     let mut state = state();
@@ -407,10 +402,19 @@ pub(crate) fn handle_command(command: &str, writer: &mut dyn Write) -> Result<()
             )?;
             Ok(())
         }
-        _ => {
-            writeln!(writer, "usage: /discord [status|on|off|recent]")?;
+        Some(rest) => {
+            let words: Vec<&str> = rest.split_whitespace().collect();
+            match command::drafts(&words) {
+                Some(Ok(text)) => writeln!(writer, "{text}")?,
+                Some(Err(error)) => writeln!(writer, "◆ {error:#}")?,
+                None => writeln!(
+                    writer,
+                    "usage: /discord [status|on|off|recent|drafts|draft ID|approve ID|reject ID]"
+                )?,
+            }
             Ok(())
         }
+        None => Ok(()),
     }
 }
 

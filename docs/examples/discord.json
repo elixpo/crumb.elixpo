@@ -1,13 +1,11 @@
 {
   "owner_id": "REPLACE_WITH_YOUR_USER_ID",
+  "draft_ttl_hours": 24,
+  "include_personal_memory": false,
   "connectors": [],
   "servers": {
     "REPLACE_WITH_SERVER_ID": {
-      "channels": ["REPLACE_WITH_CHANNEL_ID"],
       "allowed_users": [],
-      "auto_post": {
-        "REPLACE_WITH_CHANNEL_ID": false
-      },
       "rules": [
         {
           "name": "draft-on-mention",
@@ -25,7 +23,13 @@
             }
           }
         }
-      ]
+      ],
+      "channels": {
+        "REPLACE_WITH_CHANNEL_ID": {
+          "auto_post": false,
+          "rules": []
+        }
+      }
     }
   }
 }

@@ -2131,7 +2131,8 @@ impl AgentRuntime {
         );
         trusted_context.extend(background.context_summary());
         trusted_context.extend(self.resume_brief.take());
-        trusted_context.extend(crate::permission_mode::turn_context().filter(|_| self.unattended.is_none()));
+        trusted_context
+            .extend(crate::permission_mode::turn_context().filter(|_| self.unattended.is_none()));
         let dispatched_request = if native {
             request
         } else {

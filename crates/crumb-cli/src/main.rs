@@ -113,18 +113,9 @@ mod custom_agents;
 mod custom_commands;
 mod device_auth;
 mod discord;
-// Inbound Discord turns (#572, milestone 3). A follow-up wires this to the
-// Gateway client and the `/discord` command; until then only tests use it.
-#[allow(
-    dead_code,
-    reason = "wired to the Discord Gateway client in a follow-up"
-)]
 mod discord_inbound;
-mod discord_rules;
-// Not wired into clap yet: `crumb discord init` lands with the `crumb discord`
-// subcommand, and the integration step removes this allow.
-#[cfg_attr(not(test), allow(dead_code))]
 mod discord_init;
+mod discord_rules;
 mod hooks;
 mod init_command;
 mod mcp_command;
@@ -282,7 +273,7 @@ Usage:
   crumb mcp serve               Run Crumb as an MCP server (stdio)
   crumb mcp list|add|login|logout|remove
                                 Manage remote MCP servers and their sign-ins
-  crumb discord setup|login|logout|status|serve
+  crumb discord setup|login|logout|status|init|serve|drafts
                                 Run Crumb as your own Discord bot
   crumb review export <id|all>  Export edit checkpoints for review
   crumb completions <shell>     Print a completion script (bash, zsh, fish, powershell)
@@ -1397,7 +1388,12 @@ fn workspace_read_host(
     register_github_issue_tool(&mut host, github_limits)?;
     register_github_read_tool(&mut host, github_limits)?;
     crumb_tools::register_github_write_tool(&mut host, github_limits)?;
-    crumb_tools::register_discord_tools(&mut host, discord_api(), workspace, max_output_bytes)?;
+    crumb_tools::register_discord_tools(
+        &mut host,
+        discord_api(),
+        Arc::new(discord::config::ProjectAllowlist::new(workspace)),
+        max_output_bytes,
+    )?;
     let search_route = config
         .models
         .get(&Modality::WebSearch)
@@ -1419,11 +1415,31 @@ fn workspace_read_host(
     Ok(host)
 }
 
-/// The Discord connection the agent tools use. Until the bot token can be
-/// stored (`crumb discord login`), it is unconfigured and no Discord tool is
-/// offered.
+/// The Discord connection the agent tools use: the bot's REST client once
+/// a token is stored (`crumb discord login`), else unconfigured, so no
+/// Discord tool is offered. The client is kept for the process; logging out
+/// drops it at the next turn.
 fn discord_api() -> Arc<dyn crumb_tools::DiscordApi> {
-    Arc::new(crumb_tools::UnconfiguredDiscord)
+    static CACHED: std::sync::Mutex<Option<Arc<discord::bridge::RestBridge>>> =
+        std::sync::Mutex::new(None);
+    let mut cached = CACHED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if discord::store::credential_reference().is_none() {
+        *cached = None;
+        return Arc::new(crumb_tools::UnconfiguredDiscord);
+    }
+    if cached.is_none() {
+        *cached = discord::store::load_token()
+            .ok()
+            .flatten()
+            .and_then(|token| discord::bridge::RestBridge::new(token).ok())
+            .map(Arc::new);
+    }
+    match cached.as_ref() {
+        Some(bridge) => Arc::clone(bridge) as Arc<dyn crumb_tools::DiscordApi>,
+        None => Arc::new(crumb_tools::UnconfiguredDiscord),
+    }
 }
 
 fn disposable_tool_config(config: &AgentConfig, max_output_bytes: usize) -> DisposableToolConfig {

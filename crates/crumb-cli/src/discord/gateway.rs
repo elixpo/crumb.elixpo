@@ -141,10 +141,40 @@ pub(crate) enum Event {
         id: String,
     },
     Message(MessageInfo),
-    /// Parsed and ignored until buttons and slash commands arrive.
+    /// A button, modal or slash command; the inbound service reads it from
+    /// the matching [`Event::Raw`].
     Interaction {
         id: String,
     },
+    /// The whole payload of a dispatch the inbound service decodes itself
+    /// (`events::parse_dispatch`): READY, MESSAGE_CREATE, INTERACTION_CREATE
+    /// and THREAD_CREATE. It follows the typed event for the same dispatch.
+    Raw(RawDispatch),
+}
+
+/// Dispatches the inbound service decodes from their raw payload.
+pub(crate) const RAW_DISPATCHES: [&str; 4] = [
+    "READY",
+    "MESSAGE_CREATE",
+    "INTERACTION_CREATE",
+    "THREAD_CREATE",
+];
+
+/// A dispatch's name (`t`) and payload (`d`). `Debug` shows the name only:
+/// the payload holds message text and interaction tokens.
+#[derive(Clone, Eq, PartialEq)]
+pub(crate) struct RawDispatch {
+    pub name: String,
+    pub data: Value,
+}
+
+impl fmt::Debug for RawDispatch {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RawDispatch")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Event {
@@ -164,7 +194,8 @@ impl Event {
                 message.guild_id.as_deref().unwrap_or("dm"),
                 message.author_id
             ),
-            Self::Interaction { id } => format!("INTERACTION_CREATE id={id} (ignored)"),
+            Self::Interaction { id } => format!("INTERACTION_CREATE id={id}"),
+            Self::Raw(raw) => format!("{} (payload)", raw.name),
         }
     }
 }
@@ -323,10 +354,18 @@ impl Session {
                     self.seq = Some(seq);
                 }
                 let name = payload.get("t").and_then(Value::as_str).unwrap_or_default();
-                self.dispatch(name, data)
+                let mut steps: Vec<Step> = self
+                    .dispatch(name, data)
                     .map(Step::Event)
                     .into_iter()
-                    .collect()
+                    .collect();
+                if RAW_DISPATCHES.contains(&name) {
+                    steps.push(Step::Event(Event::Raw(RawDispatch {
+                        name: name.to_owned(),
+                        data: data.clone(),
+                    })));
+                }
+                steps
             }
             Some(1) => vec![Step::Send(self.heartbeat())],
             Some(7) => vec![Step::Reconnect(Reconnect::Resume)],

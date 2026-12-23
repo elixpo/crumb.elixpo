@@ -18,10 +18,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::discord::config::AutoPostLimits;
-use crate::discord::file_lock::FileLock;
 use super::fencing::sanitize_reply;
 use super::ports::SentMessage;
+use crate::discord::config::AutoPostLimits;
+use crate::discord::file_lock::FileLock;
 
 /// Longest draft, leaving room for the review header in one Discord message.
 pub const MAX_DRAFT_CHARS: usize = 1_700;

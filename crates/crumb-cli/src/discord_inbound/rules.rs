@@ -58,8 +58,7 @@ impl InboundService {
         let Some(config) = self.load_config() else {
             return Vec::new();
         };
-        if !thread.newly_created || !config.channel_allowed(&thread.guild_id, &thread.parent_id)
-        {
+        if !thread.newly_created || !config.channel_allowed(&thread.guild_id, &thread.parent_id) {
             return Vec::new();
         }
         let owner = self.owner_id(&config);
@@ -132,7 +131,9 @@ impl InboundService {
         let rule = &dispatch.rule;
         match execute(dispatch, &mut turns, &mut outbox) {
             Ok(Outcome::Posted { channel }) => {
-                (self.notify)(&format!("Discord: rule \"{rule}\" posted in channel {channel}"));
+                (self.notify)(&format!(
+                    "Discord: rule \"{rule}\" posted in channel {channel}"
+                ));
             }
             Ok(Outcome::Drafted { channel }) => (self.notify)(&format!(
                 "Discord: rule \"{rule}\" drafted a reply for channel {channel}; see /discord drafts"

@@ -1,22 +1,26 @@
-//! Crumb as the user's own Discord bot (#572, milestone 1).
+//! Crumb as the user's own Discord bot (#572).
 //!
-//! Each user creates a Discord application, stores its bot token with
-//! `crumb discord login` and runs `crumb discord serve`, or lets the
+//! Each server owner creates a Discord application, stores its bot token
+//! with `crumb discord login` and runs `crumb discord serve`, or lets the
 //! interactive shell hold the connection as a background job. Crumb itself
-//! holds the Gateway connection: there is no relay, and nothing is sent
-//! anywhere but Discord.
-//!
-//! This milestone connects, answers `crumb discord` commands and shows a
-//! short terminal notice when someone mentions the bot or sends it a DM.
-//! Discord text never reaches a model here, and Crumb posts nothing.
+//! holds the Gateway connection, and turns run on the owner's own Crumb.
 //!
 //! - [`gateway`]: the Gateway v10 client (heartbeats, resume, backoff).
-//! - [`rest`]: the few REST calls the commands need.
+//! - [`rest`]: the REST calls, and [`bridge`]: the same behind the traits
+//!   of the agent tools and the inbound service.
+//! - [`config`]: `.crumb/discord.json`, its one schema and strict loader.
+//! - [`bot`]: the Gateway client, inbound turns, rules and digests in one
+//!   loop, for `serve` and the shell job.
 //! - [`store`]: where the token reference and the autostart preference live.
-//! - [`command`]: `crumb discord login|logout|status|setup|serve`.
+//! - [`command`]: `crumb discord …`.
 //! - [`shell`]: the background job, its notices and `/discord`.
+//! - [`file_lock`]: the lock file for state two processes share.
 
+pub(crate) mod bot;
+pub(crate) mod bridge;
 pub(crate) mod command;
+pub(crate) mod config;
+pub(crate) mod file_lock;
 pub(crate) mod gateway;
 pub(crate) mod rest;
 pub(crate) mod shell;

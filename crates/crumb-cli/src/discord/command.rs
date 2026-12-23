@@ -1,31 +1,65 @@
-//! `crumb discord login|logout|status|setup|serve`.
+//! `crumb discord login|logout|status|setup|init|serve|drafts|draft|approve|reject`.
 
 use std::io::{self, BufRead, IsTerminal, Write};
 
 use anyhow::{Context, Result, anyhow, bail};
 use crumb_agent::CredentialReference;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 use zeroize::Zeroizing;
 
-use super::gateway::{self, ChannelObserver, Status, Update};
+use super::bot::{self, Project};
+use super::bridge::{AuditLog, RestBridge};
+use super::config::DiscordConfig;
+use super::gateway::{Event, Status, Update};
 use super::rest::{Application, Rest, RestError};
 use super::store::{self, Saved};
 use super::{BotToken, DEVELOPER_PORTAL_URL, invite_permission_names, invite_url};
+use crate::discord_inbound::ports::{Clock as _, DraftChannel, SystemClock};
+use crate::discord_inbound::terminal::{DraftDesk, discord_subcommand};
+use crate::discord_init::{self, InitOptions};
+use crate::discord_rules::persist::{DigestLedger, ledger_path};
 
-pub(crate) const USAGE: &str =
-    "usage: crumb discord login|logout|status|setup|serve [--background]";
+pub(crate) const USAGE: &str = "usage: crumb discord login|logout|status|setup|serve [--background]\n       crumb discord init [--force] [--owner ID] [--server ID] [--channel ID]\n       crumb discord drafts | draft ID | approve ID | reject ID";
 
 /// A parsed `crumb discord` command.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum DiscordCommand {
     Login,
     Logout,
     Status,
     Setup,
-    /// Run the Gateway client in the foreground.
+    /// Write a starter `.crumb/discord.json` from the template.
+    Init(InitOptions),
+    /// Run the bot in the foreground.
     Serve,
     /// Let the interactive shell start the client by itself.
     ServeBackground,
+    /// `drafts`, `draft ID`, `approve ID` or `reject ID`.
+    Drafts(Vec<String>),
+}
+
+/// Parses `init`'s flags: `--force`, and `--owner`, `--server` and
+/// `--channel` with an id each.
+fn parse_init(words: &[&str]) -> Result<InitOptions> {
+    let mut options = InitOptions::default();
+    let mut words = words.iter();
+    while let Some(word) = words.next() {
+        let slot = match *word {
+            "--force" => {
+                options.force = true;
+                continue;
+            }
+            "--owner" => &mut options.owner_id,
+            "--server" => &mut options.server_id,
+            "--channel" => &mut options.channel_id,
+            _ => bail!("{USAGE}"),
+        };
+        let value = words
+            .next()
+            .with_context(|| format!("{word} needs an id"))?;
+        *slot = Some((*value).to_owned());
+    }
+    Ok(options)
 }
 
 /// Parses the words after `crumb discord`; `None` for other commands.
@@ -54,6 +88,10 @@ pub(crate) fn parse(arguments: &[std::ffi::OsString]) -> Result<Option<DiscordCo
         ["setup"] => DiscordCommand::Setup,
         ["serve"] => DiscordCommand::Serve,
         ["serve", "--background"] => DiscordCommand::ServeBackground,
+        ["init", rest @ ..] => DiscordCommand::Init(parse_init(rest)?),
+        ["drafts"] | ["draft" | "approve" | "reject", _] => {
+            DiscordCommand::Drafts(words.iter().map(|word| (*word).to_owned()).collect())
+        }
         _ => bail!("{USAGE}"),
     }))
 }
@@ -77,6 +115,19 @@ pub(crate) fn run(command: DiscordCommand, writer: &mut dyn Write) -> Result<()>
         }
         DiscordCommand::Status => status(writer, None),
         DiscordCommand::Setup => setup(writer),
+        DiscordCommand::Init(options) => {
+            let workspace = std::env::current_dir().context("no current folder")?;
+            write!(writer, "{}", discord_init::run_init(&workspace, options)?)?;
+            Ok(())
+        }
+        DiscordCommand::Drafts(words) => {
+            let words: Vec<&str> = words.iter().map(String::as_str).collect();
+            match drafts(&words) {
+                Some(result) => writeln!(writer, "{}", result?)?,
+                None => bail!("{USAGE}"),
+            }
+            Ok(())
+        }
         DiscordCommand::Serve => serve(writer),
         DiscordCommand::ServeBackground => {
             store::set_autostart(true)?;
@@ -198,6 +249,9 @@ pub(crate) fn status(writer: &mut dyn Write, shell: Option<String>) -> Result<()
             writer,
             "No Discord bot token stored. Run `crumb discord setup` to create a bot, then `crumb discord login`."
         )?;
+        for line in config_lines() {
+            writeln!(writer, "{line}")?;
+        }
         return Ok(());
     };
     writeln!(
@@ -259,6 +313,9 @@ pub(crate) fn status(writer: &mut dyn Write, shell: Option<String>) -> Result<()
         }
         Err(error) => writeln!(writer, "Bot: ✗ {error:#}")?,
     }
+    for line in config_lines() {
+        writeln!(writer, "{line}")?;
+    }
     match shell {
         Some(line) => writeln!(writer, "This shell: {line}")?,
         None => writeln!(
@@ -293,6 +350,7 @@ fn setup(writer: &mut dyn Write) -> Result<()> {
 fn serve(writer: &mut dyn Write) -> Result<()> {
     let token = store::load_token()?
         .ok_or_else(|| anyhow!("no Discord bot token stored; run `crumb discord login`"))?;
+    let workspace = std::env::current_dir().context("no current folder")?;
     let (stop_sender, stop) = watch::channel(false);
     if ctrlc::set_handler(move || {
         let _ = stop_sender.send(true);
@@ -305,20 +363,19 @@ fn serve(writer: &mut dyn Write) -> Result<()> {
         )?;
     }
     writeln!(writer, "Discord: starting; Ctrl+C stops.")?;
-    let (sender, mut updates) = mpsc::channel(256);
-    let result = runtime()?.block_on(async {
-        let client = async {
-            let mut observer = ChannelObserver(sender);
-            gateway::run(token, stop, &mut observer).await
-        };
-        let log = async {
-            while let Some(update) = updates.recv().await {
-                let _ = writeln!(io::stdout().lock(), "{}", serve_log_line(&update));
-            }
-        };
-        tokio::join!(client, log).0
+    for line in config_lines() {
+        writeln!(writer, "{line}")?;
+    }
+    let log = |update: &Update| {
+        if let Some(line) = serve_log_line(update) {
+            let _ = writeln!(io::stdout().lock(), "{line}");
+        }
+    };
+    let notify: crate::discord_inbound::Notify = std::sync::Arc::new(|text: &str| {
+        let time = chrono::Local::now().format("%H:%M:%S");
+        let _ = writeln!(io::stdout().lock(), "{time} {}", super::one_line(text, 300));
     });
-    match result {
+    match bot::run(token, stop, &workspace, log, notify) {
         Ok(()) => {
             writeln!(writer, "Discord: stopped.")?;
             Ok(())
@@ -327,8 +384,93 @@ fn serve(writer: &mut dyn Write) -> Result<()> {
     }
 }
 
+/// Runs a draft subcommand (`drafts`, `draft ID`, `approve ID`,
+/// `reject ID`) for this folder's project; `None` for other words. The bot
+/// token is only read to approve or reject.
+pub(crate) fn drafts(words: &[&str]) -> Option<Result<String>> {
+    if !matches!(
+        words.first(),
+        Some(&("drafts" | "draft" | "approve" | "reject"))
+    ) {
+        return None;
+    }
+    let workspace = match std::env::current_dir() {
+        Ok(workspace) => workspace,
+        Err(error) => return Some(Err(error.into())),
+    };
+    let project = Project::find(&workspace);
+    let store = project.drafts();
+    let audit = AuditLog::new(project.crumb_dir.clone());
+    let bridge = matches!(words.first(), Some(&("approve" | "reject")))
+        .then(|| store::load_token().ok().flatten())
+        .flatten()
+        .and_then(|token| RestBridge::new(token).ok());
+    let desk = DraftDesk {
+        store: &store,
+        channel: bridge.as_ref().map(|bridge| bridge as &dyn DraftChannel),
+        audit: &audit,
+        now: SystemClock.now_unix(),
+    };
+    discord_subcommand(words, &desk)
+}
+
+/// Lines about `.crumb/discord.json`, its rules and digests, and the
+/// drafts waiting, for `crumb discord status` and `/discord status`.
+pub(crate) fn config_lines() -> Vec<String> {
+    let Ok(workspace) = std::env::current_dir() else {
+        return Vec::new();
+    };
+    let (config, crumb) = match DiscordConfig::find(&workspace) {
+        Ok(Some(found)) => found,
+        Ok(None) => {
+            return vec![
+                "Config: no .crumb/discord.json here, so the bot does nothing; `crumb discord init` writes one.".to_owned(),
+            ];
+        }
+        Err(error) => {
+            return vec![format!(
+                "Config: ✗ {error:#}\n  The bot does nothing until this is fixed."
+            )];
+        }
+    };
+    let channels: usize = config
+        .servers
+        .values()
+        .map(|server| server.channels.len())
+        .sum();
+    let mut lines = vec![format!(
+        "Config: {} · {} server(s), {channels} channel(s) allowed",
+        crumb.join(super::config::CONFIG_FILE).display(),
+        config.servers.len()
+    )];
+    for (id, server) in &config.servers {
+        if server.channels.is_empty() {
+            lines.push(format!(
+                "  server {id}: no channels listed, so none are allowed"
+            ));
+        }
+    }
+    let project = Project::find(&workspace);
+    let ledger = DigestLedger::load(&ledger_path(&project.root));
+    lines.extend(crate::discord_rules::status_lines(
+        &config.rules,
+        &ledger,
+        chrono::Utc::now(),
+    ));
+    if let Ok(pending) = project.drafts().pending(SystemClock.now_unix())
+        && !pending.is_empty()
+    {
+        lines.push(format!(
+            "Drafts waiting: {} (`crumb discord drafts`, or /discord drafts)",
+            pending.len()
+        ));
+    }
+    lines
+}
+
 /// A `serve` log line: a time, then ids only, never names or message text.
-fn serve_log_line(update: &Update) -> String {
+/// Raw payloads are not logged.
+fn serve_log_line(update: &Update) -> Option<String> {
     let what = match update {
         Update::Status(Status::Connecting) => "connecting".to_owned(),
         Update::Status(Status::Connected) => "connected".to_owned(),
@@ -338,9 +480,13 @@ fn serve_log_line(update: &Update) -> String {
         Update::Status(Status::Retrying { delay, reason }) => {
             format!("{reason}; reconnecting in {} s", delay.as_secs().max(1))
         }
+        Update::Event(Event::Raw(_)) => return None,
         Update::Event(event) => event.log_line(),
     };
-    format!("{} {what}", chrono::Local::now().format("%H:%M:%S"))
+    Some(format!(
+        "{} {what}",
+        chrono::Local::now().format("%H:%M:%S")
+    ))
 }
 
 #[cfg(test)]
@@ -364,6 +510,22 @@ mod tests {
             Some(DiscordCommand::ServeBackground)
         );
         assert_eq!(parse(&words("mcp list")).unwrap(), None);
+        assert_eq!(
+            parse(&words("discord init --force --server 222222222222222222")).unwrap(),
+            Some(DiscordCommand::Init(crate::discord_init::InitOptions {
+                force: true,
+                server_id: Some("222222222222222222".to_owned()),
+                ..crate::discord_init::InitOptions::default()
+            }))
+        );
+        assert!(parse(&words("discord init --owner")).is_err());
+        assert_eq!(
+            parse(&words("discord approve abc123")).unwrap(),
+            Some(DiscordCommand::Drafts(vec![
+                "approve".to_owned(),
+                "abc123".to_owned()
+            ]))
+        );
         assert!(parse(&words("discord")).is_err());
         assert!(parse(&words("discord nope")).is_err());
     }

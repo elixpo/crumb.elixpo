@@ -81,6 +81,10 @@ impl InboundConfigSource for ProjectConfig {
 /// Someone the owner's Crumb does not serve: not the owner and not in the
 /// server's `allowed_users`.
 #[derive(Clone, Debug)]
+#[allow(
+    dead_code,
+    reason = "read by RouteDecision implementations, such as the #572 Part II relay"
+)]
 pub struct RouteRequest {
     /// `None` for a DM.
     pub guild_id: Option<String>,
@@ -91,6 +95,10 @@ pub struct RouteRequest {
 
 /// How they reached the bot.
 #[derive(Clone, Debug)]
+#[allow(
+    dead_code,
+    reason = "read by RouteDecision implementations, such as the #572 Part II relay"
+)]
 pub enum RouteKind {
     /// A mention in a server channel, or a DM. The text is untrusted.
     Message { message_id: String, content: String },
@@ -192,6 +200,7 @@ pub trait DraftChannel: Send + Sync {
 /// One message of recent channel context. Everything but the id is untrusted.
 #[derive(Clone, Debug, Default)]
 pub struct ContextMessage {
+    #[allow(dead_code, reason = "kept with the message for fakes and later use")]
     pub id: String,
     pub author_name: String,
     pub author_is_bot: bool,

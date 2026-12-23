@@ -60,11 +60,11 @@ mod tests {
     #[test]
     fn status_lists_rules_and_digests() {
         let document = serde_json::json!({"servers": {"100000000000000001": {"channels": {
-            "100000000000000002": {"auto_post": false, "rules": [
-                {"name": "morning", "trigger": {"schedule": {"daily": "09:00", "tz": "+05:30"}},
-                 "action": {"digest": {"channels": ["100000000000000002"], "to": "owner_dm"}}},
-                {"trigger": "mention", "action": "draft_reply"}
-            ]}}}}});
+        "100000000000000002": {"auto_post": false, "rules": [
+            {"name": "morning", "trigger": {"schedule": {"daily": "09:00", "tz": "+05:30"}},
+             "action": {"digest": {"channels": ["100000000000000002"], "to": "owner_dm"}}},
+            {"trigger": "mention", "action": "draft_reply"}
+        ]}}}}});
         let set = parse::parse_rules(&document);
         assert!(set.errors.is_empty(), "{:?}", set.errors);
         let now = DateTime::parse_from_rfc3339("2026-12-22T00:00:00Z")

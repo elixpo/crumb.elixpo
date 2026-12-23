@@ -217,12 +217,16 @@ impl DiscordConfig {
         for connector in raw.connectors {
             let connector = connector.trim().to_owned();
             if !crumb_agent::valid_connector_id(&connector) {
-                bail!(".crumb/{CONFIG_FILE}: connectors lists an id that is not a valid connector id");
+                bail!(
+                    ".crumb/{CONFIG_FILE}: connectors lists an id that is not a valid connector id"
+                );
             }
             config.connectors.insert(connector);
         }
         for (id, server) in raw.servers {
-            config.servers.insert(id.clone(), validate_server(&id, server)?);
+            config
+                .servers
+                .insert(id.clone(), validate_server(&id, server)?);
         }
         config.rules = validate_rules(&document)?;
         Ok(config)

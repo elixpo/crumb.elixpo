@@ -214,7 +214,12 @@ impl InboundService {
 
     /// The allowed channel `channel_id` belongs to in `guild_id`: itself, or
     /// the parent of a thread. `None` when neither is allowed.
-    fn home_channel(&self, config: &DiscordConfig, guild_id: &str, channel_id: &str) -> Option<String> {
+    fn home_channel(
+        &self,
+        config: &DiscordConfig,
+        guild_id: &str,
+        channel_id: &str,
+    ) -> Option<String> {
         if config.channel_allowed(guild_id, channel_id) {
             return Some(channel_id.to_owned());
         }
@@ -477,8 +482,9 @@ impl InboundService {
         }
     }
 
-    /// Pending drafts, for the terminal.
+    /// Pending drafts.
     #[must_use]
+    #[cfg(test)]
     pub fn store(&self) -> &DraftStore {
         &self.store
     }

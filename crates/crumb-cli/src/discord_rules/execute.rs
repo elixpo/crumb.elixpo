@@ -363,7 +363,11 @@ mod tests {
         );
         assert_eq!(
             outbox.posts,
-            vec![("100000000000000200".to_owned(), Some("100000000000000500".to_owned()), "hello".to_owned())]
+            vec![(
+                "100000000000000200".to_owned(),
+                Some("100000000000000500".to_owned()),
+                "hello".to_owned()
+            )]
         );
     }
 
@@ -407,7 +411,9 @@ mod tests {
         assert!(turns.requests.is_empty());
         assert_eq!(
             outbox.notices,
-            vec!["Discord rule \"n\" matched: https://discord.com/channels/100000000000000100/100000000000000200/100000000000000500"]
+            vec![
+                "Discord rule \"n\" matched: https://discord.com/channels/100000000000000100/100000000000000200/100000000000000500"
+            ]
         );
     }
 
@@ -420,7 +426,10 @@ mod tests {
             rule: "morning".to_owned(),
             server: "100000000000000100".to_owned(),
             task: Task::Digest {
-                channels: vec!["100000000000000200".to_owned(), "100000000000000201".to_owned()],
+                channels: vec![
+                    "100000000000000200".to_owned(),
+                    "100000000000000201".to_owned(),
+                ],
                 to,
                 since,
             },

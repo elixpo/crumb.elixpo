@@ -151,8 +151,10 @@ impl RuleEngine {
             self.rules.clone_from(&set.rules);
             let ids: std::collections::HashSet<&str> =
                 self.rules.iter().map(|rule| rule.id.as_str()).collect();
-            self.last_fired.retain(|(rule, _), _| ids.contains(rule.as_str()));
-            self.fired_today.retain(|rule, _| ids.contains(rule.as_str()));
+            self.last_fired
+                .retain(|(rule, _), _| ids.contains(rule.as_str()));
+            self.fired_today
+                .retain(|rule, _| ids.contains(rule.as_str()));
         }
         if self.bot_user != bot_user {
             bot_user.clone_into(&mut self.bot_user);
@@ -370,8 +372,9 @@ mod tests {
     const BOT: &str = "100000000000000999";
 
     fn engine(rules: &Value) -> RuleEngine {
-        let set =
-            parse_rules(&json!({"servers": {"100000000000000100": {"channels": {"100000000000000200": {"rules": rules}}}}}));
+        let set = parse_rules(
+            &json!({"servers": {"100000000000000100": {"channels": {"100000000000000200": {"rules": rules}}}}}),
+        );
         assert_eq!(set.errors, Vec::new());
         RuleEngine::new(&set, BOT)
     }

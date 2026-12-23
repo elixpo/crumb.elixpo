@@ -1,5 +1,8 @@
-//! The few Discord REST calls milestone 1 needs, over the workspace's
-//! reqwest client. Later milestones add channel reads and posting.
+//! The Discord REST calls Crumb makes, over the workspace's reqwest client:
+//! the bot's identity and Gateway URL, the reads the agent tools and inbound
+//! turns need, posting, DMs, interaction answers and command registration.
+//! `bridge::RestBridge` puts them behind the synchronous traits the tools
+//! and the inbound service use.
 //!
 //! Every request carries `Authorization: Bot <token>` as a sensitive header
 //! and Discord's required `DiscordBot (url, version)` User-Agent. A 429 is
@@ -9,9 +12,11 @@
 use std::fmt;
 use std::time::Duration;
 
+use reqwest::Method;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue, RETRY_AFTER};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde_json::Value;
 use zeroize::Zeroizing;
 
 use super::BotToken;
@@ -139,6 +144,8 @@ struct RateLimitBody {
 pub(crate) struct Rest {
     client: reqwest::Client,
     token: BotToken,
+    /// [`API_BASE`], or a local fake in tests.
+    base: String,
 }
 
 impl fmt::Debug for Rest {
@@ -162,7 +169,19 @@ impl Rest {
             .timeout(REQUEST_TIMEOUT)
             .build()
             .map_err(|error| RestError::Network(error.to_string()))?;
-        Ok(Self { client, token })
+        Ok(Self {
+            client,
+            token,
+            base: API_BASE.to_owned(),
+        })
+    }
+
+    /// A client that talks to `base` instead of Discord, for tests.
+    #[cfg(test)]
+    pub(crate) fn with_base(token: BotToken, base: &str) -> Result<Self, RestError> {
+        let mut rest = Self::new(token)?;
+        base.trim_end_matches('/').clone_into(&mut rest.base);
+        Ok(rest)
     }
 
     /// `GET /users/@me`: checks the token and names the bot.
@@ -186,16 +205,41 @@ impl Rest {
     }
 
     async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, RestError> {
+        let (status, value) = self.call(Method::GET, path, &[], None).await?;
+        success(status)?;
+        serde_json::from_value(value).map_err(|_| RestError::Decode)
+    }
+
+    /// One request with the bot's authorization. A 429 is waited out and a
+    /// 401 is an error; any other status is returned with the JSON body
+    /// (`Null` when there is none), for the caller to judge.
+    pub(crate) async fn call(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[(&'static str, String)],
+        body: Option<&Value>,
+    ) -> Result<(u16, Value), RestError> {
         let mut retries = 0;
         loop {
             let header = Zeroizing::new(format!("Bot {}", self.token.expose()));
             let mut authorization =
                 HeaderValue::from_str(&header).map_err(|_| RestError::Unauthorized)?;
             authorization.set_sensitive(true);
-            let response = self
+            let mut url = reqwest::Url::parse(&format!("{}{path}", self.base))
+                .map_err(|_| RestError::Network("bad request path".to_owned()))?;
+            if !query.is_empty() {
+                url.query_pairs_mut()
+                    .extend_pairs(query.iter().map(|(key, value)| (*key, value.as_str())));
+            }
+            let mut request = self
                 .client
-                .get(format!("{API_BASE}{path}"))
-                .header(AUTHORIZATION, authorization)
+                .request(method.clone(), url)
+                .header(AUTHORIZATION, authorization);
+            if let Some(body) = body {
+                request = request.json(body);
+            }
+            let response = request
                 .send()
                 .await
                 .map_err(|error| RestError::Network(error.without_url().to_string()))?;
@@ -214,11 +258,39 @@ impl Rest {
             if status == 401 {
                 return Err(RestError::Unauthorized);
             }
-            if !response.status().is_success() {
-                return Err(RestError::Status(status));
-            }
-            return response.json::<T>().await.map_err(|_| RestError::Decode);
+            let bytes = response
+                .bytes()
+                .await
+                .map_err(|error| RestError::Network(error.without_url().to_string()))?;
+            let value = if bytes.is_empty() {
+                Value::Null
+            } else {
+                serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+            };
+            return Ok((status, value));
         }
+    }
+
+    /// A request that must succeed; its JSON answer.
+    pub(crate) async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[(&'static str, String)],
+        body: Option<&Value>,
+    ) -> Result<Value, RestError> {
+        let (status, value) = self.call(method, path, query, body).await?;
+        success(status)?;
+        Ok(value)
+    }
+}
+
+/// `Ok` for a 2xx status.
+fn success(status: u16) -> Result<(), RestError> {
+    if (200..300).contains(&status) {
+        Ok(())
+    } else {
+        Err(RestError::Status(status))
     }
 }
 

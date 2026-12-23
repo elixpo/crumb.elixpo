@@ -7,7 +7,8 @@
 //! no connectors. The ids in the template are obvious placeholders.
 //! `--owner`, `--server` and `--channel` fill them in, and
 //! [`check_placeholders`] lets the config loaders refuse a file that still
-//! has one. Every key is explained in `docs/guides/discord-config.md`.
+//! has one: the loader (`discord::config`) calls it before parsing. Every
+//! key is explained in `docs/guides/discord-config.md`.
 
 use std::fmt;
 use std::fs;
@@ -78,7 +79,7 @@ pub(crate) fn template() -> &'static str {
 
 /// Whether `id` looks like a Discord id (a snowflake): 17 to 20 digits.
 pub(crate) fn is_snowflake(id: &str) -> bool {
-    (17..=20).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_digit())
+    crate::discord::config::is_snowflake(id)
 }
 
 /// Writes `<workspace>/.crumb/discord.json` from the template.
@@ -228,20 +229,22 @@ mod tests {
     use super::*;
 
     /// Every key `.crumb/discord.json` may hold, as a path. `*` stands for an
-    /// id and `[]` for an array item. The integration step updates this list
-    /// when the loaders change.
+    /// id and `[]` for an array item. Keep it in step with
+    /// `discord::config`, which refuses any other key.
     const DOCUMENTED_KEYS: &[&str] = &[
         "owner_id",
         "draft_ttl_hours",
+        "include_personal_memory",
         "connectors",
         "servers",
         "servers.*",
-        "servers.*.channels",
         "servers.*.allowed_users",
-        "servers.*.auto_post",
-        "servers.*.auto_post.*",
-        "servers.*.auto_post.*.daily_cap",
-        "servers.*.auto_post.*.min_interval_seconds",
+        "servers.*.channels",
+        "servers.*.channels.*",
+        "servers.*.channels.*.auto_post",
+        "servers.*.channels.*.auto_post.daily_cap",
+        "servers.*.channels.*.auto_post.min_interval_seconds",
+        "servers.*.channels.*.rules",
         "servers.*.rules",
         "servers.*.rules[].name",
         "servers.*.rules[].trigger",
@@ -262,7 +265,6 @@ mod tests {
         "servers.*.rules[].continue",
         "servers.*.rules[].cooldown",
         "servers.*.rules[].daily_cap",
-        "servers.*.rules[].from",
     ];
 
     const OWNER: &str = "111111111111111111";
@@ -328,7 +330,11 @@ mod tests {
         let server = &value["servers"][SERVER_PLACEHOLDER];
         assert_eq!(value["connectors"], serde_json::json!([]));
         assert_eq!(server["allowed_users"], serde_json::json!([]));
-        assert_eq!(server["auto_post"][CHANNEL_PLACEHOLDER], Value::Bool(false));
+        assert_eq!(value["include_personal_memory"], Value::Bool(false));
+        assert_eq!(
+            server["channels"][CHANNEL_PLACEHOLDER]["auto_post"],
+            Value::Bool(false)
+        );
         assert_eq!(server["rules"][0]["action"], "draft_reply");
         assert_eq!(server["rules"][1]["action"]["digest"]["to"], "owner_dm");
         assert_eq!(placeholders_in(template()).len(), 3);
@@ -416,12 +422,15 @@ mod tests {
         let value = read(&report.path);
         let server = &value["servers"][SERVER];
         assert_eq!(value["owner_id"], OWNER);
-        assert_eq!(server["channels"], serde_json::json!([CHANNEL]));
-        assert_eq!(server["auto_post"][CHANNEL], Value::Bool(false));
+        assert_eq!(server["channels"][CHANNEL]["auto_post"], Value::Bool(false));
         let digest = &server["rules"][1]["action"]["digest"];
         assert_eq!(digest["channels"], serde_json::json!([CHANNEL]));
         let text = fs::read_to_string(&report.path).expect("read");
         check_placeholders(&text).expect("no placeholders left");
+        // The filled-in template passes the one strict loader.
+        let config = crate::discord::config::DiscordConfig::parse(&text).expect("loads");
+        assert!(config.channel_allowed(SERVER, CHANNEL));
+        assert_eq!(config.rules.rules.len(), 2);
     }
 
     #[test]
