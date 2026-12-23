@@ -570,8 +570,11 @@ impl Driver {
         let Some(input) = &self.input else {
             return;
         };
+        if self.input_closed {
+            return;
+        }
         let mut messages = Vec::new();
-        while !self.input_closed {
+        loop {
             match input.try_recv() {
                 Ok(message) => {
                     let closed = message == InputMessage::Closed;

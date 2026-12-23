@@ -703,8 +703,11 @@ mod tests {
         assert!(!config.checks.after_edit);
         assert_eq!(config.checks.command, None);
         assert_eq!(config.harness, Some(crumb_agent::HarnessConfig::Native));
-        assert!(config.mcp_servers.is_empty());
-        assert!(config.optimizers.is_empty());
+        assert_eq!(config.mcp_servers, Vec::<crumb_agent::McpServer>::new());
+        assert_eq!(
+            config.optimizers,
+            Vec::<crumb_agent::OptimizerConfig>::new()
+        );
         assert_eq!(ignored[4].command, "./agent --fast");
 
         let mut config = workspace_with_commands();
@@ -714,7 +717,10 @@ mod tests {
         assert_eq!(kept, vec!["remote"], "only the remote server stays");
 
         let mut config = workspace_with_commands();
-        assert!(drop_workspace_commands(&mut config, WorkspaceTrust::Full).is_empty());
+        assert_eq!(
+            drop_workspace_commands(&mut config, WorkspaceTrust::Full),
+            Vec::<IgnoredCommand>::new()
+        );
         assert_eq!(
             config,
             workspace_with_commands(),
@@ -735,6 +741,26 @@ mod tests {
         });
         decoy.models.push(crumb_agent::ProviderModel::new("m"));
         config.providers.insert("decoy".to_owned(), decoy);
+        // The bundled default config carries no packs; add one that
+        // routes through the decoy so hosted mode has a pack to drop.
+        let decoy_route = || crumb_agent::ModelRoute {
+            provider: "decoy".to_owned(),
+            model: "m".to_owned(),
+            reasoning_effort: None,
+        };
+        config.model_packs.insert(
+            "decoy".to_owned(),
+            crumb_agent::ModelPack {
+                label: "Decoy".to_owned(),
+                router: decoy_route(),
+                vision: decoy_route(),
+                image_generation: decoy_route(),
+                coder: decoy_route(),
+                voice: None,
+                transcription: None,
+                text_to_speech: None,
+            },
+        );
         config
             .models
             .entry(crumb_agent::Modality::WebSearch)
@@ -796,10 +822,9 @@ mod tests {
 
         // Crumb's built-in providers are dropped but not reported.
         let mut config = workspace_with_providers();
-        assert!(
-            strip_workspace_providers(&mut config, true, false)
-                .expect("launcher model")
-                .is_empty()
+        assert_eq!(
+            strip_workspace_providers(&mut config, true, false).expect("launcher model"),
+            Vec::<IgnoredCommand>::new()
         );
 
         // Without the launcher's endpoint and model there is nothing to use.
@@ -813,7 +838,7 @@ mod tests {
         let mut config = workspace_with_providers();
         let ignored = drop_workspace_providers(&mut config, WorkspaceTrust::Full, true, true)
             .expect("trusted");
-        assert!(ignored.is_empty());
+        assert_eq!(ignored, Vec::<IgnoredCommand>::new());
         assert_eq!(config, workspace_with_providers());
         assert!(!super::providers_locked());
     }

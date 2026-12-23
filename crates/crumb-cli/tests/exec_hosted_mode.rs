@@ -245,7 +245,7 @@ fn a_hosted_turn_asks_once_finishes_and_resumes_from_two_folders() {
     assert_eq!(result["type"], "result");
     assert_eq!(result["session_id"], session.as_str());
     assert_eq!(result["outcome"], "completed", "{resumed:?}");
-    assert!(entries(&folders.home).is_empty());
+    assert_eq!(entries(&folders.home), Vec::<PathBuf>::new());
 }
 
 #[test]
@@ -276,7 +276,7 @@ fn a_closed_stdin_denies_the_approval_and_the_turn_still_ends_with_result() {
         .expect("the shell call finished");
     assert_eq!(finished["success"], false, "{lines:?}");
     assert_eq!(lines.last().expect("a line")["type"], "result");
-    assert!(entries(&folders.home).is_empty());
+    assert_eq!(entries(&folders.home), Vec::<PathBuf>::new());
 }
 
 /// A workspace config from the repository that names a hook and a local

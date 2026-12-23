@@ -642,8 +642,11 @@ fn without_the_new_flags_exec_keeps_its_direct_path() {
         outcome.worker,
         (ApprovalDecision::Deny, Some(QuestionAnswer::Dismissed))
     );
-    assert!(of_type(&outcome.lines, "approval_required").is_empty());
-    assert!(of_type(&outcome.lines, "question").is_empty());
+    assert_eq!(
+        of_type(&outcome.lines, "approval_required"),
+        Vec::<&Value>::new()
+    );
+    assert_eq!(of_type(&outcome.lines, "question"), Vec::<&Value>::new());
 }
 
 #[test]
@@ -681,10 +684,10 @@ fn hosted_flags_parse_in_both_forms_and_reject_bad_values() {
             workspace_trust: WorkspaceTrust::Full,
         }
     );
-    let exec = parse(&["exec", "--allow-remote-mcp", "--", "x"]).expect("parses");
-    assert_eq!(exec.hosting.workspace_trust, WorkspaceTrust::RemoteMcp);
     assert!(exec.hosting.needs_driver());
     assert_eq!(exec.request, "fix it");
+    let exec = parse(&["exec", "--allow-remote-mcp", "--", "x"]).expect("parses");
+    assert_eq!(exec.hosting.workspace_trust, WorkspaceTrust::RemoteMcp);
     for bad in [
         &["exec", "--input-format", "stream-json", "--", "x"][..],
         &["exec", "--stream-json", "--input-format", "yaml", "--", "x"],
