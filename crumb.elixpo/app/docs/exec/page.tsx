@@ -16,25 +16,31 @@ export default function ExecPage() {
     <p>The answer is printed to stdout. Errors go to stderr and the command exits with a non-zero status, so scripts can check <code>$?</code> as usual. Stopping the process cancels the request.</p>
 
     <h2 id="json">Machine-readable output</h2>
-    <p><code>--json</code> prints one result object at the end. <code>--stream-json</code> prints one JSON event per line as the work happens:</p>
+    <p><code>--json</code> prints one result object at the end. <code>--stream-json</code> prints one JSON event per line as the work happens, and flushes after each line:</p>
     <Code>{'crumb exec --stream-json -- "fix the failing test in crates/api"'}</Code>
-    <OptionTable head={['Event', 'Meaning']} rows={[
-      [<code key="1">started</code>, 'The request was accepted.'],
-      [<code key="2">text</code>, 'Part of the answer, as it streams.'],
-      [<code key="3">reasoning</code>, 'Part of the model\'s reasoning, when the model shares it.'],
-      [<code key="4">text_revised</code> , 'The draft answer is being revised against tool results.'],
-      [<code key="5">text_corrected</code>, 'A corrected version of the answer that already streamed.'],
-      [<code key="6">tool_started</code>, 'The agent started using a tool.'],
-      [<code key="7">approval_required</code>, 'An action needs approval under the current approval mode.'],
-      [<code key="8">tool_output</code>, 'A tool produced output. Only the size is included, never the contents.'],
-      [<code key="9">tool_finished</code>, 'A tool finished.'],
-      [<code key="10">file_changed</code>, 'The agent edited a file.'],
-      [<code key="11">usage</code>, 'Token usage so far.'],
-      [<code key="12">status</code>, 'A status update.'],
-      [<code key="13">progress</code>, 'A progress update.'],
-      [<span key="14"><code>completed</code>, <code>failed</code>, <code>cancelled</code></span>, 'How the turn ended.'],
-      [<code key="15">result</code>, <>Final event, with <code>session_id</code>, <code>response</code>, <code>finish_reason</code> and <code>usage</code> (input, cached input, output and context tokens), the same fields <code>--json</code> prints.</>],
+    <p>Every event has a <code>type</code>. <code>started</code> is always the first line and <code>result</code> is always the last, also when the turn fails or is stopped. New fields and events may be added; existing ones are not renamed or removed.</p>
+    <OptionTable head={['Event', 'Fields', 'Meaning']} rows={[
+      [<code key="1">started</code>, <><code>session_id</code>, <code>model</code>, <code>protocol</code></>, <>The turn started. <code>session_id</code> is the session to resume, <code>model</code> is <code>provider/model</code>, and <code>protocol</code> is <code>1</code>.</>],
+      [<code key="2">text</code>, <code>text</code>, 'Part of the answer, as it streams.'],
+      [<code key="3">reasoning</code>, <code>text</code>, 'Part of the model\'s reasoning, when the model shares it.'],
+      [<code key="4">text_revised</code>, '', 'The draft answer is being revised against tool results.'],
+      [<code key="5">text_corrected</code>, <code>text</code>, 'A corrected version of the answer that already streamed.'],
+      [<code key="6">tool_started</code>, <><code>id</code>, <code>name</code>, <code>detail</code></>, <>The agent started using a tool. <code>id</code> tells parallel calls apart; <code>detail</code> is a short label such as the path or command, or <code>null</code>.</>],
+      [<code key="7">progress</code>, <><code>label</code>, <code>id</code></>, <>A progress update. <code>id</code> is present when it belongs to a tool call.</>],
+      [<code key="8">approval_required</code>, <code>name</code>, 'An action needs approval under the current approval mode.'],
+      [<code key="9">sources</code>, <><code>id</code>, <code>sources</code></>, <>The pages a <code>web_search</code> or <code>web_fetch</code> call used, as <code>{'[{ title, url }]'}</code>. Sent before that call&apos;s <code>tool_finished</code>.</>],
+      [<code key="10">tool_finished</code>, <><code>id</code>, <code>name</code>, <code>success</code>, <code>detail</code></>, <>A tool finished. <code>detail</code> is an optional summary of at most 240 characters, such as <code>exit 1</code>, <code>12 lines</code> or <code>+3 -1</code>. It never contains tool output.</>],
+      [<code key="11">tool_output</code>, <><code>id</code>, <code>name</code>, <code>bytes</code></>, 'A tool produced output. Only the size is included, never the contents.'],
+      [<code key="12">file_changed</code>, <><code>path</code>, <code>additions</code>, <code>deletions</code></>, 'The agent edited a file.'],
+      [<code key="13">artifact</code>, <><code>path</code>, <code>title</code>, <code>kind</code>, <code>version</code></>, <>The agent wrote a page or drawing a client can show: an <code>.html</code> file (<code>kind: html</code>) or an <code>.svg</code> file (<code>kind: svg</code>). <code>version</code> counts the writes to that path in the turn, from 1.</>],
+      [<code key="14">asset</code>, <><code>path</code>, <code>mime</code>, <code>kind</code></>, <>The agent wrote a media file: <code>kind</code> is <code>image</code>, <code>video</code>, <code>audio</code> or <code>file</code>.</>],
+      [<code key="15">usage</code>, <><code>input_tokens</code>, <code>output_tokens</code></>, 'Token usage so far.'],
+      [<code key="16">status</code>, <code>state</code>, 'A status update.'],
+      [<span key="17"><code>completed</code>, <code>failed</code>, <code>cancelled</code></span>, <><code>reason</code> (not on <code>cancelled</code>)</>, 'How the turn ended, as the harness reports it.'],
+      [<code key="18">result</code>, <><code>session_id</code>, <code>response</code>, <code>finish_reason</code>, <code>outcome</code>, <code>usage</code>, <code>error</code></>, <>Always the last line. <code>outcome</code> is <code>completed</code>, <code>cancelled</code>, <code>limit</code> or <code>failed</code>; <code>finish_reason</code> keeps its older <code>stop</code> or <code>limit</code> value, and is <code>null</code> when the turn did not finish. <code>usage</code> has input, cached input, output and context tokens. <code>error</code> is a short message, present only on a failure and left out when it could hold a secret. A successful <code>result</code> has the same fields <code>--json</code> prints.</>],
     ]} />
+    <p>Paths in <code>file_changed</code>, <code>artifact</code> and <code>asset</code> are relative to the workspace. Events with an <code>id</code> carry it when the harness reports one; Crumb&apos;s own harness always does. A tool&apos;s <code>tool_output</code> comes after its <code>tool_finished</code>.</p>
+    <p>Pressing Ctrl+C stops the turn and still prints <code>result</code>, with <code>outcome: cancelled</code>. A failure prints <code>result</code> with <code>outcome: failed</code>, writes the error to stderr and exits with a non-zero status.</p>
 
     <h2 id="resume">Continue a session</h2>
     <p>Pass the <code>session_id</code> from a previous <code>result</code> to keep the conversation going:</p>

@@ -143,16 +143,21 @@ Programs that run Crumb as a harness can follow a turn live:
 crumb exec --stream-json -- "fix the failing test in crates/api"
 ```
 
-Each line on stdout is one JSON event: `started`, `text`, `reasoning`,
-`tool_started`, `tool_finished`, `tool_output` (size only, never the
-contents), `file_changed`, `approval_required`, `usage`, `status`,
-`progress`, and finally `result`, which carries `session_id`, `response`,
-`finish_reason`, and `usage`, the same fields `crumb exec --json` prints.
-Errors go to stderr with a non-zero exit status, and killing the process
-cancels the turn.
+Each line on stdout is one JSON event. `started` comes first, with the
+`session_id`, the `model` and `protocol: 1`. Then come `text`, `reasoning`,
+`tool_started`, `progress`, `sources` (the pages a web tool used),
+`tool_finished` (with a short `detail` such as `exit 1`), `tool_output`
+(size only, never the contents), `file_changed`, `artifact` (an HTML or SVG
+file written), `asset` (a media file written), `approval_required`, `usage`
+and `status`. Tool events carry the call's `id`. `result` is always last,
+also after a failure or Ctrl+C: it carries `session_id`, `response`,
+`finish_reason`, `outcome` (`completed`, `cancelled`, `limit` or `failed`)
+and `usage`, the same fields `crumb exec --json` prints. Errors also go to
+stderr with a non-zero exit status. The [headless mode
+docs](https://crumb.elixpo.com/docs/exec#json) list every field.
 
-Continue a session with `--resume <session_id>` (the id from the `result`
-event or `--json` output), and pick a configured model for one turn with
+Continue a session with `--resume <session_id>` (the id from the `started`
+or `result` event, or `--json` output), and pick a configured model for one turn with
 `--model <provider>/<model>`; neither changes `.crumb/agent.json`.
 
 ### In your editor (Agent Client Protocol)

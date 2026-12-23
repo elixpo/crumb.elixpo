@@ -25,8 +25,8 @@ use crumb_harness::{
 };
 use crumb_harness_cli::{CodingCliLaunch, run_text as run_coding_cli_text};
 use crumb_harness_dsh::{
-    HarnessActivity, HarnessEnvironment, HarnessIdentity, HarnessLaunch, HarnessSupervisor,
-    Notification, RunResult, SupervisorLimits,
+    ActivitySource, HarnessActivity, HarnessEnvironment, HarnessIdentity, HarnessLaunch,
+    HarnessSupervisor, Notification, RunResult, SupervisorLimits,
 };
 use crumb_instance::InstanceStore;
 use crumb_llm::ImageInput;
@@ -354,17 +354,41 @@ impl EventSink for NativeEventBridge<'_> {
             HarnessEvent::ReasoningDelta(text) => Some(HarnessActivity::ReasoningDelta { text }),
             HarnessEvent::ResponseRevised => Some(HarnessActivity::ResponseRevised),
             HarnessEvent::Correction(text) => Some(HarnessActivity::ResponseCorrected { text }),
-            HarnessEvent::ToolRequested { name, detail, .. } => {
-                Some(HarnessActivity::ToolStarted { name, detail })
+            HarnessEvent::ToolRequested { id, name, detail } => {
+                Some(HarnessActivity::ToolStarted {
+                    name,
+                    detail,
+                    id: Some(id),
+                })
             }
-            HarnessEvent::ToolProgress { label, .. } => Some(HarnessActivity::Progress { label }),
-            HarnessEvent::ToolFinished { name, success, .. } => {
-                Some(HarnessActivity::ToolFinished { name, success })
-            }
-            HarnessEvent::ToolOutput { name, content, .. } => Some(HarnessActivity::ToolOutput {
+            HarnessEvent::ToolProgress { id, label, .. } => Some(HarnessActivity::Progress {
+                label,
+                id: Some(id),
+            }),
+            HarnessEvent::ToolFinished {
+                id,
+                name,
+                success,
+                detail,
+                sources,
+            } => Some(HarnessActivity::ToolFinished {
+                name,
+                success,
+                id: Some(id),
+                detail,
+                sources: sources
+                    .into_iter()
+                    .map(|source| ActivitySource {
+                        title: source.title,
+                        url: source.url,
+                    })
+                    .collect(),
+            }),
+            HarnessEvent::ToolOutput { id, name, content } => Some(HarnessActivity::ToolOutput {
                 name,
                 bytes: u64::try_from(content.len()).ok(),
                 content: Some(content),
+                id: Some(id),
             }),
             HarnessEvent::FileChanged {
                 path,
@@ -428,6 +452,14 @@ pub enum PeerTurnStatus {
     Completed,
     RetryableFailure,
     RecoveryRequired,
+}
+
+/// The session and model a turn will use, decided before it runs.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TurnIdentity {
+    pub session_id: String,
+    /// The route as `<provider>/<model>`, when the config selects one.
+    pub model: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1689,6 +1721,35 @@ impl AgentRuntime {
             .map(|turn| turn.request)
     }
 
+    /// Creates the session the next turn will run in, unless one is active,
+    /// and names it with the model the request will use. The stream of
+    /// `crumb exec --stream-json` reports both before the turn starts, so a
+    /// client that loses the process mid-turn can still resume.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the workspace, profile or session journal is
+    /// unavailable.
+    pub fn prepare_turn_identity(
+        &mut self,
+        workspace: &Path,
+        config: &AgentConfig,
+        request: &str,
+    ) -> Result<TurnIdentity> {
+        let workspace = std::fs::canonicalize(workspace)
+            .with_context(|| format!("failed to resolve workspace `{}`", workspace.display()))?;
+        let application = apply_selected_profile(config, &workspace)
+            .context("selected persona profile could not be applied")?;
+        self.ensure_session(&workspace, application.config.mode)?;
+        let session_id = self
+            .active_session_id()
+            .context("agent session is unavailable")?
+            .to_owned();
+        let model = select_request_route(&application.config, request)
+            .map(|route| format!("{}/{}", route.provider, route.model));
+        Ok(TurnIdentity { session_id, model })
+    }
+
     #[must_use]
     pub fn active_session_id(&self) -> Option<&str> {
         self.session.as_ref().map(|session| session.id().as_str())
@@ -2231,6 +2292,7 @@ impl AgentRuntime {
         // The turn has finished already: a display failure must not undo it.
         let _ = on_activity(HarnessActivity::Progress {
             label: "Summarising earlier turns".to_owned(),
+            id: None,
         });
         let summariser = Summariser::for_route(config, route);
         self.compaction_notice = self.compact_conversation(
@@ -2745,11 +2807,19 @@ impl EventSink for PeerEventBridge {
     fn emit(&mut self, event: HarnessEvent) {
         let activity = match event {
             HarnessEvent::TurnStarted => Some(HarnessActivity::RequestAccepted),
-            HarnessEvent::ToolRequested { name, .. } => {
-                Some(HarnessActivity::ToolStarted { name, detail: None })
-            }
+            HarnessEvent::ToolRequested { name, .. } => Some(HarnessActivity::ToolStarted {
+                name,
+                detail: None,
+                id: None,
+            }),
             HarnessEvent::ToolFinished { name, success, .. } => {
-                Some(HarnessActivity::ToolFinished { name, success })
+                Some(HarnessActivity::ToolFinished {
+                    name,
+                    success,
+                    id: None,
+                    detail: None,
+                    sources: Vec::new(),
+                })
             }
             // Peer text, response deltas, tool arguments/output, progress
             // labels, paths, edits, usage, and completion bodies stay inside
@@ -3787,6 +3857,7 @@ fn connect_native_mcp_servers(
     }
     on_activity(HarnessActivity::Progress {
         label: "Connecting MCP servers".to_owned(),
+        id: None,
     })?;
     for diagnostic in crate::register_external_mcp_servers(tools, workspace, config)? {
         on_activity(HarnessActivity::Progress {
@@ -3794,6 +3865,7 @@ fn connect_native_mcp_servers(
                 "MCP {} unavailable · {}",
                 diagnostic.server_id, diagnostic.message
             ),
+            id: None,
         })?;
     }
     Ok(())
@@ -3933,6 +4005,8 @@ mod tests {
             id: "call_1".to_owned(),
             name: "read_file".to_owned(),
             success: true,
+            detail: Some("1 lines".to_owned()),
+            sources: Vec::new(),
         });
         drop(bridge);
 
@@ -3943,10 +4017,14 @@ mod tests {
                 HarnessActivity::ToolStarted {
                     name: "read_file".to_owned(),
                     detail: None,
+                    id: None,
                 },
                 HarnessActivity::ToolFinished {
                     name: "read_file".to_owned(),
                     success: true,
+                    id: None,
+                    detail: None,
+                    sources: Vec::new(),
                 },
             ]
         );
@@ -4398,7 +4476,8 @@ mod tests {
         assert_eq!(
             activities,
             vec![HarnessActivity::Progress {
-                label: "Koi · Reading · read_file".to_owned()
+                label: "Koi · Reading · read_file".to_owned(),
+                id: Some("call-1".to_owned()),
             }]
         );
     }
@@ -4425,6 +4504,7 @@ mod tests {
                 name: "run_shell".to_owned(),
                 bytes: Some(17),
                 content: Some("folder-a\nfolder-b".to_owned()),
+                id: Some("call-1".to_owned()),
             }]
         );
     }

@@ -1155,7 +1155,7 @@ impl ToolCalls {
                     &format!("\n\n**Corrected answer:**\n\n{text}"),
                 )]
             }
-            HarnessActivity::ToolStarted { name, detail } => {
+            HarnessActivity::ToolStarted { name, detail, .. } => {
                 let (id, kind) = match Self::take(&mut self.announced, name) {
                     Some(id) => (id, "tool_call_update"),
                     None => (self.new_id(), "tool_call"),
@@ -1193,7 +1193,7 @@ impl ToolCalls {
                     })]
                 })
                 .unwrap_or_default(),
-            HarnessActivity::ToolFinished { name, success } => Self::take(&mut self.open, name)
+            HarnessActivity::ToolFinished { name, success, .. } => Self::take(&mut self.open, name)
                 .map(|id| {
                     if self.finished.len() == FINISHED_CALLS {
                         self.finished.pop_front();
@@ -2056,15 +2056,20 @@ mod tests {
                 TurnSignal::Activity(HarnessActivity::ToolStarted {
                     name: "read_file".to_owned(),
                     detail: Some("src/lib.rs".to_owned()),
+                    id: None,
                 }),
                 TurnSignal::Activity(HarnessActivity::ToolOutput {
                     name: "read_file".to_owned(),
                     bytes: Some(5),
                     content: Some("hello".to_owned()),
+                    id: None,
                 }),
                 TurnSignal::Activity(HarnessActivity::ToolFinished {
                     name: "read_file".to_owned(),
                     success: true,
+                    id: None,
+                    detail: None,
+                    sources: Vec::new(),
                 }),
                 TurnSignal::Activity(HarnessActivity::ResponseDelta {
                     text: "done".to_owned(),
@@ -2426,12 +2431,16 @@ mod tests {
         let started = tools.updates(&HarnessActivity::ToolStarted {
             name: "run_command".to_owned(),
             detail: None,
+            id: None,
         });
         assert_eq!(started[0]["sessionUpdate"], "tool_call_update");
         assert_eq!(started[0]["toolCallId"], asked["toolCallId"]);
         let finished = tools.updates(&HarnessActivity::ToolFinished {
             name: "run_command".to_owned(),
             success: false,
+            id: None,
+            detail: None,
+            sources: Vec::new(),
         });
         assert_eq!(finished[0]["toolCallId"], asked["toolCallId"]);
         assert_eq!(finished[0]["status"], "failed");
@@ -2440,20 +2449,26 @@ mod tests {
             name: "run_shell".to_owned(),
             bytes: Some(7),
             content: Some("acp-ok\n".to_owned()),
+            id: None,
         });
         assert!(output.is_empty(), "no run_shell call was made");
         tools.updates(&HarnessActivity::ToolStarted {
             name: "run_shell".to_owned(),
             detail: None,
+            id: None,
         });
         let shell = tools.updates(&HarnessActivity::ToolFinished {
             name: "run_shell".to_owned(),
             success: true,
+            id: None,
+            detail: None,
+            sources: Vec::new(),
         });
         let output = tools.updates(&HarnessActivity::ToolOutput {
             name: "run_shell".to_owned(),
             bytes: Some(7),
             content: Some("acp-ok\n".to_owned()),
+            id: None,
         });
         assert_eq!(output[0]["toolCallId"], shell[0]["toolCallId"]);
         assert_eq!(output[0]["content"][0]["content"]["text"], "acp-ok\n");
@@ -2758,17 +2773,22 @@ mod tests {
         let started = tools.updates(&HarnessActivity::ToolStarted {
             name: "write_file".to_owned(),
             detail: Some("notes.txt".to_owned()),
+            id: None,
         });
         assert_eq!(started[0]["sessionUpdate"], "tool_call");
         assert_eq!(started[0]["kind"], "edit");
         tools.updates(&HarnessActivity::ToolFinished {
             name: "write_file".to_owned(),
             success: true,
+            id: None,
+            detail: None,
+            sources: Vec::new(),
         });
         let shown = tools.updates(&HarnessActivity::ToolOutput {
             name: "write_file".to_owned(),
             bytes: None,
             content: Some(output.clone()),
+            id: None,
         });
         let path = cwd.join("notes.txt").display().to_string();
         assert_eq!(
