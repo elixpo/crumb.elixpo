@@ -1759,8 +1759,6 @@ impl AgentRuntime {
         )
     }
 
-    /// Returns provider-reported input and output tokens for the active session.
-    #[must_use]
     /// When the prompt cache written by the latest native turn goes cold,
     /// if that turn's model caches prompts.
     #[must_use]
@@ -1785,6 +1783,8 @@ impl AgentRuntime {
             .map(|lifetime| Instant::now() + lifetime);
     }
 
+    /// Returns provider-reported input and output tokens for the active session.
+    #[must_use]
     pub const fn provider_token_usage(&self) -> (u64, u64, u64) {
         (
             self.provider_input_tokens,
