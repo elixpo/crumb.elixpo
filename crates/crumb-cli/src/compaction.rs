@@ -230,6 +230,16 @@ pub(crate) fn summarise(
     request: ChatRequest,
     timeout: Duration,
 ) -> Option<String> {
+    request_text(provider, request, timeout).and_then(|text| clean_summary(&text))
+}
+
+/// Like [`summarise`], but returns the model's text as written, without
+/// redaction or shortening, for callers that refuse secrets instead.
+pub(crate) fn request_text(
+    provider: Arc<dyn LlmProvider>,
+    request: ChatRequest,
+    timeout: Duration,
+) -> Option<String> {
     let (sender, receiver) = mpsc::channel();
     std::thread::Builder::new()
         .name("crumb-compact".to_owned())
@@ -261,7 +271,6 @@ pub(crate) fn summarise(
         .recv_timeout(timeout.saturating_add(Duration::from_secs(1)))
         .ok()
         .flatten()
-        .and_then(|text| clean_summary(&text))
 }
 
 /// Redacts and bounds a model-written summary; blank answers are rejected.
