@@ -489,7 +489,7 @@ mod tests {
             .map(|style| style.name.as_str())
             .collect::<Vec<_>>();
         assert_eq!(names, ["default", "concise", "explanatory"]);
-        assert!(catalog.notices.is_empty());
+        assert_eq!(catalog.notices, Vec::<String>::new());
     }
 
     #[test]
