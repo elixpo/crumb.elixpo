@@ -127,6 +127,7 @@ mod mcp_command;
 mod mcp_panel;
 mod memory_recall;
 mod memory_serve;
+mod memory_command;
 mod next_reply;
 mod next_reply_model;
 mod notify;
@@ -309,6 +310,8 @@ Usage:
                                 Manage remote MCP servers and their sign-ins
   crumb memory serve [--scope read|propose]
                                 Serve Crumb memory to other agents over MCP (stdio)
+  crumb memory export [--target agents|claude] [--dry-run]
+                                Write project memory into AGENTS.md or CLAUDE.md
   crumb review export <id|all>  Export edit checkpoints for review
   crumb session export <id> [-o <file>] [--force]
                                 Save a session to one file
@@ -401,7 +404,7 @@ const COMMAND_USAGE: &[(&str, &str)] = &[
     ),
     ("jobs", "usage: crumb jobs list|tick|run <id>"),
     ("mcp", mcp_command::USAGE),
-    ("memory", memory_serve::USAGE),
+    ("memory", memory_command::USAGE),
     ("review", "usage: crumb review export <id|all>"),
     ("session", session_file::USAGE),
 ];
@@ -483,6 +486,10 @@ fn run_command_line_action() -> Result<bool> {
     }
     if let Some(command) = mcp_command::parse(&arguments)? {
         mcp_command::run(command, &current_process_dir()?, &mut io::stdout().lock())?;
+        return Ok(true);
+    }
+    if let Some(command) = memory_command::parse(&arguments)? {
+        memory_command::run(command, &current_process_dir()?, &mut io::stdout().lock())?;
         return Ok(true);
     }
     if let [group, shell] = arguments.as_slice()
@@ -17773,6 +17780,7 @@ mod tests {
             "crumb acp",
             "crumb mcp serve",
             "crumb memory serve",
+            "crumb memory export",
             "crumb review export",
             "crumb session export",
             "crumb session import",
@@ -17816,6 +17824,7 @@ mod tests {
         );
         assert_eq!(error(&["review"]), "usage: crumb review export <id|all>");
         assert_eq!(error(&["mcp"]), super::mcp_command::USAGE);
+        assert_eq!(error(&["memory"]), super::memory_command::USAGE);
         assert_eq!(
             error(&["--resume", "a", "b"]),
             "usage: crumb --resume <session-id>"

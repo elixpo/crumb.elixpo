@@ -28,16 +28,21 @@
 //!
 //! Turns read the store through [`TurnMemory`]: a small index of summaries
 //! in each turn and bodies on demand, under fixed byte budgets.
+//! [`EntryStore::plan_export`] renders a project's active rules, decisions
+//! and facts as a fenced section of `AGENTS.md` or `CLAUDE.md`.
 //!
 //! The pre-v2.5 stores (`MemorySet`) are not changed by this module; see
 //! [`EntryStore::migrate_memory_set`].
 
 mod entry;
+mod export;
 mod index;
 mod migrate;
 mod project;
 mod reading;
 
+#[cfg(test)]
+mod export_tests;
 #[cfg(test)]
 mod reading_tests;
 #[cfg(test)]
@@ -59,6 +64,10 @@ use tempfile::Builder;
 pub use entry::{
     Entry, EntryDraft, EntryScope, EntryStatus, EntryType, MAX_BODY_BYTES, MAX_SUMMARY_CHARS,
     Provenance, Surface, Writer, ensure_no_secrets, is_valid_entry_id, validate_entry,
+};
+pub use export::{
+    EXPORT_BEGIN_MARKER, EXPORT_END_MARKER, EXPORTED_TYPES, ExportDigest, ExportPlan, ExportTarget,
+    MAX_EXPORT_BYTES, export_root, has_export_block, render_digest, splice_block, unified_diff,
 };
 pub use index::{IndexEntry, MemoryIndex};
 pub use migrate::{LegacySource, MigrationReport};
