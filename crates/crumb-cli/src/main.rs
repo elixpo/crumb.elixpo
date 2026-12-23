@@ -104,6 +104,7 @@ mod agent_runtime;
 mod agent_tool;
 mod bundled_skills;
 mod choice_dialog;
+mod clear_command;
 mod compaction;
 mod completion;
 mod composer_artifacts;
@@ -1723,6 +1724,11 @@ fn handle_repl_event(
         {
             compaction::run_command(&command, context)?;
             Ok(None)
+        }
+        InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
+            if clear_command::is_clear(&command) =>
+        {
+            clear_command::run(&command, context).map(|()| None)
         }
         InputEvent::BuiltIn(BuiltInCommand::Reserved(command)) if command == "/rewind" => {
             rewind::handle_rewind_command(context)?;
@@ -6419,6 +6425,19 @@ impl SteeringInput {
         Ok(SteeringInputAction::Continue)
     }
 
+    /// Refuses `/clear` typed while a turn runs or is paused, so it is not
+    /// sent to the model as a follow-up. Returns whether it did.
+    fn refuse_clear(&mut self, input: &str, writer: &mut dyn Write) -> Result<bool> {
+        let Some(reply) = clear_command::busy_reply(input) else {
+            return Ok(false);
+        };
+        self.line.clear();
+        self.clear_line(writer)?;
+        self.note(writer, format_args!("{reply}"))?;
+        writer.flush()?;
+        Ok(true)
+    }
+
     /// A cancelled turn that is still running after [`CANCEL_GRACE`].
     fn cancel_overdue(&self) -> bool {
         self.cancel_requested
@@ -6473,6 +6492,9 @@ impl SteeringInput {
         if input.is_empty() {
             self.line.clear();
             self.clear_line(writer)?;
+            return Ok(SteeringInputAction::Continue);
+        }
+        if self.refuse_clear(&input, writer)? {
             return Ok(SteeringInputAction::Continue);
         }
         if input == "/cancel" {
@@ -6823,6 +6845,9 @@ impl SteeringInput {
         let input = self.line.take().trim().to_owned();
         if input.is_empty() {
             self.clear_line(writer)?;
+            return Ok(None);
+        }
+        if self.refuse_clear(&input, writer)? {
             return Ok(None);
         }
         let submission = parse_paused_submission(&input, requested_action);
@@ -7578,6 +7603,7 @@ const HELP_GROUPS: &[(&str, &[&str])] = &[
             "/cost",
             "/copy",
             "/export",
+            "/clear",
         ],
     ),
     (
@@ -17535,6 +17561,34 @@ mod tests {
 
         assert!(!gesture.register_interrupt_at(started));
         assert!(gesture.register_interrupt_at(started + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn clear_is_refused_while_a_turn_is_paused_and_never_reaches_the_model() {
+        let terminal = super::AgentTerminal {
+            interactive: false,
+            fullscreen: false,
+            transcript: Arc::new(Mutex::new(TranscriptState::default())),
+            header_rows: 0,
+            cwd: PathBuf::from("."),
+            platform: crumb_platform::Platform::current(),
+            last_exit_code: None,
+        };
+        let renderer = Renderer::new(UiSettings::from_environment(false));
+        let mut input = super::SteeringInput::new(renderer, 1_024, &terminal);
+        let mut steering = crumb_agent::SteeringQueue::new(4, 1_024).expect("steering queue");
+        let mut output = Vec::new();
+        assert!(input.line.insert_paste("/clear"));
+
+        let action = input
+            .submit_while_paused(SteeringAction::Steer, &mut steering, &mut output)
+            .expect("submission handled");
+
+        assert!(action.is_none(), "the paused turn keeps waiting");
+        assert!(steering.is_empty(), "/clear is not queued for the model");
+        assert!(input.line.is_empty());
+        let output = String::from_utf8_lossy(&output);
+        assert!(output.contains("Esc"), "{output}");
     }
 
     #[test]
