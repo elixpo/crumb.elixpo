@@ -503,10 +503,9 @@ fn the_catalogue_uses_capabilities_and_falls_back_for_packs() {
     config.validate().expect("the provider is valid");
 
     assert!(catalogue::parse(b"not json").is_err());
-    assert!(
-        catalogue::parse(br#"{"data":[]}"#)
-            .expect("empty")
-            .is_empty()
+    assert_eq!(
+        catalogue::parse(br#"{"data":[]}"#).expect("empty"),
+        Vec::<catalogue::Entry>::new()
     );
 }
 

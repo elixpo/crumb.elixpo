@@ -701,7 +701,9 @@ impl Account {
             self.name.as_deref().unwrap_or("your chat.elixpo account")
         );
         if let Some(plan) = &self.plan {
-            line.push_str(&format!(" · {plan} plan"));
+            line.push_str(" · ");
+            line.push_str(plan);
+            line.push_str(" plan");
         }
         line
     }
