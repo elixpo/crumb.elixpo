@@ -27,7 +27,7 @@ pub fn sanitize(text: &str) -> String {
     text.replace("\r\n", "\n")
         .chars()
         .filter(|character| {
-            !(character.is_control() && !matches!(character, '\n' | '\t')) && !hidden(*character)
+            (matches!(character, '\n' | '\t') || !character.is_control()) && !hidden(*character)
         })
         .collect()
 }

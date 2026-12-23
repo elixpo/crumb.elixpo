@@ -268,7 +268,7 @@ fn write_secret_file(path: &Path, secret: &str) -> Result<()> {
 mod tests {
     use serde_json::{Value, json};
 
-    use super::{read_section, write_key, write_secret_file};
+    use super::{read_section, write_key};
 
     #[test]
     fn settings_keep_other_keys() {
@@ -298,6 +298,8 @@ mod tests {
     #[test]
     fn token_file_is_owner_only() {
         use std::os::unix::fs::PermissionsExt;
+
+        use super::write_secret_file;
         let directory = tempfile::tempdir().expect("temporary directory");
         let path = directory.path().join("discord").join("bot-token");
         write_secret_file(&path, "abc").expect("write");

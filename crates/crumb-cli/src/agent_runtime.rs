@@ -3809,10 +3809,10 @@ mod tests {
     use super::{
         AgentRuntime, MAX_REQUEST_IMAGES, NativeEventBridge, PeerEventBridge, PeerInspectionKind,
         PeerInspectionPart, ResumeContinuity, SessionRuntimeKey, SessionRuntimeState,
-        apply_profile_effort, apply_profile_model, apply_profile_selection, apply_profile_skills,
-        attach_profile_context, attach_skill_context, load_enabled_skill_context,
-        load_request_images, peer_task_state_label, request_needs_coder, select_request_route,
-        short_peer_digest, validate_skill_path,
+        UnattendedTurn, apply_profile_effort, apply_profile_model, apply_profile_selection,
+        apply_profile_skills, attach_profile_context, attach_skill_context,
+        load_enabled_skill_context, load_request_images, peer_task_state_label,
+        request_needs_coder, select_request_route, short_peer_digest, validate_skill_path,
     };
 
     #[test]
