@@ -713,10 +713,9 @@ mod tests {
         assert_eq!(unconfined.len(), 2);
         assert!(unconfined[0].contains("unconfined"));
         assert!(unconfined[1].contains("NOT enforced"));
-        assert!(
-            confinement(true, true, NotRequested)
-                .notes("linux")
-                .is_empty()
+        assert_eq!(
+            confinement(true, true, NotRequested).notes("linux"),
+            Vec::<String>::new()
         );
         assert_eq!(confinement(false, true, Enforced).notes("linux").len(), 1);
     }
