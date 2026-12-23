@@ -126,6 +126,7 @@ mod notify;
 mod output_styles;
 mod permission_mode;
 mod post_edit_check;
+mod pr_comments;
 mod project_instructions;
 mod provider_discovery;
 mod provider_projection;
@@ -1678,6 +1679,7 @@ fn is_standalone_command(command: &str) -> bool {
         || is_command(command, "/style")
         || copy_command::parse(command).is_some()
         || export_command::parse(command).is_some()
+        || pr_comments::matches(command)
 }
 
 fn run_standalone_command(command: &str, context: &mut InputContext<'_>) -> Result<()> {
@@ -1689,6 +1691,8 @@ fn run_standalone_command(command: &str, context: &mut InputContext<'_>) -> Resu
         output_styles::run_command(command, context.cwd, context.writer)
     } else if export_command::parse(command).is_some() {
         export_command::run(command, context)
+    } else if pr_comments::matches(command) {
+        pr_comments::run(command, context)
     } else {
         copy_command::run(command, context)
     }
@@ -7618,6 +7622,7 @@ const HELP_GROUPS: &[(&str, &[&str])] = &[
             "/export",
             "/clear",
             "/style",
+            "/pr-comments",
         ],
     ),
     (

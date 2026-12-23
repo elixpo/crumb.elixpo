@@ -558,6 +558,8 @@ pub struct AgentRuntime {
     background: Option<(SessionId, crumb_tools::BackgroundJobs)>,
     /// Interrupted request, open tasks, and jobs for the first turn after a resume.
     resume_brief: Option<String>,
+    /// Untrusted outside material, such as PR review threads, for the next request.
+    pending_brief: Option<String>,
     /// Helper agents of this runtime, for the agent map.
     team: crumb_harness::TeamRegistry,
     /// The active session's background jobs, readable while a turn runs.
@@ -1024,6 +1026,7 @@ impl AgentRuntime {
             peer: None,
             background: None,
             resume_brief: None,
+            pending_brief: None,
             team: crumb_harness::TeamRegistry::default(),
             jobs_slot: std::sync::Arc::default(),
             turn_checkpoints: crumb_tools::TurnCheckpoints::default(),
@@ -1762,6 +1765,38 @@ impl AgentRuntime {
         attach_session_context(&session_root(&workspace), session.id().as_str(), attachment)
     }
 
+    /// Rewrites the active session's task list with `update`, starting a
+    /// session when none is open, and returns the saved list.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the workspace cannot be resolved, a session
+    /// cannot start, or the task file cannot be written.
+    pub fn update_session_tasks(
+        &mut self,
+        workspace: &Path,
+        mode: AgentMode,
+        update: impl FnOnce(Vec<crumb_agent::Task>) -> Vec<crumb_agent::Task>,
+    ) -> Result<Vec<crumb_agent::Task>> {
+        let workspace = std::fs::canonicalize(workspace)
+            .with_context(|| format!("failed to resolve workspace `{}`", workspace.display()))?;
+        self.ensure_session(&workspace, mode)?;
+        let session = self
+            .session
+            .as_ref()
+            .context("agent session is unavailable")?;
+        let board = session_task_board(&workspace, session.id().as_str());
+        let tasks = update(board.tasks());
+        board.replace(tasks.clone())?;
+        Ok(tasks)
+    }
+
+    /// Queues `brief` in front of the next agent request, replacing any brief
+    /// not yet sent. The caller marks outside text in it as untrusted.
+    pub fn queue_pending_brief(&mut self, brief: String) {
+        self.pending_brief = Some(brief);
+    }
+
     /// Removes one typed context reference from the active session.
     pub fn detach_context(
         &mut self,
@@ -1994,6 +2029,10 @@ impl AgentRuntime {
     }
 
     fn attach_review_notes(&mut self, request: String) -> String {
+        let request = match self.pending_brief.take() {
+            Some(brief) => format!("{brief}\n\nUser request:\n{request}"),
+            None => request,
+        };
         if self.review_notes.is_empty() {
             return request;
         }
@@ -4143,6 +4182,7 @@ mod tests {
             peer: None,
             background: None,
             resume_brief: None,
+            pending_brief: None,
             team: crumb_harness::TeamRegistry::default(),
             jobs_slot: std::sync::Arc::default(),
             turn_checkpoints: crumb_tools::TurnCheckpoints::default(),

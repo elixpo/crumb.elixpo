@@ -364,6 +364,14 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         description: "print checkpoint metadata as JSON",
     },
     SlashCommand {
+        usage: "/pr-comments",
+        description: "gather a PR's open review threads into tasks",
+    },
+    SlashCommand {
+        usage: "/pr-comments --fix",
+        description: "gather review threads and start working through them",
+    },
+    SlashCommand {
         usage: "/jobs",
         description: "list local agent jobs",
     },
