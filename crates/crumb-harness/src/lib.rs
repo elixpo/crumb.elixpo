@@ -21,6 +21,7 @@ use tokio::time::Instant;
 mod custom_agents;
 mod parallel;
 mod team;
+mod tool_report;
 mod worktree;
 
 pub use custom_agents::{
@@ -31,6 +32,7 @@ pub use parallel::{
     register_parallel_agent_tool, team_progress_label,
 };
 pub use team::{HelperState, HelperStatus, TeamRegistry};
+pub use tool_report::ToolSource;
 
 /// Hard limits applied to one user turn and its model/tool rounds.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -118,6 +120,10 @@ pub enum HarnessEvent {
         id: String,
         name: String,
         success: bool,
+        /// A short summary such as `exit 1` or `12 lines`. Never tool output.
+        detail: Option<String>,
+        /// Pages a web tool used, reported before the call finishes.
+        sources: Vec<ToolSource>,
     },
     ToolOutput {
         id: String,
@@ -1165,6 +1171,8 @@ impl NativeHarness {
             id,
             name: VERIFY_TOOL_NAME.to_owned(),
             success: failure.is_none(),
+            detail: None,
+            sources: Vec::new(),
         });
         failure.map(|output| verification_message(&label, &output))
     }
@@ -1298,16 +1306,7 @@ impl NativeHarness {
             // A mistyped tool name or malformed arguments are the model's
             // error to fix, so report them back instead of ending the turn.
             Err(error) => {
-                sink.emit(HarnessEvent::ToolRequested {
-                    id: call.id.clone(),
-                    name: call.name.clone(),
-                    detail: None,
-                });
-                sink.emit(HarnessEvent::ToolFinished {
-                    id: call.id.clone(),
-                    name: call.name.clone(),
-                    success: false,
-                });
+                emit_invalid_call(sink, call);
                 return Ok(ExecutedTool {
                     content: invalid_tool_call_message(tools, &call.name, &error.to_string()),
                     structured: None,
@@ -1357,6 +1356,7 @@ impl NativeHarness {
         // Time spent waiting for the user's approval is not agent work.
         let approval_wait = approvals.waited();
         ensure_active(cancellation, deadline + approval_wait)?;
+        let (detail, sources) = tool_report::finish_report(&call.name, &result);
         let (mut content, structured, success) = match result {
             Ok(output) => (output.text, output.structured, !output.is_error),
             Err(error) if error.kind == ToolCallErrorKind::Cancelled => {
@@ -1377,6 +1377,8 @@ impl NativeHarness {
             id: call.id.clone(),
             name: call.name.clone(),
             success,
+            detail,
+            sources,
         });
         Ok(ExecutedTool {
             content,
@@ -1413,6 +1415,8 @@ impl NativeHarness {
             id: call.id.clone(),
             name: call.name.clone(),
             success: false,
+            detail: Some("blocked by hook".to_owned()),
+            sources: Vec::new(),
         });
         Ok(Some(ExecutedTool {
             content,
@@ -2590,6 +2594,23 @@ fn record_usage(total: &mut TokenUsage, round: TokenUsage) {
         .cached_input_tokens
         .saturating_add(round.cached_input_tokens);
     total.output_tokens = total.output_tokens.saturating_add(round.output_tokens);
+}
+
+/// Reports a call that could not run because its name or arguments were
+/// invalid.
+fn emit_invalid_call(sink: &mut dyn EventSink, call: &ToolCall) {
+    sink.emit(HarnessEvent::ToolRequested {
+        id: call.id.clone(),
+        name: call.name.clone(),
+        detail: None,
+    });
+    sink.emit(HarnessEvent::ToolFinished {
+        id: call.id.clone(),
+        name: call.name.clone(),
+        success: false,
+        detail: Some("invalid call".to_owned()),
+        sources: Vec::new(),
+    });
 }
 
 fn emit_tool_output(sink: &mut dyn EventSink, call: &ToolCall, result: &ExecutedTool) {

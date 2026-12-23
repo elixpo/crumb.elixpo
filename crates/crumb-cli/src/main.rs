@@ -745,7 +745,7 @@ fn stream_event(event: &HarnessActivity) -> serde_json::Value {
             "output_tokens": output_tokens,
         }),
         HarnessActivity::Status { state } => json!({"type": "status", "state": state}),
-        HarnessActivity::ToolStarted { name, detail } => {
+        HarnessActivity::ToolStarted { name, detail, .. } => {
             json!({"type": "tool_started", "name": name, "detail": detail})
         }
         HarnessActivity::ApprovalRequired { name } => {
@@ -754,7 +754,7 @@ fn stream_event(event: &HarnessActivity) -> serde_json::Value {
         HarnessActivity::ToolOutput { name, bytes, .. } => {
             json!({"type": "tool_output", "name": name, "bytes": bytes})
         }
-        HarnessActivity::ToolFinished { name, success } => {
+        HarnessActivity::ToolFinished { name, success, .. } => {
             json!({"type": "tool_finished", "name": name, "success": success})
         }
         HarnessActivity::FileChanged {
@@ -770,7 +770,7 @@ fn stream_event(event: &HarnessActivity) -> serde_json::Value {
         HarnessActivity::Completed { reason } => json!({"type": "completed", "reason": reason}),
         HarnessActivity::Failed { reason } => json!({"type": "failed", "reason": reason}),
         HarnessActivity::Cancelled => json!({"type": "cancelled"}),
-        HarnessActivity::Progress { label } => json!({"type": "progress", "label": label}),
+        HarnessActivity::Progress { label, .. } => json!({"type": "progress", "label": label}),
     }
 }
 
@@ -821,18 +821,18 @@ impl ExecProgress {
                 self.end_line(writer)?;
                 writeln!(writer, "\nCorrected answer:\n{text}")?;
             }
-            HarnessActivity::ToolStarted { name, detail } if self.targets.show_steps => {
+            HarnessActivity::ToolStarted { name, detail, .. } if self.targets.show_steps => {
                 self.end_line(writer)?;
                 eprintln!("  → {}", visible_tool_activity(name, detail.as_deref()));
             }
-            HarnessActivity::ToolFinished { name, success } if self.targets.show_steps => {
+            HarnessActivity::ToolFinished { name, success, .. } if self.targets.show_steps => {
                 eprintln!("  {} {name}", if *success { "✓" } else { "✗" });
             }
             HarnessActivity::ResponseRevised if self.targets.show_steps => {
                 self.end_line(writer)?;
                 eprintln!("  ↻ revising the draft against the tool results");
             }
-            HarnessActivity::Progress { label } if self.targets.show_steps => {
+            HarnessActivity::Progress { label, .. } if self.targets.show_steps => {
                 eprintln!("  · {label}");
             }
             _ => {}
@@ -4711,7 +4711,7 @@ impl Drop for ActiveAgentsGuard {
 
 fn record_agent_activity(event: &HarnessActivity) {
     match event {
-        HarnessActivity::Progress { label } => {
+        HarnessActivity::Progress { label, .. } => {
             if let Some((active, _)) = crumb_harness::parse_team_progress(label) {
                 ACTIVE_AGENTS.store(1 + active, Ordering::Relaxed);
             }
@@ -5184,7 +5184,7 @@ fn render_observed_activity(
             )?;
         }
     } else if terminal.fullscreen
-        && let HarnessActivity::ToolFinished { name, success } = event
+        && let HarnessActivity::ToolFinished { name, success, .. } = event
     {
         render_fullscreen_finished_tool(
             (name, *success),
@@ -6819,7 +6819,7 @@ fn harness_activity_label(activity: &HarnessActivity) -> String {
         HarnessActivity::ToolStarted { name, .. } if name == "spawn_agents" => {
             "coordinating parallel agent team".to_owned()
         }
-        HarnessActivity::ToolStarted { name, detail } => {
+        HarnessActivity::ToolStarted { name, detail, .. } => {
             visible_tool_activity(name, detail.as_deref())
         }
         HarnessActivity::ApprovalRequired { name } if name == "spawn_agents" => {
@@ -6830,7 +6830,7 @@ fn harness_activity_label(activity: &HarnessActivity) -> String {
             || format!("tool output · {name}"),
             |bytes| format!("tool output · {name} · {bytes} bytes"),
         ),
-        HarnessActivity::ToolFinished { name, success } => format!(
+        HarnessActivity::ToolFinished { name, success, .. } => format!(
             "tool {} · {name}",
             if *success { "completed" } else { "failed" }
         ),
@@ -6842,7 +6842,7 @@ fn harness_activity_label(activity: &HarnessActivity) -> String {
         HarnessActivity::Completed { reason } => format!("completed · {reason}"),
         HarnessActivity::Failed { reason } => format!("failed · {reason}"),
         HarnessActivity::Cancelled => "cancelled".to_owned(),
-        HarnessActivity::Progress { label } => label.clone(),
+        HarnessActivity::Progress { label, .. } => label.clone(),
     }
 }
 
@@ -6859,7 +6859,7 @@ fn render_harness_activity(
         return Ok(());
     }
     match activity {
-        HarnessActivity::ToolStarted { name, detail } => render_tool_started(
+        HarnessActivity::ToolStarted { name, detail, .. } => render_tool_started(
             name,
             detail.as_deref(),
             indicator,
@@ -6879,6 +6879,7 @@ fn render_harness_activity(
             name,
             bytes,
             content,
+            ..
         } => render_tool_output_activity(
             (name, *bytes, content.as_deref()),
             indicator,
@@ -6886,7 +6887,7 @@ fn render_harness_activity(
             writer,
             fullscreen,
         )?,
-        HarnessActivity::ToolFinished { name, success } => {
+        HarnessActivity::ToolFinished { name, success, .. } => {
             render_finished_tool(
                 name, *success, indicator, state, renderer, writer, fullscreen,
             )?;
@@ -6923,7 +6924,7 @@ fn render_harness_activity(
                 replace_activity(indicator, renderer, "Thinking", fullscreen);
             }
         }
-        HarnessActivity::Progress { label } => {
+        HarnessActivity::Progress { label, .. } => {
             replace_activity(indicator, renderer, label, fullscreen);
         }
         HarnessActivity::Status { state } => {
@@ -8711,7 +8712,7 @@ fn render_peer_turn_activity(
         HarnessActivity::ToolStarted { name, .. } => {
             (format!("{remote} · {name}"), PeerActivityState::Exchanging)
         }
-        HarnessActivity::ToolFinished { name, success } => {
+        HarnessActivity::ToolFinished { name, success, .. } => {
             let result = if success { "completed" } else { "failed" };
             (
                 format!("{remote} · {name} {result}"),
@@ -16853,6 +16854,7 @@ mod tests {
             name: "run_command".to_owned(),
             bytes: Some(42),
             content: Some("TOKEN=secret".to_owned()),
+            id: None,
         });
         assert_eq!(
             output,
