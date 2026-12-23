@@ -23,6 +23,7 @@ reason to standard error and exits with a non-zero status.
 | [`crumb memory import`](#crumb-memory-import) | Propose memories from `CLAUDE.md`, `AGENTS.md`, Cursor and Windsurf rules |
 | [`crumb provider add`](#crumb-provider-add) | Set up a model that runs on this machine |
 | [`crumb connectors detect`](#crumb-connectors-detect) | Recommend Crumb setup for the coding agents on this machine |
+| [`crumb discord`](#crumb-discord) | Run Crumb as your own Discord bot |
 | [`crumb review export`](#crumb-review-export) | Export edit checkpoints as JSON |
 | [`crumb session export`, `import`](#crumb-session-export-import) | Move a session to another machine as one file |
 | [`crumb --teleport`](#crumb---teleport) | Continue a chat.elixpo session by id, or import a session file from a file, standard input or an HTTPS link |
@@ -347,6 +348,61 @@ read any file, or send anything over the network.
 The recommendations come from `crumb.elixpo/lib/agent-recommendations.json`,
 which the connectors page uses too. See
 [Use Crumb with other agents](https://crumb.elixpo.com/docs/other-agents).
+
+## `crumb discord`
+
+Runs Crumb as your own Discord bot. You create the Discord application and
+Crumb holds the connection; nothing is hosted for you. See
+[Crumb on Discord](../guides/discord.md) and the
+[`.crumb/discord.json` reference](../guides/discord-config.md).
+
+```bash
+crumb discord setup
+crumb discord login
+crumb discord logout
+crumb discord status
+crumb discord init [--force] [--owner ID] [--server ID] [--channel ID]
+crumb discord serve [--background]
+crumb discord drafts
+crumb discord draft ID
+crumb discord approve ID
+crumb discord reject ID
+```
+
+- `setup` walks through creating the application, its token, the Message
+  Content intent and the invite, and opens the Developer Portal.
+- `login` asks for the bot token without showing it (or reads it from
+  standard input), checks it with Discord, stores it in the system keyring (or
+  `~/.crumb/discord/bot-token`, mode 0600, where there is no keyring) and
+  prints the invite link. `logout` removes the token.
+- `status` shows whether a token is stored and valid, the bot's servers,
+  whether Message Content looks enabled, and the state of
+  `.crumb/discord.json`: what it allows, the active rules, each digest's next
+  run and the drafts waiting, or the error that keeps the bot idle.
+- `init` writes a starter `.crumb/discord.json` in the current folder from the
+  template. `--owner`, `--server` and `--channel` fill in the ids (17 to 20
+  digits); `--force` replaces an existing file and keeps it as
+  `discord.json.bak`.
+- `serve` runs the bot in the foreground for the current folder's project:
+  mentions, DMs, `/ask`, `/summarize`, draft buttons, rules and digests. It
+  logs ids only, never message text. Ctrl+C stops it. It exits non-zero when
+  Discord refuses the token or the intents. `serve --background` instead lets
+  the interactive terminal run the bot as a background job each time it
+  starts.
+- `drafts` lists the drafts waiting for you, `draft ID` shows one,
+  `approve ID` posts it and `reject ID` discards it.
+
+Inside the terminal:
+
+```text
+/discord [status|on|off|recent|drafts|draft ID|approve ID|reject ID]
+```
+
+`/discord` (or `/discord status`) shows the same status plus the background
+job. `/discord on` and `/discord off` start and stop the job (and set
+`discord.autostart` in `~/.crumb/settings.json`). `/discord recent` lists the
+last mentions and DMs. The draft commands work as above.
+`CRUMB_DISCORD=0` keeps the job off for one session.
 
 ## `crumb review export`
 

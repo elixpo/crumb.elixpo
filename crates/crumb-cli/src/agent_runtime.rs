@@ -643,6 +643,27 @@ pub struct AgentRuntime {
     memory: crate::memory_proposals::SessionMemory,
     /// Set for research loop turns: fixed approvals and scoped tools.
     research: Option<Arc<crate::research::ResearchPolicy>>,
+    /// Set for unattended turns (Discord): their tools, approvals and
+    /// context. Such a runtime keeps its own interrupt slot, so Ctrl-C in the
+    /// terminal never cancels it.
+    unattended: Option<UnattendedTurn>,
+}
+
+/// Narrows a turn's final tool set after every registration.
+pub(crate) type ToolFilter = Arc<dyn Fn(&ToolHost) -> ToolHost + Send + Sync>;
+
+/// How an unattended turn (a Discord mention, command or rule) differs from
+/// a terminal turn.
+#[derive(Clone)]
+pub(crate) struct UnattendedTurn {
+    /// Narrows the tools after every registration, helpers included.
+    pub(crate) filter: ToolFilter,
+    /// Used as is: no session permission mode and no interactive prompt is
+    /// put in front of it, so its denial message reaches the model.
+    pub(crate) approvals: Arc<dyn ApprovalBroker>,
+    /// Whether the owner's memory, persona and skills, and the project
+    /// memory, are part of the turn.
+    pub(crate) personal_context: bool,
 }
 
 /// Live state behind the agent map, safe to read from the terminal thread
@@ -1122,6 +1143,7 @@ impl AgentRuntime {
             last_request: None,
             memory: crate::memory_proposals::SessionMemory::default(),
             research: None,
+            unattended: None,
         })
     }
 
@@ -1135,17 +1157,19 @@ impl AgentRuntime {
         self.research = policy;
     }
 
-    /// The approval broker for a turn. A research loop's fixed broker comes
-    /// first; it never asks anyone.
-    ///
-    /// PR #591 adds `set_unattended`: its read-only unattended policy should
-    /// be chosen here too, ahead of the interactive policy.
+    /// The approval broker for a turn. An unattended turn's own broker
+    /// (#603) and a research loop's fixed broker come first, untouched; they
+    /// never ask anyone. Otherwise the session mode in front of the
+    /// configured policy and the interactive prompt.
     fn approvals_for_turn(
         &self,
         config: &AgentConfig,
         interactive: Option<InteractiveApprovalBroker>,
         workspace: &Path,
     ) -> Arc<dyn ApprovalBroker> {
+        if let Some(unattended) = &self.unattended {
+            return Arc::clone(&unattended.approvals);
+        }
         match &self.research {
             Some(policy) => policy.broker(),
             None => turn_approvals(config, interactive, workspace),
@@ -2238,6 +2262,51 @@ impl AgentRuntime {
         Ok(jobs)
     }
 
+    /// Makes every later turn of this runtime unattended: its tools are
+    /// narrowed by the filter after all registrations (helpers included), it
+    /// uses the given approvals as they are, it leaves personal context out
+    /// unless allowed, and it is detached from the terminal's Ctrl-C. Only
+    /// the native harness can run such turns.
+    pub(crate) fn set_unattended(&mut self, unattended: UnattendedTurn) {
+        self.unattended = Some(unattended);
+    }
+
+    fn restrict_tools(&self, tools: &mut ToolHost) {
+        if let Some(unattended) = &self.unattended {
+            *tools = (unattended.filter)(tools);
+        }
+    }
+
+    /// Whether the owner's memory, persona and skills belong in this turn.
+    fn personal_context(&self) -> bool {
+        self.unattended
+            .as_ref()
+            .is_none_or(|unattended| unattended.personal_context)
+    }
+
+    /// The persona profile for a turn; none for an unattended turn without
+    /// personal context.
+    fn turn_profile(&self, config: &AgentConfig, workspace: &Path) -> Result<ProfileApplication> {
+        if self.personal_context() {
+            return apply_selected_profile(config, workspace);
+        }
+        Ok(ProfileApplication {
+            profile: None,
+            config: config.clone(),
+            model_source: "project",
+            effort_source: "project",
+            skill_source: "project",
+        })
+    }
+
+    fn turn_cancellation_slot(&self) -> Arc<Mutex<Option<CancellationToken>>> {
+        if self.unattended.is_some() {
+            Arc::default()
+        } else {
+            Arc::clone(&self.active_cancellation)
+        }
+    }
+
     pub fn prepare_local_job(&mut self, mode: AgentMode, workspace: &Path) -> Result<SessionId> {
         let workspace = std::fs::canonicalize(workspace)
             .with_context(|| format!("failed to resolve workspace `{}`", workspace.display()))?;
@@ -2284,7 +2353,8 @@ impl AgentRuntime {
         // Settings the agent changes during this turn are held back until
         // the user applies them; see `config_guard`.
         let _settings_guard = crate::config_guard::TurnScope::begin(&workspace, config);
-        let application = apply_selected_profile(config, &workspace)
+        let application = self
+            .turn_profile(config, &workspace)
             .context("selected persona profile could not be applied")?;
         let config = &application.config;
         config.validate()?;
@@ -2335,7 +2405,7 @@ impl AgentRuntime {
         } else {
             prepared_request.as_str()
         };
-        let cancellation_slot = Arc::clone(&self.active_cancellation);
+        let cancellation_slot = self.turn_cancellation_slot();
         let _active = ActiveCancellation::new(&cancellation_slot, cancellation.clone())?;
         let result = self.dispatch_harness_turn(
             PreparedTurn {
@@ -2393,6 +2463,15 @@ impl AgentRuntime {
         tools: &mut ToolHost,
         on_activity: &mut impl FnMut(HarnessActivity) -> Result<()>,
     ) -> Result<MemoryAttachment> {
+        // An unattended turn without personal context gets no memory (#603).
+        if !self.personal_context() {
+            return Ok(MemoryAttachment {
+                request: profiled_request.to_owned(),
+                context: None,
+                audit: None,
+                turn: None,
+            });
+        }
         // A profile that narrows memory scopes keeps the old, narrowed path
         // only, until the unified index learns those scopes.
         let narrowed = profile
@@ -2621,7 +2700,7 @@ impl AgentRuntime {
         [
             background.context_summary(),
             self.resume_brief.take(),
-            crate::permission_mode::turn_context(),
+            crate::permission_mode::turn_context().filter(|_| self.unattended.is_none()),
             crate::add_dir::turn_context_for(config),
         ]
         .into_iter()
@@ -2642,6 +2721,9 @@ impl AgentRuntime {
         tools: &mut ToolHost,
     ) -> Result<LoadedSkillContext> {
         let selected = self.take_selected_skills_for_turn();
+        if !self.personal_context() {
+            return Ok(LoadedSkillContext::default());
+        }
         self.turn_skills = selected
             .is_none()
             .then(|| crate::skill_discovery::TurnSkills::snapshot(config, workspace))
@@ -2683,6 +2765,10 @@ impl AgentRuntime {
     ) -> Result<RunResult> {
         self.last_request = None;
         crate::unsandboxed_scripts::ensure_harness_may_run(turn.config, turn.workspace)?;
+        if self.unattended.is_some() && !matches!(turn.config.harness, Some(HarnessConfig::Native))
+        {
+            bail!("restricted background turns need the native harness");
+        }
         match turn
             .config
             .harness
@@ -2864,6 +2950,7 @@ impl AgentRuntime {
                 hooks: crate::hooks::tool_hooks(config, &workspace),
             },
         )?;
+        self.restrict_tools(&mut tools);
         let harness = with_turn_checks(
             NativeHarness::new(provider, tools, approvals, harness_limits).with_task_board(tasks),
             config,
@@ -4423,10 +4510,10 @@ mod tests {
     use super::{
         AgentRuntime, MAX_REQUEST_IMAGES, NativeEventBridge, PeerEventBridge, PeerInspectionKind,
         PeerInspectionPart, ResumeContinuity, SessionRuntimeKey, SessionRuntimeState,
-        apply_profile_effort, apply_profile_model, apply_profile_selection, apply_profile_skills,
-        attach_profile_context, attach_skill_context, load_enabled_skill_context,
-        load_request_images, peer_task_state_label, request_needs_coder, select_request_route,
-        short_peer_digest, validate_skill_path,
+        UnattendedTurn, apply_profile_effort, apply_profile_model, apply_profile_selection,
+        apply_profile_skills, attach_profile_context, attach_skill_context,
+        load_enabled_skill_context, load_request_images, peer_task_state_label,
+        request_needs_coder, select_request_route, short_peer_digest, validate_skill_path,
     };
 
     #[test]
@@ -4800,7 +4887,32 @@ mod tests {
             last_request: None,
             memory: crate::memory_proposals::SessionMemory::default(),
             research: None,
+            unattended: None,
         }
+    }
+
+    #[test]
+    fn an_unattended_turn_narrows_tools_and_detaches_from_ctrl_c() {
+        let mut runtime = isolated_runtime();
+        assert!(std::sync::Arc::ptr_eq(
+            &runtime.turn_cancellation_slot(),
+            &runtime.active_cancellation
+        ));
+        assert!(runtime.personal_context());
+        runtime.set_unattended(UnattendedTurn {
+            filter: std::sync::Arc::new(|_: &ToolHost| ToolHost::default()),
+            approvals: std::sync::Arc::new(crumb_agent::DenyAllApprovals),
+            personal_context: false,
+        });
+        assert!(!runtime.personal_context());
+        let mut tools = ToolHost::default();
+        crumb_tools::register_current_time_tool(&mut tools).expect("clock tool");
+        runtime.restrict_tools(&mut tools);
+        assert_eq!(tools.tools().count(), 0);
+        assert!(!std::sync::Arc::ptr_eq(
+            &runtime.turn_cancellation_slot(),
+            &runtime.active_cancellation
+        ));
     }
 
     #[test]

@@ -118,6 +118,10 @@ mod custom_commands;
 mod device_auth;
 mod export_command;
 mod exec_hosted;
+mod discord;
+mod discord_inbound;
+mod discord_init;
+mod discord_rules;
 mod hooks;
 mod hosted;
 mod init_command;
@@ -349,6 +353,8 @@ Usage:
   crumb connectors detect [--open] [--json]
                                 Find coding agents on this machine and show
                                 the Crumb setup for each; nothing is uploaded
+  crumb discord setup|login|logout|status|init|serve|drafts
+                                Run Crumb as your own Discord bot
   crumb review export <id|all>  Export edit checkpoints for review
   crumb session export <id> [-o <file>] [--force]
                                 Save a session to one file
@@ -441,6 +447,7 @@ const COMMAND_USAGE: &[(&str, &str)] = &[
         "completions",
         "usage: crumb completions <bash|zsh|fish|powershell>",
     ),
+    ("discord", discord::command::USAGE),
     ("jobs", "usage: crumb jobs list|tick|run <id>"),
     ("mcp", mcp_command::USAGE),
     ("memory", memory_command::USAGE),
@@ -525,8 +532,7 @@ fn run_command_line_action() -> Result<bool> {
     if run_server_command(&arguments)? {
         return Ok(true);
     }
-    if let Some(command) = mcp_command::parse(&arguments)? {
-        mcp_command::run(command, &current_process_dir()?, &mut io::stdout().lock())?;
+    if run_group_command(&arguments)? {
         return Ok(true);
     }
     if run_memory_cli_command(&arguments)? {
@@ -641,6 +647,20 @@ fn run_skill_cli_command(arguments: &[OsString]) -> Result<bool> {
     };
     handle_skill_command(&command, &current_process_dir()?, &mut io::stdout().lock())?;
     Ok(true)
+}
+
+/// Runs `crumb mcp …` (other than `serve`) and `crumb discord …`; `false`
+/// for anything else.
+fn run_group_command(arguments: &[OsString]) -> Result<bool> {
+    if let Some(command) = mcp_command::parse(arguments)? {
+        mcp_command::run(command, &current_process_dir()?, &mut io::stdout().lock())?;
+        return Ok(true);
+    }
+    if let Some(command) = discord::command::parse(arguments)? {
+        discord::command::run(command, &mut io::stdout().lock())?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 /// How `crumb exec` reports its turn.
@@ -1994,6 +2014,12 @@ fn workspace_read_host(
     register_github_issue_tool(&mut host, github_limits)?;
     register_github_read_tool(&mut host, github_limits)?;
     crumb_tools::register_github_write_tool(&mut host, github_limits)?;
+    crumb_tools::register_discord_tools(
+        &mut host,
+        discord_api(),
+        Arc::new(discord::config::ProjectAllowlist::new(workspace)),
+        max_output_bytes,
+    )?;
     // With a model on this machine, a turn makes no remote call of its own:
     // Pollinations web search and Jev decisions stay off. Tools that reach
     // the network (web_fetch, GitHub) still ask before they run.
@@ -2017,6 +2043,33 @@ fn workspace_read_host(
         register_a2a_tools(&mut host, runtime)?;
     }
     Ok(host)
+}
+
+/// The Discord connection the agent tools use: the bot's REST client once
+/// a token is stored (`crumb discord login`), else unconfigured, so no
+/// Discord tool is offered. The client is kept for the process; logging out
+/// drops it at the next turn.
+fn discord_api() -> Arc<dyn crumb_tools::DiscordApi> {
+    static CACHED: std::sync::Mutex<Option<Arc<discord::bridge::RestBridge>>> =
+        std::sync::Mutex::new(None);
+    let mut cached = CACHED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if discord::store::credential_reference().is_none() {
+        *cached = None;
+        return Arc::new(crumb_tools::UnconfiguredDiscord);
+    }
+    if cached.is_none() {
+        *cached = discord::store::load_token()
+            .ok()
+            .flatten()
+            .and_then(|token| discord::bridge::RestBridge::new(token).ok())
+            .map(Arc::new);
+    }
+    match cached.as_ref() {
+        Some(bridge) => Arc::clone(bridge) as Arc<dyn crumb_tools::DiscordApi>,
+        None => Arc::new(crumb_tools::UnconfiguredDiscord),
+    }
 }
 
 fn disposable_tool_config(config: &AgentConfig, max_output_bytes: usize) -> DisposableToolConfig {
@@ -2227,7 +2280,10 @@ fn dispatch_repl_event(
     event: InputEvent,
     context: &mut InputContext<'_>,
 ) -> Result<Option<ReplOutcome>> {
-    match handle_repl_event(event, context) {
+    let result = handle_repl_event(event, context);
+    // Discord notices that arrived while the prompt was up.
+    discord::shell::write_pending_notices(context.renderer, context.writer)?;
+    match result {
         Ok(outcome) => Ok(outcome),
         Err(error) => {
             writeln!(
@@ -2354,6 +2410,12 @@ fn handle_repl_event(
             if running_panel::opens(&command, context.interactive) =>
         {
             running_panel::run_command(context).map(|()| None)
+        }
+        InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
+            if command == "/discord" || command.starts_with("/discord ") =>
+        {
+            discord::shell::handle_command(&command, context.writer)?;
+            Ok(None)
         }
         InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
             if command == "/agents" || command.starts_with("/agents ") =>
@@ -3574,7 +3636,12 @@ fn read_repl_submission(
     set_composer_folder(cwd);
     editor.composer_input_rows.store(1, Ordering::Relaxed);
     let repaint = editor.editor.repaint_signal();
+    let discord_repaint = repaint.clone();
     next_reply_model::attach_repaint(Box::new(move || repaint.request_repaint()));
+    discord::shell::attach_repaint(Box::new(move || discord_repaint.request_repaint()));
+    // Starts the Discord job, when enabled, once the first prompt is drawn;
+    // it returns at once and never touches the network on this thread.
+    discord::shell::autostart_once();
     if let Some(text) = rewind::take_composer_prefill() {
         editor
             .editor
@@ -6644,10 +6711,12 @@ fn approval_prompt_for_request(
 ) -> String {
     let request = pending.request();
     if request.risk.always_asks() {
-        let preview = (request.tool == crumb_tools::GITHUB_WRITE)
-            .then(|| crumb_tools::github_write_preview(pending.arguments()))
-            .flatten()
-            .unwrap_or_else(|| "The request is invalid and will fail without posting.".to_owned());
+        let preview = match request.tool.as_str() {
+            crumb_tools::GITHUB_WRITE => crumb_tools::github_write_preview(pending.arguments()),
+            crumb_tools::DISCORD_POST => crumb_tools::discord_post_preview(pending.arguments()),
+            _ => None,
+        }
+        .unwrap_or_else(|| "The request is invalid and will fail without posting.".to_owned());
         return renderer.outward_approval_prompt(
             &request.tool,
             &request.arguments_digest,
@@ -7978,6 +8047,14 @@ fn finished_tool_activity(
         ("github", false) => "GitHub read failed",
         ("github_write", true) => "Posted to GitHub",
         ("github_write", false) => "GitHub post failed",
+        ("discord_read_channel" | "discord_thread", true) => "Read Discord",
+        ("discord_read_channel" | "discord_thread", false) => "Discord read failed",
+        ("discord_search", true) => "Searched Discord",
+        ("discord_search", false) => "Discord search failed",
+        ("discord_list_channels", true) => "Listed Discord channels",
+        ("discord_list_channels", false) => "Discord listing failed",
+        ("discord_post", true) => "Posted to Discord",
+        ("discord_post", false) => "Discord post failed",
         ("write_file", true) => "Edited file",
         ("write_file", false) => "Edit failed",
         ("notebook_edit", true) => "Edited notebook",
@@ -8445,7 +8522,14 @@ fn show_slash_help(writer: &mut dyn Write) -> Result<()> {
         ),
         (
             "ACCOUNT & SYSTEM",
-            &["/auth", "/connectors", "/mcp", "/config", "/doctor"][..],
+            &[
+                "/auth",
+                "/connectors",
+                "/mcp",
+                "/discord",
+                "/config",
+                "/doctor",
+            ][..],
         ),
     ] {
         writeln!(writer, "\n  {title}")?;
@@ -10055,6 +10139,7 @@ fn set_native_harness(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
 
 fn show_agent_tools(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
     let config = read_agent_config(cwd)?;
+    let discord = discord_api().is_configured();
     writeln!(writer, "◆ Agent tools")?;
     for (name, risk, available) in [
         ("current_time", "local time", true),
@@ -10074,6 +10159,11 @@ fn show_agent_tools(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
         ("github_issue", "network", true),
         ("github", "network", true),
         ("github_write", "posts as you · always asks", true),
+        ("discord_read_channel", "network", discord),
+        ("discord_thread", "network", discord),
+        ("discord_search", "network", discord),
+        ("discord_list_channels", "network", discord),
+        ("discord_post", "posts as your bot · always asks", discord),
         (
             "web_search",
             "network",
@@ -10094,6 +10184,10 @@ fn show_agent_tools(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
             config.skill_discovery.auto_discover,
         ),
     ] {
+        // Discord tools appear once the user's bot is set up.
+        if !available && name.starts_with("discord_") {
+            continue;
+        }
         let explicitly_granted = matches!(
             name,
             "current_time"
@@ -10108,15 +10202,16 @@ fn show_agent_tools(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
         ) || config.permissions.allow_network_tools.contains(name)
             || config.permissions.allow_workspace_tools.contains(name)
             || config.permissions.allow_execution_tools.contains(name);
-        let (marker, policy) = if name == crumb_tools::GITHUB_WRITE {
-            ("○", "")
-        } else if explicitly_granted || config.permissions.mode == ApprovalMode::FullAccess {
-            ("●", "")
-        } else if config.permissions.mode == ApprovalMode::SensitiveOnly {
-            ("◐", " · asks if sensitive")
-        } else {
-            ("○", "")
-        };
+        let (marker, policy) =
+            if name == crumb_tools::GITHUB_WRITE || name == crumb_tools::DISCORD_POST {
+                ("○", "")
+            } else if explicitly_granted || config.permissions.mode == ApprovalMode::FullAccess {
+                ("●", "")
+            } else if config.permissions.mode == ApprovalMode::SensitiveOnly {
+                ("◐", " · asks if sensitive")
+            } else {
+                ("○", "")
+            };
         writeln!(
             writer,
             "  {marker} {name:<18} {risk}{policy}{}",
@@ -11864,6 +11959,9 @@ fn show_job_list(store: &JobStore, writer: &mut dyn Write) -> Result<()> {
     writeln!(writer, "◆ Local agent jobs")?;
     if jobs.is_empty() {
         writeln!(writer, "  No jobs configured")?;
+    }
+    if let Some(line) = discord::shell::jobs_line() {
+        writeln!(writer, "  {line}")?;
     }
     for job in jobs.into_iter().take(20) {
         writeln!(
@@ -16311,7 +16409,7 @@ impl Prompt for CrumbPrompt {
         let input_rows = self.composer_input_rows.load(Ordering::Relaxed);
         let mut prompt = aligned_composer_prompt(
             &self.rendered,
-            &vim_mode::decorate_status(&self.right),
+            &discord::shell::decorate_status(&vim_mode::decorate_status(&self.right)),
             columns,
             rows,
             input_rows,
@@ -16343,7 +16441,10 @@ impl Prompt for CrumbPrompt {
         if self.anchor_to_composer {
             Cow::Borrowed("")
         } else {
-            vim_mode::decorate_status(&self.right)
+            Cow::Owned(
+                discord::shell::decorate_status(&vim_mode::decorate_status(&self.right))
+                    .into_owned(),
+            )
         }
     }
 
@@ -17509,7 +17610,8 @@ mod tests {
         openrouter_preset, parse_acp_command, parse_cli_skill_run, parse_credential_reference,
         parse_exec_request, parse_interactive_skill_run, parse_paused_submission,
         parse_provider_header, parse_resume_session_argument, read_agent_config,
-        read_bounded_response, register_local_skill, render_skill_discovery_search, sandbox_status,
+        read_agent_config_with, read_bounded_response, register_local_skill,
+        render_skill_discovery_search, sandbox_status,
         sanitize_completion_menu_body, sanitize_transcript_output, select_discovery_skill,
         select_text_model, selecting_text, set_skill_enabled, shell_blast_radius,
         shell_tool_config, should_auto_enable_rtk, show_graph, show_instance, show_marketplace,
@@ -17527,6 +17629,7 @@ mod tests {
         PeerDeliveryInspection, PeerDiscardedFile, PeerImportedFile, PeerInboxSummary,
         PeerInspectionKind, PeerInspectionPart, PeerQuarantinedFile, PeerTaskSummary,
     };
+    use crate::config_guard;
 
     #[test]
     fn crumb_runs_full_screen_unless_inline_is_requested() {
@@ -17597,6 +17700,7 @@ mod tests {
             "crumb completions",
             "crumb jobs",
             "crumb research",
+            "crumb discord",
             "--version",
             "--resume",
         ] {
@@ -17634,6 +17738,7 @@ mod tests {
         assert_eq!(error(&["review"]), "usage: crumb review export <id|all>");
         assert_eq!(error(&["mcp"]), super::mcp_command::USAGE);
         assert_eq!(error(&["memory"]), super::memory_command::USAGE);
+        assert_eq!(error(&["discord"]), super::discord::command::USAGE);
         assert_eq!(
             error(&["--resume", "a", "b"]),
             "usage: crumb --resume <session-id>"

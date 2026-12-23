@@ -18,6 +18,8 @@ Start here if you are new: [Newcomer guide](NEWCOMERS.md).
 - [Share Crumb memory with other agents](guides/memory-mcp.md): `crumb memory serve` for Claude Code, Codex and other MCP clients.
 - [Limiting the network for agent commands](guides/agent-network.md): `permissions.network`, its host allowlist, and its limits.
 - [Crumb GitHub Action](guides/github-action.md): answer issue and pull request comments that mention `@crumb`.
+- [Crumb on Discord](guides/discord.md): run Crumb as your own Discord bot, with drafts you approve, rules and digests.
+- [Discord bot config reference](guides/discord-config.md): every key of `.crumb/discord.json`, rules and digests, and how to find Discord ids.
 
 ## Development
 

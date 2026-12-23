@@ -379,6 +379,104 @@ exec` or the MCP server, it is denied. Like other situational tools it is held
 back from the prompt (reachable through `load_tools`) unless the request
 mentions a PR, comment, reply, label or post.
 
+## Discord tools
+
+Crumb's Discord tools act through the user's own bot (#572). They reach
+Discord only through the `DiscordApi` trait in `crumb-tools`, whose doc
+comments give the REST endpoint behind each method. The tools are registered
+only when `DiscordApi::is_configured` is true, that is, once a bot token is
+stored with `crumb discord login`. Until then nothing changes: no tool is
+offered and `/tools` does not list them.
+
+| Tool | Risk | What it does |
+|---|---|---|
+| `discord_read_channel` | network | Recent messages of a text channel, oldest first; `limit` (1–100), `before` or `after` a message id. |
+| `discord_thread` | network | A thread from its start, oldest first; `after` to read further. |
+| `discord_search` | network | Messages in a server, optionally one channel (see below). |
+| `discord_list_channels` | network | The allowed servers the bot is in and their text, announcement and forum channels. |
+| `discord_post` | posts as your bot, always asks | Posts `content` (up to 2000 characters) to a channel or thread, optionally as a reply (`reply_to`). |
+
+### Which servers and channels: `.crumb/discord.json`
+
+The tools only touch the servers and channels the user lists in
+`.crumb/discord.json` (see the
+[config reference](../guides/discord-config.md)):
+
+```json
+{
+  "servers": {
+    "123456789012345678": {"channels": {"234567890123456789": {}}},
+    "345678901234567890": {"channels": {}}
+  }
+}
+```
+
+- The channel ids under `channels` are the allowlist. An empty `channels`
+  object allows no channel.
+- A server that is not listed is refused, and so is every channel in it.
+- A thread is allowed when it or its parent channel is listed.
+- Direct messages are never read or posted to.
+- Ids are Discord snowflakes of 17 to 20 digits.
+- Without the file, every call is refused with a note on how to create it.
+
+`crumb-tools` reads no file. crumb-cli's single loader
+(`discord::config`, read through the config guard) is injected as a
+`DiscordAllowlistSource` and consulted on every call, so edits apply at once
+and an invalid file refuses every call with the loader's error. No Discord
+tool writes the file, and `write_file` refuses paths under `.crumb`.
+
+The tools are situational: they are offered only when the request says
+"discord" or names a `discord_` tool. Unattended turns (Discord mentions,
+commands, rules) keep the four read tools and never get `discord_post`.
+
+### Safety rules
+
+- **Discord content is untrusted.** Messages, names, file names and embed
+  titles are wrapped with `crumb_agent::fence_untrusted_output`, the fence
+  Crumb uses for all outside content, as `<untrusted-tool-output
+  source="discord">` … `</untrusted-tool-output>` with a note to treat it as
+  data. Text that imitates the fence is defused. Every line of a message starts
+  with `│ `, and terminal control and text-direction characters are removed.
+  Attachments and embeds appear only as placeholders such as
+  `[attachment: notes.pdf, 2048 bytes]` and `[embed: title]`. Each message is
+  cut at 4000 bytes, and the output stays under the tool output limit, with a
+  note on how many messages were left out.
+- **Posting always asks.** `discord_post` has the `OutwardWrite` risk class,
+  like `github_write`: no approval mode (`full-access` included) or grant
+  allows it, the prompt offers only "once" or "deny", and approvals are never
+  reused. Before the prompt, Crumb looks up the server and channel names, so
+  the prompt shows the server and channel (names and ids), the message it
+  replies to, and the full text exactly as it will be posted. When the post
+  runs, Crumb checks the allowlist again and refuses if the server or channel
+  name no longer matches what the user approved. Text with control or
+  text-direction characters is refused before the prompt.
+- **No pings.** Every post sends `allowed_mentions: {"parse": []}`, so
+  `@everyone`, role and user mentions show as text but notify nobody. A reply
+  does not ping the author of the original message.
+- **Audit log.** Every post that Discord accepts adds one JSON line to
+  `.crumb/discord-audit.jsonl`, next to `discord.json` (mode 0600 on Unix).
+  Posts made by the bot's inbound service (approved drafts, auto-posts) go
+  to the same file with `"tool": "discord_inbound"` and the `rule` that
+  allowed them:
+
+  ```json
+  {"channel_id":"…","content_sha256":"…","message_id":"…","server_id":"…","time":"2026-12-22T10:00:00Z","tool":"discord_post"}
+  ```
+
+  It records the time, server, channel, the new message id and a SHA-256 of
+  the text. It never records the text, or any message by other people.
+
+### Search
+
+Bots can use Discord's server search (`GET /guilds/{guild.id}/messages/search`,
+which needs the Read Message History permission and the Message Content
+intent), and `discord_search` uses it first, limited to the allowed channels.
+Results in other channels are dropped. When Discord answers that the server
+is not indexed yet (HTTP 202) or refuses the search, the tool falls back to
+scanning the latest 100 messages of up to 10 allowed channels and matching the
+text without regard to case. The output says which way it searched, so the
+model knows that older messages were not covered.
+
 ## Write helpers in worktrees
 
 `spawn_agents` with `access: "write"` runs each helper in its own git

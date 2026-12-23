@@ -180,6 +180,22 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         description: "everything Crumb is running: helpers, background commands, jobs",
     },
     SlashCommand {
+        usage: "/discord",
+        description: "show your Discord bot and its background connection",
+    },
+    SlashCommand {
+        usage: "/discord on",
+        description: "keep your Discord bot online while the shell runs",
+    },
+    SlashCommand {
+        usage: "/discord off",
+        description: "stop the Discord background connection",
+    },
+    SlashCommand {
+        usage: "/discord recent",
+        description: "list recent Discord mentions and DMs",
+    },
+    SlashCommand {
         usage: "/agents",
         description: "open the running view (as text outside a terminal: the agent map)",
     },

@@ -57,11 +57,16 @@ nu-ansi-term.workspace = true
 reedline.workspace = true
 regex.workspace = true
 reqwest.workspace = true
+rustls.workspace = true
+rustls-native-certs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-tokio = { workspace = true, features = ["rt", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "net", "rt", "rt-multi-thread", "sync"] }
+tokio-tungstenite.workspace = true
 url.workspace = true
+futures-util = { workspace = true, features = ["sink"] }
+zeroize.workspace = true
 
 [lints]
 workspace = true
