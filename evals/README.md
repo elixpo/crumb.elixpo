@@ -30,11 +30,16 @@ python3 evals/run.py --repeat 3           # run each scenario three times
 ```
 
 Results go to `evals/results/<timestamp>.json` (ignored by git). Each file
-records `crumb_version` (from `crumb --version`), `model` (the text model chain
-the scenarios use), `commit`, `date` (UTC) and `repeat`, then totals (`runs`,
-`passes`, `tokens`) and one entry per scenario with its `runs`, `passes`,
-`passed` (every run passed) and an `attempts` list holding each run's answer,
-token use, and failed checks.
+records `crumb_version` (from `crumb --version`), `model`, `model_source`,
+`commit`, `date` (UTC) and `repeat`, then totals (`runs`, `passes`, `tokens`)
+and one entry per scenario with its `runs`, `passes`, `passed` (every run
+passed) and an `attempts` list holding each run's answer, model, token use, and
+failed checks.
+
+Scenarios run with `crumb exec --stream-json`. When the build names the model
+that answered in its `started` event, `model` lists those models and
+`model_source` is `reported`; with older builds it is the configured text model
+chain and `model_source` is `configured`.
 
 One run is noisy: models vary between calls. Use `--repeat` to measure pass
 rates; the token cap (`--max-total-tokens`, default 600000 per repeat) covers

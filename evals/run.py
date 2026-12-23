@@ -94,25 +94,48 @@ def prepare(scenario: dict, folder: Path) -> None:
     )
 
 
-def run_crumb(crumb: str, folder: Path, prompt: str, timeout: int) -> tuple[dict | None, str, float]:
+def run_crumb(
+    crumb: str, folder: Path, prompt: str, timeout: int
+) -> tuple[dict | None, str, float, str | None]:
+    """Runs one turn with `--stream-json`. Its last line is the same object
+    `--json` prints (tagged `"type": "result"`), and builds that report it
+    name the model that answered in the first `started` line."""
     started = time.monotonic()
     try:
         completed = subprocess.run(
-            [crumb, "exec", "--json", "--", prompt],
+            [crumb, "exec", "--stream-json", "--", prompt],
             cwd=folder, capture_output=True, text=True, timeout=timeout,
             env={**os.environ, "NO_COLOR": "1"},
         )
     except subprocess.TimeoutExpired:
-        return None, f"timed out after {timeout}s", time.monotonic() - started
+        return None, f"timed out after {timeout}s", time.monotonic() - started, None
     elapsed = time.monotonic() - started
+    model = reported_model(completed.stdout)
     for line in reversed(completed.stdout.splitlines()):
         line = line.strip()
         if line.startswith("{"):
             try:
-                return json.loads(line), completed.stderr[-2000:], elapsed
+                return json.loads(line), completed.stderr[-2000:], elapsed, model
             except json.JSONDecodeError:
                 break
-    return None, (completed.stderr or completed.stdout)[-2000:], elapsed
+    return None, (completed.stderr or completed.stdout)[-2000:], elapsed, model
+
+
+def reported_model(stdout: str) -> str | None:
+    """The model named by the `started` event, or None when this build's
+    `started` line carries no model."""
+    for line in stdout.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(event, dict) and event.get("type") == "started":
+            model = event.get("model")
+            return model if isinstance(model, str) and model else None
+    return None
 
 
 def grade(scenario: dict, folder: Path, result: dict | None) -> list[str]:
@@ -214,7 +237,9 @@ def main() -> int:
             folder = Path(tempfile.mkdtemp(prefix=f"crumb-eval-{path.stem}-"))
             try:
                 prepare(scenario, folder)
-                result, log, elapsed = run_crumb(arguments.crumb, folder, scenario["prompt"], arguments.timeout)
+                result, log, elapsed, model = run_crumb(
+                    arguments.crumb, folder, scenario["prompt"], arguments.timeout
+                )
                 failures = grade(scenario, folder, result)
             finally:
                 if not arguments.keep:
@@ -228,6 +253,7 @@ def main() -> int:
                 "tokens": tokens,
                 "cached_tokens": usage.get("cached_input_tokens", 0),
                 "seconds": round(elapsed, 1),
+                "model": model,
                 "answer": (result or {}).get("response", "")[:2000],
                 "log": "" if result else log,
                 "workspace": str(folder) if arguments.keep else None,
@@ -244,6 +270,12 @@ def main() -> int:
             "tokens": sum(attempt["tokens"] for attempt in attempts),
             "attempts": attempts,
         })
+    reported = sorted({
+        attempt["model"] for result in results for attempt in result["attempts"] if attempt.get("model")
+    })
+    run["model_source"] = "reported" if reported else "configured"
+    if reported:
+        run["model"] = ", ".join(reported)
     runs = sum(result["runs"] for result in results)
     passes = sum(result["passes"] for result in results)
     print(f"\n{passes}/{runs} runs passed · "
