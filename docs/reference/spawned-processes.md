@@ -12,8 +12,8 @@ again; those are named in the entry. Sandbox entries refer to the Landlock (Linu
 macOS) confinement applied through `crumb __sandbox-exec` (see
 `crates/crumb-tools/src/sandbox.rs`): the launcher restricts itself (or
 execs `/usr/bin/sandbox-exec` on macOS) so it can
-only write inside the workspace, temporary directories, `/dev`, and toolchain
-caches, then replaces itself with the real program. The sandbox is best
+only write inside the workspace, directories the user added with `/add-dir`,
+temporary directories, `/dev`, and toolchain caches, then replaces itself with the real program. The sandbox is best
 effort: on kernels without Landlock, on macOS without `sandbox-exec`, and on
 other platforms, the command runs unconfined.
 

@@ -18,6 +18,7 @@ mod streaming;
 pub use streaming::{LiveUpdate, StreamingResponse};
 
 mod diff;
+mod highlight;
 
 pub use diff::{DiffRow, change_counts, unified_diff};
 
@@ -1197,6 +1198,17 @@ impl Renderer {
             .collect()
     }
 
+    /// One row of the queued follow-ups shown just above the composer,
+    /// cut to the terminal width.
+    #[must_use]
+    pub fn queued_follow_up_row(&self, text: &str, terminal_width: u16) -> String {
+        let text = fit_terminal_text(text, usize::from(terminal_width.saturating_sub(5)));
+        if self.settings.output == OutputMode::ScreenReader {
+            return format!("Queued: {text}");
+        }
+        format!("  {} {}", self.paint("◇", "36"), self.paint(&text, "2"))
+    }
+
     /// Renders a turn notice, such as a queued follow-up or a pause, on the
     /// same rail as the turn's tool activity.
     #[must_use]
@@ -1848,7 +1860,7 @@ impl FooterItem {
         match self {
             Self::Context => (
                 "Model context",
-                "How much of the model's context window this conversation uses; the cached share was served from the provider's prompt cache and costs less. Older tool output is shortened automatically as it fills.",
+                "How much of the model's context window this conversation uses; the cached share was served from the provider's prompt cache and costs less, and \"cache 4m\" is how long that cache stays warm for a cheap follow-up (see /cache). Older tool output is shortened automatically as it fills.",
             ),
             Self::Git => (
                 "Git branch",
@@ -2518,6 +2530,7 @@ fn render_terminal_markdown(ui: Renderer, markdown: &str, content_width: usize) 
 struct MarkdownState {
     fence: Option<String>,
     mermaid_source: Vec<String>,
+    highlighter: highlight::Highlighter,
 }
 
 impl MarkdownState {
@@ -2551,6 +2564,7 @@ impl MarkdownState {
                         ui.paint(&label, "35;1")
                     ));
                 }
+                self.highlighter = highlight::Highlighter::new(language);
                 self.fence = Some(language.to_owned());
             }
             return;
@@ -2567,8 +2581,15 @@ impl MarkdownState {
 
         if self.fence.is_some() {
             for chunk in wrap_terminal_line(line, content_width.saturating_sub(2).max(1)) {
+                // Colour only adds SGR codes, so widths stay as wrapped.
+                let chunk = if ui.settings.color {
+                    self.highlighter.chunk(&chunk)
+                } else {
+                    chunk
+                };
                 output_lines.push(format!("{} {chunk}", ui.paint("│", "2")));
             }
+            self.highlighter.end_line();
             return;
         }
 
@@ -3015,9 +3036,70 @@ mod tests {
     use super::{
         BrandingMode, COOKIE_SPINNER, FooterItem, GitSegment, MotionMode, OutputMode, PUNCHLINES,
         PeerActivity, PeerActivityState, PromptContext, Renderer, StartupContext, StatusTone,
-        UiSettings, apply_status_line, footer_item_at, footer_items, sanitize_status_line,
-        strip_sgr,
+        UiSettings, apply_status_line, footer_item_at, footer_items, render_terminal_markdown,
+        sanitize_status_line, strip_sgr,
     };
+
+    fn markdown_renderer(color: bool, output: OutputMode) -> Renderer {
+        Renderer::new(UiSettings {
+            color,
+            output,
+            motion: MotionMode::Reduced,
+            branding: BrandingMode::Disabled,
+        })
+    }
+
+    const HIGHLIGHT_SAMPLE: &str = "Run this:\n```rust\nfn main() {\n    let greeting = \"hello, world\"; // a fairly long comment that has to wrap\n}\n```\nDone.";
+
+    #[test]
+    fn code_blocks_are_highlighted_only_with_colour() {
+        let coloured = render_terminal_markdown(
+            markdown_renderer(true, OutputMode::Rich),
+            HIGHLIGHT_SAMPLE,
+            40,
+        );
+        assert!(coloured.contains("\x1b[35mfn\x1b[0m"));
+        assert!(coloured.contains("\x1b[35mlet\x1b[0m"));
+        for output in [
+            OutputMode::Plain,
+            OutputMode::ScreenReader,
+            OutputMode::Rich,
+        ] {
+            let plain =
+                render_terminal_markdown(markdown_renderer(false, output), HIGHLIGHT_SAMPLE, 40);
+            assert!(!plain.contains('\x1b'), "{output:?}");
+        }
+    }
+
+    #[test]
+    fn highlighting_keeps_widths_and_wrapping() {
+        let coloured = render_terminal_markdown(
+            markdown_renderer(true, OutputMode::Rich),
+            HIGHLIGHT_SAMPLE,
+            40,
+        );
+        let plain = render_terminal_markdown(
+            markdown_renderer(false, OutputMode::Rich),
+            HIGHLIGHT_SAMPLE,
+            40,
+        );
+        // `strip_sgr` also drops control characters such as newlines, so
+        // compare row by row.
+        let coloured_rows = coloured.lines().map(strip_sgr).collect::<Vec<_>>();
+        let plain_rows = plain.lines().collect::<Vec<_>>();
+        assert_eq!(coloured_rows, plain_rows);
+    }
+
+    #[test]
+    fn a_half_received_code_block_highlights() {
+        let partial = render_terminal_markdown(
+            markdown_renderer(true, OutputMode::Rich),
+            "```python\ndef f():\n    return \"unfinished",
+            40,
+        );
+        assert!(partial.contains("\x1b[35mdef\x1b[0m"));
+        assert!(partial.contains("\x1b[32munfinished\x1b[0m"));
+    }
 
     #[test]
     fn plain_prompt_is_deterministic() {
@@ -3400,6 +3482,34 @@ mod tests {
             branding: BrandingMode::Disabled,
         });
         assert_eq!(reader.command_output(output), output);
+    }
+
+    #[test]
+    fn queued_follow_up_rows_fit_the_terminal() {
+        let plain = Renderer::new(UiSettings {
+            color: false,
+            output: OutputMode::Plain,
+            motion: MotionMode::Reduced,
+            branding: BrandingMode::Disabled,
+        });
+        assert_eq!(
+            plain.queued_follow_up_row("1 ▸ run the tests", 80),
+            "  ◇ 1 ▸ run the tests"
+        );
+        let narrow = plain.queued_follow_up_row(&"x".repeat(100), 30);
+        assert_eq!(narrow.chars().count(), 29);
+        assert!(narrow.ends_with('…'));
+
+        let reader = Renderer::new(UiSettings {
+            color: false,
+            output: OutputMode::ScreenReader,
+            motion: MotionMode::Reduced,
+            branding: BrandingMode::Disabled,
+        });
+        assert_eq!(
+            reader.queued_follow_up_row("1 ▸ run the tests", 80),
+            "Queued: 1 ▸ run the tests"
+        );
     }
 
     #[test]

@@ -53,6 +53,17 @@ pub(crate) fn run_command(command: &str, context: &mut crate::InputContext<'_>) 
         return Ok(());
     }
     let config = crate::load_effective_agent_config(context.cwd, context.writer)?;
+    if let Some(reason) = context
+        .agent_runtime
+        .as_ref()
+        .and_then(|runtime| runtime.run_pre_compact_hooks(&config, context.cwd, focus, false))
+    {
+        writeln!(
+            context.writer,
+            "Compaction cancelled by a pre_compact hook: {reason}"
+        )?;
+        return Ok(());
+    }
     writeln!(context.writer, "◇ Summarising earlier turns…")?;
     context.writer.flush()?;
     let notice = context

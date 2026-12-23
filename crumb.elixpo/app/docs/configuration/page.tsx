@@ -33,6 +33,7 @@ export default function ConfigurationPage() {
       [<code key="9">checks</code>, 'The automatic check after edits.', <Link key="l" href="/docs/hooks#checks">Checks</Link>],
       [<code key="10">sessions</code>, 'Whether conversations are saved.', <Link key="l" href="/docs/sessions">Sessions</Link>],
       [<code key="11">status_line</code>, 'Your own command for the footer.', <a key="l" href="#status-line">Below</a>],
+      [<code key="12">additional_directories</code>, 'Folders outside the project the agent may use in every session.', <Link key="l" href="/docs/permissions#add-dir">Extra directories</Link>],
     ]} />
 
     <h2 id="limits">Limits</h2>

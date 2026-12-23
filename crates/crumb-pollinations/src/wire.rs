@@ -1,4 +1,5 @@
 use base64::Engine as _;
+use crumb_agent::CacheRetention;
 use crumb_llm::{
     ChatEvent, ChatRequest, ChatRole, EmbeddingRequest, EmbeddingResponse, FinishReason,
     ModelCapability, ModelInfo, ProviderError, ProviderErrorKind, ProviderResult, TokenUsage,
@@ -23,8 +24,17 @@ pub(crate) struct ChatCompletionRequest<'a> {
 
 impl<'a> From<&'a ChatRequest> for ChatCompletionRequest<'a> {
     fn from(request: &'a ChatRequest) -> Self {
-        let prompt_cache_supported =
-            supports_prompt_cache(&request.model, request.tools.is_empty());
+        Self::new(request, CacheRetention::Short)
+    }
+}
+
+impl<'a> ChatCompletionRequest<'a> {
+    /// Builds the request body, marking cacheable messages according to the
+    /// provider's prompt-cache retention.
+    pub(crate) fn new(request: &'a ChatRequest, retention: CacheRetention) -> Self {
+        let cache_control = cache_control(retention, &request.model);
+        let prompt_cache_supported = cache_control.is_some()
+            && supports_prompt_cache(&request.model, request.tools.is_empty());
         let cacheable_user_messages = if prompt_cache_supported {
             request
                 .messages
@@ -44,12 +54,10 @@ impl<'a> From<&'a ChatRequest> for ChatCompletionRequest<'a> {
                 .iter()
                 .enumerate()
                 .map(|(index, message)| {
-                    ChatCompletionMessage::new(
-                        message,
-                        prompt_cache_supported
-                            && ((index < 2 && message.role == ChatRole::System)
-                                || cacheable_user_messages.contains(&index)),
-                    )
+                    let cacheable = prompt_cache_supported
+                        && ((index < 2 && message.role == ChatRole::System)
+                            || cacheable_user_messages.contains(&index));
+                    ChatCompletionMessage::new(message, cache_control.filter(|_| cacheable))
                 })
                 .collect(),
             stream: true,
@@ -74,7 +82,7 @@ struct ChatCompletionMessage<'a> {
 }
 
 impl<'a> ChatCompletionMessage<'a> {
-    fn new(message: &'a crumb_llm::ChatMessage, cacheable: bool) -> Self {
+    fn new(message: &'a crumb_llm::ChatMessage, cache_control: Option<CacheControl>) -> Self {
         Self {
             role: role_name(message.role),
             content: if !message.images.is_empty() {
@@ -96,11 +104,11 @@ impl<'a> ChatCompletionMessage<'a> {
                         }),
                 );
                 ChatCompletionContent::Parts(parts)
-            } else if cacheable {
+            } else if let Some(cache_control) = cache_control {
                 ChatCompletionContent::Cached([CachedTextBlock {
                     kind: "text",
                     text: &message.content,
-                    cache_control: CacheControl { kind: "ephemeral" },
+                    cache_control,
                 }])
             } else {
                 ChatCompletionContent::Text(&message.content)
@@ -143,18 +151,73 @@ struct CachedTextBlock<'a> {
     cache_control: CacheControl,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Copy, Debug, Serialize)]
 struct CacheControl {
     #[serde(rename = "type")]
     kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ttl: Option<&'static str>,
 }
 
-fn supports_prompt_cache(model: &str, tools_empty: bool) -> bool {
-    let model = model
+/// Maps the configured retention to a cache marker. `none` sends no marker,
+/// `short` asks for the provider's default lifetime, and `long` asks for the
+/// one-hour lifetime on Claude models, which are the only ones that accept a
+/// `ttl`; other models fall back to the default lifetime.
+fn cache_control(retention: CacheRetention, model: &str) -> Option<CacheControl> {
+    let ttl = match retention {
+        CacheRetention::None => return None,
+        CacheRetention::Short => None,
+        CacheRetention::Long => supports_long_cache(model).then_some("1h"),
+    };
+    Some(CacheControl {
+        kind: "ephemeral",
+        ttl,
+    })
+}
+
+/// What a model's cacheable prompt prefix gets under a retention setting.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PromptCacheLifetime {
+    /// The model does not accept cache markers in agent turns.
+    Unsupported,
+    /// Retention is `none`, so no markers are sent.
+    Off,
+    /// The provider's default lifetime.
+    Default,
+    /// The one-hour lifetime.
+    OneHour,
+}
+
+/// Reports what an agent turn's prompt cache gets on `model`. Agent turns
+/// always carry tools, which rules out caching on some models.
+#[must_use]
+pub fn prompt_cache_lifetime(model: &str, retention: CacheRetention) -> PromptCacheLifetime {
+    if !supports_prompt_cache(model, false) {
+        return PromptCacheLifetime::Unsupported;
+    }
+    match cache_control(retention, model) {
+        None => PromptCacheLifetime::Off,
+        Some(CacheControl { ttl: Some(_), .. }) => PromptCacheLifetime::OneHour,
+        Some(_) => PromptCacheLifetime::Default,
+    }
+}
+
+/// Reports whether `long` retention gets the one-hour lifetime on `model`,
+/// rather than falling back to the default lifetime.
+fn supports_long_cache(model: &str) -> bool {
+    model_name(model).starts_with("claude")
+}
+
+fn model_name(model: &str) -> String {
+    model
         .rsplit('/')
         .next()
         .unwrap_or(model)
-        .to_ascii_lowercase();
+        .to_ascii_lowercase()
+}
+
+fn supports_prompt_cache(model: &str, tools_empty: bool) -> bool {
+    let model = model_name(model);
     matches!(model.as_str(), "nova" | "nova-fast")
         || model.starts_with("claude")
         || (tools_empty && model.starts_with("gemini"))
@@ -578,7 +641,118 @@ mod tests {
         TokenUsage, ToolChoice, ToolDefinition,
     };
 
+    use crumb_agent::CacheRetention;
+
     use super::{ChatCompletionRequest, SseDecoder};
+
+    fn cached_request(model: &str) -> ChatRequest {
+        ChatRequest {
+            model: model.to_owned(),
+            messages: vec![
+                ChatMessage::text(ChatRole::System, "stable"),
+                ChatMessage::text(ChatRole::User, "hello"),
+            ],
+            tools: Vec::new(),
+            tool_choice: ToolChoice::None,
+            max_output_tokens: None,
+        }
+    }
+
+    fn cache_markers(model: &str, retention: CacheRetention) -> Vec<serde_json::Value> {
+        let request = cached_request(model);
+        let json = serde_json::to_value(ChatCompletionRequest::new(&request, retention))
+            .expect("request should serialize");
+        json["messages"]
+            .as_array()
+            .expect("messages should be an array")
+            .iter()
+            .map(|message| message["content"][0]["cache_control"].clone())
+            .collect()
+    }
+
+    #[test]
+    fn retention_none_sends_no_cache_markers() {
+        for model in ["claude", "nova-fast", "openai"] {
+            let request = cached_request(model);
+            let json =
+                serde_json::to_value(ChatCompletionRequest::new(&request, CacheRetention::None))
+                    .expect("request should serialize");
+            assert_eq!(json["messages"][0]["content"], "stable", "{model}");
+            assert_eq!(json["messages"][1]["content"], "hello", "{model}");
+        }
+    }
+
+    #[test]
+    fn retention_short_sends_the_default_marker() {
+        for model in ["claude", "nova-fast"] {
+            for marker in cache_markers(model, CacheRetention::Short) {
+                assert_eq!(marker, serde_json::json!({"type": "ephemeral"}), "{model}");
+            }
+        }
+    }
+
+    #[test]
+    fn retention_long_asks_claude_for_one_hour() {
+        for marker in cache_markers("anthropic/claude-sonnet", CacheRetention::Long) {
+            assert_eq!(
+                marker,
+                serde_json::json!({"type": "ephemeral", "ttl": "1h"})
+            );
+        }
+    }
+
+    #[test]
+    fn retention_long_falls_back_to_the_default_marker_elsewhere() {
+        for marker in cache_markers("nova-fast", CacheRetention::Long) {
+            assert_eq!(marker, serde_json::json!({"type": "ephemeral"}));
+        }
+    }
+
+    #[test]
+    fn lifetime_reports_what_agent_turns_get() {
+        use super::{PromptCacheLifetime, prompt_cache_lifetime};
+
+        assert_eq!(
+            prompt_cache_lifetime("claude", CacheRetention::Long),
+            PromptCacheLifetime::OneHour
+        );
+        assert_eq!(
+            prompt_cache_lifetime("nova-fast", CacheRetention::Long),
+            PromptCacheLifetime::Default
+        );
+        assert_eq!(
+            prompt_cache_lifetime("claude", CacheRetention::Short),
+            PromptCacheLifetime::Default
+        );
+        assert_eq!(
+            prompt_cache_lifetime("claude", CacheRetention::None),
+            PromptCacheLifetime::Off
+        );
+        // Gemini caches only requests without tools, and agent turns have tools.
+        assert_eq!(
+            prompt_cache_lifetime("gemini", CacheRetention::Long),
+            PromptCacheLifetime::Unsupported
+        );
+        assert_eq!(
+            prompt_cache_lifetime("openai", CacheRetention::Short),
+            PromptCacheLifetime::Unsupported
+        );
+    }
+
+    #[test]
+    fn non_caching_model_ignores_every_retention() {
+        for retention in [
+            CacheRetention::None,
+            CacheRetention::Short,
+            CacheRetention::Long,
+        ] {
+            let request = cached_request("openai");
+            let json = serde_json::to_value(ChatCompletionRequest::new(&request, retention))
+                .expect("request should serialize");
+            assert_eq!(json["messages"][0]["content"], "stable");
+            assert_eq!(json["messages"][1]["content"], "hello");
+        }
+    }
 
     #[test]
     fn chat_request_uses_openai_roles_and_streaming() {

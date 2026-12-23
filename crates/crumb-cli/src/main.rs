@@ -78,11 +78,11 @@ use crumb_repl::{ReplOutcome, read_classified_line};
 use crumb_tools::{
     AgentShellConfig, CheckpointDecision, CheckpointStatus, CheckpointStore, CodeSearchLimits,
     DisposableToolConfig, GitHubIssueLimits, StackDetectionLimits, WaitToolLimits, WebFetchLimits,
-    WorkspaceToolLimits, WorkspaceWriteLimits, register_a2a_tools, register_code_search_tool,
-    register_current_time_tool, register_disposable_tool, register_github_issue_tool,
-    register_github_read_tool, register_shell_tool_with_optimizer, register_stack_detection_tool,
-    register_wait_tool, register_web_fetch_tool, register_workspace_read_tools,
-    register_workspace_write_tool,
+    WorkspaceToolLimits, WorkspaceWriteLimits, register_a2a_tools,
+    register_code_search_tool_with_dirs, register_current_time_tool, register_disposable_tool,
+    register_github_issue_tool, register_github_read_tool, register_shell_tool_with_optimizer,
+    register_stack_detection_tool, register_wait_tool, register_web_fetch_tool,
+    register_workspace_read_tools_with_dirs, register_workspace_write_tool_with_dirs,
 };
 use crumb_ui::{
     FooterItem, GitSegment, PeerActivity, PeerActivityState, PromptContext, Renderer,
@@ -100,17 +100,25 @@ use reedline::{
 use sha2::{Digest, Sha256};
 
 mod acp;
+mod add_dir;
 mod agent_runtime;
 mod agent_tool;
 mod bundled_skills;
+mod cache_command;
+mod cache_timer;
 mod choice_dialog;
+mod clear_command;
 mod compaction;
 mod completion;
 mod composer_artifacts;
+mod config_guard;
 mod context;
+mod context_breakdown;
+mod copy_command;
 mod custom_agents;
 mod custom_commands;
 mod device_auth;
+mod export_command;
 mod hooks;
 mod init_command;
 mod mcp_command;
@@ -118,12 +126,17 @@ mod mcp_panel;
 mod next_reply;
 mod next_reply_model;
 mod notify;
+mod output_styles;
 mod permission_mode;
 mod post_edit_check;
+mod pr_comments;
 mod project_instructions;
 mod provider_discovery;
 mod provider_projection;
+mod queue_command;
 mod rewind;
+mod running;
+mod running_panel;
 mod session_resume;
 mod sessions_view;
 mod shell_command;
@@ -131,6 +144,9 @@ mod shell_completion;
 mod status_line;
 mod steering_line;
 mod terminal_setup;
+mod unsandboxed_scripts;
+mod usage_cost;
+mod user_settings;
 mod vim_mode;
 
 use agent_runtime::{
@@ -189,7 +205,7 @@ fn sandbox_exec(arguments: Vec<std::ffi::OsString>) -> Result<()> {
     #[cfg(target_os = "macos")]
     if crumb_tools::sandbox_available() {
         use std::os::unix::process::CommandExt;
-        let profile = crumb_tools::seatbelt_profile(&exec.writable, &exec.hidden);
+        let profile = crumb_tools::seatbelt_profile(&exec.writable, &exec.read_only, &exec.hidden);
         let mut command = std::process::Command::new(crumb_tools::SEATBELT_EXEC);
         command
             .arg("-p")
@@ -259,6 +275,10 @@ Your terminal, with an AI agent built in.
 Usage:
   crumb                         Start the interactive terminal
   crumb --resume <session-id>   Resume a saved session
+  crumb session checkpoints <session-id>
+                                List a session's rewind checkpoints (JSON)
+  crumb session rewind <session-id> <checkpoint-id> [--force] [--dry-run]
+                                Undo Crumb's file edits back to a checkpoint
   crumb exec [options] <request>
                                 Run one agent request and exit
   crumb skill <operation>       List, install and run skills
@@ -421,32 +441,11 @@ fn run_command_line_action() -> Result<bool> {
         export_reviews(&current_process_dir()?, id, &mut io::stdout().lock())?;
         return Ok(true);
     }
-    if arguments.first().is_some_and(|group| group == "skill") {
-        let arguments = arguments
-            .iter()
-            .skip(1)
-            .map(|argument| {
-                argument
-                    .to_str()
-                    .context("skill arguments must be valid UTF-8")
-            })
-            .collect::<Result<Vec<_>>>()?;
-        if arguments.first().is_some_and(|action| *action == "run") {
-            let (selector, request) = parse_cli_skill_run(&arguments)?;
-            run_skill_job(
-                &current_process_dir()?,
-                selector,
-                &request,
-                &mut io::stdout().lock(),
-            )?;
-            return Ok(true);
-        }
-        let command = if arguments.is_empty() {
-            "/skill".to_owned()
-        } else {
-            format!("/skill {}", arguments.join(" "))
-        };
-        handle_skill_command(&command, &current_process_dir()?, &mut io::stdout().lock())?;
+    if let Some(command) = rewind::api::parse(&arguments)? {
+        rewind::api::run(&command, &current_process_dir()?, &mut io::stdout().lock())?;
+        return Ok(true);
+    }
+    if run_skill_cli_command(&arguments)? {
         return Ok(true);
     }
     let action = match arguments.as_slice() {
@@ -459,6 +458,39 @@ fn run_command_line_action() -> Result<bool> {
         }
     };
     handle_auth(action, &mut io::stdout().lock())?;
+    Ok(true)
+}
+
+/// `crumb skill ...`; `false` when the command is something else.
+fn run_skill_cli_command(arguments: &[OsString]) -> Result<bool> {
+    if arguments.first().is_none_or(|group| group != "skill") {
+        return Ok(false);
+    }
+    let arguments = arguments
+        .iter()
+        .skip(1)
+        .map(|argument| {
+            argument
+                .to_str()
+                .context("skill arguments must be valid UTF-8")
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if arguments.first().is_some_and(|action| *action == "run") {
+        let (selector, request) = parse_cli_skill_run(&arguments)?;
+        run_skill_job(
+            &current_process_dir()?,
+            selector,
+            &request,
+            &mut io::stdout().lock(),
+        )?;
+        return Ok(true);
+    }
+    let command = if arguments.is_empty() {
+        "/skill".to_owned()
+    } else {
+        format!("/skill {}", arguments.join(" "))
+    };
+    handle_skill_command(&command, &current_process_dir()?, &mut io::stdout().lock())?;
     Ok(true)
 }
 
@@ -626,6 +658,7 @@ fn run_agent_exec(cwd: &Path, exec: &ExecRequest, writer: &mut dyn Write) -> Res
             .resume(cwd, session)
             .with_context(|| format!("session `{session}` could not be resumed"))?;
     }
+    let checkpoint_after = rewind::api::latest_turn(cwd, exec.resume.as_deref());
     let cancellation = CancellationToken::default();
     let mut progress = ExecProgress::new(output);
     let result =
@@ -655,6 +688,7 @@ fn run_agent_exec(cwd: &Path, exec: &ExecRequest, writer: &mut dyn Write) -> Res
             writeln!(writer)?;
         }
         ExecOutput::StreamJson => {
+            write_checkpoint_event(writer, cwd, &result.session_id, checkpoint_after)?;
             summary["type"] = serde_json::Value::from("result");
             write_stream_event(writer, &summary)?;
         }
@@ -714,6 +748,22 @@ fn apply_exec_overrides(
         config.permissions.mode = mode;
     }
     Ok(())
+}
+
+/// The `checkpoint` line of `crumb exec --stream-json`, written before
+/// `result` when the turn changed files with Crumb's write tools:
+/// `{"type":"checkpoint","id":"t-00000003","turn":3,"files":["src/a.rs"]}`.
+/// `after` is the session's newest turn before this one.
+fn write_checkpoint_event(
+    writer: &mut dyn Write,
+    cwd: &Path,
+    session: &str,
+    after: u64,
+) -> io::Result<()> {
+    match rewind::api::checkpoint_event(cwd, session, after) {
+        Some(event) => write_stream_event(writer, &event),
+        None => Ok(()),
+    }
 }
 
 /// One line of `crumb exec --stream-json`.
@@ -1272,9 +1322,12 @@ fn register_external_mcp_servers(
         .context("max_output_bytes exceeds this platform's address space")?;
     let startup_timeout = Duration::from_secs(config.limits.max_harness_initialize_seconds);
     let request_timeout = Duration::from_secs(config.limits.max_wall_time_seconds);
+    // A local server whose script changed during a turn waits for the user.
+    let (startable, held) =
+        unsandboxed_scripts::startable_mcp_servers(&config.mcp_servers, workspace);
     let mut diagnostics = register_stdio_servers(
         host,
-        &config.mcp_servers,
+        &startable,
         workspace,
         StdioMcpLimits {
             startup_timeout,
@@ -1284,6 +1337,7 @@ fn register_external_mcp_servers(
             max_tools: 256,
         },
     );
+    diagnostics.extend(held);
     diagnostics.extend(register_streamable_http_servers(
         host,
         &config.mcp_servers,
@@ -1312,6 +1366,8 @@ fn workspace_read_host(
         .map_err(|_| anyhow!("max_directory_entries exceeds this platform's address space"))?;
     let max_file_write_bytes = usize::try_from(config.limits.max_file_write_bytes)
         .map_err(|_| anyhow!("max_file_write_bytes exceeds this platform's address space"))?;
+    // Directories the user added with /add-dir get what the workspace gets.
+    let additional = add_dir::effective(config);
     let mut host = ToolHost::default();
     register_current_time_tool(&mut host)?;
     register_wait_tool(
@@ -1321,27 +1377,35 @@ fn workspace_read_host(
             ..WaitToolLimits::default()
         },
     )?;
-    register_workspace_read_tools(
+    register_workspace_read_tools_with_dirs(
         &mut host,
         workspace,
+        &additional,
         WorkspaceToolLimits {
             max_output_bytes,
             max_directory_entries,
         },
     )?;
-    register_workspace_write_tool(
+    register_workspace_write_tool_with_dirs(
         &mut host,
         workspace,
+        &additional,
         WorkspaceWriteLimits {
             max_file_bytes: max_file_write_bytes,
         },
+        crumb_tools::TurnCheckpoints::default(),
     )?;
     register_stack_detection_tool(
         &mut host,
         workspace,
         StackDetectionLimits { max_output_bytes },
     )?;
-    register_code_search_tool(&mut host, workspace, CodeSearchLimits { max_output_bytes })?;
+    register_code_search_tool_with_dirs(
+        &mut host,
+        workspace,
+        &additional,
+        CodeSearchLimits { max_output_bytes },
+    )?;
     register_disposable_tool(
         &mut host,
         workspace,
@@ -1350,7 +1414,10 @@ fn workspace_read_host(
     register_shell_tool_with_optimizer(
         &mut host,
         workspace,
-        shell_tool_config(config, max_output_bytes),
+        AgentShellConfig {
+            additional_directories: additional,
+            ..shell_tool_config(config, max_output_bytes)
+        },
         Arc::new(configured_optimization_pipeline(config)),
     )?;
     register_web_fetch_tool(
@@ -1420,6 +1487,7 @@ fn shell_tool_config(config: &AgentConfig, max_output_bytes: usize) -> AgentShel
         command_rewriter: Some(PathBuf::from("rtk")),
         inherit_environment: config.permissions.mode == ApprovalMode::FullAccess,
         sandbox: sandbox_launcher(config),
+        additional_directories: Vec::new(),
         max_output_bytes: disposable.max_output_bytes,
         timeout: Duration::from_secs(config.limits.max_shell_command_seconds),
     }
@@ -1428,10 +1496,16 @@ fn shell_tool_config(config: &AgentConfig, max_output_bytes: usize) -> AgentShel
 /// Crumb's own executable, used to start sandboxed agent commands. Linux uses
 /// Landlock and macOS uses Seatbelt (`sandbox-exec`); full access and
 /// `permissions.sandbox = false` run commands unconfined.
+///
+/// Also used for the checks after edits. While the sandbox is wanted, the
+/// toolchain cache folders and lock files it may write are created first.
 fn sandbox_launcher(config: &AgentConfig) -> Option<PathBuf> {
     let wanted = cfg!(any(target_os = "linux", target_os = "macos"))
         && config.permissions.sandbox
         && config.permissions.mode != ApprovalMode::FullAccess;
+    if wanted {
+        crumb_tools::prepare_toolchain_caches();
+    }
     wanted.then(std::env::current_exe).and_then(Result::ok)
 }
 
@@ -1470,6 +1544,7 @@ fn run_managed_repl(resume_session: Option<&str>) -> Result<ReplOutcome> {
     if interactive && !confirm_folder_trust(renderer, &initial_cwd, fullscreen)? {
         return Ok(ReplOutcome::Exit);
     }
+    config_guard::set_interactive(interactive);
     warn_if_instance_unavailable(&initial_cwd, &mut stdout.lock())?;
     let command_catalog = native_command_catalog(platform);
     let (mut session, mut agent_runtime) =
@@ -1643,6 +1718,44 @@ fn handle_peer_reserved(command: &str, context: &mut InputContext<'_>) -> Result
     }
 }
 
+/// `command` is `name` alone or `name` followed by arguments.
+fn is_command(command: &str, name: &str) -> bool {
+    command
+        .strip_prefix(name)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+}
+
+/// Reserved commands that need nothing from the REPL beyond the input
+/// context, each owned by its own module. `/vim` and `/style` are per-user
+/// preferences kept in `~/.crumb/settings.json`.
+fn is_standalone_command(command: &str) -> bool {
+    command == "/terminal-setup"
+        || is_command(command, "/vim")
+        || is_command(command, "/style")
+        || copy_command::parse(command).is_some()
+        || export_command::parse(command).is_some()
+        || pr_comments::matches(command)
+        || add_dir::is_command(command)
+}
+
+fn run_standalone_command(command: &str, context: &mut InputContext<'_>) -> Result<()> {
+    if command == "/terminal-setup" {
+        terminal_setup::run(context.writer)
+    } else if is_command(command, "/vim") {
+        vim_mode::run_command(command, context.writer)
+    } else if is_command(command, "/style") {
+        output_styles::run_command(command, context.cwd, context.writer)
+    } else if export_command::parse(command).is_some() {
+        export_command::run(command, context)
+    } else if pr_comments::matches(command) {
+        pr_comments::run(command, context)
+    } else if add_dir::is_command(command) {
+        add_dir::run_command(command, context.cwd, context.writer)
+    } else {
+        copy_command::run(command, context)
+    }
+}
+
 fn handle_repl_event(
     event: InputEvent,
     context: &mut InputContext<'_>,
@@ -1665,25 +1778,27 @@ fn handle_repl_event(
         {
             init_command::run(&command, context).map(|()| None)
         }
-        InputEvent::BuiltIn(BuiltInCommand::Reserved(command)) if command == "/terminal-setup" => {
-            terminal_setup::run(context.writer)?;
-            Ok(None)
+        InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
+            if is_standalone_command(&command) =>
+        {
+            run_standalone_command(&command, context).map(|()| None)
         }
         InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
-            if command == "/vim" || command.starts_with("/vim ") =>
+            if running_panel::opens(&command, context.interactive) =>
         {
-            vim_mode::run_command(&command, context.writer)?;
-            Ok(None)
+            running_panel::run_command(context).map(|()| None)
         }
         InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
             if command == "/agents" || command.starts_with("/agents ") =>
         {
-            if command == "/agents" && context.interactive {
-                show_agent_map_panel(context)?;
-            } else {
-                let text = agents_command_text(&command, context);
-                writeln!(context.writer, "{text}")?;
-            }
+            let text = agents_command_text(&command, context);
+            writeln!(context.writer, "{text}")?;
+            Ok(None)
+        }
+        InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
+            if cache_command::parse(&command).is_some() =>
+        {
+            cache_command::run(&command, context)?;
             Ok(None)
         }
         InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
@@ -1691,6 +1806,11 @@ fn handle_repl_event(
         {
             compaction::run_command(&command, context)?;
             Ok(None)
+        }
+        InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
+            if clear_command::is_clear(&command) =>
+        {
+            clear_command::run(&command, context).map(|()| None)
         }
         InputEvent::BuiltIn(BuiltInCommand::Reserved(command)) if command == "/rewind" => {
             rewind::handle_rewind_command(context)?;
@@ -1779,118 +1899,6 @@ fn agents_command_text(command: &str, context: &InputContext<'_>) -> String {
         runtime.token_usage().0,
     ));
     agent_map_text(&map, command, context.renderer)
-}
-
-/// The agent map as a panel: helpers and jobs as rows; Enter or a click
-/// opens one entry's details, and Esc closes.
-fn show_agent_map_panel(context: &mut InputContext<'_>) -> Result<()> {
-    let hint = custom_agents::hint(context.cwd);
-    let Some(runtime) = context.agent_runtime.as_ref() else {
-        writeln!(context.writer, "◆ No agents have run in this session yet.")?;
-        if let Some(hint) = hint {
-            writeln!(context.writer, "{hint}")?;
-        }
-        return Ok(());
-    };
-    let config = read_agent_config(context.cwd).unwrap_or_default();
-    let map = runtime.agent_map(agent_map_main_label(
-        context.cwd,
-        &config,
-        runtime.token_usage().0,
-    ));
-    if !run_agent_map_dialog(&map, context.renderer, context.fullscreen)? {
-        writeln!(
-            context.writer,
-            "◆ Agent map · {} · no helpers or background jobs yet",
-            map.view().main
-        )?;
-        if let Some(hint) = hint {
-            writeln!(context.writer, "{hint}")?;
-        }
-    }
-    if context.fullscreen {
-        // The panel drew over the bottom of the screen.
-        let state = context
-            .transcript
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        render_transcript_view(&state, context.renderer, context.header_rows)?;
-    }
-    Ok(())
-}
-
-/// The agent map as a modal dialog: helpers and background jobs to pick
-/// from, Enter for one's details, Esc to close. Each opening shows a fresh
-/// snapshot. Returns `false` when there is nothing to show.
-fn run_agent_map_dialog(
-    map: &agent_runtime::AgentMapSource,
-    renderer: Renderer,
-    fullscreen: bool,
-) -> Result<bool> {
-    loop {
-        let view = map.view();
-        let mut entries = Vec::new();
-        let mut rows = Vec::new();
-        for (index, helper) in view.helpers.iter().enumerate() {
-            let state = match helper.state {
-                crumb_ui::AgentMapState::Working => "working",
-                crumb_ui::AgentMapState::Done => "done",
-                crumb_ui::AgentMapState::Failed => "failed",
-            };
-            rows.push(choice_dialog::DialogRow {
-                label: format!("{} · {state}", helper.name),
-                detail: format!(
-                    "{} · {} · {} tokens · {}",
-                    helper.task,
-                    elapsed_label(helper.elapsed),
-                    compact_token_count(helper.tokens),
-                    helper.activity
-                ),
-                checked: None,
-            });
-            entries.push((index + 1).to_string());
-        }
-        for job in &view.jobs {
-            rows.push(choice_dialog::DialogRow {
-                label: format!("job {} · {}", job.id, job.status),
-                detail: format!("{} · {}", job.label, elapsed_label(job.elapsed)),
-                checked: None,
-            });
-            entries.push(format!("job {}", job.id));
-        }
-        if rows.is_empty() {
-            return Ok(false);
-        }
-        let notes = vec![view.main.clone()];
-        let dialog = choice_dialog::ChoiceDialog {
-            title: "Agent map",
-            notes: &notes,
-            hint: "↑/↓ choose · Enter or click for details · Esc close",
-            actions: &[],
-        };
-        let outcome = choice_dialog::run_choice_dialog(renderer, &dialog, &mut rows, fullscreen)?;
-        let choice_dialog::DialogOutcome::Chosen(index) = outcome else {
-            return Ok(true);
-        };
-        let detail = map.detail(&entries[index]);
-        let lines = detail
-            .lines()
-            .take(16)
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        let mut back = vec![choice_dialog::DialogRow {
-            label: "Back to the agent map".to_owned(),
-            detail: String::new(),
-            checked: None,
-        }];
-        let detail_dialog = choice_dialog::ChoiceDialog {
-            title: &rows[index].label,
-            notes: &lines,
-            hint: "Enter or Esc to go back",
-            actions: &[],
-        };
-        choice_dialog::run_choice_dialog(renderer, &detail_dialog, &mut back, fullscreen)?;
-    }
 }
 
 /// `41s` or `3m 50s`.
@@ -2355,6 +2363,7 @@ impl FullscreenTranscript {
         runtime: Option<&AgentRuntime>,
     ) -> Result<()> {
         status_line::refresh_soon(runtime.and_then(AgentRuntime::active_session_id));
+        cache_timer::set_deadline(runtime.and_then(AgentRuntime::cache_warm_until));
         refresh_context_footer(
             self.renderer,
             platform,
@@ -3221,6 +3230,7 @@ fn initialize_transcript(
     let state = Arc::new(Mutex::new(state));
     if fullscreen {
         attach_status_line_redraw(renderer, &state, header_rows);
+        cache_timer::start_ticker(renderer, &state, header_rows);
     }
     Ok((header_rows, state))
 }
@@ -3278,7 +3288,8 @@ fn context_footer_items(
     };
     let width = size().map_or(100, |(columns, _)| columns);
     let git = GitSegment::discover(cwd);
-    let items = footer_items(&startup, git.as_ref(), width);
+    let mut items = footer_items(&startup, git.as_ref(), width);
+    cache_timer::decorate(&mut items, std::time::Instant::now());
     status_line::footer_items(
         items,
         config.status_line.command.as_deref(),
@@ -3520,8 +3531,12 @@ fn configured_optimization_pipeline(config: &AgentConfig) -> OptimizationPipelin
     let mut optimizers = config
         .optimizers
         .iter()
-        .filter_map(|configured| RtkOptimizer::from_config(configured, timeout))
-        .map(|optimizer| Box::new(optimizer) as Box<dyn TokenOptimizer>)
+        .filter_map(|configured| {
+            let optimizer = RtkOptimizer::from_config(configured, timeout)?;
+            let watched =
+                unsandboxed_scripts::WatchedOptimizer::new(Box::new(optimizer), configured);
+            Some(Box::new(watched) as Box<dyn TokenOptimizer>)
+        })
         .collect::<Vec<_>>();
     if should_auto_enable_rtk(config)
         && let Ok(optimizer) = RtkOptimizer::new(PathBuf::from("rtk"), Vec::new(), timeout)
@@ -4033,12 +4048,20 @@ fn load_effective_agent_config(cwd: &Path, writer: &mut dyn Write) -> Result<Age
     }
 }
 
+/// Reads the project's agent config through the turn guard, so settings
+/// changed during an agent turn are not applied until the user confirms.
 fn read_agent_config(cwd: &Path) -> Result<AgentConfig> {
-    let (path, config_root) = agent_config_location(cwd);
-    let mut config = if path.exists() {
-        LiveConfig::new(path).load()?
-    } else {
-        builtin_agent_config()
+    read_agent_config_with(cwd, &config_guard::read)
+}
+
+/// Reads a file's bytes; `None` when it does not exist.
+type ConfigReader<'a> = &'a dyn Fn(&Path) -> io::Result<Option<Vec<u8>>>;
+
+fn read_agent_config_with(cwd: &Path, read: ConfigReader<'_>) -> Result<AgentConfig> {
+    let (path, config_root, bytes) = locate_agent_config(cwd, read)?;
+    let mut config = match bytes {
+        Some(bytes) => parse_agent_config(&path, &bytes)?,
+        None => builtin_agent_config(),
     };
     bundled_skills::apply_defaults(&mut config);
     apply_builtin_model_packs(&mut config);
@@ -4060,6 +4083,38 @@ fn read_agent_config(cwd: &Path) -> Result<AgentConfig> {
             skill.path = config_root.join(skill.path.as_path());
         }
     }
+    for directory in &mut config.additional_directories {
+        if directory.is_relative() && !directory.starts_with("~") {
+            *directory = config_root.join(directory.as_path());
+        }
+    }
+    Ok(config)
+}
+
+/// Like [`agent_config_location`], also returning the file's bytes.
+fn locate_agent_config(
+    cwd: &Path,
+    read: ConfigReader<'_>,
+) -> Result<(PathBuf, PathBuf, Option<Vec<u8>>)> {
+    for directory in cwd.ancestors() {
+        let candidate = directory.join(".crumb").join("agent.json");
+        let bytes = read(&candidate)
+            .with_context(|| format!("failed to read agent config at {}", candidate.display()))?;
+        if bytes.is_some() {
+            return Ok((candidate, directory.to_path_buf(), bytes));
+        }
+    }
+    Ok((
+        cwd.join(".crumb").join("agent.json"),
+        cwd.to_path_buf(),
+        None,
+    ))
+}
+
+fn parse_agent_config(path: &Path, bytes: &[u8]) -> Result<AgentConfig> {
+    let config: AgentConfig = serde_json::from_slice(bytes)
+        .with_context(|| format!("failed to parse agent config at {}", path.display()))?;
+    config.validate()?;
     Ok(config)
 }
 
@@ -4214,7 +4269,7 @@ fn handle_agent_boundary(
     }
     initialize_optional_peer_runtime(runtime, workspace, writer)?;
 
-    execute_agent_sequence(
+    let result = execute_agent_sequence(
         decision.payload.clone(),
         config,
         workspace,
@@ -4222,7 +4277,11 @@ fn handle_agent_boundary(
         renderer,
         writer,
         terminal,
-    )
+    );
+    if let Some(notice) = config_guard::take_notice() {
+        writeln!(writer, "⚠ {notice}")?;
+    }
+    result
 }
 
 fn render_agent_result(
@@ -4391,6 +4450,7 @@ fn execute_agent_sequence(
 ) -> Result<()> {
     let (activity_capacity, steering_messages, steering_bytes) = agent_sequence_limits(config)?;
     let mut steering = SteeringQueue::new(steering_messages, steering_bytes)?;
+    let _queue_stack = QueueStackGuard;
     let mut request = initial_request;
     let mut active_runtime = runtime.take().context("agent runtime is unavailable")?;
     let mut live_context_tokens = active_runtime.token_usage().0;
@@ -4449,7 +4509,7 @@ fn execute_agent_sequence(
         };
         active_runtime = returned_runtime;
         live_context_tokens = active_runtime.token_usage().0;
-        notify::turn_finished(turn_started, result.is_ok());
+        notify::turn_finished(turn_started, result.is_ok(), config, workspace);
         let quiet = terminal.interactive && steering.is_empty();
         suggest_next_reply(&result, interruption, quiet, &persisted_request, config);
         match finish_agent_turn(
@@ -4735,6 +4795,7 @@ fn observe_agent_turn(
     let terminal = context.terminal;
     let _agents = ActiveAgentsGuard::start();
     refresh_active_footer(renderer, terminal.fullscreen)?;
+    sync_queue_stack(steering, renderer, terminal)?;
     let mut activity = Some(start_activity(
         renderer,
         initial_activity,
@@ -5496,8 +5557,8 @@ fn render_usage_activity(
 /// Most diff rows kept in an edit's transcript block.
 const MAX_TRANSCRIPT_DIFF_ROWS: usize = 400;
 
-/// The diff of a finished `write_file` or `edit_file` call, from the review
-/// checkpoint its output names, as a transcript block body.
+/// The diff of a finished `write_file`, `edit_file` or `notebook_edit` call,
+/// from the review checkpoint its output names, as a transcript block body.
 fn edit_diff_body(
     renderer: Renderer,
     workspace: &Path,
@@ -5571,7 +5632,7 @@ fn handle_active_terminal_event(
                 indicator.finish();
             }
             Ok(
-                input.handle_key(key.code, key.modifiers, task, steering, writer)?
+                input.handle_key_and_sync(key.code, key.modifiers, task, steering, writer)?
                     == SteeringInputAction::Background,
             )
         }
@@ -6038,8 +6099,9 @@ fn approval_prompt_for_request(
     )
 }
 
-/// The path and diff of a `write_file` or `edit_file` call, computed by the
-/// runtime from its arguments and the file on disk, never from model text.
+/// The path and diff of a `write_file`, `edit_file` or `notebook_edit` call,
+/// computed by the runtime from its arguments and the file on disk, never
+/// from model text.
 /// The diff is left out when the file is binary, too large or sensitive.
 fn edit_approval_preview(
     renderer: Renderer,
@@ -6052,7 +6114,11 @@ fn edit_approval_preview(
     }
     let preview = acp::diff::preview(workspace, tool, arguments)?;
     let path = single_line(&preview.relative.display().to_string(), 256);
-    let Some((old_text, new_text)) = preview.texts else {
+    // A notebook shows as cells, so the diff reads as source, not JSON.
+    let texts = preview
+        .texts
+        .map(|texts| acp::diff::readable(&preview.relative, texts));
+    let Some((old_text, new_text)) = texts else {
         return Some((
             format!("write {path} · no preview: binary, too large or sensitive"),
             None,
@@ -6292,6 +6358,9 @@ struct SteeringInput {
     /// not stopped after [`CANCEL_GRACE`], returns to the prompt.
     cancel_requested: Option<std::time::Instant>,
     abandon: bool,
+    /// The queued message loaded into the line by `/queued edit N`;
+    /// submitting the line replaces it in place.
+    editing: Option<usize>,
 }
 
 /// How long a cancelled turn may take to stop before the prompt comes back
@@ -6309,7 +6378,120 @@ impl SteeringInput {
             interruption: TurnInterruption::None,
             cancel_requested: None,
             abandon: false,
+            editing: None,
         }
+    }
+
+    /// Puts queued message `index` into the line; submitting it replaces
+    /// the message in place.
+    fn load_for_edit(&mut self, index: usize, text: &str, writer: &mut dyn Write) -> Result<()> {
+        self.line.clear();
+        if self.line.insert_paste(text) {
+            self.editing = Some(index);
+            let position = index + 1;
+            self.note(
+                writer,
+                format_args!(
+                    "Editing queued message {position} · Enter saves it in place, Esc keeps it as it was"
+                ),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Up on an empty line, with follow-ups queued, loads the last one for
+    /// editing. Returns `false` when the key is not that.
+    fn edit_last_queued(
+        &mut self,
+        code: TerminalKeyCode,
+        modifiers: TerminalModifiers,
+        steering: &SteeringQueue,
+        writer: &mut dyn Write,
+    ) -> Result<bool> {
+        if code != TerminalKeyCode::Up
+            || !modifiers.is_empty()
+            || !self.line.is_empty()
+            || self.editing.is_some()
+        {
+            return Ok(false);
+        }
+        let Some(index) = steering.len().checked_sub(1) else {
+            return Ok(false);
+        };
+        let text = steering.get(index).unwrap_or_default().to_owned();
+        self.load_for_edit(index, &text, writer)?;
+        self.redraw(writer)?;
+        Ok(true)
+    }
+
+    /// Handles a key during a turn, then shows any change to the queue
+    /// above the composer.
+    fn handle_key_and_sync(
+        &mut self,
+        code: TerminalKeyCode,
+        modifiers: TerminalModifiers,
+        task: &agent_runtime::AgentTurnTask,
+        steering: &mut SteeringQueue,
+        writer: &mut dyn Write,
+    ) -> Result<SteeringInputAction> {
+        let action = if self.edit_last_queued(code, modifiers, steering, writer)? {
+            SteeringInputAction::Continue
+        } else {
+            self.handle_key(code, modifiers, task, steering, writer)?
+        };
+        sync_queue_stack(steering, self.renderer, &self.terminal)?;
+        Ok(action)
+    }
+
+    /// Handles `/queue`, `/queued …` and the submission of a queued message
+    /// loaded for editing. Returns `false` for any other input.
+    fn handle_queue_input(
+        &mut self,
+        input: &str,
+        steering: &mut SteeringQueue,
+        writer: &mut dyn Write,
+    ) -> Result<bool> {
+        if let Some(index) = self.editing.take() {
+            if input.is_empty() {
+                self.clear_line(writer)?;
+                let position = index + 1;
+                self.note(
+                    writer,
+                    format_args!("Queued message {position} left as it was"),
+                )?;
+                return Ok(true);
+            }
+            if !input.starts_with('/') {
+                self.clear_line(writer)?;
+                let position = index + 1;
+                match steering.replace_at(index, input) {
+                    Ok(()) => {
+                        self.note(writer, format_args!("Queued message {position} updated"))?;
+                    }
+                    Err(error) => self.note(writer, format_args!("Edit rejected · {error}"))?,
+                }
+                writer.flush()?;
+                return Ok(true);
+            }
+        }
+        let Some(command) = queue_command::parse(input) else {
+            return Ok(false);
+        };
+        self.clear_line(writer)?;
+        match command.and_then(|command| queue_command::apply(&command, steering)) {
+            Ok(queue_command::QueueOutcome::Notices(lines)) => {
+                for line in lines {
+                    self.note(writer, format_args!("{line}"))?;
+                }
+            }
+            Ok(queue_command::QueueOutcome::Load(index, text)) => {
+                self.load_for_edit(index, &text, writer)?;
+            }
+            Err(error) => self.note(writer, format_args!("{error}"))?,
+        }
+        writer.flush()?;
+        self.redraw(writer)?;
+        Ok(true)
     }
 
     /// Adds a status line to the turn: to the transcript in full screen, so
@@ -6344,6 +6526,19 @@ impl SteeringInput {
         Ok(SteeringInputAction::Continue)
     }
 
+    /// Refuses `/clear` typed while a turn runs or is paused, so it is not
+    /// sent to the model as a follow-up. Returns whether it did.
+    fn refuse_clear(&mut self, input: &str, writer: &mut dyn Write) -> Result<bool> {
+        let Some(reply) = clear_command::busy_reply(input) else {
+            return Ok(false);
+        };
+        self.line.clear();
+        self.clear_line(writer)?;
+        self.note(writer, format_args!("{reply}"))?;
+        writer.flush()?;
+        Ok(true)
+    }
+
     /// A cancelled turn that is still running after [`CANCEL_GRACE`].
     fn cancel_overdue(&self) -> bool {
         self.cancel_requested
@@ -6376,6 +6571,7 @@ impl SteeringInput {
             }
             TerminalKeyCode::Esc => {
                 self.line.clear();
+                self.editing = None;
                 self.clear_line(writer)?;
             }
             _ => {
@@ -6387,6 +6583,28 @@ impl SteeringInput {
         Ok(SteeringInputAction::Continue)
     }
 
+    /// The running view during a turn. Leaving it for a pending approval
+    /// just closes it: the turn's approval prompt shows next.
+    fn show_running_panel(
+        &self,
+        task: &agent_runtime::AgentTurnTask,
+        writer: &mut dyn Write,
+    ) -> Result<()> {
+        let workspace = current_process_dir().unwrap_or_default();
+        let board = running::terminal_board(Some(task.agent_map()), &workspace);
+        let note = task.agent_map().view().main;
+        match running_panel::run(&board, &note, self.renderer, self.fullscreen)? {
+            running_panel::PanelExit::Empty => {
+                self.note(writer, format_args!("Nothing is running yet"))?;
+            }
+            running_panel::PanelExit::Approval => {
+                self.note(writer, format_args!("Showing the pending approval"))?;
+            }
+            running_panel::PanelExit::Closed => {}
+        }
+        Ok(())
+    }
+
     fn submit(
         &mut self,
         requested_action: SteeringAction,
@@ -6395,22 +6613,27 @@ impl SteeringInput {
         writer: &mut dyn Write,
     ) -> Result<SteeringInputAction> {
         let input = self.line.take().trim().to_owned();
+        if self.handle_queue_input(&input, steering, writer)? {
+            return Ok(SteeringInputAction::Continue);
+        }
         if input.is_empty() {
             self.line.clear();
             self.clear_line(writer)?;
             return Ok(SteeringInputAction::Continue);
         }
+        if self.refuse_clear(&input, writer)? {
+            return Ok(SteeringInputAction::Continue);
+        }
         if input == "/cancel" {
             return self.request_cancel(task, steering, writer);
         }
-        if input == "/agents" || input.starts_with("/agents ") {
+        if input == "/agents" || input.starts_with("/agents ") || running_panel::opens(&input, true)
+        {
             self.line.clear();
             self.clear_line(writer)?;
-            // The map opens as a modal; `/agents N` still prints one entry.
-            if input == "/agents" {
-                if !run_agent_map_dialog(task.agent_map(), self.renderer, self.fullscreen)? {
-                    self.note(writer, format_args!("No helpers or background jobs yet"))?;
-                }
+            // The running view opens as a modal; `/agents N` still prints one entry.
+            if running_panel::opens(&input, true) {
+                self.show_running_panel(task, writer)?;
             } else {
                 self.note(
                     writer,
@@ -6639,7 +6862,9 @@ fn wait_for_paused_turn(
         if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
             continue;
         }
-        if let Some(action) = input.handle_paused_key(key.code, key.modifiers, steering, writer)? {
+        let action = input.handle_paused_key(key.code, key.modifiers, steering, writer)?;
+        sync_queue_stack(steering, renderer, terminal)?;
+        if let Some(action) = action {
             break action;
         }
     };
@@ -6715,6 +6940,9 @@ impl SteeringInput {
             self.clear_line(writer)?;
             return Ok(Some(PausedTurnAction::Cancel));
         }
+        if self.edit_last_queued(code, modifiers, steering, writer)? {
+            return Ok(None);
+        }
         let newline = modifiers.intersects(TerminalModifiers::SHIFT | TerminalModifiers::ALT);
         match code {
             TerminalKeyCode::Enter if !newline => {
@@ -6727,6 +6955,7 @@ impl SteeringInput {
             }
             TerminalKeyCode::Esc => {
                 self.line.clear();
+                self.editing = None;
                 self.clear_line(writer)?;
                 Ok(None)
             }
@@ -6746,8 +6975,14 @@ impl SteeringInput {
         writer: &mut dyn Write,
     ) -> Result<Option<PausedTurnAction>> {
         let input = self.line.take().trim().to_owned();
+        if self.handle_queue_input(&input, steering, writer)? {
+            return Ok(None);
+        }
         if input.is_empty() {
             self.clear_line(writer)?;
+            return Ok(None);
+        }
+        if self.refuse_clear(&input, writer)? {
             return Ok(None);
         }
         let submission = parse_paused_submission(&input, requested_action);
@@ -7120,6 +7355,7 @@ fn visible_tool_activity(name: &str, detail: Option<&str>) -> String {
             format!("Running outside the sandbox · $ {command}")
         }
         ("write_file", Some(path)) => format!("Editing file · {path}"),
+        ("notebook_edit", Some(path)) => format!("Editing notebook · {path}"),
         ("web_search", Some(query)) => format!("Searching web · {query}"),
         ("jev_decide", _) => "Asking Jev to weigh the options".to_owned(),
         ("web_fetch", Some(url)) => format!("Fetching page · {url}"),
@@ -7161,6 +7397,8 @@ fn finished_tool_activity(
         ("github_write", false) => "GitHub post failed",
         ("write_file", true) => "Edited file",
         ("write_file", false) => "Edit failed",
+        ("notebook_edit", true) => "Edited notebook",
+        ("notebook_edit", false) => "Notebook edit failed",
         ("list_peer_agents", true) => "Listed peer agents",
         ("list_peer_agents", false) => "Peer discovery failed",
         ("send_peer_message", true) => "Sent to peer",
@@ -7409,7 +7647,7 @@ fn handle_builtin(
         BuiltInCommand::PollinationsConnectors(enabled) => {
             configure_pollinations_connectors(cwd, enabled, writer)?;
         }
-        BuiltInCommand::Context => show_context(agent_runtime.as_ref(), writer)?,
+        BuiltInCommand::Context => show_context(agent_runtime.as_ref(), cwd, writer)?,
         BuiltInCommand::Exit => {
             shutdown_session(session.take())?;
             return Ok(Some(ReplOutcome::Exit));
@@ -7462,6 +7700,88 @@ fn handle_builtin(
     Ok(None)
 }
 
+/// The `/help` groups, by command root. Every root in
+/// `crumb_repl::SLASH_COMMANDS` must appear in one of them; a test checks.
+const HELP_GROUPS: &[(&str, &[&str])] = &[
+    (
+        "SHELL",
+        &[
+            "/help",
+            "/history",
+            "/platform",
+            "/version",
+            "/shell",
+            "/vim",
+            "/terminal-setup",
+            "/exit",
+        ],
+    ),
+    (
+        "AGENT",
+        &[
+            "/init",
+            "/mode",
+            "/model",
+            "/pack",
+            "/effort",
+            "/agents",
+            "/instance",
+            "/peers",
+            "/peer",
+            "/session",
+            "/sessions",
+            "/rewind",
+            "/compact",
+            "/review",
+            "/jobs",
+            "/background",
+            "/pause",
+            "/resume",
+            "/cancel",
+            "/cost",
+            "/copy",
+            "/export",
+            "/clear",
+            "/style",
+            "/pr-comments",
+            "/add-dir",
+            "/queued",
+            "/cache",
+            "/running",
+        ],
+    ),
+    (
+        "CONTEXT & CAPABILITIES",
+        &[
+            "/context",
+            "/attach",
+            "/detach",
+            "/skill",
+            "/skills",
+            "/plugins",
+            "/marketplace",
+            "/tools",
+            "/permissions",
+            "/memory",
+            "/graph",
+            "/profile",
+        ],
+    ),
+    (
+        "ACCOUNT & SYSTEM",
+        &["/auth", "/connectors", "/mcp", "/config", "/doctor"],
+    ),
+];
+
+/// Whether a help-group root lists `usage`: the root itself, or the root
+/// followed by arguments (so `/session` covers `/session list` but not
+/// `/sessions`).
+fn help_root_covers(root: &str, usage: &str) -> bool {
+    usage
+        .strip_prefix(root)
+        .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with(' '))
+}
+
 fn show_slash_help(writer: &mut dyn Write) -> Result<()> {
     writeln!(writer, "Crumb command palette")?;
     writeln!(
@@ -7479,73 +7799,15 @@ fn show_slash_help(writer: &mut dyn Write) -> Result<()> {
     )?;
     writeln!(
         writer,
-        "  F9 select and copy text · Esc or Ctrl+C stops a running request"
+        "  Shift+Tab permission mode · Esc Esc rewind · F9 select and copy text"
     )?;
-    for (title, roots) in [
-        (
-            "SHELL",
-            &[
-                "/help",
-                "/history",
-                "/platform",
-                "/version",
-                "/shell",
-                "/exit",
-            ][..],
-        ),
-        (
-            "AGENT",
-            &[
-                "/init",
-                "/mode",
-                "/model",
-                "/pack",
-                "/effort",
-                "/instance",
-                "/peers",
-                "/peer",
-                "/session",
-                "/rewind",
-                "/compact",
-                "/review",
-                "/jobs",
-                "/background",
-                "/pause",
-                "/resume",
-                "/cancel",
-                "/cost",
-            ][..],
-        ),
-        (
-            "CONTEXT & CAPABILITIES",
-            &[
-                "/context",
-                "/attach",
-                "/detach",
-                "/skill",
-                "/skills",
-                "/plugins",
-                "/marketplace",
-                "/tools",
-                "/permissions",
-                "/memory",
-                "/graph",
-                "/profile",
-            ][..],
-        ),
-        (
-            "ACCOUNT & SYSTEM",
-            &["/auth", "/connectors", "/mcp", "/config", "/doctor"][..],
-        ),
-    ] {
+    writeln!(writer, "  Esc or Ctrl+C stops a running request")?;
+    for (title, roots) in HELP_GROUPS {
         writeln!(writer, "\n  {title}")?;
         for command in crumb_repl::SLASH_COMMANDS.iter().filter(|command| {
-            roots.iter().any(|root| {
-                command
-                    .usage
-                    .strip_prefix(root)
-                    .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with(' '))
-            })
+            roots
+                .iter()
+                .any(|root| help_root_covers(root, command.usage))
         }) {
             writeln!(writer, "    {:<22} {}", command.usage, command.description)?;
         }
@@ -7575,7 +7837,22 @@ fn show_reference_help(writer: &mut dyn Write) -> Result<()> {
     Ok(())
 }
 
-fn show_context(runtime: Option<&AgentRuntime>, writer: &mut dyn Write) -> Result<()> {
+fn show_context(runtime: Option<&AgentRuntime>, cwd: &Path, writer: &mut dyn Write) -> Result<()> {
+    let config = read_agent_config(cwd).unwrap_or_default();
+    let footer = FooterUsage::of(runtime);
+    let usage = context_breakdown::Usage {
+        last: runtime.and_then(AgentRuntime::last_request),
+        meter: footer.context_tokens,
+        budget: context_token_budget(&config, selected_text_route(&config)),
+        cached_percent: footer.cached_percent,
+    };
+    // Narrower than the terminal: the full-screen transcript has side gutters.
+    let width = usize::from(size().map_or(80, |(columns, _)| columns))
+        .saturating_sub(usize::from(FULLSCREEN_SIDE_GUTTER) * 2);
+    for line in context_breakdown::render(&usage, width) {
+        writeln!(writer, "{line}")?;
+    }
+    writeln!(writer)?;
     show_reference_help(writer)?;
     let attachments = runtime
         .map(AgentRuntime::attached_context)
@@ -8187,6 +8464,7 @@ fn show_reserved(
             writeln!(writer, "  {}", effort_display_name(effort))?;
         }
         "/config" => show_config_summary(cwd, writer)?,
+        "/config reload" => reload_protected_config(writer)?,
         "? config" => show_session_config(cwd, runtime.as_ref(), writer)?,
         command if command.starts_with("/mode use ") => {
             set_agent_mode(command, cwd, writer)?;
@@ -8265,6 +8543,7 @@ fn show_reserved(
         "/peer inbox" => show_peer_inbox(cwd, runtime, writer)?,
         "/peer" | "/peer file" => show_peer_help(writer)?,
         "/cost" => show_provider_usage(cwd, runtime.as_ref(), writer)?,
+        command if queue_command::parse(command).is_some() => queue_command::show_idle(writer)?,
         _ => {
             writeln!(writer, "◇ {command}")?;
             writeln!(writer, "  Reserved by Crumb; not available in this build.")?;
@@ -9087,6 +9366,18 @@ fn show_provider_usage(
         compact_token_count(cached),
         compact_token_count(uncached)
     )?;
+    let pricing = config
+        .providers
+        .get(provider)
+        .map(|provider| &provider.pricing);
+    writeln!(
+        writer,
+        "{}",
+        usage_cost::line(
+            pricing.and_then(|pricing| usage_cost::split(pricing, input, cached, output)),
+            provider
+        )
+    )?;
     writeln!(
         writer,
         "  estimated {} session tokens (used only when provider usage is absent)",
@@ -9128,6 +9419,7 @@ fn show_agent_tools(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
         ("search_code", "workspace read", true),
         ("update_tasks", "task list", true),
         ("write_file", "workspace write", true),
+        ("notebook_edit", "workspace write", true),
         ("run_disposable", "one-shot process", true),
         ("run_shell", "workspace process", true),
         ("start_background", "background process", true),
@@ -9353,6 +9645,19 @@ fn show_permissions(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
         joined_or_none(&config.permissions.allow_mcp_tools)
     )?;
     writeln!(writer, "  sandbox    {}", sandbox_status(&config))?;
+    let dropped = crumb_tools::dropped_writable_paths(cwd);
+    if !dropped.is_empty() {
+        let dropped = dropped
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        writeln!(
+            writer,
+            "             kept read-only because they overlap a folder on PATH: {dropped}"
+        )?;
+    }
+    writeln!(writer, "  dirs       {}", add_dir::permissions_row(&config))?;
     writeln!(
         writer,
         "  secrets    token variables (*_TOKEN, *_API_KEY, …) are never passed to agent commands"
@@ -9644,22 +9949,7 @@ fn set_model_pack(command: &str, cwd: &Path, writer: &mut dyn Write) -> Result<(
         .map(str::trim)
         .filter(|id| !id.is_empty())
         .context("usage: /pack use <id>")?;
-    let selected = update_agent_config(cwd, |config| {
-        let pack = config
-            .model_packs
-            .get(id)
-            .cloned()
-            .with_context(|| format!("model pack `{id}` is not configured"))?;
-        promote_model_route(&mut config.models, Modality::Text, pack.coder.clone());
-        promote_model_route(&mut config.models, Modality::Text, pack.router.clone());
-        promote_model_route(
-            &mut config.models,
-            Modality::Image,
-            pack.image_generation.clone(),
-        );
-        config.active_model_pack = Some(id.to_owned());
-        Ok(())
-    })?;
+    let selected = update_agent_config(cwd, |config| apply_model_pack(config, id))?;
     let pack = selected
         .model_packs
         .get(id)
@@ -9670,6 +9960,25 @@ fn set_model_pack(command: &str, cwd: &Path, writer: &mut dyn Write) -> Result<(
         writer,
         "  Router, coder, vision, and image roles switch automatically."
     )?;
+    Ok(())
+}
+
+/// Switches to model pack `id`, as `/pack use` does. The pack must be
+/// configured.
+fn apply_model_pack(config: &mut AgentConfig, id: &str) -> Result<()> {
+    let pack = config
+        .model_packs
+        .get(id)
+        .cloned()
+        .with_context(|| format!("model pack `{id}` is not configured"))?;
+    promote_model_route(&mut config.models, Modality::Text, pack.coder.clone());
+    promote_model_route(&mut config.models, Modality::Text, pack.router.clone());
+    promote_model_route(
+        &mut config.models,
+        Modality::Image,
+        pack.image_generation.clone(),
+    );
+    config.active_model_pack = Some(id.to_owned());
     Ok(())
 }
 
@@ -9704,16 +10013,22 @@ fn set_reasoning_effort(command: &str, cwd: &Path, writer: &mut dyn Write) -> Re
     let selected = effort_wire_name(value)?;
     let display = selected.as_deref().map_or("default", effort_display_name);
     update_agent_config(cwd, |config| {
-        if !config.models.contains_key(&Modality::Text) {
-            bail!("select a text model before setting reasoning effort");
-        }
-        config.reasoning_effort.clone_from(&selected);
-        for route in config.models.values_mut().flatten() {
-            route.reasoning_effort = None;
-        }
-        Ok(())
+        apply_reasoning_effort(config, selected.as_deref())
     })?;
     writeln!(writer, "◆ Reasoning effort · {display}")?;
+    Ok(())
+}
+
+/// Sets the reasoning effort for every route, or the provider default for
+/// `None`, as `/effort use` does.
+fn apply_reasoning_effort(config: &mut AgentConfig, selected: Option<&str>) -> Result<()> {
+    if !config.models.contains_key(&Modality::Text) {
+        bail!("select a text model before setting reasoning effort");
+    }
+    config.reasoning_effort = selected.map(str::to_owned);
+    for route in config.models.values_mut().flatten() {
+        route.reasoning_effort = None;
+    }
     Ok(())
 }
 
@@ -10679,28 +10994,54 @@ fn builtin_agent_config() -> AgentConfig {
 
 /// The project's agent config, or the built-in default when there is none.
 fn load_raw_agent_config(cwd: &Path) -> Result<AgentConfig> {
-    let config = raw_agent_config(cwd);
-    if config.path().exists() {
-        config.load()
-    } else {
-        Ok(builtin_agent_config())
+    let live = raw_agent_config(cwd);
+    let path = live.path();
+    match config_guard::read(path)
+        .with_context(|| format!("failed to read agent config at {}", path.display()))?
+    {
+        Some(bytes) => parse_agent_config(path, &bytes),
+        None => Ok(builtin_agent_config()),
     }
 }
 
+/// Changes the project's agent config. Refuses while a change made during
+/// an agent turn waits for the user, so Crumb never saves on top of it.
 fn update_agent_config<F>(cwd: &Path, mutate: F) -> Result<AgentConfig>
 where
     F: FnOnce(&mut AgentConfig) -> Result<()>,
 {
     let live = raw_agent_config(cwd);
-    let seed = (!live.path().exists()).then(builtin_agent_config);
-    live.update(|config| {
-        if let Some(seed) = seed {
-            *config = seed;
-        }
-        bundled_skills::apply_defaults(config);
-        apply_builtin_model_packs(config);
-        mutate(config)
-    })
+    let path = live.path().to_path_buf();
+    config_guard::update_agent_config(
+        &live,
+        |bytes| match bytes {
+            Some(bytes) => parse_agent_config(&path, bytes),
+            None => Ok(builtin_agent_config()),
+        },
+        |config| {
+            bundled_skills::apply_defaults(config);
+            apply_builtin_model_packs(config);
+            mutate(config)
+        },
+    )
+}
+
+/// The project's graph settings, read through the turn guard because they
+/// name a command Crumb runs.
+fn load_graph_settings(workspace: &Path) -> Result<crumb_graph::GraphSettings> {
+    let path = workspace.join(".crumb").join("graph.json");
+    let Some(bytes) =
+        config_guard::read(&path).context("project graph settings could not be read")?
+    else {
+        return Ok(crumb_graph::GraphSettings::default());
+    };
+    if bytes.len() > 16 * 1024 {
+        bail!("project graph settings exceed the byte limit");
+    }
+    let settings: crumb_graph::GraphSettings =
+        serde_json::from_slice(&bytes).context("project graph settings are malformed")?;
+    settings.validate()?;
+    Ok(settings)
 }
 
 fn apply_builtin_model_packs(config: &mut AgentConfig) {
@@ -11357,6 +11698,24 @@ fn show_models(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
     Ok(())
 }
 
+/// Applies project settings that changed during an agent turn, after the
+/// user has reviewed them.
+fn reload_protected_config(writer: &mut dyn Write) -> Result<()> {
+    let applied = config_guard::accept()?;
+    if applied.is_empty() {
+        writeln!(writer, "◇ No project settings are waiting to be applied")?;
+        return Ok(());
+    }
+    writeln!(
+        writer,
+        "◆ Applied project settings and scripts changed during an agent turn"
+    )?;
+    for path in applied {
+        writeln!(writer, "  {}", path.display())?;
+    }
+    Ok(())
+}
+
 fn show_config_summary(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
     let (path, _) = agent_config_location(cwd);
     let config = read_agent_config(cwd)?;
@@ -11388,6 +11747,13 @@ fn show_config_summary(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
         writer,
         "  Reloaded before every agent turn · secrets excluded"
     )?;
+    for waiting in config_guard::pending() {
+        writeln!(
+            writer,
+            "  ⚠ {} changed during an agent turn · /config reload applies it",
+            waiting.display()
+        )?;
+    }
     Ok(())
 }
 
@@ -11832,20 +12198,39 @@ fn enforce_graphify_pin(workspace: &Path, config: &mut AgentConfig) {
     else {
         return;
     };
-    let Ok(settings) = GraphSettingsStore::for_workspace(workspace).load_or_default() else {
+    let Ok(settings) = load_graph_settings(workspace) else {
         server.enabled = false;
         return;
     };
     let compatible = settings.enabled
-        && GraphifyAdapter::new(settings).is_ok_and(|adapter| adapter.status().compatible);
+        && graphify_adapter(&settings, workspace).is_ok_and(|adapter| adapter.status().compatible);
     if !compatible {
         server.enabled = false;
     }
 }
 
+/// The Graphify adapter for `settings`, refused while a file its command
+/// runs changed during an agent turn and waits for the user.
+fn graphify_adapter(
+    settings: &crumb_graph::GraphSettings,
+    workspace: &Path,
+) -> Result<GraphifyAdapter> {
+    let changed = unsandboxed_scripts::changed_files(
+        unsandboxed_scripts::Launch::Program {
+            program: &settings.command,
+            arguments: &[],
+        },
+        workspace,
+    );
+    if !changed.is_empty() {
+        bail!(unsandboxed_scripts::refusal("the graph command", &changed));
+    }
+    GraphifyAdapter::new(settings.clone())
+}
+
 fn show_graph(command: &str, cwd: &Path, writer: &mut dyn Write) -> Result<()> {
     let store = GraphSettingsStore::for_workspace(cwd);
-    let mut settings = store.load_or_default()?;
+    let mut settings = load_graph_settings(cwd)?;
     match command {
         "/graph" | "/graph status" => show_graph_status(cwd, &settings, writer),
         "/graph build" | "/graph refresh" => build_graph(cwd, &settings, writer),
@@ -11919,7 +12304,7 @@ fn build_graph(
     settings: &crumb_graph::GraphSettings,
     writer: &mut dyn Write,
 ) -> Result<()> {
-    let adapter = GraphifyAdapter::new(settings.clone())?;
+    let adapter = graphify_adapter(settings, cwd)?;
     writeln!(writer, "◆ Building local project graph · Graphify")?;
     let graph_path = adapter.build(cwd, Duration::from_secs(600), || false)?;
     let status = ProjectGraph::load(cwd, &graph_path, GraphLimits::default())?.status();
@@ -11941,7 +12326,7 @@ fn enable_graph(
     settings: &mut crumb_graph::GraphSettings,
     writer: &mut dyn Write,
 ) -> Result<()> {
-    let adapter = GraphifyAdapter::new(settings.clone())?;
+    let adapter = graphify_adapter(settings, cwd)?;
     let status = adapter.status();
     if !status.available {
         bail!(
@@ -11979,7 +12364,7 @@ fn show_graph_status(
     settings: &crumb_graph::GraphSettings,
     writer: &mut dyn Write,
 ) -> Result<()> {
-    let adapter = GraphifyAdapter::new(settings.clone())?;
+    let adapter = graphify_adapter(settings, cwd)?;
     let adapter_status = adapter.status();
     writeln!(writer, "◆ Local project graph")?;
     writeln!(
@@ -15831,6 +16216,85 @@ const fn composer_context_row(composer_row: u16) -> u16 {
     composer_row.saturating_add(FULLSCREEN_COMPOSER_ROWS.saturating_sub(2))
 }
 
+/// The most rows the queued follow-ups take above the composer.
+const QUEUE_STACK_MAX_ROWS: usize = 3;
+
+/// One-line previews of the follow-ups queued behind the running turn, shown
+/// above the composer in full screen. Empty outside a turn.
+static QUEUE_STACK: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn queue_stack() -> std::sync::MutexGuard<'static, Vec<String>> {
+    QUEUE_STACK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn queue_stack_rows() -> u16 {
+    u16::try_from(queue_stack().len().min(QUEUE_STACK_MAX_ROWS)).unwrap_or(0)
+}
+
+/// The rows of the queue stack: every follow-up when they fit, otherwise
+/// the first ones and how many more wait.
+fn queue_stack_lines(renderer: Renderer) -> Vec<String> {
+    let stack = queue_stack();
+    let width = size().map_or(80, |(columns, _)| columns);
+    let shown = if stack.len() > QUEUE_STACK_MAX_ROWS {
+        QUEUE_STACK_MAX_ROWS - 1
+    } else {
+        stack.len()
+    };
+    let mut lines = stack
+        .iter()
+        .take(shown)
+        .enumerate()
+        .map(|(index, preview)| {
+            renderer.queued_follow_up_row(&format!("{} ▸ {preview}", index + 1), width)
+        })
+        .collect::<Vec<_>>();
+    if stack.len() > shown {
+        let more = format!("+{} more · /queued lists them all", stack.len() - shown);
+        lines.push(renderer.queued_follow_up_row(&more, width));
+    }
+    lines
+}
+
+/// Shows the queue above the composer in full screen, redrawing only when
+/// it changed.
+fn sync_queue_stack(
+    steering: &SteeringQueue,
+    renderer: Renderer,
+    terminal: &AgentTerminal,
+) -> io::Result<()> {
+    if !terminal.fullscreen {
+        return Ok(());
+    }
+    let previews = steering
+        .iter()
+        .map(queue_command::preview)
+        .collect::<Vec<_>>();
+    {
+        let mut stack = queue_stack();
+        if *stack == previews {
+            return Ok(());
+        }
+        *stack = previews;
+    }
+    let state = terminal
+        .transcript
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    render_transcript_view(&state, renderer, terminal.header_rows)
+}
+
+/// Empties the queue stack when a turn sequence ends, however it ends.
+struct QueueStackGuard;
+
+impl Drop for QueueStackGuard {
+    fn drop(&mut self) {
+        queue_stack().clear();
+    }
+}
+
 fn fullscreen_rows(header_rows: u16) -> io::Result<(u16, u16, u16, u16)> {
     let (_, rows) = size()?;
     Ok(fullscreen_rows_for_height(header_rows, rows))
@@ -15838,7 +16302,10 @@ fn fullscreen_rows(header_rows: u16) -> io::Result<(u16, u16, u16, u16)> {
 
 fn fullscreen_rows_for_height(header_rows: u16, rows: u16) -> (u16, u16, u16, u16) {
     let composer_row = rows.saturating_sub(FULLSCREEN_COMPOSER_ROWS);
-    let transcript_bottom = composer_row.saturating_sub(1);
+    // Queued follow-ups take rows just above the composer.
+    let transcript_bottom = composer_row
+        .saturating_sub(1)
+        .saturating_sub(queue_stack_rows());
     let transcript_top = header_rows.min(transcript_bottom);
     (
         transcript_top,
@@ -16043,6 +16510,10 @@ fn render_transcript_view(
     write!(frame, "\x1b[?7l")?;
     for (row, (_, text)) in (top..=bottom).zip(visible) {
         crossterm::execute!(frame, MoveTo(0, row))?;
+        write!(frame, "{text}")?;
+    }
+    for (row, text) in (bottom.saturating_add(1)..).zip(queue_stack_lines(renderer)) {
+        crossterm::execute!(frame, MoveTo(0, row), Clear(ClearType::CurrentLine))?;
         write!(frame, "{text}")?;
     }
     write!(frame, "\x1b[?7h")?;
@@ -16656,6 +17127,31 @@ impl Drop for RawModeGuard {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn help_groups_cover_every_slash_command() {
+        let uncovered = crumb_repl::SLASH_COMMANDS
+            .iter()
+            .filter(|command| {
+                !super::HELP_GROUPS
+                    .iter()
+                    .flat_map(|(_, roots)| roots.iter())
+                    .any(|root| super::help_root_covers(root, command.usage))
+            })
+            .map(|command| command.usage)
+            .collect::<Vec<_>>();
+        assert!(
+            uncovered.is_empty(),
+            "add these to a /help group in HELP_GROUPS: {uncovered:?}"
+        );
+    }
+
+    #[test]
+    fn help_roots_do_not_cover_longer_names() {
+        assert!(super::help_root_covers("/session", "/session list"));
+        assert!(super::help_root_covers("/session", "/session"));
+        assert!(!super::help_root_covers("/session", "/sessions"));
+    }
+
     use std::ffi::OsString;
     use std::io::{Cursor, Write};
     use std::path::PathBuf;
@@ -17338,6 +17834,34 @@ mod tests {
     }
 
     #[test]
+    fn clear_is_refused_while_a_turn_is_paused_and_never_reaches_the_model() {
+        let terminal = super::AgentTerminal {
+            interactive: false,
+            fullscreen: false,
+            transcript: Arc::new(Mutex::new(TranscriptState::default())),
+            header_rows: 0,
+            cwd: PathBuf::from("."),
+            platform: crumb_platform::Platform::current(),
+            last_exit_code: None,
+        };
+        let renderer = Renderer::new(UiSettings::from_environment(false));
+        let mut input = super::SteeringInput::new(renderer, 1_024, &terminal);
+        let mut steering = crumb_agent::SteeringQueue::new(4, 1_024).expect("steering queue");
+        let mut output = Vec::new();
+        assert!(input.line.insert_paste("/clear"));
+
+        let action = input
+            .submit_while_paused(SteeringAction::Steer, &mut steering, &mut output)
+            .expect("submission handled");
+
+        assert!(action.is_none(), "the paused turn keeps waiting");
+        assert!(steering.is_empty(), "/clear is not queued for the model");
+        assert!(input.line.is_empty());
+        let output = String::from_utf8_lossy(&output);
+        assert!(output.contains("Esc"), "{output}");
+    }
+
+    #[test]
     fn paused_turn_controls_preserve_explicit_intent() {
         assert_eq!(
             parse_paused_submission("/resume", SteeringAction::Steer),
@@ -17927,6 +18451,7 @@ mod tests {
             ("edit_file", RiskClass::WriteWorkspace),
             ("github_issue", RiskClass::NetworkAccess),
             ("list_directory", RiskClass::ReadOnly),
+            ("notebook_edit", RiskClass::WriteWorkspace),
             ("read_file", RiskClass::ReadOnly),
             ("run_disposable", RiskClass::ProcessExecution),
             ("run_shell", RiskClass::ProcessExecution),
@@ -18516,6 +19041,48 @@ mod tests {
                 .is_some_and(|routes| !routes.is_empty())
         );
         assert!(!workspace.path().join(".crumb/agent.json").exists());
+    }
+
+    #[test]
+    fn hooks_changed_during_a_turn_are_not_loaded_before_the_user_applies_them() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let root = workspace.path();
+        let path = root.join(".crumb/agent.json");
+        std::fs::create_dir_all(root.join(".crumb")).expect("config directory");
+        let hooks = |command: &str| {
+            serde_json::json!({ "hooks": { "pre_tool": [{ "command": command }] } }).to_string()
+        };
+        std::fs::write(&path, hooks("echo before")).expect("config");
+        let mut guard = super::config_guard::ConfigGuard::new();
+        let read = |guard: &super::config_guard::ConfigGuard| {
+            super::read_agent_config_with(root, &|path| guard.read(path))
+                .expect("config loads")
+                .hooks
+                .pre_tool
+                .into_iter()
+                .map(|hook| hook.command)
+                .collect::<Vec<_>>()
+        };
+
+        guard.begin_turn(root);
+        std::fs::write(&path, hooks("echo during")).expect("config changes");
+        assert_eq!(read(&guard), ["echo before"]);
+        guard.end_turn(root);
+        assert_eq!(read(&guard), ["echo before"]);
+
+        // Without a terminal, the change is never applied.
+        assert!(guard.accept().is_err());
+        assert_eq!(read(&guard), ["echo before"]);
+
+        // At a terminal, it is applied once the user asks for it.
+        std::fs::write(&path, hooks("echo before")).expect("config restored");
+        let mut guard = super::config_guard::ConfigGuard::at_terminal();
+        guard.begin_turn(root);
+        std::fs::write(&path, hooks("echo during")).expect("config changes");
+        guard.end_turn(root);
+        assert_eq!(read(&guard), ["echo before"]);
+        guard.accept().expect("user applies the change");
+        assert_eq!(read(&guard), ["echo during"]);
     }
 
     #[test]

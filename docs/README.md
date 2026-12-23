@@ -11,6 +11,7 @@ Start here if you are new: [Newcomer guide](NEWCOMERS.md).
 ## Guides
 
 - [Custom slash commands](guides/custom-commands.md): reusable prompt templates as `/` commands.
+- [Output styles](guides/output-styles.md): `/style`, the built-in styles, and writing your own.
 
 ## Development
 
@@ -19,6 +20,7 @@ Start here if you are new: [Newcomer guide](NEWCOMERS.md).
 - [Account connector development](development/account-connector.md): the account connector and the Next.js site it runs on.
 - [Local background jobs](development/background-jobs.md): opt-in background work, kept separate from the interactive shell PTY.
 - [Conversation compaction](development/compaction.md): how `/compact` and automatic compaction summarise older turns.
+- [Context breakdown](development/context-breakdown.md): what `/context` reports about the context window and how it is measured.
 - [Coding-agent backends](development/coding-backends.md): installed coding-agent CLIs as optional, replaceable harnesses.
 - [Debian packaging](development/debian-packaging.md): the two Debian distribution tracks and how they differ.
 - [DeepSeek Harness adapter](development/deepseek-harness.md): the DeepSeek adapter and the output path it follows.
@@ -26,6 +28,7 @@ Start here if you are new: [Newcomer guide](NEWCOMERS.md).
 - [Crumb MCP boundary](development/mcp-boundary.md): Crumb's own tools served through a Rust-owned MCP server.
 - [Initial model policy](development/model-policy.md): which models the connector requests and where that list is set.
 - [Terminal-configurable providers](development/provider-configuration.md): providers configured from the terminal, with OpenRouter as a preset.
+- [Parity matrix](development/parity.md): where Crumb stands against Claude Code, feature by feature, in the terminal and in VS Code.
 - [Release process](development/release-process.md): release staging for the native CLI.
 - [Rewind](development/rewind.md): per-turn checkpoints behind `/rewind` and Esc Esc.
 - [Terminal input and accessibility](development/terminal-input.md): native programs stay in their PTY, with Reedline for the prompt.

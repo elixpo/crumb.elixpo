@@ -116,7 +116,7 @@ When the input box is empty, Crumb shows a likely next reply as grey text: after
 
 Crumb asks before sensitive actions, keeps permissions in your hands, and shows the exact command it wants to run. You can work in planning mode, approve one action at a time, or allow broader access for a trusted workspace.
 
-On Linux, commands Crumb runs for you are also confined by the kernel (Landlock): they can read your system, except credential stores such as `~/.ssh`, `~/.gnupg` and `~/.config/gh`, and can only write inside the project, temporary folders and toolchain caches. Token variables such as `GH_TOKEN` are never passed to agent commands, in any mode. When a command you asked for really needs to write elsewhere, Crumb asks you to approve running just that command outside the sandbox. Your own shell commands are never sandboxed. Full-access mode, or `"permissions": {"sandbox": false}`, turns this off.
+On Linux, commands Crumb runs for you are also confined by the kernel (Landlock): they can read your system, except credential stores such as `~/.ssh`, `~/.gnupg` and `~/.config/gh`, and can only write inside the project, temporary folders and toolchain caches. Toolchain `bin` folders such as `~/.cargo/bin` and anything on your `PATH` stay read-only, so run `cargo install`, `npm install -g` and the like in your own shell. Unpacked dependency sources (`~/.cargo/registry`, `~/.cargo/git`, Go's module cache) are read-only too, because your own builds later run them: when the agent needs a new dependency, run `cargo fetch` or `go mod download` in your own terminal. Token variables such as `GH_TOKEN` are never passed to agent commands, in any mode. When a command you asked for really needs to write elsewhere, Crumb asks you to approve running just that command outside the sandbox. Your own shell commands are never sandboxed. Full-access mode, or `"permissions": {"sandbox": false}`, turns this off.
 
 If an AI service is unavailable, your terminal still works.
 
@@ -179,7 +179,13 @@ editor, approvals appear there as permission prompts, and sessions can be
 listed, resumed and loaded. Loading a session replays its saved conversation
 (your requests and Crumb's replies, already redacted) into the editor; tool
 calls are not replayed. The same session continues in the terminal with
-`crumb --resume <session-id>`. Add `--approvals always-ask|sensitive-only|full-access`
+`crumb --resume <session-id>`. The editor can switch the session's permission
+mode (default, accept edits, plan: the modes Shift+Tab cycles in the
+terminal), the text model or model pack, and the reasoning effort; model and
+effort are saved to the workspace's agent config, as `/model use` and
+`/effort use` do. The agent's task list shows as the editor's plan, and your
+[custom commands](docs/guides/custom-commands.md) are offered as `/` commands.
+Add `--approvals always-ask|sensitive-only|full-access`
 to `args` to override the workspace's approval policy. Crumb speaks ACP v1;
 image and audio prompts, and MCP servers offered by the editor, are not
 supported yet.

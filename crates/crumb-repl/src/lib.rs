@@ -109,7 +109,7 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     },
     SlashCommand {
         usage: "/context",
-        description: "show inline reference syntax",
+        description: "show what fills the context, and reference syntax",
     },
     SlashCommand {
         usage: "/history",
@@ -160,6 +160,14 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         description: "set light, medium, high, extra high, or default",
     },
     SlashCommand {
+        usage: "/style",
+        description: "list output styles and show the current one",
+    },
+    SlashCommand {
+        usage: "/style ",
+        description: "switch output style: default, concise, explanatory or a custom one",
+    },
+    SlashCommand {
         usage: "/terminal-setup",
         description: "make Shift+Enter insert a new line in VS Code's terminal",
     },
@@ -168,8 +176,12 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         description: "toggle Vim editing in the composer (/vim on, /vim off)",
     },
     SlashCommand {
+        usage: "/running",
+        description: "everything Crumb is running: helpers, background commands, jobs",
+    },
+    SlashCommand {
         usage: "/agents",
-        description: "show the agent map: helpers and background jobs",
+        description: "open the running view (as text outside a terminal: the agent map)",
     },
     SlashCommand {
         usage: "/agents ",
@@ -316,12 +328,44 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         description: "discard one exact fetched peer file and receipt",
     },
     SlashCommand {
+        usage: "/add-dir",
+        description: "list the extra directories the agent may use",
+    },
+    SlashCommand {
+        usage: "/add-dir ",
+        description: "let the agent work in another directory this session",
+    },
+    SlashCommand {
+        usage: "/add-dir remove ",
+        description: "stop the agent using an added directory",
+    },
+    SlashCommand {
         usage: "/rewind",
         description: "go back to before an earlier message (or press Esc twice)",
     },
     SlashCommand {
         usage: "/compact",
         description: "summarise earlier turns to free context (add a focus to steer it)",
+    },
+    SlashCommand {
+        usage: "/clear",
+        description: "start a fresh conversation; the old one stays in /sessions",
+    },
+    SlashCommand {
+        usage: "/cache",
+        description: "show how long the prompt cache is kept",
+    },
+    SlashCommand {
+        usage: "/cache short",
+        description: "keep the prompt cache for the provider's default time",
+    },
+    SlashCommand {
+        usage: "/cache long",
+        description: "keep the prompt cache for up to an hour where the model allows",
+    },
+    SlashCommand {
+        usage: "/cache off",
+        description: "stop marking prompts for caching",
     },
     SlashCommand {
         usage: "/review",
@@ -352,8 +396,16 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         description: "print checkpoint metadata as JSON",
     },
     SlashCommand {
+        usage: "/pr-comments",
+        description: "gather a PR's open review threads into tasks",
+    },
+    SlashCommand {
+        usage: "/pr-comments --fix",
+        description: "gather review threads and start working through them",
+    },
+    SlashCommand {
         usage: "/jobs",
-        description: "list local agent jobs",
+        description: "open the running view (/jobs list prints local agent jobs)",
     },
     SlashCommand {
         usage: "/jobs inspect ",
@@ -398,6 +450,26 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand {
         usage: "/cancel",
         description: "cancel the active agent turn",
+    },
+    SlashCommand {
+        usage: "/queued",
+        description: "list the follow-ups waiting behind the turn",
+    },
+    SlashCommand {
+        usage: "/queued edit ",
+        description: "edit queued follow-up N in place",
+    },
+    SlashCommand {
+        usage: "/queued drop ",
+        description: "remove queued follow-up N",
+    },
+    SlashCommand {
+        usage: "/queued move ",
+        description: "run queued follow-up N at position M",
+    },
+    SlashCommand {
+        usage: "/queued clear",
+        description: "remove every queued follow-up",
     },
     SlashCommand {
         usage: "/attach ",
@@ -628,6 +700,10 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         description: "inspect live configuration",
     },
     SlashCommand {
+        usage: "/config reload",
+        description: "apply project settings changed during an agent turn",
+    },
+    SlashCommand {
         usage: "/config provider ",
         description: "configure Harness providers and models",
     },
@@ -640,16 +716,24 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         description: "discover provider models on demand",
     },
     SlashCommand {
-        usage: "/cancel",
-        description: "cancel the active agent turn",
-    },
-    SlashCommand {
         usage: "/doctor",
         description: "diagnose optional AI services",
     },
     SlashCommand {
         usage: "/cost",
         description: "show session usage",
+    },
+    SlashCommand {
+        usage: "/copy",
+        description: "copy the last answer to the clipboard",
+    },
+    SlashCommand {
+        usage: "/export",
+        description: "save this session as Markdown (add a session id, a path or --force)",
+    },
+    SlashCommand {
+        usage: "/copy code",
+        description: "copy the last code block of the last answer (add N for the Nth)",
     },
     SlashCommand {
         usage: "/platform",

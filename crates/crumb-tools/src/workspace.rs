@@ -11,12 +11,16 @@ use crumb_agent::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::notebook::{self, is_notebook};
 use crate::{CheckpointStore, TurnCheckpoints, bounded_text};
 
 const READ_FILE: &str = "read_file";
 const LIST_DIRECTORY: &str = "list_directory";
 const WRITE_FILE: &str = "write_file";
 const EDIT_FILE: &str = "edit_file";
+const NOTEBOOK_EDIT: &str = "notebook_edit";
+/// The largest notebook parsed for the cell view; larger ones read as text.
+const MAX_NOTEBOOK_VIEW_SOURCE: u64 = 32 * 1024 * 1024;
 static NEXT_WRITE: AtomicU64 = AtomicU64::new(0);
 
 /// Runtime ceilings for workspace read tools.
@@ -43,6 +47,24 @@ pub fn register_workspace_read_tools(
     workspace: &Path,
     limits: WorkspaceToolLimits,
 ) -> Result<()> {
+    register_workspace_read_tools_with_dirs(host, workspace, &[], limits)
+}
+
+/// Registers the read tools rooted at the workspace and at the directories
+/// the user added with `/add-dir`. Relative paths resolve against the
+/// workspace; a file in an added directory is named by its absolute path.
+/// Symbolic links are resolved first, so a link that leads out of every
+/// root is refused.
+///
+/// # Errors
+///
+/// Returns the same errors as [`register_workspace_read_tools`].
+pub fn register_workspace_read_tools_with_dirs(
+    host: &mut ToolHost,
+    workspace: &Path,
+    additional: &[PathBuf],
+    limits: WorkspaceToolLimits,
+) -> Result<()> {
     if limits.max_output_bytes == 0 {
         bail!("workspace tool output limit must be positive");
     }
@@ -54,7 +76,11 @@ pub fn register_workspace_read_tools(
     if !root.is_dir() {
         bail!("workspace root must be a directory");
     }
-    let boundary = WorkspaceBoundary { root, limits };
+    let boundary = WorkspaceBoundary {
+        root,
+        additional: added_directories(additional),
+        limits,
+    };
     host.register(read_descriptor(), Arc::new(ReadFile(boundary.clone())))?;
     host.register(list_descriptor(), Arc::new(ListDirectory(boundary)))?;
     Ok(())
@@ -74,8 +100,8 @@ pub fn register_workspace_write_tool(
     register_workspace_write_tool_with_rewind(host, workspace, limits, TurnCheckpoints::default())
 }
 
-/// Registers the write and edit tools, also saving each file's previous
-/// content into `turns` while an agent turn is recording.
+/// Registers the write, edit and notebook edit tools, also saving each
+/// file's previous content into `turns` while an agent turn is recording.
 ///
 /// # Errors
 ///
@@ -87,19 +113,51 @@ pub fn register_workspace_write_tool_with_rewind(
     limits: WorkspaceWriteLimits,
     turns: TurnCheckpoints,
 ) -> Result<()> {
+    register_workspace_write_tool_with_dirs(host, workspace, &[], limits, turns)
+}
+
+/// Registers the write and edit tools for the workspace and for the
+/// directories the user added with `/add-dir`. Workspace files are named by
+/// relative paths as before; a file in an added directory is named by its
+/// absolute path and checkpointed in that directory's own `.crumb` folder.
+/// Rewind covers workspace files only.
+///
+/// # Errors
+///
+/// Returns the same errors as [`register_workspace_write_tool_with_rewind`].
+pub fn register_workspace_write_tool_with_dirs(
+    host: &mut ToolHost,
+    workspace: &Path,
+    additional: &[PathBuf],
+    limits: WorkspaceWriteLimits,
+    turns: TurnCheckpoints,
+) -> Result<()> {
     if limits.max_file_bytes == 0 {
         bail!("workspace write limit must be positive");
     }
     let root = fs::canonicalize(workspace)
         .with_context(|| format!("failed to resolve workspace `{}`", workspace.display()))?;
     let checkpoints = CheckpointStore::new(&root, limits.max_file_bytes)?;
-    if host.descriptor(WRITE_FILE).is_some() || host.descriptor(EDIT_FILE).is_some() {
+    if [WRITE_FILE, EDIT_FILE, NOTEBOOK_EDIT]
+        .iter()
+        .any(|name| host.descriptor(name).is_some())
+    {
         bail!("workspace write tool is already registered");
     }
+    let added = added_directories(additional)
+        .into_iter()
+        .map(|directory| {
+            Ok(AddedRoot {
+                checkpoints: CheckpointStore::new(&directory, limits.max_file_bytes)?,
+                directory,
+            })
+        })
+        .collect::<Result<Arc<[AddedRoot]>>>()?;
     host.register(
         write_descriptor(),
         Arc::new(WriteFile {
             root: root.clone(),
+            added: Arc::clone(&added),
             limits,
             checkpoints: checkpoints.clone(),
             turns: turns.clone(),
@@ -108,17 +166,60 @@ pub fn register_workspace_write_tool_with_rewind(
     host.register(
         edit_descriptor(),
         Arc::new(EditFile {
+            root: root.clone(),
+            added: Arc::clone(&added),
+            limits,
+            checkpoints: checkpoints.clone(),
+            turns: turns.clone(),
+        }),
+    )?;
+    host.register(
+        notebook_edit_descriptor(),
+        Arc::new(NotebookEditTool(EditFile {
             root,
+            added,
             limits,
             checkpoints,
             turns,
-        }),
+        })),
     )
+}
+
+/// The user's `/add-dir` directories that can be used: resolved, existing
+/// directories outside `.git`, `.crumb` and `.ssh` folders. The CLI has
+/// already refused unsafe ones; this only drops what changed since.
+fn added_directories(additional: &[PathBuf]) -> Vec<PathBuf> {
+    let mut directories = additional
+        .iter()
+        .filter_map(|directory| fs::canonicalize(directory).ok())
+        .filter(|directory| directory.is_dir() && !in_protected_folder(directory))
+        .collect::<Vec<_>>();
+    directories.sort();
+    directories.dedup();
+    directories
+}
+
+/// Whether `path` lies in a folder the write tools never touch.
+fn in_protected_folder(path: &Path) -> bool {
+    path.components().any(|component| {
+        matches!(
+            component.as_os_str().to_str(),
+            Some(".git" | ".crumb" | ".ssh")
+        )
+    })
+}
+
+/// An added directory and the checkpoint store for edits made in it.
+struct AddedRoot {
+    directory: PathBuf,
+    checkpoints: CheckpointStore,
 }
 
 #[derive(Clone)]
 struct WorkspaceBoundary {
     root: PathBuf,
+    /// Canonical directories added with `/add-dir`.
+    additional: Vec<PathBuf>,
     limits: WorkspaceToolLimits,
 }
 
@@ -135,7 +236,12 @@ impl WorkspaceBoundary {
         };
         let resolved = fs::canonicalize(&candidate)
             .with_context(|| format!("path `{requested}` does not exist"))?;
-        if !resolved.starts_with(&self.root) {
+        if !resolved.starts_with(&self.root)
+            && !self
+                .additional
+                .iter()
+                .any(|directory| resolved.starts_with(directory))
+        {
             bail!("path escapes the workspace");
         }
         Ok(resolved)
@@ -173,6 +279,15 @@ fn read_file(
     let resolved = boundary.resolve(path)?;
     if !resolved.is_file() {
         bail!("path is not a regular file");
+    }
+    let raw = optional_bool(arguments, "raw")?.unwrap_or(false);
+    if offset == 0
+        && !raw
+        && is_notebook(path)
+        && let Some(output) = notebook_output(&resolved, path, limit)
+    {
+        ensure_active(cancellation)?;
+        return Ok(output);
     }
     let mut file = File::open(&resolved).with_context(|| format!("failed to open `{path}`"))?;
     let first_line =
@@ -219,6 +334,28 @@ fn read_file(
     )))
 }
 
+/// A notebook shown cell by cell within `limit` bytes, or `None` to read it
+/// as text: too large to parse, or not an nbformat 4 notebook.
+fn notebook_output(resolved: &Path, path: &str, limit: usize) -> Option<ToolOutput> {
+    const TRUNCATED: &str = "\n[output truncated: later cells are not shown; read the JSON \
+                             with raw: true and offset_bytes]";
+    if fs::metadata(resolved).ok()?.len() > MAX_NOTEBOOK_VIEW_SOURCE {
+        return None;
+    }
+    let text = fs::read_to_string(resolved).ok()?;
+    let view = notebook::notebook_view(&text)?;
+    let output = format!(
+        "path: {path}\nshown as cells; edit them with notebook_edit, or read the JSON with \
+         raw: true\n{view}"
+    );
+    if output.len() <= limit {
+        return Some(ToolOutput::text(output));
+    }
+    let mut shortened = bounded_text(output, limit.saturating_sub(TRUNCATED.len()));
+    shortened.push_str(TRUNCATED);
+    Some(ToolOutput::text(bounded_text(shortened, limit)))
+}
+
 /// The 1-based number of the line containing byte `offset`.
 fn line_number_at(file: &mut File, offset: u64) -> std::io::Result<usize> {
     let mut prefix = Vec::new();
@@ -251,6 +388,7 @@ impl ToolHandler for ListDirectory {
 
 struct WriteFile {
     root: PathBuf,
+    added: Arc<[AddedRoot]>,
     limits: WorkspaceWriteLimits,
     checkpoints: CheckpointStore,
     turns: TurnCheckpoints,
@@ -258,6 +396,7 @@ struct WriteFile {
 
 struct EditFile {
     root: PathBuf,
+    added: Arc<[AddedRoot]>,
     limits: WorkspaceWriteLimits,
     checkpoints: CheckpointStore,
     turns: TurnCheckpoints,
@@ -266,6 +405,20 @@ struct EditFile {
 impl ToolHandler for WriteFile {
     fn call(&self, arguments: &Value, cancellation: &CancellationToken) -> Result<ToolOutput> {
         match write_file(self, arguments, cancellation) {
+            Ok(output) => Ok(output),
+            Err(error) if cancellation.is_cancelled() => Err(error),
+            Err(error) => Ok(ToolOutput::error(error.to_string())),
+        }
+    }
+}
+
+/// `notebook_edit`: one cell replaced, inserted or deleted, with the same
+/// workspace confinement and checkpoints as `edit_file`.
+struct NotebookEditTool(EditFile);
+
+impl ToolHandler for NotebookEditTool {
+    fn call(&self, arguments: &Value, cancellation: &CancellationToken) -> Result<ToolOutput> {
+        match notebook_edit(&self.0, arguments, cancellation) {
             Ok(output) => Ok(output),
             Err(error) if cancellation.is_cancelled() => Err(error),
             Err(error) => Ok(ToolOutput::error(error.to_string())),
@@ -294,33 +447,35 @@ fn write_file(
     if content.len() > tool.limits.max_file_bytes {
         bail!("file content exceeds the configured write limit");
     }
-    let (relative, target) = resolve_write_target(&tool.root, requested)?;
-    let before = read_optional_bounded(&target, tool.limits.max_file_bytes)?;
-    tool.checkpoints
-        .validate_edit(&relative, before.as_deref(), content.as_bytes())?;
+    let destination = resolve_destination(&tool.root, &tool.checkpoints, &tool.added, requested)?;
+    let (relative, target) = (&destination.relative, &destination.target);
+    let before = read_optional_bounded(target, tool.limits.max_file_bytes)?;
+    destination
+        .checkpoints
+        .validate_edit(relative, before.as_deref(), content.as_bytes())?;
     ensure_active(cancellation)?;
     tool.turns
-        .before_write(&tool.root, &relative, before.as_deref())?;
+        .before_write(destination.root, relative, before.as_deref())?;
     let checkpoint = install_checkpointed_write(
-        &target,
-        &relative,
+        target,
+        relative,
         before.as_deref(),
         content.as_bytes(),
-        &tool.checkpoints,
+        destination.checkpoints,
         cancellation,
     )?;
     tool.turns
-        .after_write(&tool.root, &relative, content.as_bytes());
+        .after_write(destination.root, relative, content.as_bytes());
     let (additions, deletions) = line_change_counts(before.as_deref(), content.as_bytes());
     Ok(ToolOutput {
         text: format!(
             "wrote {} bytes to {} (+{additions} -{deletions})\ncheckpoint: {}",
             content.len(),
-            relative.display(),
+            destination.shown.display(),
             checkpoint.id
         ),
         structured: Some(json!({
-            "path": relative,
+            "path": destination.shown,
             "bytes": content.len(),
             "additions": additions,
             "deletions": deletions,
@@ -350,8 +505,9 @@ fn edit_file(
         validate_sha256(expected)?;
     }
 
-    let (relative, target) = resolve_write_target(&tool.root, requested)?;
-    let before = read_optional_bounded(&target, tool.limits.max_file_bytes)?
+    let destination = resolve_destination(&tool.root, &tool.checkpoints, &tool.added, requested)?;
+    let (relative, target) = (&destination.relative, &destination.target);
+    let before = read_optional_bounded(target, tool.limits.max_file_bytes)?
         .with_context(|| format!("edit target `{requested}` does not exist"))?;
     let before_text = std::str::from_utf8(&before)
         .with_context(|| format!("edit target `{requested}` is not valid UTF-8"))?;
@@ -383,38 +539,100 @@ fn edit_file(
         bail!("edit does not change the file");
     }
 
-    tool.checkpoints
-        .validate_edit(&relative, Some(&before), after.as_bytes())?;
+    destination
+        .checkpoints
+        .validate_edit(relative, Some(&before), after.as_bytes())?;
     ensure_active(cancellation)?;
-    ensure_preimage_unchanged(&target, &before)?;
+    ensure_preimage_unchanged(target, &before)?;
     tool.turns
-        .before_write(&tool.root, &relative, Some(&before))?;
+        .before_write(destination.root, relative, Some(&before))?;
     let checkpoint = install_checkpointed_write(
-        &target,
-        &relative,
+        target,
+        relative,
         Some(&before),
         after.as_bytes(),
-        &tool.checkpoints,
+        destination.checkpoints,
         cancellation,
     )?;
     tool.turns
-        .after_write(&tool.root, &relative, after.as_bytes());
+        .after_write(destination.root, relative, after.as_bytes());
     let (additions, deletions) = line_change_counts(Some(&before), after.as_bytes());
     let after_sha256 = sha256(after.as_bytes());
     Ok(ToolOutput {
         text: format!(
             "edited {} (+{additions} -{deletions})\ncheckpoint: {}",
-            relative.display(),
+            destination.shown.display(),
             checkpoint.id
         ),
         structured: Some(json!({
-            "path": relative,
+            "path": destination.shown,
             "bytes": after.len(),
             "additions": additions,
             "deletions": deletions,
             "replacements": 1,
             "before_sha256": before_sha256,
             "after_sha256": after_sha256,
+            "checkpoint": checkpoint.id
+        })),
+        is_error: false,
+    })
+}
+
+fn notebook_edit(
+    tool: &EditFile,
+    arguments: &Value,
+    cancellation: &CancellationToken,
+) -> Result<ToolOutput> {
+    ensure_active(cancellation)?;
+    let requested = string_argument(arguments, "path")?;
+    if !is_notebook(requested) {
+        bail!("notebook_edit only edits .ipynb files; use edit_file for other files");
+    }
+    let destination = resolve_destination(&tool.root, &tool.checkpoints, &tool.added, requested)?;
+    let (relative, target) = (&destination.relative, &destination.target);
+    let before = read_optional_bounded(target, tool.limits.max_file_bytes)?
+        .with_context(|| format!("notebook `{requested}` does not exist"))?;
+    let before_text = std::str::from_utf8(&before)
+        .with_context(|| format!("notebook `{requested}` is not valid UTF-8"))?;
+    let edit = notebook::edit_notebook(before_text, arguments)?;
+    if edit.text.len() > tool.limits.max_file_bytes {
+        bail!("edited notebook exceeds the configured write limit");
+    }
+    if edit.text.as_bytes() == before {
+        bail!("edit does not change the notebook");
+    }
+
+    destination
+        .checkpoints
+        .validate_edit(relative, Some(&before), edit.text.as_bytes())?;
+    ensure_active(cancellation)?;
+    ensure_preimage_unchanged(target, &before)?;
+    tool.turns
+        .before_write(destination.root, relative, Some(&before))?;
+    let checkpoint = install_checkpointed_write(
+        target,
+        relative,
+        Some(&before),
+        edit.text.as_bytes(),
+        destination.checkpoints,
+        cancellation,
+    )?;
+    tool.turns
+        .after_write(destination.root, relative, edit.text.as_bytes());
+    let (additions, deletions) = line_change_counts(Some(&before), edit.text.as_bytes());
+    Ok(ToolOutput {
+        text: format!(
+            "{} in {} (+{additions} -{deletions})\ncheckpoint: {}",
+            edit.summary,
+            destination.shown.display(),
+            checkpoint.id
+        ),
+        structured: Some(json!({
+            "path": destination.shown,
+            "bytes": edit.text.len(),
+            "additions": additions,
+            "deletions": deletions,
+            "cell_index": edit.cell_index,
             "checkpoint": checkpoint.id
         })),
         is_error: false,
@@ -440,7 +658,7 @@ fn validate_sha256(digest: &str) -> Result<()> {
     Ok(())
 }
 
-fn line_change_counts(before: Option<&[u8]>, after: &[u8]) -> (usize, usize) {
+pub(crate) fn line_change_counts(before: Option<&[u8]>, after: &[u8]) -> (usize, usize) {
     const MAX_LCS_CELLS: usize = 4_000_000;
     let before = before
         .and_then(|content| std::str::from_utf8(content).ok())
@@ -488,6 +706,78 @@ fn line_change_counts(before: Option<&[u8]>, after: &[u8]) -> (usize, usize) {
         after.len().saturating_sub(unchanged),
         before.len().saturating_sub(unchanged),
     )
+}
+
+/// Where a write lands.
+struct Destination<'a> {
+    /// The workspace or the added directory holding the file.
+    root: &'a Path,
+    /// The checkpoint store of that root.
+    checkpoints: &'a CheckpointStore,
+    /// The file relative to `root`.
+    relative: PathBuf,
+    /// The file itself.
+    target: PathBuf,
+    /// How the file is named in output: relative in the workspace, absolute
+    /// in an added directory.
+    shown: PathBuf,
+}
+
+/// Resolves a write path: workspace-relative as always, or absolute inside
+/// an added directory. An absolute path must resolve (its parent, after
+/// symbolic links) into an added directory and outside the workspace; it
+/// then passes the same checks as a workspace path, relative to that
+/// directory.
+fn resolve_destination<'a>(
+    root: &'a Path,
+    checkpoints: &'a CheckpointStore,
+    added: &'a [AddedRoot],
+    requested: &str,
+) -> Result<Destination<'a>> {
+    let path = Path::new(requested);
+    if !path.is_absolute() || added.is_empty() {
+        let (relative, target) = resolve_write_target(root, requested)?;
+        return Ok(Destination {
+            root,
+            checkpoints,
+            shown: relative.clone(),
+            relative,
+            target,
+        });
+    }
+    if path
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        bail!("write path must not contain `..`");
+    }
+    let filename = path.file_name().context("write path requires a filename")?;
+    let parent = path.parent().context("write path requires a filename")?;
+    let parent = fs::canonicalize(parent)
+        .with_context(|| format!("parent directory for `{requested}` does not exist"))?;
+    if parent.starts_with(root) {
+        bail!("write path is inside the workspace; use a workspace-relative path");
+    }
+    let owner = added
+        .iter()
+        .filter(|added| parent.starts_with(&added.directory))
+        .max_by_key(|added| added.directory.components().count())
+        .context("write path is outside the workspace and the added directories")?;
+    let relative = parent
+        .strip_prefix(&owner.directory)
+        .context("write path escapes its added directory")?
+        .join(filename);
+    let relative = relative
+        .to_str()
+        .context("write path must be valid UTF-8")?;
+    let (relative, target) = resolve_write_target(&owner.directory, relative)?;
+    Ok(Destination {
+        root: &owner.directory,
+        checkpoints: &owner.checkpoints,
+        shown: target.clone(),
+        relative,
+        target,
+    })
 }
 
 fn resolve_write_target(root: &Path, requested: &str) -> Result<(PathBuf, PathBuf)> {
@@ -714,6 +1004,16 @@ fn optional_u64(arguments: &Value, name: &str) -> Result<Option<u64>> {
     }
 }
 
+fn optional_bool(arguments: &Value, name: &str) -> Result<Option<bool>> {
+    match arguments.get(name) {
+        None => Ok(None),
+        Some(value) => value
+            .as_bool()
+            .map(Some)
+            .with_context(|| format!("{name} must be a boolean")),
+    }
+}
+
 fn optional_string<'a>(arguments: &'a Value, name: &str) -> Result<Option<&'a str>> {
     match arguments.get(name) {
         None => Ok(None),
@@ -729,14 +1029,17 @@ fn read_descriptor() -> ToolDescriptor {
         name: READ_FILE.to_owned(),
         description: "Read a bounded UTF-8 byte range from a file inside the workspace. Each line \
                       starts with its line number and a tab; that prefix is not part of the \
-                      file, so leave it out of edits."
+                      file, so leave it out of edits. A Jupyter notebook (.ipynb) is shown as \
+                      numbered cells with shortened outputs unless raw is true or offset_bytes \
+                      is set."
             .to_owned(),
         input_schema: json!({
             "type":"object",
             "properties":{
                 "path":{"type":"string"},
                 "offset_bytes":{"type":"integer","minimum":0},
-                "limit_bytes":{"type":"integer","minimum":1}
+                "limit_bytes":{"type":"integer","minimum":1},
+                "raw":{"type":"boolean"}
             },
             "required":["path"],
             "additionalProperties":false
@@ -802,6 +1105,35 @@ fn edit_descriptor() -> ToolDescriptor {
                 }
             },
             "required":["path","old_text","new_text"],
+            "additionalProperties":false
+        }),
+        risk: RiskClass::WriteWorkspace,
+        transport: ToolTransport::Native,
+    }
+}
+
+fn notebook_edit_descriptor() -> ToolDescriptor {
+    ToolDescriptor {
+        name: NOTEBOOK_EDIT.to_owned(),
+        description: "Edit one cell of a Jupyter notebook (.ipynb) in the workspace. edit_mode \
+                      replace (the default) sets a cell's source, and may change its cell_type; \
+                      insert adds a cell at cell_index (0 to the cell count; the default \
+                      appends) or after cell_id, and needs cell_type; delete removes a cell. \
+                      Name the cell by cell_index (0-based, as read_file shows) or cell_id. \
+                      Editing a code cell clears its outputs and execution count. The rest of \
+                      the file is kept byte for byte. Creates a mandatory review checkpoint."
+            .to_owned(),
+        input_schema: json!({
+            "type":"object",
+            "properties":{
+                "path":{"type":"string","minLength":1},
+                "edit_mode":{"type":"string","enum":["replace","insert","delete"]},
+                "cell_index":{"type":"integer","minimum":0},
+                "cell_id":{"type":"string","minLength":1},
+                "cell_type":{"type":"string","enum":["code","markdown","raw"]},
+                "new_source":{"type":"string"}
+            },
+            "required":["path"],
             "additionalProperties":false
         }),
         risk: RiskClass::WriteWorkspace,
@@ -1416,5 +1748,336 @@ mod tests {
             .expect("expected write refusal is tool output");
         assert!(output.is_error);
         assert!(!workspace.path().join(".env.local").exists());
+    }
+
+    /// A workspace, one added directory beside it, and a sibling folder that
+    /// was not added. Paths are canonical.
+    fn added_layout() -> (TempWorkspace, PathBuf, PathBuf, PathBuf) {
+        let base = TempWorkspace::new();
+        let root = fs::canonicalize(base.path()).expect("canonical base");
+        for folder in ["app", "library", "sibling"] {
+            fs::create_dir(root.join(folder)).expect("folder is created");
+        }
+        fs::write(root.join("library/lib.rs"), "pub fn shared() {}\n").expect("library file");
+        fs::write(root.join("sibling/secret.txt"), "not added").expect("sibling file");
+        let (app, library, sibling) =
+            (root.join("app"), root.join("library"), root.join("sibling"));
+        (base, app, library, sibling)
+    }
+
+    fn call(host: &ToolHost, tool: &str, arguments: &serde_json::Value) -> crumb_agent::ToolOutput {
+        host.call(
+            tool,
+            arguments,
+            AgentMode::Auto,
+            &AllowOnce,
+            &CancellationToken::default(),
+        )
+        .expect("path errors are tool output")
+    }
+
+    #[test]
+    fn read_tools_accept_added_directories_and_still_refuse_siblings() {
+        let (_base, app, library, sibling) = added_layout();
+        let mut host = ToolHost::default();
+        super::register_workspace_read_tools_with_dirs(
+            &mut host,
+            &app,
+            std::slice::from_ref(&library),
+            WorkspaceToolLimits {
+                max_output_bytes: 256,
+                max_directory_entries: 8,
+            },
+        )
+        .expect("read tools are registered");
+        let path = library.join("lib.rs").display().to_string();
+        let output = call(&host, "read_file", &json!({ "path": path }));
+        assert!(!output.is_error, "{}", output.text);
+        assert!(output.text.contains("pub fn shared()"));
+        let listing = call(&host, "list_directory", &json!({ "path": library }));
+        assert!(listing.text.contains("lib.rs"), "{}", listing.text);
+
+        for escape in [
+            sibling.join("secret.txt").display().to_string(),
+            "../sibling/secret.txt".to_owned(),
+            library.join("../sibling/secret.txt").display().to_string(),
+        ] {
+            let output = call(&host, "read_file", &json!({ "path": escape }));
+            assert!(output.is_error, "{escape} must be refused");
+            assert_eq!(output.text, "path escapes the workspace");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_cannot_escape_an_added_directory() {
+        use std::os::unix::fs::symlink;
+
+        let (_base, app, library, sibling) = added_layout();
+        symlink(sibling.join("secret.txt"), library.join("escape")).expect("file link");
+        symlink(&sibling, library.join("outside")).expect("folder link");
+        let mut host = ToolHost::default();
+        super::register_workspace_read_tools_with_dirs(
+            &mut host,
+            &app,
+            std::slice::from_ref(&library),
+            WorkspaceToolLimits {
+                max_output_bytes: 256,
+                max_directory_entries: 8,
+            },
+        )
+        .expect("read tools are registered");
+        super::register_workspace_write_tool_with_dirs(
+            &mut host,
+            &app,
+            std::slice::from_ref(&library),
+            WorkspaceWriteLimits {
+                max_file_bytes: 128,
+            },
+            crate::TurnCheckpoints::default(),
+        )
+        .expect("write tools are registered");
+        let read = call(
+            &host,
+            "read_file",
+            &json!({ "path": library.join("escape") }),
+        );
+        assert!(read.is_error);
+        assert_eq!(read.text, "path escapes the workspace");
+        let write = call(
+            &host,
+            "write_file",
+            &json!({ "path": library.join("outside/new.txt"), "content": "x" }),
+        );
+        assert!(write.is_error, "{}", write.text);
+        assert!(!sibling.join("new.txt").exists());
+        let link = call(
+            &host,
+            "write_file",
+            &json!({ "path": library.join("escape"), "content": "x" }),
+        );
+        assert!(link.is_error, "{}", link.text);
+        assert_eq!(
+            fs::read_to_string(sibling.join("secret.txt")).expect("sibling"),
+            "not added"
+        );
+    }
+
+    #[test]
+    fn write_tools_edit_added_directories_with_their_own_checkpoints() {
+        let (_base, app, library, sibling) = added_layout();
+        let mut host = ToolHost::default();
+        super::register_workspace_write_tool_with_dirs(
+            &mut host,
+            &app,
+            std::slice::from_ref(&library),
+            WorkspaceWriteLimits {
+                max_file_bytes: 128,
+            },
+            crate::TurnCheckpoints::default(),
+        )
+        .expect("write tools are registered");
+
+        let target = library.join("lib.rs");
+        let output = call(
+            &host,
+            "edit_file",
+            &json!({ "path": target, "old_text": "shared", "new_text": "common" }),
+        );
+        assert!(!output.is_error, "{}", output.text);
+        assert!(
+            output.text.contains(&target.display().to_string()),
+            "added files are named by their full path: {}",
+            output.text
+        );
+        assert_eq!(
+            fs::read_to_string(&target).expect("edited"),
+            "pub fn common() {}\n"
+        );
+        let checkpoints = CheckpointStore::new(&library, 128)
+            .expect("store")
+            .list()
+            .expect("list");
+        assert_eq!(checkpoints.len(), 1);
+        assert_eq!(checkpoints[0].file.path, Path::new("lib.rs"));
+
+        let refused = [
+            json!({ "path": sibling.join("new.txt"), "content": "x" }),
+            json!({ "path": app.join("inside.txt"), "content": "x" }),
+            json!({ "path": library.join(".git/config"), "content": "x" }),
+            json!({ "path": library.join("../sibling/new.txt"), "content": "x" }),
+        ];
+        for arguments in refused {
+            let output = call(&host, "write_file", &arguments);
+            assert!(output.is_error, "{arguments} must be refused");
+        }
+        assert!(!sibling.join("new.txt").exists());
+        assert!(!app.join("inside.txt").exists());
+
+        let relative = call(
+            &host,
+            "write_file",
+            &json!({ "path": "inside.txt", "content": "x" }),
+        );
+        assert!(!relative.is_error, "{}", relative.text);
+        assert!(app.join("inside.txt").exists());
+    }
+
+    const NOTEBOOK: &str = r#"{
+ "cells": [
+  {
+   "cell_type": "code",
+   "execution_count": 2,
+   "metadata": {},
+   "outputs": [
+    {
+     "name": "stdout",
+     "output_type": "stream",
+     "text": [
+      "2\n"
+     ]
+    }
+   ],
+   "source": [
+    "print(1 + 1)"
+   ]
+  }
+ ],
+ "metadata": {},
+ "nbformat": 4,
+ "nbformat_minor": 4
+}
+"#;
+
+    fn notebook_host(workspace: &Path) -> ToolHost {
+        let mut host = ToolHost::default();
+        register_workspace_read_tools(
+            &mut host,
+            workspace,
+            WorkspaceToolLimits {
+                max_output_bytes: 64 * 1024,
+                max_directory_entries: 8,
+            },
+        )
+        .expect("read tools are registered");
+        register_workspace_write_tool(
+            &mut host,
+            workspace,
+            WorkspaceWriteLimits {
+                max_file_bytes: 64 * 1024,
+            },
+        )
+        .expect("write tools are registered");
+        host
+    }
+
+    #[test]
+    fn notebooks_read_as_cells_unless_raw_is_asked() {
+        let workspace = TempWorkspace::new();
+        fs::write(workspace.path().join("nb.ipynb"), NOTEBOOK).expect("fixture is written");
+        let host = notebook_host(workspace.path());
+        let read = |arguments: serde_json::Value| {
+            host.call(
+                "read_file",
+                &arguments,
+                AgentMode::Auto,
+                &DenyAllApprovals,
+                &CancellationToken::default(),
+            )
+            .expect("read-only call is authorized")
+        };
+        let cells = read(json!({"path":"nb.ipynb"}));
+        assert!(!cells.is_error, "{}", cells.text);
+        assert!(
+            cells
+                .text
+                .contains("[cell 0] code · In [2]\nprint(1 + 1)\n[output: stdout]\n2\n"),
+            "{}",
+            cells.text
+        );
+        assert!(!cells.text.contains("\"cell_type\""));
+        let raw = read(json!({"path":"nb.ipynb","raw":true}));
+        assert!(
+            raw.text.contains("1\t{\n2\t \"cells\": [\n"),
+            "{}",
+            raw.text
+        );
+        let short = read(json!({"path":"nb.ipynb","limit_bytes":120}));
+        assert!(short.text.len() <= 120, "{}", short.text);
+        assert!(short.text.starts_with("path: nb.ipynb\n"), "{}", short.text);
+        assert!(short.text.ends_with("offset_bytes]"), "{}", short.text);
+    }
+
+    #[test]
+    fn notebook_edits_are_approved_checkpointed_and_rewindable() {
+        let workspace = TempWorkspace::new();
+        let path = workspace.path().join("nb.ipynb");
+        fs::write(&path, NOTEBOOK).expect("fixture is written");
+        let host = notebook_host(workspace.path());
+        let edit = json!({"path":"nb.ipynb","cell_index":0,"new_source":"print(3)"});
+        let denied = host
+            .call(
+                "notebook_edit",
+                &edit,
+                AgentMode::Auto,
+                &DenyAllApprovals,
+                &CancellationToken::default(),
+            )
+            .expect_err("notebook edits need approval");
+        assert_eq!(denied.kind, ToolCallErrorKind::Denied);
+        assert_eq!(fs::read_to_string(&path).expect("readable"), NOTEBOOK);
+
+        let output = host
+            .call(
+                "notebook_edit",
+                &edit,
+                AgentMode::Auto,
+                &AllowOnce,
+                &CancellationToken::default(),
+            )
+            .expect("approved edit succeeds");
+        assert!(!output.is_error, "{}", output.text);
+        assert!(
+            output
+                .text
+                .starts_with("replaced cell 0 (code) in nb.ipynb")
+        );
+        let edited = fs::read_to_string(&path).expect("readable");
+        assert!(edited.contains("\"execution_count\": null"), "{edited}");
+        assert!(edited.contains("\"outputs\": [],"), "{edited}");
+        assert!(edited.contains("\"print(3)\""), "{edited}");
+        let structured = output.structured.expect("edit metadata is returned");
+        assert_eq!(structured["cell_index"], 0);
+        let checkpoint = structured["checkpoint"].as_str().expect("checkpoint id");
+        CheckpointStore::new(workspace.path(), 64 * 1024)
+            .expect("store opens")
+            .decide(checkpoint, CheckpointDecision::Reject)
+            .expect("checkpoint rewinds");
+        assert_eq!(fs::read_to_string(&path).expect("readable"), NOTEBOOK);
+    }
+
+    #[test]
+    fn notebook_edits_stay_in_the_workspace_and_on_notebooks() {
+        let workspace = TempWorkspace::new();
+        fs::write(workspace.path().join("notes.txt"), "text").expect("fixture is written");
+        let host = notebook_host(workspace.path());
+        for (path, message) in [
+            ("../outside.ipynb", "safe workspace-relative"),
+            (".git/nb.ipynb", "safe workspace-relative"),
+            ("notes.txt", "only edits .ipynb"),
+            ("missing.ipynb", "does not exist"),
+        ] {
+            let output = host
+                .call(
+                    "notebook_edit",
+                    &json!({"path":path,"cell_index":0,"new_source":"x"}),
+                    AgentMode::Auto,
+                    &AllowOnce,
+                    &CancellationToken::default(),
+                )
+                .expect("expected refusals are tool output");
+            assert!(output.is_error, "{path}");
+            assert!(output.text.contains(message), "{path}: {}", output.text);
+        }
     }
 }

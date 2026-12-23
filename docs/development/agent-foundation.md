@@ -86,6 +86,19 @@ Configure it in `.crumb/agent.json`:
 ```
 
 `command` replaces the detected check; `"after_edit": false` turns it off.
+
+While the command sandbox is on, the check runs inside it, the same way as
+agent shell commands (`crumb __sandbox-exec`, the same writable paths, the
+same read-only `.crumb` folder and hidden credential stores), with credential
+variables removed from its environment. A check runs project code the model
+can change: `cargo check` runs build scripts and proc-macros, `tsc` comes from
+`node_modules`, and `checks.command` often starts `make` or a package script.
+This applies to `checks.command` too, even though the user wrote it. A check
+that fails because the sandbox refused a write gets a note that names the
+command and asks the user to run it in their own shell; Crumb never retries a
+check outside the sandbox. With the sandbox off (full access,
+`"permissions": {"sandbox": false}`, other platforms), checks run directly as
+before.
 ## Hooks
 
 Hooks run user commands around native agent tool calls, configured in
@@ -95,24 +108,76 @@ Hooks run user commands around native agent tool calls, configured in
 "hooks": {
   "pre_tool": [{"command": "./scripts/guard.sh", "tools": ["run_shell"]}],
   "post_tool": [{"command": "cargo fmt --all", "tools": ["edit_file", "write_file"]}],
-  "on_stop": [{"command": "notify-send 'Crumb is done'"}]
+  "on_stop": [{"command": "notify-send 'Crumb is done'"}],
+  "pre_compact": [{"command": "./scripts/save-notes.sh"}],
+  "notification": [{"command": "./scripts/push-to-phone.sh"}],
+  "sub_agent_stop": [{"command": "./scripts/log-helper.sh"}]
 }
 ```
 
 Each hook runs in the workspace with `sh -c` (`cmd /C` on Windows) and gets a
-JSON event on stdin (`event`, `tool`, `arguments`, `workspace`; `status` for
-`on_stop`) plus `CRUMB_HOOK_EVENT` and `CRUMB_WORKSPACE`. `tools` limits a hook
-to some tools (empty or `"*"` means all), and `timeout_secs` defaults to 30.
+JSON event on stdin (`event` and `workspace`, plus the fields below) and
+`CRUMB_HOOK_EVENT` and `CRUMB_WORKSPACE`. `tools` limits a `pre_tool` or
+`post_tool` hook to some tools (empty or `"*"` means all), and `timeout_secs`
+defaults to 30.
 
 - `pre_tool` runs before approval. Exit status 2 blocks the call; stderr is
   the reason reported to the model.
 - `post_tool` runs after a successful call. Exit status 2 appends stderr to
   the result the model sees.
-- `on_stop` runs when a turn ends; its outcome is ignored.
+- `on_stop` runs when a turn ends (`status`); its outcome is ignored.
+- `pre_compact` runs before `/compact` or automatic compaction (`trigger`:
+  `manual` or `auto`, `focus`, `session_id`, `turns`, `context_tokens`).
+  Exit status 2 cancels a manual `/compact` and shows stderr to the user;
+  automatic compaction always goes ahead.
+- `notification` runs on a background thread whenever Crumb raises a desktop
+  notification (`kind`: `turn_finished`, `turn_stopped` or
+  `approval_required`, `title`, `body`), even when the terminal cannot show
+  it. Its outcome is ignored and it never delays the turn.
+- `sub_agent_stop` runs when a `spawn_agents` helper finishes (`name`,
+  `role`, `status`: `done`, `failed` or `cancelled`, `write`, `tokens`,
+  `duration_ms`). Its outcome is ignored. No prompt or answer text is sent.
 
 Any other exit status, a timeout or a hook that cannot start lets the call
 proceed. Hooks can only block or annotate: they never approve a call or widen
 permissions.
+
+## Scripts that run outside the sandbox
+
+Hooks, `status_line.command`, `checks.command`, an external `harness`
+command, local (`stdio`) MCP servers, `optimizers` and the `.crumb/graph.json`
+command all come from project settings and run outside the agent sandbox.
+When one of them runs a script in a folder the sandbox can write (the
+workspace, temporary folders, toolchain caches), Crumb records the script
+when each agent turn starts, alongside the settings in `.crumb/`.
+
+If such a script changes during a turn, Crumb does not run the command that
+uses it until you confirm the change:
+
+- a `pre_tool` hook blocks the tool call and tells the model why;
+- `post_tool` and `on_stop` hooks, the status line, `checks.command`, MCP
+  servers, optimizers, the harness and the graph command are skipped (or
+  report an error) instead of running;
+- at the terminal, a notice names the changed files when the turn ends, and
+  `/config reload` confirms them; `/config` lists what is waiting;
+- `crumb exec`, `crumb acp` and jobs never confirm a change: the command
+  stays refused for the rest of the process, with a warning on stderr.
+
+Crumb finds the script without guessing. It watches the program when it is
+written as a path (`./scripts/check.sh`, `tools/lint`), and the script given
+to `sh`, `bash`, `zsh`, `.`/`source`, `python`, `node`, `ruby`, `perl`,
+`pwsh`, `deno run`, `bun`, `npx` or `uv run` (the first argument after the
+flags it knows). Programs looked up on `PATH` are not watched, and neither
+are files the script itself reads, imports or runs.
+
+Some commands cannot be checked this way: shell lines with pipes, `&&`, `;`,
+redirections, variables, `$(...)` or globs; inline code such as `bash -c`,
+`python -c` or `node -e`; interpreter flags Crumb does not know; packages run
+by `npx`, `bunx`, `uv run` or `deno run`; and launchers such as `env`,
+`sudo`, `make`, `just` or `npm run`. They still run. Crumb lists them once
+per session, so you can point them at a script path, for example
+`{"command": "./scripts/pre-tool.sh"}` with the pipeline inside the script,
+or accept that they are not protected.
 ## Status line
 
 `status_line.command` in `.crumb/agent.json` replaces the fullscreen footer's
@@ -153,10 +218,72 @@ credential stores from `sandbox::hidden_paths` (`~/.ssh`, `~/.gnupg`,
 Landlock has no deny rules, so `sandbox::read_grants` turns this into an
 allowlist: each directory leading to a hidden path gets only `ReadDir`, and
 its other entries get full read access, compared after resolving links.
-Writing is limited to the workspace, the temporary directories, `/dev`, and toolchain
-caches (`~/.cargo`, `~/.rustup`, `~/.cache`, `~/.npm`, `~/go`, plus
-`CARGO_HOME`, `RUSTUP_HOME`, `GOPATH`, `GOCACHE` and `XDG_CACHE_HOME`). A
-failed command whose error looks like a refused write gets a note pointing the
+Writing is limited to the workspace, the directories the user added with
+`/add-dir` (see below), the temporary directories, `/dev`, and the toolchain
+caches builds write (`sandbox::writable_paths`). An added directory that
+overlaps a credential store or a folder on `PATH` is left out. The toolchain
+caches are:
+
+- Cargo (`CARGO_HOME` or `~/.cargo`): the files `.package-cache`,
+  `.package-cache-mutate` and `.global-cache`. Cargo locks and tracks its
+  cache through these files directly in its home, even for builds that
+  download nothing. Landlock can grant an existing file without its folder,
+  so Crumb creates them empty when they are missing (as Cargo would) before
+  it starts sandboxed commands.
+- Go: the build cache (`GOCACHE`).
+- `~/.cache` and `XDG_CACHE_HOME`.
+- npm (`npm_config_cache` or `~/.npm`): `_cacache` and `_logs`.
+
+Dependency sources are readable but not writable (`sandbox::dependency_caches`):
+Cargo's `registry` folder (index, downloaded `.crate` archives, unpacked
+sources in `registry/src`) and `git` folder (bare clones in `git/db`,
+checkouts in `git/checkouts`), and Go's module cache (`GOMODCACHE` or
+`GOPATH/pkg/mod`, including `cache/download`). Neither tool checks unpacked
+sources again before building them, and both reuse a cached archive without
+hashing it again before unpacking it, so a change made there by an agent
+command would run later in the user's own builds, outside the sandbox and in
+other projects. On macOS these folders are also in the Seatbelt deny list, so
+they stay read-only even when they lie inside a writable folder; Landlock
+cannot do that, so on Linux keep `CARGO_HOME` and `GOMODCACHE` out of
+`~/.cache` and the other writable folders.
+
+The cost: a sandboxed build that needs a dependency that is not unpacked yet
+fails when Cargo or Go tries to download or unpack it. The tool result then
+says to run `cargo fetch` or `go mod download` in your own terminal and try
+again. Both download and unpack: `cargo fetch` resolves the lock file and
+unpacks every crate into `registry/src` and every git dependency into
+`git/checkouts`; `go mod download` downloads the modules the main module
+needs to build and test and extracts them into the module cache (for a new import, `go mod tidy` or
+`go get` does the same). A normal `cargo build` or `go build` in your own
+shell works as well. Commands that resolve dependencies anew, such as
+`cargo update`, `cargo add` or `go get`, need your own shell for the same
+reason.
+
+npm is not changed: `node_modules` lives in the workspace, which agent
+commands can write by design. Packages installed in a project are project
+content that you run knowingly, like the project's own code.
+
+No toolchain `bin` or install folder is writable: not `~/.cargo/bin`, Cargo's
+home itself (`config.toml`, `env`), `~/.rustup`, `GOPATH/bin`, npm's `_npx`
+or global prefix, or `~/.local/bin`. Programs there run outside the sandbox
+later (from hooks, Crumb itself and the user's shell). As a second guard, a
+path that is, contains or lies inside a folder on `PATH` is dropped, compared
+after resolving links; `/permissions` lists the dropped paths. The workspace
+is kept even then, because Crumb's file tools write it from their own process
+anyway.
+
+As a result, installing programs from a sandboxed command fails on purpose:
+`cargo install`, `npm install -g`, `go install`, `rustup toolchain install`,
+and a `rust-toolchain.toml` that names a toolchain that is not installed yet.
+Run such installs in your own shell. SQLite cannot create its journal file
+next to `.global-cache` from the sandbox, so Cargo may be unable to record
+when cached crates were last used; Cargo treats that as non-fatal.
+
+Build caches stay shared with builds outside the sandbox, so a sandboxed
+command can still change cached build outputs there (the Go build cache,
+tools cached in `~/.cache`). That is a known limit.
+
+A failed command whose error looks like a refused write gets a note pointing the
 model at `run_shell_outside_sandbox`: the same shell without the sandbox,
 registered only while the sandbox is on, with the `SystemMutation` risk class.
 No policy allows it on its own, so every call shows the user an approval prompt
@@ -175,6 +302,36 @@ macOS without `sandbox-exec`, and on other platforms. On macOS,
 `crumb __sandbox-exec` generates a Seatbelt profile from `writable_paths()` and
 `hidden_paths()` and executes `/usr/bin/sandbox-exec -p <profile>`. Network
 access is not restricted yet. The interactive shell is never sandboxed.
+
+## Added directories
+
+`/add-dir <path>` (in `crates/crumb-cli/src/add_dir.rs`) lets the agent use a
+directory outside the workspace for the rest of the process;
+`additional_directories` in `.crumb/agent.json` adds directories for every
+session, relative to the folder holding `.crumb`. `/add-dir` lists them and
+`/add-dir remove <path>` drops a session directory. No tool can reach the
+list, so a model cannot add to it.
+
+A directory is resolved (symbolic links followed) and refused when it does
+not exist, is not a directory, is the filesystem root, is the home directory
+or lies outside it, sits in a `.git`, `.crumb` or `.ssh` folder, or is, holds
+or lies inside a credential store (`hidden_paths()` plus `~/.crumb`,
+`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.azure`, `~/.kube`, `~/.docker`, keyrings
+and forge sign-ins, whether or not they exist). A Landlock write grant
+covers reading too, so a directory holding a credential store would undo the
+read allowlist; `sandbox::writable_paths_with` drops such a directory again
+as a second check. Every directory is checked again before each turn.
+
+Each turn's tools get the surviving directories: `read_file`,
+`list_directory` and `search_code` accept absolute paths inside them, after
+resolving links; `write_file` and `edit_file` accept an absolute path whose
+parent resolves into one (outside the workspace) and then apply the usual
+`.git`/`.crumb`/`.ssh` and symlink checks relative to that directory, with
+checkpoints in its own `.crumb/checkpoints`. `/review` and rewind cover the
+workspace only. Accept-edits mode treats edits there as workspace edits;
+approval prompts name such files by their full path. The shell, background
+jobs and both sandboxes add them to the writable paths, and the turn's
+trusted context lists them for the model. `/permissions` shows them.
 ## GitHub write actions
 
 `github_write` posts to GitHub as the signed-in user: `create_pr` (head, base,
