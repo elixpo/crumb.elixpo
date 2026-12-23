@@ -4,8 +4,8 @@ use std::fs;
 use crumb_agent::CancellationToken;
 use crumb_mcp::McpDispatcher;
 use crumb_memory::store::{
-    EntryDraft, EntryScope, EntryStatus, EntryStore, EntryType, ProjectId, Provenance, Surface,
-    Writer,
+    Entry, EntryDraft, EntryScope, EntryStatus, EntryStore, EntryType, ProjectId, Provenance,
+    Surface, Writer,
 };
 use serde_json::{Value, json};
 use tempfile::{TempDir, tempdir};
@@ -239,12 +239,9 @@ fn read_scope_cannot_propose() {
         &json!({"type": "fact", "summary": "Releases are cut on Fridays"}),
     );
     assert_eq!(response["error"]["message"], "unknown tool");
-    assert!(
-        store
-            .proposals(&here())
-            .expect("proposals")
-            .entries
-            .is_empty()
+    assert_eq!(
+        store.proposals(&here()).expect("proposals").entries,
+        Vec::<Entry>::new()
     );
 }
 
@@ -269,7 +266,10 @@ fn proposals_are_tainted_and_never_active_or_readable() {
     );
     assert!(proposal.provenance.tainted);
     assert_eq!(proposal.provenance.approved_by, None);
-    assert!(store.list(&here()).expect("list").entries.is_empty());
+    assert_eq!(
+        store.list(&here()).expect("list").entries,
+        Vec::<Entry>::new()
+    );
 
     let index = text(&call(&dispatcher, MEMORY_INDEX, &json!({})));
     assert!(!index.contains(&proposal.id), "{index}");
@@ -293,12 +293,9 @@ fn proposals_with_secrets_are_refused_not_masked() {
     );
     assert!(is_error(&response), "{response}");
     assert!(!text(&response).contains(&token));
-    assert!(
-        store
-            .proposals(&here())
-            .expect("proposals")
-            .entries
-            .is_empty()
+    assert_eq!(
+        store.proposals(&here()).expect("proposals").entries,
+        Vec::<Entry>::new()
     );
 }
 
@@ -312,12 +309,9 @@ fn proposals_cannot_pick_another_project() {
     );
     assert!(is_error(&response), "{response}");
     let other = EntryScope::Project(project(OTHER_PROJECT));
-    assert!(
-        store
-            .proposals(&other)
-            .expect("proposals")
-            .entries
-            .is_empty()
+    assert_eq!(
+        store.proposals(&other).expect("proposals").entries,
+        Vec::<Entry>::new()
     );
 }
 
@@ -374,7 +368,7 @@ fn index_stays_within_its_budget() {
         .filter(|line| line.starts_with("- m_"))
         .map(|line| line.len() + 1)
         .collect::<Vec<_>>();
-    assert!(!lines.is_empty());
+    assert_ne!(lines, Vec::<usize>::new());
     assert!(lines.iter().sum::<usize>() <= INDEX_BUDGET_BYTES);
     assert!(
         index.contains(&format!("- [{} more;", 40 - lines.len())),
