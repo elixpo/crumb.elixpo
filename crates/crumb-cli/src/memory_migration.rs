@@ -16,6 +16,7 @@
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
+use std::fmt::Write as _;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
@@ -429,10 +430,12 @@ fn source_line(report: &MigrationReport, dry_run: bool) -> String {
         report.already_present
     );
     if report.write_failures > 0 {
-        line.push_str(&format!(
+        // Writing into a `String` cannot fail.
+        let _ = write!(
+            line,
             " · {} could not be written, retried next time",
             report.write_failures
-        ));
+        );
     }
     line
 }
