@@ -14,6 +14,7 @@ pub mod permission_mode;
 pub mod questions;
 pub mod routing;
 pub mod session;
+pub mod session_models;
 pub mod steering;
 pub mod tasks;
 pub mod tools;
