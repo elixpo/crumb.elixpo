@@ -20,6 +20,8 @@ pub(crate) struct ChatCompletionRequest<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_choice: Option<&'static str>,
     stream_options: StreamOptions,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) reasoning_effort: Option<&'a str>,
 }
 
 impl<'a> From<&'a ChatRequest> for ChatCompletionRequest<'a> {
@@ -709,6 +711,17 @@ mod tests {
             tool_choice: ToolChoice::None,
             max_output_tokens: None,
         }
+    }
+
+    #[test]
+    fn reasoning_effort_is_sent_only_when_set() {
+        let request = cached_request("model");
+        let mut body = ChatCompletionRequest::from(&request);
+        let unset = serde_json::to_value(&body).expect("body");
+        assert!(unset.get("reasoning_effort").is_none());
+        body.reasoning_effort = Some("high");
+        let set = serde_json::to_value(&body).expect("body");
+        assert_eq!(set["reasoning_effort"], "high");
     }
 
     fn cache_markers(model: &str, retention: CacheRetention) -> Vec<serde_json::Value> {

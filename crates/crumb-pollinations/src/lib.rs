@@ -63,6 +63,8 @@ pub struct PollinationsConfig {
     /// How long cacheable prompt prefixes should stay cached. Defaults to
     /// the provider's short lifetime.
     pub cache_retention: CacheRetention,
+    /// Sent as `reasoning_effort`; unset keeps the model's default.
+    pub reasoning_effort: Option<String>,
     /// Whether HTTP redirects are followed. Providers whose key may only go
     /// to one origin turn this off, so a redirect is reported as an error
     /// and never sent anywhere.
@@ -97,6 +99,7 @@ impl PollinationsConfig {
             stream_idle_timeout: Duration::from_mins(3),
             retry: RetryPolicy::default(),
             cache_retention: CacheRetention::Short,
+            reasoning_effort: None,
             follow_redirects: true,
             strict_stream: false,
         })
@@ -114,6 +117,7 @@ impl PollinationsConfig {
             stream_idle_timeout: Duration::from_mins(3),
             retry: RetryPolicy::default(),
             cache_retention: CacheRetention::Short,
+            reasoning_effort: None,
             follow_redirects: true,
             strict_stream: false,
         }
@@ -164,6 +168,7 @@ impl fmt::Debug for PollinationsConfig {
             .field("stream_idle_timeout", &self.stream_idle_timeout)
             .field("retry", &self.retry)
             .field("cache_retention", &self.cache_retention)
+            .field("reasoning_effort", &self.reasoning_effort)
             .field("follow_redirects", &self.follow_redirects)
             .field("strict_stream", &self.strict_stream)
             .finish()
@@ -226,7 +231,8 @@ impl PollinationsProvider {
         request: &ChatRequest,
     ) -> ProviderResult<Box<dyn ChatStream>> {
         let endpoint = self.config.endpoint("/v1/chat/completions");
-        let body = ChatCompletionRequest::new(request, self.config.cache_retention);
+        let mut body = ChatCompletionRequest::new(request, self.config.cache_retention);
+        body.reasoning_effort = self.config.reasoning_effort.as_deref();
         let client = self.client()?;
         // Retrying is safe: it only happens before any response arrives, and
         // Pollinations documents that resending an identical request is fine.

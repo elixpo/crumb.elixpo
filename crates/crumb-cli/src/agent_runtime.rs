@@ -220,6 +220,37 @@ pub(crate) fn native_chat_provider(
     name: &str,
     provider_config: &crumb_agent::ProviderConfig,
 ) -> Result<Arc<dyn crumb_llm::LlmProvider>> {
+    chat_provider_with_effort(name, provider_config, None)
+}
+
+/// The chat provider for one route, carrying the route's reasoning effort.
+fn native_route_provider(
+    config: &AgentConfig,
+    route: &crumb_agent::ModelRoute,
+    provider_config: &crumb_agent::ProviderConfig,
+) -> Result<Arc<dyn crumb_llm::LlmProvider>> {
+    let effort = wire_reasoning_effort(config, route);
+    chat_provider_with_effort(&route.provider, provider_config, effort)
+}
+
+/// A model may rename an effort on the wire, or map it to nothing.
+fn wire_reasoning_effort(config: &AgentConfig, route: &crumb_agent::ModelRoute) -> Option<String> {
+    let effort = config.reasoning_effort_for(route)?;
+    let mapped = config.providers.get(&route.provider).and_then(|provider| {
+        provider
+            .models
+            .iter()
+            .find(|model| model.id == route.model)
+            .and_then(|model| model.reasoning_efforts.get(effort))
+    });
+    mapped.map_or_else(|| Some(effort.to_owned()), Clone::clone)
+}
+
+fn chat_provider_with_effort(
+    name: &str,
+    provider_config: &crumb_agent::ProviderConfig,
+    effort: Option<String>,
+) -> Result<Arc<dyn crumb_llm::LlmProvider>> {
     if provider_config.protocol != crumb_agent::ProviderProtocol::OpenAiCompletions {
         bail!(
             "native Harness supports OpenAI chat-completions providers; `{name}` uses {:?}",
@@ -259,6 +290,7 @@ pub(crate) fn native_chat_provider(
         )?
         .with_base_url(base_url)?;
     apply_client_settings(&mut client, provider_config);
+    client.reasoning_effort = effort;
     let provider: Arc<dyn crumb_llm::LlmProvider> = Arc::new(PollinationsProvider::new(client)?);
     // A local server's failures name the fix: start it, pull the model, or
     // pick one that can call tools.
@@ -2942,7 +2974,7 @@ impl AgentRuntime {
             .providers
             .get(&route.provider)
             .with_context(|| crate::chat_elixpo::missing_provider(&route.provider))?;
-        let provider = native_chat_provider(&route.provider, provider_config)?;
+        let provider = native_route_provider(config, route, provider_config)?;
         let max_output_tokens = configured_max_output_tokens(config, route);
         let team_limits = ParallelAgentLimits::default();
         let child_output_tokens = max_output_tokens.map(|tokens| {
@@ -3272,7 +3304,7 @@ fn execute_isolated_peer_turn(
         .providers
         .get(&route.provider)
         .context("native Harness provider is not configured")?;
-    let provider = native_chat_provider(&route.provider, provider_config)?;
+    let provider = native_route_provider(config, &route, provider_config)?;
 
     let mut tools = ToolHost::default();
     register_current_time_tool(&mut tools)?;
