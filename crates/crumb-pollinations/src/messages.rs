@@ -198,7 +198,8 @@ impl Decoder {
     }
 
     fn delta(&mut self, index: u64, delta: &Value, output: &mut Vec<ChatEvent>) {
-        let (field, event): (&str, Option<fn(String) -> ChatEvent>) = match delta["type"].as_str() {
+        type Emit = fn(String) -> ChatEvent;
+        let (field, event): (&str, Option<Emit>) = match delta["type"].as_str() {
             Some("text_delta") => ("text", Some(ChatEvent::TextDelta)),
             Some("thinking_delta") => ("thinking", Some(ChatEvent::ReasoningDelta)),
             Some("signature_delta") => ("signature", None),
@@ -340,7 +341,7 @@ mod tests {
                 ChatEvent::Finished(FinishReason::ToolCall),
             ]
         );
-        assert!(events.finish().expect("complete").is_empty());
+        assert_eq!(events.finish().expect("complete"), Vec::new());
 
         let request = ChatRequest {
             model: "m".to_owned(),

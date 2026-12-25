@@ -270,7 +270,7 @@ mod tests {
                 ChatEvent::Finished(FinishReason::ToolCall),
             ]
         );
-        assert!(events.finish().expect("complete").is_empty());
+        assert_eq!(events.finish().expect("complete"), Vec::new());
 
         let request = ChatRequest {
             model: "m".to_owned(),
