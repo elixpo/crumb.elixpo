@@ -10732,7 +10732,9 @@ fn set_pack_role(config: &mut AgentConfig, role: &str, route: ModelRoute) -> Res
         .active_model_pack
         .clone()
         .context("choose a pack with `/pack use <id>` before changing a role")?;
-    let pack = config
+    // A rejected route must leave the config untouched.
+    let mut updated = config.clone();
+    let pack = updated
         .model_packs
         .get_mut(&id)
         .with_context(|| format!("model pack `{id}` is not configured"))?;
@@ -10746,10 +10748,11 @@ fn set_pack_role(config: &mut AgentConfig, role: &str, route: ModelRoute) -> Res
         "voice" => pack.voice = Some(route),
         _ => bail!("role must be router, coder, vision, image, transcription, speech, or voice"),
     }
-    apply_model_pack(config, &id)?;
+    apply_model_pack(&mut updated, &id)?;
     // Rejects an unknown model, one without the input the role needs, or an
     // effort the model does not offer.
-    config.validate()?;
+    updated.validate()?;
+    *config = updated;
     Ok(())
 }
 
