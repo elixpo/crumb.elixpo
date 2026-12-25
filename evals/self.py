@@ -31,6 +31,7 @@ from run import (
     add_model_arguments,
     crumb_version,
     describe_settings,
+    forced_model,
     git_commit,
     run_crumb,
     workspace_config,
@@ -131,7 +132,8 @@ def main() -> int:
                 prompt = issue_prompt(number)
                 clone(folder, base, config)
                 result, log, elapsed, model = run_crumb(
-                    str(crumb), folder, prompt, arguments.timeout
+                    str(crumb), folder, prompt, arguments.timeout,
+                    forced_model(arguments, config),
                 )
                 patch = patch_since(folder, base)
                 (output / f"{number}.patch").write_text(patch)
@@ -161,7 +163,7 @@ def main() -> int:
         (output / "result.json").write_text(json.dumps({
             "crumb_version": crumb_version(str(crumb)),
             "commit": base,
-            "settings": describe_settings(config),
+            "settings": describe_settings(config) if forced_model(arguments, config) else "built-in routing",
             "results": results,
         }, indent=2))
     passes = sum(result["passed"] for result in results)

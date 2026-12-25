@@ -48,8 +48,8 @@ the whole run.
 ## Model settings
 
 `run.py` and `self.py` take the same options. Without them they use the
-built-in config, whose text chain can fall back to a second model, so pass
-`--model` when benchmarking.
+built-in config and Crumb's own "balanced" model pack picks the model, so
+pass `--model` when benchmarking.
 
 | Option | Sets |
 |---|---|

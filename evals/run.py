@@ -73,16 +73,28 @@ def workspace_config(options: argparse.Namespace | None = None) -> dict:
             raise ValueError(
                 f"{route['provider']}/{route['model']} is not in the config (models: {names})"
             )
-        if options.effort:
-            route["effort"] = options.effort
         if options.context_window:
             entry["context_window"] = options.context_window
         if options.max_output_tokens:
             entry["max_output_tokens"] = options.max_output_tokens
+    if options.effort:
+        # Set globally: `exec --model` drops a route's own effort.
+        config["effort"] = options.effort
     if options.context_window:
         # Otherwise the default 256000 ceiling caps a larger window.
         config.setdefault("limits", {})["max_context_tokens"] = options.context_window
     return config
+
+
+def forced_model(options: argparse.Namespace, config: dict) -> str | None:
+    """The `exec --model` value. Without it Crumb's built-in model pack
+    overrides the config's text route."""
+    chosen = (options.config, options.model, options.effort,
+              options.context_window, options.max_output_tokens)
+    if not any(chosen):
+        return None
+    route = config["models"]["text"][0]
+    return f"{route['provider']}/{route['model']}"
 
 
 def describe_settings(config: dict) -> str:
@@ -149,7 +161,7 @@ def prepare(scenario: dict, folder: Path, config: dict) -> None:
 
 
 def run_crumb(
-    crumb: str, folder: Path, prompt: str, timeout: int
+    crumb: str, folder: Path, prompt: str, timeout: int, model: str | None = None
 ) -> tuple[dict | None, str, float, str | None]:
     """Runs one turn with `--stream-json`. Its last line is the same object
     `--json` prints (tagged `"type": "result"`), and builds that report it
@@ -157,7 +169,7 @@ def run_crumb(
     started = time.monotonic()
     try:
         completed = subprocess.run(
-            [crumb, "exec", "--stream-json", "--", prompt],
+            [crumb, "exec", "--stream-json", *(["--model", model] if model else []), "--", prompt],
             cwd=folder, capture_output=True, text=True, timeout=timeout,
             env={**os.environ, "NO_COLOR": "1"},
         )
@@ -277,7 +289,7 @@ def main() -> int:
     run = {
         "crumb_version": crumb_version(arguments.crumb),
         "model": describe_model(config),
-        "settings": describe_settings(config),
+        "settings": describe_settings(config) if forced_model(arguments, config) else "built-in routing",
         "commit": git_commit(),
         "date": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "repeat": arguments.repeat,
@@ -300,7 +312,8 @@ def main() -> int:
             try:
                 prepare(scenario, folder, config)
                 result, log, elapsed, model = run_crumb(
-                    arguments.crumb, folder, scenario["prompt"], arguments.timeout
+                    arguments.crumb, folder, scenario["prompt"], arguments.timeout,
+                    forced_model(arguments, config),
                 )
                 failures = grade(scenario, folder, result)
             finally:
