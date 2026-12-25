@@ -9,6 +9,9 @@ release, behavior and interfaces may change without compatibility guarantees.
   context window: more conversation history, more recent tool results in full,
   and longer excerpts of older ones. Smaller and undeclared windows are
   unchanged. Lower `limits.max_context_tokens` to spend fewer tokens.
+- Subagents get 24 model rounds, 48 tool calls and 256 KiB of tool output
+  instead of 4, 8 and 16 KiB. Set `limits.max_subagent_steps` and
+  `limits.max_subagent_tool_calls` to change them.
 
 ## 2.5.0 - 2026-12-25
 

@@ -13,11 +13,11 @@ use crumb_a2a_runtime::{A2aRuntime, ReceivedDelivery, RuntimeOptions};
 use crumb_agent::config::SkillConfig;
 use crumb_agent::session::TurnStatus;
 use crumb_agent::{
-    AgentConfig, AgentMode, AgentSession, ApprovalBroker, ApprovalDecision, ApprovalInbox,
-    ApprovalRequest, BackendDiscovery, CancellationToken, ConfiguredApprovals, HarnessConfig,
-    InteractiveApprovalBroker, Modality, SessionAttachment, SessionId, SessionJournal, ToolHost,
-    approval_channel, attach_session_context, detach_session_context, session_attachments,
-    session_summary,
+    AgentConfig, AgentLimits, AgentMode, AgentSession, ApprovalBroker, ApprovalDecision,
+    ApprovalInbox, ApprovalRequest, BackendDiscovery, CancellationToken, ConfiguredApprovals,
+    HarnessConfig, InteractiveApprovalBroker, Modality, SessionAttachment, SessionId,
+    SessionJournal, ToolHost, approval_channel, attach_session_context, detach_session_context,
+    session_attachments, session_summary,
 };
 use crumb_harness::{
     ContextBudget, Conversation, EventSink, HarnessEvent, HarnessLimits, HarnessTurn,
@@ -347,13 +347,17 @@ fn native_context_budget(config: &AgentConfig, route: &crumb_agent::ModelRoute) 
     }
 }
 
-fn parallel_harness_limits(parent: HarnessLimits) -> HarnessLimits {
+fn parallel_harness_limits(parent: HarnessLimits, limits: &AgentLimits) -> HarnessLimits {
+    let capped = |parent: NonZeroUsize, child: u32| {
+        usize::try_from(child)
+            .ok()
+            .and_then(NonZeroUsize::new)
+            .map_or(NonZeroUsize::MIN, |child| child.min(parent))
+    };
     HarnessLimits {
-        max_model_rounds: NonZeroUsize::new(parent.max_model_rounds.get().min(4))
-            .expect("parent limits are non-zero"),
-        max_tool_calls: NonZeroUsize::new(parent.max_tool_calls.get().min(8))
-            .expect("parent limits are non-zero"),
-        max_output_bytes: NonZeroUsize::new(parent.max_output_bytes.get().min(16 * 1024))
+        max_model_rounds: capped(parent.max_model_rounds, limits.max_subagent_steps),
+        max_tool_calls: capped(parent.max_tool_calls, limits.max_subagent_tool_calls),
+        max_output_bytes: NonZeroUsize::new(parent.max_output_bytes.get().min(256 * 1024))
             .expect("parent limits are non-zero"),
         max_history_turns: NonZeroUsize::MIN,
         turn_timeout: parent.turn_timeout,
@@ -2961,7 +2965,7 @@ impl AgentRuntime {
                 workspace: workspace.clone(),
                 model: route.model.clone(),
                 max_output_tokens: child_output_tokens,
-                harness_limits: parallel_harness_limits(harness_limits),
+                harness_limits: parallel_harness_limits(harness_limits, &config.limits),
                 team_limits,
                 approvals: Some(Arc::clone(&approvals)),
                 registry: Some(self.team.clone()),
