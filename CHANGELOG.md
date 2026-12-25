@@ -3,7 +3,82 @@
 This file records notable public changes to Crumb. Until the first stable
 release, behavior and interfaces may change without compatibility guarantees.
 
-## Unreleased
+## 2.5.0 - 2026-12-25
+
+This release covers the 2.0 and 2.5 milestones. There is no separate 2.0
+release.
+
+### Contracts for chat.elixpo
+
+All five are new since 1.9.0, and 1.9.0 readers of `--stream-json` keep
+working.
+
+- Stream events: `protocol: 1` (see Headless mode).
+- Hosted-mode flags and the stdin approval and answer messages (see Hosted
+  mode).
+- Session file: `format: "crumb-session"`, `version: 1`, with an optional
+  `session.workspace.git_remote`. See `docs/reference/session-file.md`.
+- Skill format v1. See `docs/reference/skill-format.md`.
+- Sign-in API: the `crumb chat login` device flow,
+  `https://chat.elixpo.com/api/crumb/v1` and the `chat/` provider.
+
+### Security
+
+- Project settings in `.crumb/` cannot change during an agent turn.
+- Scripts that Crumb runs outside the sandbox, such as hook and check
+  commands, cannot change during a turn.
+- The sandbox no longer makes toolchain `bin` folders writable, and
+  automatic checks after edits run inside it.
+- Unpacked dependency sources (Cargo registry and git checkouts, Go modules)
+  are read-only in the sandbox.
+
+### Terminal
+
+- New commands: `/copy`, `/export`, `/clear`, `/context`, `/style`,
+  `/pr-comments` and `/add-dir`. `/help` lists every slash command.
+- Fenced code blocks are highlighted by language.
+- Queued follow-ups are shown above the composer, and `/queued` lists, edits,
+  drops and reorders them.
+- Ctrl+F searches the fullscreen transcript.
+- One view of running agents, commands and jobs.
+
+### Prompt cache and cost
+
+- Crumb honours Pollinations' prompt-cache retention, `/cache` shows and sets
+  it, and the footer counts down how long the cache stays warm.
+- `/cost` splits input into cached and uncached.
+
+### Tools, models and platform
+
+- Notebooks are read cell by cell, and a `notebook_edit` tool edits them.
+- New hook events: `pre_compact`, `notification` and `sub_agent_stop`.
+- `crumb provider add` sets up local models from Ollama, LM Studio, llama.cpp
+  and vLLM.
+- `crumb connectors detect` finds installed coding agents and recommends a
+  setup.
+- A GitHub Action that runs Crumb from an issue or pull request comment.
+
+### Editors (ACP and VS Code)
+
+- ACP: session modes, model and effort selection, the task list as a plan,
+  custom commands, and `session/load` replay.
+- Checkpoints and rewind over ACP, `crumb exec` and `crumb session`.
+- VS Code extension source: chat sidebar, approval cards and diff review,
+  attachments, pickers, earlier sessions, Checkpoints and Running views, asking
+  about a selection, `vscode://` links and a Discord draft inbox. It is
+  prepared for the Marketplace and Open VSX but not yet published there.
+
+### Discord
+
+- A self-run Discord bot: `crumb discord`, agent tools, per-channel rules,
+  digests and owner-approved replies. See `docs/guides/discord.md`.
+
+### Sharing memory
+
+- `recall_memory` reads the memory index, `propose_memory` and
+  `/memory review` add to it, and session-end distillation suggests notes.
+- `crumb memory serve` offers memory to other agents over MCP, and memory
+  exports to `AGENTS.md` or `CLAUDE.md`.
 
 ### Headless mode
 
@@ -104,8 +179,10 @@ Without the new flags, `crumb exec` behaves as before.
 - Pollinations-compatible providers now wait for `Retry-After` before
   retrying a 429, and accept tool calls streamed whole.
 
-### Added
+### Skills
 
+- Skill format v1, a skills and plugins catalogue on the site, and 21 MIT and
+  Apache-2.0 skills from open-source collections.
 - Skill discovery. Crumb finds skills in `.crumb/skills/<name>/SKILL.md` and
   `~/.crumb/skills/<name>/SKILL.md` without `/skills add`, next to registered,
   marketplace and built-in skills. The native agent sees a short list of
@@ -118,7 +195,7 @@ Without the new flags, `crumb exec` behaves as before.
   it skipped; `/skills show <name>` prints a skill.
 - `@skill:<name>` also finds discovered project and user skills.
 
-### Changed
+#### Changed skill behaviour
 
 - Built-in skills without routing words, such as `performance-profile`,
   `docs-maintainer` and `release-readiness`, are no longer added to every
@@ -127,7 +204,7 @@ Without the new flags, `crumb exec` behaves as before.
 - The `skill-authoring` skill creates skills in `.crumb/skills/<name>/` or
   `~/.crumb/skills/<name>/` following the skill format.
 
-### Changed
+### Memory
 
 - Memory moved to one store in `~/.crumb/memory/` (#647). The first time
   Crumb reads memory it moves the old `MEMORY.md` files into it, once, and
@@ -140,7 +217,7 @@ Without the new flags, `crumb exec` behaves as before.
 - `/memory compact`, `conflicts`, `resolve` and `repair` are retired; they
   worked on the old files only.
 
-### Added
+#### Migration and import
 
 - `crumb memory migrate [--dry-run]` moves the old memory files by hand, or
   shows what would move.
@@ -153,7 +230,7 @@ Without the new flags, `crumb exec` behaves as before.
   marked tainted when the session used web, MCP or Discord content.
   `/memory distill off` turns it off with the session-end pass.
 
-### Added
+### Research loops and network limits
 
 - Research loops (#663): `crumb research run [--spec research.md]
   [--background]`, `status`, `stop` and `log`, and `/research` in the
