@@ -812,6 +812,7 @@ pub struct NativeHarness {
     tools: ToolHost,
     approvals: Arc<dyn ApprovalBroker>,
     limits: HarnessLimits,
+    context: ContextBudget,
     tasks: Option<TaskBoard>,
     verifier: Option<Arc<dyn TurnVerifier>>,
     hooks: Option<Arc<dyn ToolHooks>>,
