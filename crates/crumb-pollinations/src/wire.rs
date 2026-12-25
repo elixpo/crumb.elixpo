@@ -69,6 +69,7 @@ impl<'a> ChatCompletionRequest<'a> {
             stream_options: StreamOptions {
                 include_usage: true,
             },
+            reasoning_effort: None,
         }
     }
 }
