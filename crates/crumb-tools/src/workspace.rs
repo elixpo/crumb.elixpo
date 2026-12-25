@@ -436,15 +436,24 @@ fn read_file(
     };
     // Numbered lines and a stated count spare the model from counting by eye.
     let numbered = number_lines(&content, first_line);
+    let range = if truncated || offset > 0 {
+        " (this range only)"
+    } else {
+        ""
+    };
+    // Models read a bare count as the file's length, so say there is more.
+    let next = offset.saturating_add(u64::try_from(content.len()).unwrap_or(u64::MAX));
+    let more = if !truncated {
+        String::new()
+    } else if numbered.len() + path.len() + 160 <= boundary.limits.max_output_bytes {
+        format!("; the file continues, read on with offset_bytes={next}")
+    } else {
+        "; the file continues, read a smaller range with limit_bytes".to_owned()
+    };
     Ok(ToolOutput::text(bounded_text(
         format!(
-            "path: {path}\noffset_bytes: {offset}\nlines: {}{}\n{numbered}{suffix}",
+            "path: {path}\noffset_bytes: {offset}\nlines: {}{range}{more}\n{numbered}{suffix}",
             content.lines().count(),
-            if truncated || offset > 0 {
-                " (this range only)"
-            } else {
-                ""
-            }
         ),
         boundary.limits.max_output_bytes,
     )))
