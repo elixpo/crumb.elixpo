@@ -336,6 +336,8 @@ pub(crate) fn run_driven_turn(
     writer: &mut dyn Write,
 ) -> Result<RunResult> {
     let hosting = &exec.hosting;
+    // StdinLock is not Send, so the reader thread needs its own buffer.
+    #[allow(unknown_lints, clippy::bufreader_stdin)]
     let input = hosting
         .stdin_input
         .then(|| spawn_input_reader(io::BufReader::new(io::stdin())));

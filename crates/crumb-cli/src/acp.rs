@@ -1773,6 +1773,8 @@ fn approval_prompt(pending: PendingApproval, cwd: PathBuf) -> ApprovalPrompt {
 
 /// `crumb acp`: serves one editor connection on stdin and stdout.
 pub(crate) fn serve(approvals: Option<ApprovalMode>) -> Result<()> {
+    // StdinLock is not Send, so the reader thread needs its own buffer.
+    #[allow(unknown_lints, clippy::bufreader_stdin)]
     let incoming = spawn_reader(std::io::BufReader::new(std::io::stdin()));
     let mut server = AcpServer::new(RuntimeBackend::new(approvals), std::io::stdout());
     server.run(&incoming)
