@@ -60,8 +60,21 @@ Provider IDs and exact models are selected explicitly. When a selected route
 names a configured provider, Crumb validates the model and effort locally
 before any Harness process or network request starts.
 
-The native Harness runs any provider whose `protocol` is
-`open_ai_completions`, streaming `/v1/chat/completions` with tool calling.
+The native Harness picks the wire format from the provider's `protocol`, and
+all three stream with tool calling:
+
+| `protocol` | Endpoint |
+| --- | --- |
+| `open_ai_completions` | `/v1/chat/completions` |
+| `open_ai_responses` | `/v1/responses` |
+| `anthropic_messages` | `/v1/messages` |
+
+Pollinations serves all three, so switching it is one command:
+`/config provider set pollinations protocol responses` (or `anthropic`, or
+`completions` to go back). For the last two, redirects are refused, a key is
+never sent over plain HTTP to another machine, and reasoning data that must
+accompany tool results is held in memory for the turn and never saved.
+
 Pollinations remains the default and falls back to the signed-in key. Any
 other provider needs a `credential`, except a server on `localhost`,
 `127.0.0.1`, or `::1`, which may run without one; no `Authorization` header is

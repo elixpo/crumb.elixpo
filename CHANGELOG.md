@@ -5,6 +5,9 @@ release, behavior and interfaces may change without compatibility guarantees.
 
 ## Unreleased
 
+- The native agent now runs providers that use the OpenAI Responses or
+  Anthropic Messages APIs, not only chat completions. Set a provider's
+  `protocol` to `responses` or `anthropic`.
 - The built-in packs use newer models that need no paid credit. `/pack` shows
   the model behind each role, `/pack set` changes one, with its own reasoning
   effort, and `/pack reset` restores the built-in packs.

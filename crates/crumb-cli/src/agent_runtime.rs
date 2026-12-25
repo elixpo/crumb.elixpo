@@ -251,14 +251,19 @@ fn chat_provider_with_effort(
     provider_config: &crumb_agent::ProviderConfig,
     effort: Option<String>,
 ) -> Result<Arc<dyn crumb_llm::LlmProvider>> {
-    if provider_config.protocol != crumb_agent::ProviderProtocol::OpenAiCompletions {
-        bail!(
-            "native Harness supports OpenAI chat-completions providers; `{name}` uses {:?}",
-            provider_config.protocol
-        );
-    }
+    let api = match provider_config.protocol {
+        crumb_agent::ProviderProtocol::OpenAiCompletions => None,
+        crumb_agent::ProviderProtocol::OpenAiResponses => {
+            Some(crumb_pollinations::ApiProtocol::Responses)
+        }
+        crumb_agent::ProviderProtocol::AnthropicMessages => {
+            Some(crumb_pollinations::ApiProtocol::Messages)
+        }
+    };
     // chat.elixpo's own provider brings its own token, for its origin only.
-    if let Some(provider) = crate::chat_elixpo::native_provider(name, provider_config)? {
+    if api.is_none()
+        && let Some(provider) = crate::chat_elixpo::native_provider(name, provider_config)?
+    {
         return Ok(provider);
     }
     let configured = provider_config
@@ -291,7 +296,10 @@ fn chat_provider_with_effort(
         .with_base_url(base_url)?;
     apply_client_settings(&mut client, provider_config);
     client.reasoning_effort = effort;
-    let provider: Arc<dyn crumb_llm::LlmProvider> = Arc::new(PollinationsProvider::new(client)?);
+    let provider: Arc<dyn crumb_llm::LlmProvider> = match api {
+        Some(api) => Arc::new(crumb_pollinations::ProtocolProvider::new(api, client)?),
+        None => Arc::new(PollinationsProvider::new(client)?),
+    };
     // A local server's failures name the fix: start it, pull the model, or
     // pick one that can call tools.
     Ok(
@@ -5561,10 +5569,14 @@ mod tests {
             ProviderProtocol::OpenAiResponses,
             "http://localhost:8080/v1",
         );
-        let error = super::native_chat_provider("responses", &responses)
-            .err()
-            .expect("only chat-completions providers run natively");
-        assert!(error.to_string().contains("chat-completions"));
+        assert!(super::native_chat_provider("responses", &responses).is_ok());
+
+        let messages = ProviderConfig::new(
+            "Messages",
+            ProviderProtocol::AnthropicMessages,
+            "http://localhost:8080",
+        );
+        assert!(super::native_chat_provider("messages", &messages).is_ok());
     }
 
     #[test]
