@@ -655,12 +655,14 @@ mod tests {
             observe(HarnessActivity::ToolStarted {
                 name: "read_file".to_owned(),
                 detail: None,
+                id: None,
             })
             .expect("observe");
             assert!(!memory.is_tainted());
             observe(HarnessActivity::ToolStarted {
                 name: "mcp__linear__list_issues".to_owned(),
                 detail: None,
+                id: None,
             })
             .expect("observe");
         }

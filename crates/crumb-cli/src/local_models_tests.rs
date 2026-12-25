@@ -874,6 +874,7 @@ fn chat_tools_and_compaction_stay_on_the_local_server() {
         images: Vec::new(),
         persona: None,
         project_instructions: Vec::new(),
+        output_style: None,
         static_context: Vec::new(),
         selected_skills: Vec::new(),
         trusted_context: Vec::new(),

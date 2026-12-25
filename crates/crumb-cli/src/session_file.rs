@@ -1089,13 +1089,13 @@ mod tests {
             file.session.workspace.git_remote.as_deref(),
             Some("https://github.com/elixpo/crumb.elixpo.git")
         );
-        assert!(file.notices.is_empty());
+        assert_eq!(file.notices, Vec::<String>::new());
         let old = parse_session_file(
             br#"{"format":"crumb-session","version":1,"session":{"id":"a","workspace":{"name":"demo"}}}"#,
         )
         .expect("parses");
         assert_eq!(old.session.workspace.git_remote, None);
-        assert!(old.notices.is_empty());
+        assert_eq!(old.notices, Vec::<String>::new());
     }
 
     #[test]

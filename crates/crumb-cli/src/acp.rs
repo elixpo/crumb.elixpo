@@ -2766,15 +2766,20 @@ mod tests {
         tools.updates(&HarnessActivity::ToolStarted {
             name: crumb_agent::UPDATE_TASKS.to_owned(),
             detail: None,
+            id: None,
         });
         tools.updates(&HarnessActivity::ToolFinished {
             name: crumb_agent::UPDATE_TASKS.to_owned(),
             success: true,
+            id: None,
+            detail: None,
+            sources: Vec::new(),
         });
         let updates = tools.updates(&HarnessActivity::ToolOutput {
             name: crumb_agent::UPDATE_TASKS.to_owned(),
             bytes: None,
             content: Some(output),
+            id: None,
         });
         assert_eq!(updates[0]["sessionUpdate"], "tool_call_update");
         let entry = |content: &str, status: &str| json!({"content": content, "priority": "medium", "status": status});

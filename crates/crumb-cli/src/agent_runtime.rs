@@ -2494,7 +2494,7 @@ impl AgentRuntime {
             turn.memory = None;
         }
         if let Some(label) = turn.notice.take() {
-            on_activity(HarnessActivity::Progress { label })?;
+            on_activity(HarnessActivity::Progress { label, id: None })?;
         }
         let mut memory = attach_approved_memory(
             (profiled_request, request),
@@ -2897,7 +2897,7 @@ impl AgentRuntime {
         Ok(session.id().as_str().to_owned())
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn run_native_harness(
         &mut self,
         config: &AgentConfig,
