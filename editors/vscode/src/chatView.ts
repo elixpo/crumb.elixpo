@@ -71,6 +71,9 @@ export interface SideHandlers {
   requestPermission(request: PermissionRequest): Promise<PermissionAnswer>;
 }
 
+/** `session/new` `_meta` key for a session whose every edit asks first. */
+const ASK_EVERY_TIME = "com.elixpo.crumb/ask-every-time";
+
 /** A session of its own on the chat's `crumb acp`, from `beginSideSession`. */
 export interface SideSession {
   sessionId: string;
@@ -153,7 +156,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     this.sideBusy = true;
     try {
       const connection = await this.agent();
-      const { sessionId } = await connection.newSession(workspaceFolder());
+      // The caller limits which files may change, so it must see every edit.
+      if (this.agentMeta[ASK_EVERY_TIME] !== true) {
+        throw new Error("Update Crumb to use inline ask: this version cannot keep edits to the selected file.");
+      }
+      const { sessionId } = await connection.newSession(workspaceFolder(), { [ASK_EVERY_TIME]: true });
       this.side.set(sessionId, handlers);
       let ended = false;
       return {

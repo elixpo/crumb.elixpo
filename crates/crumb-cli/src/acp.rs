@@ -17,6 +17,7 @@
 //! tested without a model; [`RuntimeBackend`] runs real Crumb turns.
 
 pub(crate) mod diff;
+pub(crate) mod discord;
 pub(crate) mod running;
 
 use std::collections::{BTreeMap, VecDeque};
@@ -49,6 +50,8 @@ const INTERNAL_ERROR: i64 = -32603;
 
 /// How often a running turn checks for editor messages between events.
 const TURN_POLL: Duration = Duration::from_millis(25);
+/// How often an idle connection checks for Discord draft changes.
+const IDLE_POLL: Duration = Duration::from_millis(250);
 
 const ALLOW_ONCE: &str = "allow-once";
 const ALLOW_ALWAYS: &str = "allow-always";
@@ -221,6 +224,9 @@ pub(crate) struct SessionSetting {
 pub(crate) trait AcpBackend {
     type Turn: AcpTurn;
     fn new_session(&mut self, cwd: &Path) -> Result<String>;
+    /// Makes every write, command and MCP call of an open session reach the
+    /// editor, ignoring the workspace's saved grants and approval mode.
+    fn ask_every_time(&mut self, session: &str) -> Result<()>;
     fn resume_session(&mut self, session: &str, cwd: &Path) -> Result<()>;
     fn close_session(&mut self, session: &str) -> Result<()>;
     fn list_sessions(&self, cwd: Option<&Path>) -> Result<Vec<ListedSession>>;
@@ -245,6 +251,10 @@ pub(crate) trait AcpBackend {
     fn session_ids(&self) -> Vec<String> {
         Vec::new()
     }
+    /// The owner's pending Discord drafts, when a Discord bot is configured.
+    fn discord_drafts(&mut self) -> Option<&mut dyn discord::DraftStore> {
+        None
+    }
 }
 
 /// The protocol side of `crumb acp`: one editor connection.
@@ -253,6 +263,8 @@ pub(crate) struct AcpServer<B: AcpBackend, W: Write> {
     out: W,
     next_request: u64,
     running: running::RunningWatch,
+    /// Whether `initialize` advertised Discord drafts, so changes are sent.
+    discord_notify: bool,
 }
 
 impl<B: AcpBackend, W: Write> AcpServer<B, W> {
@@ -262,18 +274,22 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
             out,
             next_request: 0,
             running: running::RunningWatch::default(),
+            discord_notify: false,
         }
     }
 
     /// Serves messages until the editor closes the connection.
     pub(crate) fn run(&mut self, incoming: &Receiver<Incoming>) -> Result<()> {
         loop {
-            match incoming.recv_timeout(running::INTERVAL) {
+            // Wakes for whichever of the running view and the Discord drafts
+            // polls more often.
+            match incoming.recv_timeout(IDLE_POLL.min(running::INTERVAL)) {
                 Ok(message) => self.handle(message, incoming)?,
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return Ok(()),
             }
             self.notify_running()?;
+            self.notify_discord_drafts()?;
         }
     }
 
@@ -297,7 +313,12 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
             return reply;
         }
         match method {
-            "initialize" => Ok(rewind::advertise(initialize_result(params))),
+            "initialize" => {
+                let mut result = rewind::advertise(initialize_result(params));
+                let supported = self.backend.discord_drafts().is_some();
+                self.discord_notify = discord::advertise(&mut result, supported);
+                Ok(result)
+            }
             "authenticate" => authenticate(params),
             "session/new" => {
                 let cwd = cwd_param(params)?;
@@ -306,6 +327,15 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
                     .backend
                     .new_session(&cwd)
                     .map_err(|error| internal(&error))?;
+                if params
+                    .get("_meta")
+                    .and_then(|meta| meta.get(running::ASK_EVERY_TIME))
+                    == Some(&Value::Bool(true))
+                {
+                    self.backend
+                        .ask_every_time(&session)
+                        .map_err(|error| internal(&error))?;
+                }
                 let mut result = self.session_setup(&session);
                 result.insert("sessionId".to_owned(), Value::from(session));
                 Ok(Value::Object(result))
@@ -364,6 +394,9 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
                 rewind::request(extension, params, |session| {
                     self.backend.session_cwd(session)
                 })
+            }
+            extension if extension.starts_with(discord::METHOD_PREFIX) => {
+                self.discord_request(extension, params)
             }
             other => Err((METHOD_NOT_FOUND, format!("method not found: {other}"))),
         }
@@ -433,6 +466,28 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
         self.reply(id, reply)?;
         if let Some(session) = opened {
             self.announce_commands(&session)?;
+        }
+        Ok(())
+    }
+
+    /// Answers a `_crumb/discord/*` request, or "method not found" when no
+    /// Discord bot is configured.
+    fn discord_request(&mut self, method: &str, params: &Value) -> Result<Value, (i64, String)> {
+        match self.backend.discord_drafts() {
+            Some(store) => discord::request(store, method, params),
+            None => Err((METHOD_NOT_FOUND, format!("method not found: {method}"))),
+        }
+    }
+
+    /// Tells the editor when the pending Discord drafts changed.
+    fn notify_discord_drafts(&mut self) -> Result<()> {
+        let changed = self.discord_notify
+            && self
+                .backend
+                .discord_drafts()
+                .is_some_and(discord::DraftStore::take_changed);
+        if changed {
+            self.send(&discord::changed_notification())?;
         }
         Ok(())
     }
@@ -527,6 +582,7 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
                 }
             }
             self.notify_running()?;
+            self.notify_discord_drafts()?;
             match turn.poll(TURN_POLL) {
                 TurnSignal::Activity(activity) => {
                     for update in tools.updates(&activity) {
@@ -1155,7 +1211,7 @@ impl ToolCalls {
                     &format!("\n\n**Corrected answer:**\n\n{text}"),
                 )]
             }
-            HarnessActivity::ToolStarted { name, detail } => {
+            HarnessActivity::ToolStarted { name, detail, .. } => {
                 let (id, kind) = match Self::take(&mut self.announced, name) {
                     Some(id) => (id, "tool_call_update"),
                     None => (self.new_id(), "tool_call"),
@@ -1193,7 +1249,7 @@ impl ToolCalls {
                     })]
                 })
                 .unwrap_or_default(),
-            HarnessActivity::ToolFinished { name, success } => Self::take(&mut self.open, name)
+            HarnessActivity::ToolFinished { name, success, .. } => Self::take(&mut self.open, name)
                 .map(|id| {
                     if self.finished.len() == FINISHED_CALLS {
                         self.finished.pop_front();
@@ -1277,6 +1333,8 @@ struct Session {
     /// The session's permission mode. Like a terminal session, every
     /// session starts in `default`, and only the editor's user changes it.
     mode: PermissionMode,
+    /// The editor limits this session's edits, so it must see each of them.
+    ask_every_time: bool,
     /// The runtime's helpers and commands, readable while a turn has it.
     map: crate::agent_runtime::AgentMapSource,
 }
@@ -1302,6 +1360,7 @@ impl RuntimeBackend {
             config.permissions.mode = mode;
         }
         let runtime = crate::exec_runtime(&cwd)?;
+        runtime.set_memory_surface(crumb_memory::store::Surface::Vscode);
         Ok((cwd, config, runtime))
     }
 }
@@ -1323,9 +1382,18 @@ impl AcpBackend for RuntimeBackend {
                 map: runtime.agent_map(String::new()),
                 runtime: Some(runtime),
                 mode: PermissionMode::Default,
+                ask_every_time: false,
             },
         );
         Ok(session)
+    }
+
+    fn ask_every_time(&mut self, session: &str) -> Result<()> {
+        self.sessions
+            .get_mut(session)
+            .ok_or_else(|| anyhow!("unknown session `{session}`"))?
+            .ask_every_time = true;
+        Ok(())
     }
 
     fn resume_session(&mut self, session: &str, cwd: &Path) -> Result<()> {
@@ -1341,6 +1409,7 @@ impl AcpBackend for RuntimeBackend {
                 map: runtime.agent_map(String::new()),
                 runtime: Some(runtime),
                 mode: PermissionMode::Default,
+                ask_every_time: false,
             },
         );
         Ok(())
@@ -1456,6 +1525,13 @@ impl AcpBackend for RuntimeBackend {
                 config.permissions.mode = mode;
             }
             open.config = config;
+        }
+        if open.ask_every_time {
+            let permissions = &mut open.config.permissions;
+            permissions.mode = ApprovalMode::AlwaysAsk;
+            permissions.allow_workspace_tools.clear();
+            permissions.allow_execution_tools.clear();
+            permissions.allow_mcp_tools.clear();
         }
         let mut runtime = open
             .runtime
@@ -1728,6 +1804,8 @@ fn approval_prompt(pending: PendingApproval, cwd: PathBuf) -> ApprovalPrompt {
 
 /// `crumb acp`: serves one editor connection on stdin and stdout.
 pub(crate) fn serve(approvals: Option<ApprovalMode>) -> Result<()> {
+    // StdinLock is not Send, so the reader thread needs its own buffer.
+    #[allow(unknown_lints, clippy::bufreader_stdin)]
     let incoming = spawn_reader(std::io::BufReader::new(std::io::stdin()));
     let mut server = AcpServer::new(RuntimeBackend::new(approvals), std::io::stdout());
     server.run(&incoming)
@@ -1735,6 +1813,7 @@ pub(crate) fn serve(approvals: Option<ApprovalMode>) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{Sender, channel};
     use std::sync::{Arc, Mutex};
     use std::thread::JoinHandle;
@@ -1778,6 +1857,7 @@ mod tests {
         settings: Option<(String, String)>,
         board: crate::running::RunningBoard,
         session_ids: Vec<String>,
+        drafts: Option<FakeDrafts>,
     }
 
     fn fake_setting(
@@ -1802,12 +1882,78 @@ mod tests {
         }
     }
 
+    /// Pending Discord drafts; the owner's decisions are recorded.
+    #[derive(Clone, Default)]
+    struct FakeDrafts {
+        pending: Arc<Mutex<Vec<discord::DiscordDraft>>>,
+        decisions: Arc<Mutex<Vec<String>>>,
+        changed: Arc<AtomicBool>,
+    }
+
+    impl FakeDrafts {
+        fn with(drafts: Vec<discord::DiscordDraft>) -> Self {
+            let store = Self::default();
+            *store.pending.lock().unwrap() = drafts;
+            store
+        }
+
+        fn decide(&self, id: &str, decision: String) -> Result<()> {
+            let mut pending = self.pending.lock().unwrap();
+            let before = pending.len();
+            pending.retain(|draft| draft.id != id);
+            if pending.len() == before {
+                bail!("no pending draft `{id}`");
+            }
+            self.decisions.lock().unwrap().push(decision);
+            self.changed.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    impl discord::DraftStore for FakeDrafts {
+        fn list(&self) -> Result<Vec<discord::DiscordDraft>> {
+            Ok(self.pending.lock().unwrap().clone())
+        }
+
+        fn approve(&mut self, id: &str) -> Result<()> {
+            self.decide(id, format!("approve {id}"))
+        }
+
+        fn edit_and_post(&mut self, id: &str, text: &str) -> Result<()> {
+            self.decide(id, format!("edit {id}: {text}"))
+        }
+
+        fn reject(&mut self, id: &str) -> Result<()> {
+            self.decide(id, format!("reject {id}"))
+        }
+
+        fn take_changed(&mut self) -> bool {
+            self.changed.swap(false, Ordering::SeqCst)
+        }
+    }
+
+    fn draft(id: &str, text: &str, link: Option<&str>) -> discord::DiscordDraft {
+        discord::DiscordDraft {
+            id: id.to_owned(),
+            server: "Crumb".to_owned(),
+            channel: "general".to_owned(),
+            author: "ana".to_owned(),
+            text: text.to_owned(),
+            expires_at_ms: 1_766_400_000_000,
+            link: link.map(str::to_owned),
+        }
+    }
+
     impl AcpBackend for FakeBackend {
         type Turn = ScriptedTurn;
 
         fn new_session(&mut self, _cwd: &Path) -> Result<String> {
             self.sessions += 1;
             Ok(format!("s{}", self.sessions))
+        }
+
+        fn ask_every_time(&mut self, _session: &str) -> Result<()> {
+            Ok(())
         }
 
         fn resume_session(&mut self, session: &str, _cwd: &Path) -> Result<()> {
@@ -1885,6 +2031,12 @@ mod tests {
 
         fn session_ids(&self) -> Vec<String> {
             self.session_ids.clone()
+        }
+
+        fn discord_drafts(&mut self) -> Option<&mut dyn discord::DraftStore> {
+            self.drafts
+                .as_mut()
+                .map(|drafts| drafts as &mut dyn discord::DraftStore)
         }
     }
 
@@ -2056,15 +2208,20 @@ mod tests {
                 TurnSignal::Activity(HarnessActivity::ToolStarted {
                     name: "read_file".to_owned(),
                     detail: Some("src/lib.rs".to_owned()),
+                    id: None,
                 }),
                 TurnSignal::Activity(HarnessActivity::ToolOutput {
                     name: "read_file".to_owned(),
                     bytes: Some(5),
                     content: Some("hello".to_owned()),
+                    id: None,
                 }),
                 TurnSignal::Activity(HarnessActivity::ToolFinished {
                     name: "read_file".to_owned(),
                     success: true,
+                    id: None,
+                    detail: None,
+                    sources: Vec::new(),
                 }),
                 TurnSignal::Activity(HarnessActivity::ResponseDelta {
                     text: "done".to_owned(),
@@ -2426,12 +2583,16 @@ mod tests {
         let started = tools.updates(&HarnessActivity::ToolStarted {
             name: "run_command".to_owned(),
             detail: None,
+            id: None,
         });
         assert_eq!(started[0]["sessionUpdate"], "tool_call_update");
         assert_eq!(started[0]["toolCallId"], asked["toolCallId"]);
         let finished = tools.updates(&HarnessActivity::ToolFinished {
             name: "run_command".to_owned(),
             success: false,
+            id: None,
+            detail: None,
+            sources: Vec::new(),
         });
         assert_eq!(finished[0]["toolCallId"], asked["toolCallId"]);
         assert_eq!(finished[0]["status"], "failed");
@@ -2440,20 +2601,26 @@ mod tests {
             name: "run_shell".to_owned(),
             bytes: Some(7),
             content: Some("acp-ok\n".to_owned()),
+            id: None,
         });
         assert!(output.is_empty(), "no run_shell call was made");
         tools.updates(&HarnessActivity::ToolStarted {
             name: "run_shell".to_owned(),
             detail: None,
+            id: None,
         });
         let shell = tools.updates(&HarnessActivity::ToolFinished {
             name: "run_shell".to_owned(),
             success: true,
+            id: None,
+            detail: None,
+            sources: Vec::new(),
         });
         let output = tools.updates(&HarnessActivity::ToolOutput {
             name: "run_shell".to_owned(),
             bytes: Some(7),
             content: Some("acp-ok\n".to_owned()),
+            id: None,
         });
         assert_eq!(output[0]["toolCallId"], shell[0]["toolCallId"]);
         assert_eq!(output[0]["content"][0]["content"]["text"], "acp-ok\n");
@@ -2636,15 +2803,20 @@ mod tests {
         tools.updates(&HarnessActivity::ToolStarted {
             name: crumb_agent::UPDATE_TASKS.to_owned(),
             detail: None,
+            id: None,
         });
         tools.updates(&HarnessActivity::ToolFinished {
             name: crumb_agent::UPDATE_TASKS.to_owned(),
             success: true,
+            id: None,
+            detail: None,
+            sources: Vec::new(),
         });
         let updates = tools.updates(&HarnessActivity::ToolOutput {
             name: crumb_agent::UPDATE_TASKS.to_owned(),
             bytes: None,
             content: Some(output),
+            id: None,
         });
         assert_eq!(updates[0]["sessionUpdate"], "tool_call_update");
         let entry = |content: &str, status: &str| json!({"content": content, "priority": "medium", "status": status});
@@ -2758,17 +2930,22 @@ mod tests {
         let started = tools.updates(&HarnessActivity::ToolStarted {
             name: "write_file".to_owned(),
             detail: Some("notes.txt".to_owned()),
+            id: None,
         });
         assert_eq!(started[0]["sessionUpdate"], "tool_call");
         assert_eq!(started[0]["kind"], "edit");
         tools.updates(&HarnessActivity::ToolFinished {
             name: "write_file".to_owned(),
             success: true,
+            id: None,
+            detail: None,
+            sources: Vec::new(),
         });
         let shown = tools.updates(&HarnessActivity::ToolOutput {
             name: "write_file".to_owned(),
             bytes: None,
             content: Some(output.clone()),
+            id: None,
         });
         let path = cwd.join("notes.txt").display().to_string();
         assert_eq!(
@@ -2952,6 +3129,113 @@ mod tests {
         source.items.lock().unwrap()[0].activity = "Testing".to_owned();
         let changed = editor.next();
         assert_eq!(changed["method"], "_crumb/running_changed");
+        editor.close();
+    }
+
+    #[test]
+    fn discord_drafts_are_advertised_only_with_a_draft_store() {
+        let editor = Editor::start(FakeBackend::default());
+        editor.request(0, "initialize", json!({"protocolVersion": 1}));
+        let result = editor.next()["result"].clone();
+        editor.request(1, "_crumb/discord/drafts", json!({}));
+        let error = editor.next()["error"]["code"].clone();
+        editor.close();
+        assert_eq!(
+            result["agentCapabilities"]["_meta"][discord::CAPABILITY],
+            false
+        );
+        assert_eq!(error, METHOD_NOT_FOUND);
+
+        let editor = Editor::start(FakeBackend {
+            drafts: Some(FakeDrafts::default()),
+            ..FakeBackend::default()
+        });
+        editor.request(0, "initialize", json!({"protocolVersion": 1}));
+        let result = editor.next()["result"].clone();
+        editor.close();
+        assert_eq!(
+            result["agentCapabilities"]["_meta"][discord::CAPABILITY],
+            true
+        );
+    }
+
+    #[test]
+    fn discord_drafts_are_listed_approved_edited_and_rejected() {
+        let store = FakeDrafts::with(vec![
+            draft(
+                "d1",
+                "Sure, see the docs.",
+                Some("https://discord.com/channels/1/2/3"),
+            ),
+            draft("d2", "\nFirst line\nsecond line", None),
+            draft("d3", "no thanks", None),
+        ]);
+        let decisions = Arc::clone(&store.decisions);
+        let editor = Editor::start(FakeBackend {
+            drafts: Some(store),
+            ..FakeBackend::default()
+        });
+        editor.request(0, "_crumb/discord/drafts", json!({}));
+        let listed = editor.next()["result"]["drafts"].clone();
+        editor.request(1, "_crumb/discord/approve", json!({"id": "d1"}));
+        let approved = editor.next();
+        editor.request(2, "_crumb/discord/edit", json!({"id": "d2", "text": "  "}));
+        let blank = editor.next();
+        editor.request(
+            3,
+            "_crumb/discord/edit",
+            json!({"id": "d2", "text": "Better"}),
+        );
+        let edited = editor.next();
+        editor.request(4, "_crumb/discord/reject", json!({"id": "d3"}));
+        let rejected = editor.next();
+        editor.request(5, "_crumb/discord/approve", json!({"id": "d1"}));
+        let again = editor.next();
+        editor.request(6, "_crumb/discord/unknown", json!({}));
+        let unknown = editor.next();
+        editor.close();
+        assert_eq!(
+            listed[0],
+            json!({
+                "id": "d1", "server": "Crumb", "channel": "general", "author": "ana",
+                "preview": "Sure, see the docs.", "text": "Sure, see the docs.",
+                "expiresAt": 1_766_400_000_000_u64,
+                "link": "https://discord.com/channels/1/2/3",
+            })
+        );
+        assert_eq!(listed[1]["preview"], "First line");
+        assert!(listed[1].get("link").is_none());
+        assert_eq!(approved["result"], json!({}));
+        assert_eq!(blank["error"]["code"], INVALID_PARAMS);
+        assert_eq!(edited["result"], json!({}));
+        assert_eq!(rejected["result"], json!({}));
+        // A draft that is already posted cannot be posted twice.
+        assert_eq!(again["error"]["code"], INTERNAL_ERROR);
+        assert_eq!(unknown["error"]["code"], METHOD_NOT_FOUND);
+        assert_eq!(
+            *decisions.lock().unwrap(),
+            ["approve d1", "edit d2: Better", "reject d3"]
+        );
+    }
+
+    #[test]
+    fn drafts_changed_is_sent_once_the_capability_was_advertised() {
+        let store = FakeDrafts::with(vec![draft("d1", "hi", None)]);
+        store.changed.store(true, Ordering::SeqCst);
+        let editor = Editor::start(FakeBackend {
+            drafts: Some(store),
+            ..FakeBackend::default()
+        });
+        // Before `initialize` the change waits.
+        std::thread::sleep(IDLE_POLL * 2);
+        editor.request(0, "initialize", json!({"protocolVersion": 1}));
+        assert_eq!(editor.next()["id"], 0);
+        assert_eq!(
+            editor.next(),
+            json!({"jsonrpc": "2.0", "method": discord::CHANGED, "params": {}})
+        );
+        // One change, one notification.
+        assert!(editor.from_server.recv_timeout(IDLE_POLL * 3).is_err());
         editor.close();
     }
 }

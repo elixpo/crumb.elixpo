@@ -173,14 +173,20 @@ fn model_actions(config: &AgentConfig) -> Vec<(String, String, String)> {
                 let selection = format!("{provider_id}/{}", model.id);
                 let is_selected = selected
                     .is_some_and(|route| route.provider == *provider_id && route.model == model.id);
-                let description = model
+                let name = model
                     .display_name
                     .as_deref()
                     .unwrap_or(provider.display_name.as_str());
+                // Labelled from the config alone: completion never probes.
+                let description = if crate::local_models::is_local_provider(provider_id, provider) {
+                    format!("{name} · local · {}", crate::local_models::LOCAL_LABEL)
+                } else {
+                    name.to_owned()
+                };
                 (
                     format!("? model {selection}"),
                     format!("/model use {selection}"),
-                    selection_description(description, is_selected),
+                    selection_description(&description, is_selected),
                 )
             })
         })

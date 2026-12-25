@@ -182,6 +182,9 @@ and press Enter.
   is open. **Accept Edit** in its title bar answers Crumb's approval with
   allow once; **Reject Edit** answers deny. These are the same commands
   and the same approval flow as [Reviewing edits](#reviewing-edits).
+- An inline ask only edits the selected file. If Crumb proposes an edit
+  to any other file, the extension denies it without opening a diff, and
+  the result notification lists the files that were left untouched.
 - If Crumb answers with text only, a notification shows the answer with
   **Show in Chat**, which copies it into the chat view for reading. It is
   still not part of the chat's session.
@@ -215,6 +218,17 @@ not sent.
 | Crumb: Refresh Running | Reload the Running view. |
 | Crumb: Ask about Selection | Ask Crumb to change or explain the selected code. |
 | Crumb: Continue in Terminal | Close the session here and continue it with `crumb --resume`. |
+
+### Discord drafts
+
+If your Crumb runs a Discord bot (`crumb discord setup`), a **Discord** view
+appears in the Crumb sidebar once Crumb has started. It lists the replies
+Crumb drafted on Discord, with a count badge. Click one to see the server,
+channel, who asked and the full text, then **Approve**, **Edit** or
+**Reject** it. These are the same choices as `/discord approve` in the
+terminal. Posts never ping anyone. A new draft shows a notification while
+the view is hidden. **Crumb: Show Discord Drafts** starts Crumb and opens
+the view.
 
 ## Settings
 

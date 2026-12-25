@@ -15,6 +15,8 @@ processes. You do not set them yourself.
 | --- | --- | --- | --- | --- |
 | `CRUMB_FULLSCREEN` | Turns the alternate-screen (full-screen) view off when set to an off value. | `0`, `off`, `false` or `no` (case-insensitive) runs Crumb inline. Any other value, or unset, keeps full screen. | On, except in screen-reader mode, which always runs inline. | `crates/crumb-cli/src/main.rs` (`fullscreen_requested`) |
 | `CRUMB_INLINE` | Forces the inline view, in the terminal's scrollback. When it is set to anything, including an empty value, it wins over `CRUMB_FULLSCREEN`. | Any value. Only whether it is set matters. | Unset. | `crates/crumb-cli/src/main.rs` (`fullscreen_requested`) |
+| `CRUMB_DISCORD` | Keeps the Discord background job from starting in this terminal session. | `0`, `off`, `false` or `no` (case-insensitive) keeps it off. | The job starts when a bot token is stored and `discord.autostart` is on. | `crates/crumb-cli/src/discord/shell.rs` (`disabled_by_environment`) |
+| `CRUMB_DISCORD_RELAY_URL` | Overrides the Discord relay URL (`discord.relay_url`) for per-user routing. | An `https` URL, or `http` to `localhost` for local development. | Unset: `discord.relay_url`, else the built-in placeholder. | `crates/crumb-cli/src/discord_relay/mod.rs` (`RelaySettings::socket_url`) |
 | `CRUMB_NOTIFICATIONS` | Turns the end-of-task terminal notification off. | `0`, `off`, `false` or `no` (case-insensitive) disables it. Any other value, or unset, leaves it on. | On. | `crates/crumb-cli/src/notify.rs` (`sequence`) |
 | `CRUMB_PLAIN` | Plain output: no color and no rich rendering. Crumb also goes plain on its own when it is not attached to a terminal. | Any value except empty, `0`, `false` or `no`. | Off. | `crates/crumb-ui/src/lib.rs` (`UiSettings::from_environment`) |
 | `CRUMB_SCREEN_READER` | Screen-reader output: plain text, reduced motion and no startup branding. | Any value except empty, `0`, `false` or `no`. | Off. | `crates/crumb-ui/src/lib.rs` (`UiSettings::from_environment`) |
@@ -50,6 +52,14 @@ two is an error.
 | Variable | What it does | Accepted values | Default | Read in |
 | --- | --- | --- | --- | --- |
 | `CRUMB_CORDIS_CONFIG` | Path to the harness composition file. A relative path is resolved against the workspace. A path passed in code takes priority over this variable. | A file path. | `config/harness/crumb.cordis.yml` | `crates/crumb-cli/src/agent_runtime.rs` (`resolve_composition`) |
+
+### Memory
+
+| Variable | What it does | Accepted values | Default | Read in |
+| --- | --- | --- | --- | --- |
+| `CRUMB_MEMORY_DISTILL` | Skips the session-end request that turns a session into memory proposals, and the memory candidates asked for during compaction. `/memory distill off` does the same and is saved. | `0`, `off`, `false` or `no` (case-insensitive) skips it. Any other value, or unset, leaves it on. | On. | `crates/crumb-cli/src/memory_proposals.rs` (`distill_disabled_by_env`) |
+| `CLAUDE_CONFIG_DIR` | Where `crumb memory import` looks for Claude Code's auto memory, in place of `~/.claude`. Read, never written. | A folder. | `~/.claude`. | `crates/crumb-cli/src/memory_import.rs` (`claude_config_dir`) |
+| `CLAUDE_CODE_PROJECT_DIR_NAME` | With `CLAUDE_CONFIG_DIR` set, the Claude Code project folder `crumb memory import` reads auto memory from, as Claude Code does. | 1-64 letters, digits, `-` or `_`; anything else is ignored. | Derived from the repository path. | `crates/crumb-cli/src/memory_import.rs` (`ImportPlaces::discover`) |
 
 ## Set by Crumb
 

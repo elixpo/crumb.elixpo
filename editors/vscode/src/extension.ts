@@ -5,6 +5,7 @@ import { CheckpointsView } from "./checkpointsView";
 import { RunningView } from "./runningView";
 import { InlineAsk } from "./inlineAsk";
 import { SessionUriHandler, resumePendingLink } from "./sessionLinks";
+import { DiscordInbox } from "./discordInbox";
 
 export function activate(context: vscode.ExtensionContext): void {
   const log = vscode.window.createOutputChannel("Crumb");
@@ -31,6 +32,7 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand("crumb.askSelection", () => inlineAsk.start()),
     vscode.commands.registerCommand("crumb.continueInTerminal", () => chat.continueInTerminal()),
     vscode.window.registerUriHandler(new SessionUriHandler(context, chat, log)),
+    new DiscordInbox(context, chat, log).register(),
   );
   // A session link that opened this window's folder continues here.
   void resumePendingLink(context, chat).catch((error: unknown) => log.appendLine(String(error)));

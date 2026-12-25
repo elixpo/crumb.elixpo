@@ -22,6 +22,7 @@ use crumb_llm::{
 };
 use futures_util::{Stream, StreamExt};
 use lazy_client::LazyClient;
+use reqwest::header::{HeaderValue, RETRY_AFTER};
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use wire::{
     ChatCompletionRequest, SseDecoder, TextModelsResponse, WireEmbeddingRequest,
@@ -62,6 +63,15 @@ pub struct PollinationsConfig {
     /// How long cacheable prompt prefixes should stay cached. Defaults to
     /// the provider's short lifetime.
     pub cache_retention: CacheRetention,
+    /// Whether HTTP redirects are followed. Providers whose key may only go
+    /// to one origin turn this off, so a redirect is reported as an error
+    /// and never sent anywhere.
+    pub follow_redirects: bool,
+    /// Whether a streamed answer must end with `[DONE]` and fails on an
+    /// `error` object inside the stream. Off for Pollinations, which may
+    /// end with only a finish reason; on for relays that pass upstream
+    /// errors through mid-stream.
+    pub strict_stream: bool,
 }
 
 impl PollinationsConfig {
@@ -87,6 +97,8 @@ impl PollinationsConfig {
             stream_idle_timeout: Duration::from_mins(3),
             retry: RetryPolicy::default(),
             cache_retention: CacheRetention::Short,
+            follow_redirects: true,
+            strict_stream: false,
         })
     }
 
@@ -102,6 +114,8 @@ impl PollinationsConfig {
             stream_idle_timeout: Duration::from_mins(3),
             retry: RetryPolicy::default(),
             cache_retention: CacheRetention::Short,
+            follow_redirects: true,
+            strict_stream: false,
         }
     }
 
@@ -150,6 +164,8 @@ impl fmt::Debug for PollinationsConfig {
             .field("stream_idle_timeout", &self.stream_idle_timeout)
             .field("retry", &self.retry)
             .field("cache_retention", &self.cache_retention)
+            .field("follow_redirects", &self.follow_redirects)
+            .field("strict_stream", &self.strict_stream)
             .finish()
     }
 }
@@ -168,10 +184,16 @@ impl PollinationsProvider {
     /// Returns an invalid-request error if the HTTP client cannot be built.
     pub fn new(config: PollinationsConfig) -> ProviderResult<Self> {
         let (connect, idle) = (config.connect_timeout, config.stream_idle_timeout);
+        let follow_redirects = config.follow_redirects;
         let client = LazyClient::new(move || {
-            Client::builder()
+            let builder = Client::builder()
                 .connect_timeout(connect)
-                .read_timeout(idle)
+                .read_timeout(idle);
+            if follow_redirects {
+                builder
+            } else {
+                builder.redirect(reqwest::redirect::Policy::none())
+            }
         });
         Ok(Self { config, client })
     }
@@ -213,6 +235,7 @@ impl PollinationsProvider {
             .await?;
         Ok(Box::new(PollinationsChatStream::new(
             response.bytes_stream(),
+            self.config.strict_stream,
         )))
     }
 
@@ -242,7 +265,7 @@ impl PollinationsProvider {
             .send()
             .await
             .map_err(|error| map_reqwest_error(&error))?;
-        checked_response(response)
+        checked_response(response).await
     }
 
     async fn send_with_retry(
@@ -251,16 +274,26 @@ impl PollinationsProvider {
     ) -> ProviderResult<Response> {
         let attempts = self.config.retry.max_attempts.max(1);
         for attempt in 0..attempts {
-            let result = match build_request().send().await {
-                Ok(response) => checked_response(response),
-                Err(error) => Err(map_reqwest_error(&error)),
+            let (result, retry_after) = match build_request().send().await {
+                Ok(response) => {
+                    let wait = retry_after(response.headers().get(RETRY_AFTER));
+                    (checked_response(response).await, wait)
+                }
+                Err(error) => (Err(map_reqwest_error(&error)), None),
             };
             match result {
                 Ok(response) => return Ok(response),
                 Err(error) if error.retryable && attempt + 1 < attempts => {
                     let multiplier = 1_u32 << u32::from(attempt.min(16));
-                    tokio::time::sleep(self.config.retry.base_delay.saturating_mul(multiplier))
-                        .await;
+                    let backoff = self.config.retry.base_delay.saturating_mul(multiplier);
+                    // A server that asks for a longer wait than Crumb is
+                    // willing to block for gets its error reported instead.
+                    let wait = match retry_after {
+                        Some(wait) if wait > MAX_RETRY_AFTER => return Err(error),
+                        Some(wait) => wait.max(backoff),
+                        None => backoff,
+                    };
+                    tokio::time::sleep(wait).await;
                 }
                 Err(error) => return Err(error),
             }
@@ -306,10 +339,17 @@ struct PollinationsChatStream {
 }
 
 impl PollinationsChatStream {
-    fn new(source: impl Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static) -> Self {
+    fn new(
+        source: impl Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
+        strict: bool,
+    ) -> Self {
         Self {
             source: Box::pin(source),
-            decoder: SseDecoder::default(),
+            decoder: if strict {
+                SseDecoder::strict()
+            } else {
+                SseDecoder::default()
+            },
             queued: VecDeque::new(),
             source_finished: false,
         }
@@ -340,13 +380,56 @@ impl ChatStream for PollinationsChatStream {
     }
 }
 
-fn checked_response(response: Response) -> ProviderResult<Response> {
+/// The longest `Retry-After` a retry waits for.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
+
+/// A `Retry-After` header given in seconds. The HTTP-date form is ignored,
+/// and the ordinary backoff applies.
+fn retry_after(value: Option<&HeaderValue>) -> Option<Duration> {
+    value?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .map(Duration::from_secs)
+}
+
+async fn checked_response(response: Response) -> ProviderResult<Response> {
     let status = response.status();
     if status.is_success() {
-        Ok(response)
-    } else {
-        Err(map_status(status))
+        return Ok(response);
     }
+    let mut error = map_status(status);
+    // An OpenAI-style error code tells apart failures that share a status,
+    // such as running out of credits and needing a higher plan.
+    let body = response.bytes().await.unwrap_or_default();
+    if let Some(code) = error_code(&body) {
+        error.message = format!("{} ({code})", error.message);
+    }
+    Err(error)
+}
+
+/// The `error.code` of `{"error": {"code": …}}` (or `{"error": "…"}`), when
+/// it is a short identifier. Messages are left out: they are the server's
+/// free text.
+fn error_code(body: &[u8]) -> Option<String> {
+    if body.len() > 64 * 1024 {
+        return None;
+    }
+    let value = serde_json::from_slice::<serde_json::Value>(body).ok()?;
+    let error = value.get("error")?;
+    let code = error
+        .get("code")
+        .or_else(|| error.get("type"))
+        .unwrap_or(error)
+        .as_str()?;
+    (!code.is_empty()
+        && code.len() <= 64
+        && code.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | '.')
+        }))
+    .then(|| code.to_owned())
 }
 
 fn map_status(status: StatusCode) -> ProviderError {
@@ -398,7 +481,7 @@ mod tests {
     use crumb_llm::ProviderErrorKind;
     use reqwest::StatusCode;
 
-    use super::{PollinationsConfig, map_status};
+    use super::{PollinationsConfig, error_code, map_status, retry_after};
 
     #[test]
     fn configuration_debug_output_redacts_api_key() {
@@ -407,6 +490,40 @@ mod tests {
 
         assert!(debug.contains("[REDACTED]"));
         assert!(!debug.contains("sk_top_secret"));
+    }
+
+    #[test]
+    fn error_codes_are_read_from_openai_style_bodies() {
+        assert_eq!(
+            error_code(br#"{"error":{"code":"upgrade_required","message":"Pick a higher plan"}}"#)
+                .as_deref(),
+            Some("upgrade_required")
+        );
+        assert_eq!(
+            error_code(br#"{"error":"authorization_pending"}"#).as_deref(),
+            Some("authorization_pending")
+        );
+        assert_eq!(error_code(br#"{"error":{"code":"has space"}}"#), None);
+        assert_eq!(error_code(b"<html>bad gateway</html>"), None);
+        assert_eq!(error_code(br#"{"message":"no error field"}"#), None);
+    }
+
+    #[test]
+    fn retry_after_is_read_in_seconds_only() {
+        use reqwest::header::HeaderValue;
+        use std::time::Duration;
+
+        let header = |value: &'static str| HeaderValue::from_static(value);
+        assert_eq!(
+            retry_after(Some(&header("7"))),
+            Some(Duration::from_secs(7))
+        );
+        assert_eq!(retry_after(Some(&header(" 0 "))), Some(Duration::ZERO));
+        assert_eq!(
+            retry_after(Some(&header("Wed, 21 Oct 2026 07:28:00 GMT"))),
+            None
+        );
+        assert_eq!(retry_after(None), None);
     }
 
     #[test]

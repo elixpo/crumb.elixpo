@@ -180,6 +180,30 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         description: "everything Crumb is running: helpers, background commands, jobs",
     },
     SlashCommand {
+        usage: "/discord",
+        description: "show your Discord bot and its background connection",
+    },
+    SlashCommand {
+        usage: "/discord on",
+        description: "keep your Discord bot online while the shell runs",
+    },
+    SlashCommand {
+        usage: "/discord off",
+        description: "stop the Discord background connection",
+    },
+    SlashCommand {
+        usage: "/discord recent",
+        description: "list recent Discord mentions and DMs",
+    },
+    SlashCommand {
+        usage: "/discord bots",
+        description: "list, allow or remove bots that may route mentions to your Crumb",
+    },
+    SlashCommand {
+        usage: "/discord drafts",
+        description: "list Discord drafts waiting for approval: the bot's own and routed replies",
+    },
+    SlashCommand {
         usage: "/agents",
         description: "open the running view (as text outside a terminal: the agent map)",
     },
@@ -254,6 +278,10 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand {
         usage: "/session export ",
         description: "print a redacted session export",
+    },
+    SlashCommand {
+        usage: "/session vscode",
+        description: "open the current session, or one by id, in VS Code",
     },
     SlashCommand {
         usage: "/session delete ",
@@ -436,6 +464,26 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         description: "launch due opted-in schedules",
     },
     SlashCommand {
+        usage: "/research",
+        description: "show the running research loop",
+    },
+    SlashCommand {
+        usage: "/research run ",
+        description: "start a research loop in the background (spec: research.md)",
+    },
+    SlashCommand {
+        usage: "/research status",
+        description: "experiment, best metric and elapsed time",
+    },
+    SlashCommand {
+        usage: "/research stop",
+        description: "stop the loop after its current step",
+    },
+    SlashCommand {
+        usage: "/research log",
+        description: "print the loop's results.tsv",
+    },
+    SlashCommand {
         usage: "/background",
         description: "continue the active agent turn as a local job",
     },
@@ -589,19 +637,31 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     },
     SlashCommand {
         usage: "/memory show ",
-        description: "show approved project or user memory",
+        description: "show a memory by id, or the project or global list",
     },
     SlashCommand {
         usage: "/memory remember ",
-        description: "explicitly persist a memory",
+        description: "save a memory (project in a repo, or say global)",
     },
     SlashCommand {
         usage: "/memory forget ",
-        description: "remove a memory by display index",
+        description: "move a memory to the trash by id",
     },
     SlashCommand {
-        usage: "/memory compact ",
-        description: "deduplicate approved memory",
+        usage: "/memory review",
+        description: "review memory proposals: accept, edit or reject",
+    },
+    SlashCommand {
+        usage: "/memory list",
+        description: "list active memory for this project and global",
+    },
+    SlashCommand {
+        usage: "/memory auto-accept ",
+        description: "auto-accept reference, thread or fact proposals (off by default)",
+    },
+    SlashCommand {
+        usage: "/memory distill ",
+        description: "turn session-end memory proposals on or off",
     },
     SlashCommand {
         usage: "/graph",

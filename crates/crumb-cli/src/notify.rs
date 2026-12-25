@@ -57,7 +57,7 @@ pub(crate) fn raise(kind: &str, message: &str, hooks: Option<&CommandHooks>) {
 /// Raises a notification if enabled and stdout is a terminal.
 pub(crate) fn notify(message: &str) {
     let stdout = std::io::stdout();
-    if !stdout.is_terminal() {
+    if crate::hosted::active() || !stdout.is_terminal() {
         return;
     }
     let Some(sequence) = sequence(&|name| std::env::var(name).ok(), message) else {

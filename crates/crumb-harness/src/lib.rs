@@ -22,6 +22,7 @@ mod composition;
 mod custom_agents;
 mod parallel;
 mod team;
+mod tool_report;
 mod worktree;
 
 pub use composition::{RequestComposition, ToolActivity};
@@ -33,6 +34,7 @@ pub use parallel::{
     register_parallel_agent_tool, team_progress_label,
 };
 pub use team::{HelperState, HelperStatus, TeamRegistry};
+pub use tool_report::ToolSource;
 
 /// Hard limits applied to one user turn and its model/tool rounds.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -123,6 +125,10 @@ pub enum HarnessEvent {
         id: String,
         name: String,
         success: bool,
+        /// A short summary such as `exit 1` or `12 lines`. Never tool output.
+        detail: Option<String>,
+        /// Pages a web tool used, reported before the call finishes.
+        sources: Vec<ToolSource>,
     },
     ToolOutput {
         id: String,
@@ -400,7 +406,9 @@ impl Conversation {
         messages
     }
 
-    fn retain_selected_skills(&mut self, skills: &[SelectedSkill]) {
+    /// Keeps receipts for skills used in a turn, such as skills the agent
+    /// loaded with a tool. Receipts are metadata and grant nothing.
+    pub fn retain_selected_skills(&mut self, skills: &[SelectedSkill]) {
         for skill in skills {
             let Some(skill) = normalize_selected_skill(skill) else {
                 continue;
@@ -1195,6 +1203,8 @@ impl NativeHarness {
             id,
             name: VERIFY_TOOL_NAME.to_owned(),
             success: failure.is_none(),
+            detail: None,
+            sources: Vec::new(),
         });
         failure.map(|output| verification_message(&label, &output))
     }
@@ -1328,16 +1338,7 @@ impl NativeHarness {
             // A mistyped tool name or malformed arguments are the model's
             // error to fix, so report them back instead of ending the turn.
             Err(error) => {
-                sink.emit(HarnessEvent::ToolRequested {
-                    id: call.id.clone(),
-                    name: call.name.clone(),
-                    detail: None,
-                });
-                sink.emit(HarnessEvent::ToolFinished {
-                    id: call.id.clone(),
-                    name: call.name.clone(),
-                    success: false,
-                });
+                emit_invalid_call(sink, call);
                 return Ok(ExecutedTool {
                     content: invalid_tool_call_message(tools, &call.name, &error.to_string()),
                     structured: None,
@@ -1387,6 +1388,7 @@ impl NativeHarness {
         // Time spent waiting for the user's approval is not agent work.
         let approval_wait = approvals.waited();
         ensure_active(cancellation, deadline + approval_wait)?;
+        let (detail, sources) = tool_report::finish_report(&call.name, &result);
         let (mut content, structured, success) = match result {
             Ok(output) => (output.text, output.structured, !output.is_error),
             Err(error) if error.kind == ToolCallErrorKind::Cancelled => {
@@ -1407,6 +1409,8 @@ impl NativeHarness {
             id: call.id.clone(),
             name: call.name.clone(),
             success,
+            detail,
+            sources,
         });
         Ok(ExecutedTool {
             content,
@@ -1443,6 +1447,8 @@ impl NativeHarness {
             id: call.id.clone(),
             name: call.name.clone(),
             success: false,
+            detail: Some("blocked by hook".to_owned()),
+            sources: Vec::new(),
         });
         Ok(Some(ExecutedTool {
             content,
@@ -1503,6 +1509,10 @@ impl ApprovalBroker for TimedApprovals<'_> {
             *waited += started.elapsed();
         }
         decision
+    }
+
+    fn denial_message(&self, request: &ApprovalRequest) -> String {
+        self.inner.denial_message(request)
     }
 }
 
@@ -1818,7 +1828,7 @@ const WORK_TERMS: [&str; 49] = [
 /// Tools most turns never use, with the words that call for them. Their
 /// schemas are large, so they are offered only when the request mentions
 /// what they are for; every other tool is always offered.
-const SITUATIONAL_TOOLS: [(&str, &[&str]); 14] = [
+const SITUATIONAL_TOOLS: [(&str, &[&str]); 19] = [
     (
         "jev_decide",
         &[
@@ -1913,6 +1923,15 @@ const SITUATIONAL_TOOLS: [(&str, &[&str]); 14] = [
             "post",
         ],
     ),
+    // Discord tools exist only when the user's bot is set up, and are
+    // offered only when the request says "discord" (which also covers a
+    // `discord_*` tool named outright, since words split at `_`). "server"
+    // and "channel" alone are too common to count.
+    ("discord_read_channel", DISCORD_TERMS),
+    ("discord_thread", DISCORD_TERMS),
+    ("discord_search", DISCORD_TERMS),
+    ("discord_list_channels", DISCORD_TERMS),
+    ("discord_post", DISCORD_TERMS),
     ("start_background", BACKGROUND_TERMS),
     ("check_background", BACKGROUND_TERMS),
     ("stop_background", BACKGROUND_TERMS),
@@ -1961,6 +1980,8 @@ const BACKGROUND_TERMS: &[&str] = &[
     "while",
     "meanwhile",
 ];
+
+const DISCORD_TERMS: &[&str] = &["discord"];
 
 const PEER_TERMS: &[&str] = &[
     "peer", "peers", "agent", "agents", "session", "sessions", "send", "share", "message",
@@ -2626,6 +2647,23 @@ fn record_usage(total: &mut TokenUsage, round: TokenUsage) {
         .cached_input_tokens
         .saturating_add(round.cached_input_tokens);
     total.output_tokens = total.output_tokens.saturating_add(round.output_tokens);
+}
+
+/// Reports a call that could not run because its name or arguments were
+/// invalid.
+fn emit_invalid_call(sink: &mut dyn EventSink, call: &ToolCall) {
+    sink.emit(HarnessEvent::ToolRequested {
+        id: call.id.clone(),
+        name: call.name.clone(),
+        detail: None,
+    });
+    sink.emit(HarnessEvent::ToolFinished {
+        id: call.id.clone(),
+        name: call.name.clone(),
+        success: false,
+        detail: Some("invalid call".to_owned()),
+        sources: Vec::new(),
+    });
 }
 
 fn emit_tool_output(sink: &mut dyn EventSink, call: &ToolCall, result: &ExecutedTool) {
@@ -3387,6 +3425,7 @@ fn tool_request_detail(name: &str, arguments: &serde_json::Value) -> Option<Stri
         "web_search" => "query",
         "web_fetch" => "url",
         "read_file" | "list_directory" | "write_file" | "edit_file" | "notebook_edit" => "path",
+        "load_skill" => "name",
         // Peer activity may identify the selected instance, but must never
         // project the message body or a shared file's local path.
         "send_peer_message" | "share_peer_file" => "peer",
@@ -4553,6 +4592,24 @@ mod tests {
         assert!(super::situational_tool_relevant(
             "github_write",
             &words("open a PR for this branch")
+        ));
+        assert!(!super::situational_tool_relevant(
+            "discord_post",
+            &words("fix the failing test")
+        ));
+        assert!(super::situational_tool_relevant(
+            "discord_post",
+            &words("reply on Discord that it shipped")
+        ));
+        for tool in ["discord_post", "discord_read_channel"] {
+            assert!(!super::situational_tool_relevant(
+                tool,
+                &words("check the server channel list")
+            ));
+        }
+        assert!(super::situational_tool_relevant(
+            "discord_read_channel",
+            &words("use discord_read_channel on 123")
         ));
         // Tools outside the situational list are always offered.
         assert!(super::situational_tool_relevant(

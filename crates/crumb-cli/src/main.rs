@@ -40,14 +40,14 @@ use crumb_agent::{
 use crumb_auth::{CredentialStore, OsCredentialStore, credential_status, login};
 use crumb_core::{
     AuthAction, BlastRadiusAssessment, BuiltInCommand, HistoryAction, InputEvent, Severity,
-    assess_shell_command,
+    assess_shell_command, redact_sensitive_text,
 };
 use crumb_graph::{
     EdgeConfidence, EvidenceFreshness, GraphEvidence, GraphLimits, GraphSettingsStore,
     GraphifyAdapter, NativeSearchEvidence, NativeSearchLimits, ProjectGraph, native_project_search,
 };
 use crumb_harness::SelectedSkill;
-use crumb_harness_dsh::HarnessActivity;
+use crumb_harness_dsh::{ActivitySource, HarnessActivity};
 use crumb_history::{HistoryEntry, HistoryMode, HistoryStore, RecordContext};
 use crumb_instance::InstanceStore;
 use crumb_marketplace::{
@@ -60,9 +60,6 @@ use crumb_marketplace::{
 use crumb_mcp::{
     McpDiagnostic, McpDispatcher, StdioMcpLimits, StreamableHttpLimits, register_stdio_servers,
     register_streamable_http_servers, serve_stdio,
-};
-use crumb_memory::{
-    MemoryProvenance, MemoryRecord, MemoryRetirement, MemoryScope, MemorySet, MemoryStore,
 };
 use crumb_native::session::{CommandOutcome, ShellSession};
 use crumb_native::shell_for;
@@ -88,7 +85,6 @@ use crumb_ui::{
     FooterItem, GitSegment, PeerActivity, PeerActivityState, PromptContext, Renderer,
     StartupContext, StatusTone, UiSettings, display_path, footer_item_at, footer_items,
 };
-use directories::BaseDirs;
 use nu_ansi_term::{Color, Style};
 use reedline::{
     Completer, DefaultHinter, EditCommand, EditMode, Editor, FileBackedHistory, Highlighter,
@@ -106,23 +102,42 @@ mod agent_tool;
 mod bundled_skills;
 mod cache_command;
 mod cache_timer;
+mod chat_elixpo;
 mod choice_dialog;
 mod clear_command;
 mod compaction;
 mod completion;
 mod composer_artifacts;
 mod config_guard;
+mod connectors_command;
 mod context;
 mod context_breakdown;
 mod copy_command;
 mod custom_agents;
 mod custom_commands;
 mod device_auth;
+mod discord;
+mod discord_inbound;
+mod discord_init;
+mod discord_relay;
+mod discord_rules;
+mod exec_hosted;
 mod export_command;
 mod hooks;
+mod hosted;
 mod init_command;
+mod local_models;
 mod mcp_command;
 mod mcp_panel;
+mod memory_command;
+mod memory_commands;
+mod memory_import;
+mod memory_migration;
+mod memory_proposals;
+mod memory_recall;
+mod memory_review;
+mod memory_serve;
+mod network_permissions;
 mod next_reply;
 mod next_reply_model;
 mod notify;
@@ -134,13 +149,17 @@ mod project_instructions;
 mod provider_discovery;
 mod provider_projection;
 mod queue_command;
+mod research;
 mod rewind;
 mod running;
 mod running_panel;
+mod session_file;
 mod session_resume;
+mod session_teleport;
 mod sessions_view;
 mod shell_command;
 mod shell_completion;
+mod skill_discovery;
 mod status_line;
 mod steering_line;
 mod terminal_setup;
@@ -149,10 +168,15 @@ mod usage_cost;
 mod user_settings;
 mod vim_mode;
 
+#[cfg(test)]
+mod exec_hosted_tests;
+#[cfg(test)]
+mod exec_stream_tests;
+
 use agent_runtime::{
     AgentRuntime, PeerDeliveryInspection, PeerDiscardedFile, PeerImportedFile, PeerInspectionKind,
     PeerInspectionPart, PeerQuarantinedFile, PeerResponseSummary, PeerTaskSummary, PeerTurnStatus,
-    ResumeContinuity, apply_selected_profile, validate_skill_path,
+    ResumeContinuity, TurnIdentity, apply_selected_profile, validate_skill_path,
 };
 use completion::{COMPLETION_PALETTE_ROWS, CompletionWorkspace, CrumbCompleter};
 use composer_artifacts::{
@@ -187,7 +211,10 @@ fn main() -> Result<()> {
     {
         return sandbox_exec(std::env::args_os().skip(2).collect());
     }
-    let resume_session = resume_session_argument()?;
+    let mut resume_session = resume_session_argument()?;
+    if resume_session.is_none() {
+        resume_session = session_teleport::from_command_line()?;
+    }
     if resume_session.is_none() && run_command_line_action()? {
         return Ok(());
     }
@@ -205,7 +232,12 @@ fn sandbox_exec(arguments: Vec<std::ffi::OsString>) -> Result<()> {
     #[cfg(target_os = "macos")]
     if crumb_tools::sandbox_available() {
         use std::os::unix::process::CommandExt;
-        let profile = crumb_tools::seatbelt_profile(&exec.writable, &exec.read_only, &exec.hidden);
+        let profile = crumb_tools::seatbelt_profile_with(
+            &exec.writable,
+            &exec.read_only,
+            &exec.hidden,
+            exec.network,
+        );
         let mut command = std::process::Command::new(crumb_tools::SEATBELT_EXEC);
         command
             .arg("-p")
@@ -216,8 +248,24 @@ fn sandbox_exec(arguments: Vec<std::ffi::OsString>) -> Result<()> {
         return Err(error).context("failed to start the sandboxed command");
     }
     #[cfg(not(target_os = "macos"))]
-    crumb_tools::restrict_current_thread(&exec.writable, &exec.hidden)
-        .map_err(|error| anyhow::anyhow!("could not apply the agent command sandbox: {error}"))?;
+    {
+        let restriction =
+            crumb_tools::restrict_current_thread_with(&exec.writable, &exec.hidden, exec.network)
+                .map_err(|error| {
+                anyhow::anyhow!("could not apply the agent command sandbox: {error}")
+            })?;
+        if restriction.network == crumb_tools::NetworkEnforcement::NotSupported {
+            // Never run a restricted command as if it were confined.
+            let what = if exec.network == crumb_tools::NetworkAccess::None {
+                "network-off"
+            } else {
+                "the network allowlist (permissions.network)"
+            };
+            eprintln!(
+                "crumb: {what} is not enforced on this system (Linux needs Landlock ABI 4, kernel 6.7 or later); this command can still connect to any host"
+            );
+        }
+    }
     let mut command = std::process::Command::new(&exec.program);
     command.args(&exec.arguments);
     #[cfg(unix)]
@@ -279,18 +327,46 @@ Usage:
                                 List a session's rewind checkpoints (JSON)
   crumb session rewind <session-id> <checkpoint-id> [--force] [--dry-run]
                                 Undo Crumb's file edits back to a checkpoint
+  crumb --teleport <chat-session-id|file|-|https-url>
+                                Import a session and continue it
   crumb exec [options] <request>
                                 Run one agent request and exit
   crumb skill <operation>       List, install and run skills
   crumb auth login|status|logout
                                 Sign in to your crumb.elixpo account
+  crumb chat login|status|models|sessions|logout
+                                Use your chat.elixpo plan in Crumb
   crumb acp                     Run as an Agent Client Protocol agent (for editors)
   crumb mcp serve               Run Crumb as an MCP server (stdio)
   crumb mcp list|add|login|logout|remove
                                 Manage remote MCP servers and their sign-ins
+  crumb memory serve [--scope read|propose]
+                                Serve Crumb memory to other agents over MCP (stdio)
+  crumb memory export [--target agents|claude] [--dry-run]
+                                Write project memory into AGENTS.md or CLAUDE.md
+  crumb memory migrate [--dry-run]
+                                Move old MEMORY.md files into the memory store
+  crumb memory import [--from claude|agents|cursor|windsurf|all] [--dry-run]
+                                Propose memories from CLAUDE.md, AGENTS.md and rules
+  crumb provider add <server> [--url <url>] [--model <model>] [--yes]
+                                Set up a model that runs on this machine
+                                (ollama, lmstudio, llamacpp or vllm)
+  crumb connectors detect [--open] [--json]
+                                Find coding agents on this machine and show
+                                the Crumb setup for each; nothing is uploaded
+  crumb discord setup|login|logout|status|init|serve|drafts
+                                Run Crumb as your own Discord bot
   crumb review export <id|all>  Export edit checkpoints for review
+  crumb session export <id> [-o <file>] [--force]
+                                Save a session to one file
+  crumb session import <file> [--keep-id]
+                                Add a session from a file to this folder
+  crumb session open --vscode <id>
+                                Open a session in VS Code
   crumb completions <shell>     Print a completion script (bash, zsh, fish, powershell)
   crumb jobs list|tick|run <id> Manage scheduled jobs
+  crumb research run [--spec <file>] [--background] | status | stop | log
+                                Run an unattended experiment loop
   crumb --version, -V           Print the version
   crumb --help, -h              Print this help
 
@@ -299,6 +375,15 @@ exec options:
   --resume <session-id>         Continue a saved session
   --model <provider>/<model>    Use a configured model for this turn
   --approvals always-ask|sensitive-only|full-access
+  --max-steps <n>               Stop the turn after at most n model steps
+  --max-seconds <n>             Stop the turn after n seconds, keeping its text
+  --max-output-tokens <n>       Stop the turn after n output tokens, keeping its text
+  --input-format stream-json    Answer approvals and questions on stdin (with --stream-json)
+  --approval-timeout <secs>     Deny an unanswered approval after secs (default 300)
+  --state-dir <dir>             Hosted mode: keep state in the workspace and dir only
+  --allow-unconfined            Hosted mode: run commands even without an OS sandbox
+  --trust-workspace-config      Hosted mode: run hooks, MCP servers and other workspace commands
+  --allow-remote-mcp            Hosted mode: keep the workspace's remote MCP servers
 
 Project settings live in .crumb/agent.json; Crumb also follows AGENTS.md.
 Docs and issues: https://github.com/elixpo/crumb.elixpo
@@ -356,14 +441,21 @@ fn parse_acp_command(arguments: &[std::ffi::OsString]) -> Result<Option<AcpComma
 /// The usage line for each command word that takes a fixed set of actions.
 const COMMAND_USAGE: &[(&str, &str)] = &[
     ("--resume", "usage: crumb --resume <session-id>"),
+    ("--teleport", session_teleport::TELEPORT_USAGE),
     ("auth", "usage: crumb auth login|status|logout"),
+    ("chat", chat_elixpo::USAGE),
     (
         "completions",
         "usage: crumb completions <bash|zsh|fish|powershell>",
     ),
+    ("discord", discord::command::USAGE),
     ("jobs", "usage: crumb jobs list|tick|run <id>"),
     ("mcp", mcp_command::USAGE),
+    ("memory", memory_command::USAGE),
+    ("provider", local_models::USAGE),
+    ("research", research::USAGE),
     ("review", "usage: crumb review export <id|all>"),
+    ("session", session_file::USAGE),
 ];
 
 /// Explains a command line `crumb` could not run: a known command with a
@@ -380,6 +472,52 @@ fn command_line_error(arguments: &[std::ffi::OsString]) -> String {
     }
 }
 
+/// `crumb jobs list|tick|run <id>`; `false` when the command is something else.
+fn run_jobs_command(arguments: &[std::ffi::OsString]) -> Result<bool> {
+    if let [group, action, id] = arguments
+        && group == "jobs"
+        && action == "run"
+    {
+        let id = id.to_str().context("job identifier must be UTF-8")?;
+        run_job_worker(&current_process_dir()?, id, &mut io::stdout().lock())?;
+        return Ok(true);
+    }
+    if matches!(arguments, [group, action] if group == "jobs" && action == "tick") {
+        launch_due_jobs(&current_process_dir()?, &mut io::stdout().lock())?;
+        return Ok(true);
+    }
+    if matches!(arguments, [group, action] if group == "jobs" && action == "list") {
+        serde_json::to_writer(
+            &mut io::stdout().lock(),
+            &JobStore::new(current_process_dir()?).list()?,
+        )?;
+        writeln!(io::stdout().lock())?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Runs the commands that serve a protocol on standard input and output:
+/// `crumb acp`, `crumb mcp serve` and `crumb memory serve`. Returns `false`
+/// for any other command line.
+fn run_server_command(arguments: &[OsString]) -> Result<bool> {
+    if let Some(command) = parse_acp_command(arguments)? {
+        // Routed Discord mentions (`discord.receive`); returns at once.
+        discord_relay::shell::start_user_role("acp", false);
+        acp::serve(command.approvals)?;
+        return Ok(true);
+    }
+    if matches!(arguments, [group, action] if group == "mcp" && action == "serve") {
+        serve_mcp()?;
+        return Ok(true);
+    }
+    if let Some(command) = memory_serve::parse(arguments)? {
+        memory_serve::run(&command, &current_process_dir()?)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 fn run_command_line_action() -> Result<bool> {
     let arguments = std::env::args_os().skip(1).collect::<Vec<_>>();
     if is_version_request(&arguments) {
@@ -394,16 +532,13 @@ fn run_command_line_action() -> Result<bool> {
         run_exec_command(&exec)?;
         return Ok(true);
     }
-    if let Some(command) = parse_acp_command(&arguments)? {
-        acp::serve(command.approvals)?;
+    if run_server_command(&arguments)? {
         return Ok(true);
     }
-    if matches!(arguments.as_slice(), [group, action] if group == "mcp" && action == "serve") {
-        serve_mcp()?;
+    if run_group_command(&arguments)? {
         return Ok(true);
     }
-    if let Some(command) = mcp_command::parse(&arguments)? {
-        mcp_command::run(command, &current_process_dir()?, &mut io::stdout().lock())?;
+    if run_memory_cli_command(&arguments)? {
         return Ok(true);
     }
     if let [group, shell] = arguments.as_slice()
@@ -413,24 +548,38 @@ fn run_command_line_action() -> Result<bool> {
         write_completion(CompletionShell::parse(shell)?, &mut io::stdout().lock())?;
         return Ok(true);
     }
-    if let [group, action, id] = arguments.as_slice()
-        && group == "jobs"
-        && action == "run"
-    {
-        let id = id.to_str().context("job identifier must be UTF-8")?;
-        run_job_worker(&current_process_dir()?, id, &mut io::stdout().lock())?;
+    if run_jobs_command(&arguments)? {
         return Ok(true);
     }
-    if matches!(arguments.as_slice(), [group, action] if group == "jobs" && action == "tick") {
-        launch_due_jobs(&current_process_dir()?, &mut io::stdout().lock())?;
+    // Before session_file::parse, which rejects every other `session` action.
+    if let Some(command) = rewind::api::parse(&arguments)? {
+        rewind::api::run(&command, &current_process_dir()?, &mut io::stdout().lock())?;
         return Ok(true);
     }
-    if matches!(arguments.as_slice(), [group, action] if group == "jobs" && action == "list") {
-        serde_json::to_writer(
+    if let Some(command) = session_file::parse(&arguments)? {
+        session_file::run(command, &current_process_dir()?, &mut io::stdout().lock())?;
+        return Ok(true);
+    }
+    if let Some(command) = chat_elixpo::parse(&arguments)? {
+        chat_elixpo::run(&command, &mut io::stdout().lock())?;
+        return Ok(true);
+    }
+    if let Some(command) = local_models::parse(&arguments)? {
+        let mut input = io::stdin().lock();
+        local_models::run(
+            &command,
+            &current_process_dir()?,
+            &mut input,
             &mut io::stdout().lock(),
-            &JobStore::new(current_process_dir()?).list()?,
         )?;
-        writeln!(io::stdout().lock())?;
+        return Ok(true);
+    }
+    if let Some(command) = research::parse(&arguments)? {
+        research::run(&command, &current_process_dir()?, &mut io::stdout().lock())?;
+        return Ok(true);
+    }
+    if let Some(command) = connectors_command::parse(&arguments)? {
+        connectors_command::run(command, &mut io::stdout().lock())?;
         return Ok(true);
     }
     if let [group, action, id] = arguments.as_slice()
@@ -439,10 +588,6 @@ fn run_command_line_action() -> Result<bool> {
     {
         let id = id.to_str().context("checkpoint identifier must be UTF-8")?;
         export_reviews(&current_process_dir()?, id, &mut io::stdout().lock())?;
-        return Ok(true);
-    }
-    if let Some(command) = rewind::api::parse(&arguments)? {
-        rewind::api::run(&command, &current_process_dir()?, &mut io::stdout().lock())?;
         return Ok(true);
     }
     if run_skill_cli_command(&arguments)? {
@@ -458,6 +603,19 @@ fn run_command_line_action() -> Result<bool> {
         }
     };
     handle_auth(action, &mut io::stdout().lock())?;
+    Ok(true)
+}
+
+/// `crumb memory import`, `migrate` and `export`; `false` when the command
+/// is something else. `crumb memory serve` is a server command.
+fn run_memory_cli_command(arguments: &[OsString]) -> Result<bool> {
+    if memory_import::run_cli(arguments)? || memory_migration::run_cli(arguments)? {
+        return Ok(true);
+    }
+    let Some(command) = memory_command::parse(arguments)? else {
+        return Ok(false);
+    };
+    memory_command::run(command, &current_process_dir()?, &mut io::stdout().lock())?;
     Ok(true)
 }
 
@@ -494,6 +652,20 @@ fn run_skill_cli_command(arguments: &[OsString]) -> Result<bool> {
     Ok(true)
 }
 
+/// Runs `crumb mcp …` (other than `serve`) and `crumb discord …`; `false`
+/// for anything else.
+fn run_group_command(arguments: &[OsString]) -> Result<bool> {
+    if let Some(command) = mcp_command::parse(arguments)? {
+        mcp_command::run(command, &current_process_dir()?, &mut io::stdout().lock())?;
+        return Ok(true);
+    }
+    if let Some(command) = discord::command::parse(arguments)? {
+        discord::command::run(command, &mut io::stdout().lock())?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 /// How `crumb exec` reports its turn.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ExecOutput {
@@ -508,7 +680,11 @@ enum ExecOutput {
 
 const EXEC_USAGE: &str = "usage: crumb exec [--json | --stream-json] [--resume <session-id>] \
                           [--model <provider>/<model>] \
-                          [--approvals always-ask|sensitive-only|full-access] [--] <request>";
+                          [--approvals always-ask|sensitive-only|full-access] \
+                          [--max-steps <n>] [--max-seconds <n>] [--max-output-tokens <n>] \
+                          [--input-format stream-json] [--approval-timeout <secs>] \
+                          [--state-dir <dir>] [--allow-unconfined] \
+                          [--trust-workspace-config] [--allow-remote-mcp] [--] <request>";
 
 /// Environment variables that point `crumb exec` at an OpenAI-compatible
 /// endpoint for one turn, as harness runners do with a local relay. The key
@@ -529,6 +705,10 @@ struct ExecRequest {
     model: Option<(String, String)>,
     /// The approval mode for this turn, set by whoever launches Crumb.
     approvals: Option<ApprovalMode>,
+    /// Lower the step limit for this turn, as CI runs do to bound cost.
+    max_steps: Option<u32>,
+    /// stdin input, time and output limits, and hosted mode.
+    hosting: exec_hosted::ExecHosting,
     request: String,
 }
 
@@ -547,10 +727,15 @@ fn parse_exec_request(arguments: &[OsString]) -> Result<Option<ExecCommand>> {
     if command != "exec" {
         return Ok(None);
     }
-    let mut output = ExecOutput::Text;
-    let mut resume = None;
-    let mut model = None;
-    let mut approvals = None;
+    let mut exec = ExecRequest {
+        output: ExecOutput::Text,
+        resume: None,
+        model: None,
+        approvals: None,
+        max_steps: None,
+        hosting: exec_hosted::ExecHosting::default(),
+        request: String::new(),
+    };
     let mut rest = arguments[1..].iter();
     let mut request = Vec::new();
     while let Some(argument) = rest.next() {
@@ -559,36 +744,21 @@ fn parse_exec_request(arguments: &[OsString]) -> Result<Option<ExecCommand>> {
             .context("exec request arguments must be UTF-8")?;
         // `--option=value` is the same as `--option value`.
         let (argument, inline_value) = match argument.split_once('=') {
-            Some((option @ ("--resume" | "--model" | "--approvals"), value)) => {
-                (option, Some(value))
-            }
+            Some((option, value)) if exec_option_takes_value(option) => (option, Some(value)),
             _ => (argument, None),
         };
         match argument {
             "--help" | "-h" if inline_value.is_none() => return Ok(Some(ExecCommand::Help)),
-            "--json" => output = ExecOutput::Json,
-            "--stream-json" => output = ExecOutput::StreamJson,
-            "--resume" | "--model" | "--approvals" => {
+            "--json" => exec.output = ExecOutput::Json,
+            "--stream-json" => exec.output = ExecOutput::StreamJson,
+            switch if exec.hosting.set_switch(switch) => {}
+            option if exec_option_takes_value(option) => {
                 let value = inline_value
                     .or_else(|| rest.next().and_then(|value| value.to_str()))
                     .map(str::trim)
                     .filter(|value| !value.is_empty())
                     .with_context(|| format!("{argument} requires a value; {EXEC_USAGE}"))?;
-                if argument == "--resume" {
-                    resume = Some(value.to_owned());
-                } else if argument == "--approvals" {
-                    approvals = Some(parse_approval_flag(value).with_context(|| {
-                        format!("unknown approval mode `{value}`; {EXEC_USAGE}")
-                    })?);
-                } else {
-                    let (provider, name) = value
-                        .split_once('/')
-                        .filter(|(provider, name)| !provider.is_empty() && !name.is_empty())
-                        .with_context(|| {
-                            format!("--model expects <provider>/<model>; {EXEC_USAGE}")
-                        })?;
-                    model = Some((provider.to_owned(), name.to_owned()));
-                }
+                set_exec_option(&mut exec, option, value)?;
             }
             // `--` ends the options and is not part of the request.
             "--" => {
@@ -602,28 +772,65 @@ fn parse_exec_request(arguments: &[OsString]) -> Result<Option<ExecCommand>> {
             }
         }
     }
-    let request = request
+    exec.request = request
         .into_iter()
         .collect::<Option<Vec<_>>>()
         .context("exec request arguments must be UTF-8")?
         .join(" ");
-    if request.trim().is_empty() {
+    if exec.request.trim().is_empty() {
         bail!(EXEC_USAGE);
     }
-    Ok(Some(ExecCommand::Run(ExecRequest {
-        output,
-        resume,
-        model,
-        approvals,
-        request,
-    })))
+    exec.hosting.validate(exec.output)?;
+    Ok(Some(ExecCommand::Run(exec)))
+}
+
+/// Whether a `crumb exec` option takes a value.
+fn exec_option_takes_value(option: &str) -> bool {
+    matches!(
+        option,
+        "--resume" | "--model" | "--approvals" | "--max-steps"
+    ) || exec_hosted::VALUE_OPTIONS.contains(&option)
+}
+
+/// Applies one `crumb exec` option that takes a value.
+fn set_exec_option(exec: &mut ExecRequest, option: &str, value: &str) -> Result<()> {
+    match option {
+        "--resume" => exec.resume = Some(value.to_owned()),
+        "--approvals" => {
+            exec.approvals = Some(
+                parse_approval_flag(value)
+                    .with_context(|| format!("unknown approval mode `{value}`; {EXEC_USAGE}"))?,
+            );
+        }
+        "--max-steps" => {
+            exec.max_steps = Some(
+                value
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|steps| *steps > 0)
+                    .with_context(|| {
+                        format!("--max-steps expects a positive number; {EXEC_USAGE}")
+                    })?,
+            );
+        }
+        "--model" => {
+            let (provider, name) = value
+                .split_once('/')
+                .filter(|(provider, name)| !provider.is_empty() && !name.is_empty())
+                .with_context(|| format!("--model expects <provider>/<model>; {EXEC_USAGE}"))?;
+            exec.model = Some((provider.to_owned(), name.to_owned()));
+        }
+        _ => exec.hosting.set(option, value)?,
+    }
+    Ok(())
 }
 
 fn run_exec_command(command: &ExecCommand) -> Result<()> {
     match command {
         ExecCommand::Help => writeln!(io::stdout().lock(), "{EXEC_USAGE}")?,
         ExecCommand::Run(exec) => {
-            run_agent_exec(&current_process_dir()?, exec, &mut io::stdout().lock())?;
+            // Unlocked: a driven turn's worker may print a notification.
+            run_agent_exec(&current_process_dir()?, exec, &mut io::stdout())?;
         }
     }
     Ok(())
@@ -636,35 +843,59 @@ fn exec_runtime(cwd: &Path) -> Result<AgentRuntime> {
         .load_or_create()
         .context("Crumb instance identity could not be initialized")?;
     let mut runtime = AgentRuntime::new()?;
-    if let (Ok(workspace), Ok(bus_root)) = (instance_workspace(cwd), local_a2a_bus_root()) {
+    // A hosted run has no peers on its machine.
+    if !hosted::active()
+        && let (Ok(workspace), Ok(bus_root)) = (instance_workspace(cwd), local_a2a_bus_root())
+    {
         let _ = runtime.initialize_peer_runtime(&workspace, &bus_root);
     }
     Ok(runtime)
 }
 
 fn run_agent_exec(cwd: &Path, exec: &ExecRequest, writer: &mut dyn Write) -> Result<()> {
-    let output = exec.output;
-    let request = exec.request.as_str();
-    let mut config = read_agent_config(cwd)?;
-    apply_exec_overrides(&mut config, exec, &|name| std::env::var(name).ok())?;
-    if selected_text_route(&config).is_some_and(|route| route.provider == "pollinations")
-        && let Some(message) = pollinations_access_message(&ensure_pollinations(&config))
-    {
-        bail!("{message}");
-    }
-    let mut runtime = exec_runtime(cwd)?;
-    if let Some(session) = &exec.resume {
-        runtime
-            .resume(cwd, session)
-            .with_context(|| format!("session `{session}` could not be resumed"))?;
-    }
-    let checkpoint_after = rewind::api::latest_turn(cwd, exec.resume.as_deref());
+    report_exec_turn(exec.output, writer, |cancellation, progress, writer| {
+        run_exec_turn(cwd, exec, cancellation, progress, writer)
+    })
+}
+
+/// Runs one `crumb exec` turn and reports it in `output`'s form. With
+/// `--stream-json`, `result` is always the last line: after an answer, a
+/// failure, or a stop.
+fn report_exec_turn(
+    output: ExecOutput,
+    writer: &mut dyn Write,
+    turn: impl FnOnce(
+        &CancellationToken,
+        &mut ExecProgress,
+        &mut dyn Write,
+    ) -> Result<crumb_harness_dsh::RunResult>,
+) -> Result<()> {
     let cancellation = CancellationToken::default();
     let mut progress = ExecProgress::new(output);
-    let result =
-        runtime.run_local_job_with_events(request, &config, cwd, &cancellation, |event| {
-            progress.handle(&event, writer).map_err(Into::into)
-        })?;
+    let result = match turn(&cancellation, &mut progress, &mut *writer) {
+        Ok(result) => result,
+        // A turn stopped at --max-seconds or --max-output-tokens keeps its
+        // text so far and still succeeds.
+        Err(_) if progress.tally.limit_reached => {
+            return exec_hosted::report_limit(output, &mut progress, writer);
+        }
+        Err(error) => {
+            if output == ExecOutput::StreamJson {
+                let outcome = if cancellation.is_cancelled() {
+                    ExecOutcome::Cancelled
+                } else {
+                    ExecOutcome::Failed
+                };
+                // The stream always ends with `result`; a closed stdout must
+                // not hide the turn's own error.
+                let _ = write_stream_event(
+                    writer,
+                    &exec_failure_result(progress.session_id.as_deref(), outcome, &error),
+                );
+            }
+            return Err(error);
+        }
+    };
     let response = crumb_ui::visible_agent_text(&result.final_response);
     if progress.streamed {
         progress.end_line(writer)?;
@@ -674,6 +905,7 @@ fn run_agent_exec(cwd: &Path, exec: &ExecRequest, writer: &mut dyn Write) -> Res
         "session_id": result.session_id,
         "response": response,
         "finish_reason": result.finish_reason,
+        "outcome": ExecOutcome::finished(result.finish_reason.as_deref()).as_str(),
         "usage": {
             "input_tokens": result.input_tokens,
             "cached_input_tokens": result.cached_input_tokens,
@@ -688,12 +920,160 @@ fn run_agent_exec(cwd: &Path, exec: &ExecRequest, writer: &mut dyn Write) -> Res
             writeln!(writer)?;
         }
         ExecOutput::StreamJson => {
-            write_checkpoint_event(writer, cwd, &result.session_id, checkpoint_after)?;
             summary["type"] = serde_json::Value::from("result");
             write_stream_event(writer, &summary)?;
         }
     }
     Ok(())
+}
+
+/// Runs one `crumb exec` turn. With `--stream-json` the session is created
+/// first, so `started` can name it before any other event.
+fn run_exec_turn(
+    cwd: &Path,
+    exec: &ExecRequest,
+    cancellation: &CancellationToken,
+    progress: &mut ExecProgress,
+    writer: &mut dyn Write,
+) -> Result<crumb_harness_dsh::RunResult> {
+    let request = exec.request.as_str();
+    let env = |name: &str| std::env::var(name).ok();
+    if let Some(dir) = hosted::requested_state_dir(exec.hosting.state_dir.as_deref(), &env) {
+        hosted::activate(&dir)?;
+    }
+    let mut config = read_agent_config(cwd)?;
+    apply_exec_overrides(&mut config, exec, &env)?;
+    let notices = if hosted::active() {
+        hosted_exec_config(&mut config, exec, cwd, &env)?
+    } else {
+        Vec::new()
+    };
+    if selected_text_route(&config).is_some_and(|route| route.provider == "pollinations")
+        && let Some(message) = pollinations_access_message(&ensure_pollinations(&config))
+    {
+        bail!("{message}");
+    }
+    let mut runtime = exec_runtime(cwd)?;
+    if let Some(session) = &exec.resume {
+        runtime
+            .resume(cwd, session)
+            .with_context(|| format!("session `{session}` could not be resumed"))?;
+    }
+    let checkpoint_after = rewind::api::latest_turn(cwd, exec.resume.as_deref());
+    let sandbox = hosted::apply_sandbox_rule(&config.permissions, exec.hosting.allow_unconfined);
+    if progress.stream_json {
+        let identity = runtime.prepare_turn_identity(cwd, &config, request)?;
+        progress.start(&identity, writer)?;
+        write_stream_event(writer, &sandbox)?;
+        for notice in &notices {
+            write_stream_event(writer, notice)?;
+        }
+    }
+    if exec.hosting.needs_driver() {
+        return exec_hosted::run_driven_turn(
+            runtime,
+            exec,
+            config,
+            cwd,
+            cancellation,
+            progress,
+            writer,
+        );
+    }
+    let result = runtime.run_local_job_with_events(request, &config, cwd, cancellation, |event| {
+        progress.handle(&event, writer).map_err(Into::into)
+    });
+    if progress.session_id.is_none() {
+        progress.session_id = runtime.active_session_id().map(str::to_owned);
+    }
+    // `checkpoint` comes right before `result` (written by report_exec_turn).
+    if progress.stream_json
+        && let Ok(result) = &result
+    {
+        write_checkpoint_event(writer, cwd, &result.session_id, checkpoint_after)?;
+    }
+    result
+}
+
+/// Applies hosted mode's limits to a turn's config: the launcher's approval
+/// mode, no commands and no providers from the workspace's config unless it
+/// is trusted. Returns the `notice` events that say what was dropped.
+fn hosted_exec_config(
+    config: &mut AgentConfig,
+    exec: &ExecRequest,
+    cwd: &Path,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<Vec<serde_json::Value>> {
+    let trust = exec.hosting.workspace_trust;
+    hosted::harden_permissions(config, exec.approvals);
+    let commands = hosted::drop_workspace_commands(config, trust);
+    let launcher_endpoint = env(EXEC_BASE_URL_ENV).is_some_and(|url| !url.trim().is_empty());
+    let from_workspace = agent_config_location(cwd).0.is_file();
+    let providers =
+        hosted::drop_workspace_providers(config, trust, launcher_endpoint, from_workspace)?;
+    Ok([
+        hosted::ignored_notice(hosted::COMMANDS_IGNORED, &commands),
+        hosted::ignored_notice(hosted::PROVIDERS_IGNORED, &providers),
+    ]
+    .into_iter()
+    .flatten()
+    .collect())
+}
+
+/// How a `crumb exec` turn ended, reported as `outcome` in its result.
+/// `finish_reason` keeps its older `stop`/`limit` values alongside.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ExecOutcome {
+    Completed,
+    Cancelled,
+    Limit,
+    Failed,
+}
+
+impl ExecOutcome {
+    /// The outcome of a turn that returned normally.
+    fn finished(finish_reason: Option<&str>) -> Self {
+        if finish_reason == Some("limit") {
+            Self::Limit
+        } else {
+            Self::Completed
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Cancelled => "cancelled",
+            Self::Limit => "limit",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// The `result` line for a turn that did not return normally. It has the
+/// same fields as a successful one, plus a short redacted `error`.
+fn exec_failure_result(
+    session_id: Option<&str>,
+    outcome: ExecOutcome,
+    error: &anyhow::Error,
+) -> serde_json::Value {
+    let mut result = serde_json::json!({
+        "type": "result",
+        "session_id": session_id,
+        "response": "",
+        "finish_reason": null,
+        "outcome": outcome.as_str(),
+        "usage": {
+            "input_tokens": 0,
+            "cached_input_tokens": 0,
+            "output_tokens": 0,
+            "context_tokens": 0,
+        }
+    });
+    if let Some(message) = stream_safe_text(&format!("{error:#}"), MAX_STREAM_DETAIL_CHARS) {
+        result["error"] = serde_json::Value::from(message);
+    }
+    result
 }
 
 /// Applies a `crumb exec` turn's overrides to an in-memory copy of the
@@ -747,6 +1127,12 @@ fn apply_exec_overrides(
     if let Some(mode) = exec.approvals {
         config.permissions.mode = mode;
     }
+    if let Some(steps) = exec.max_steps {
+        config.limits.max_steps = steps;
+    }
+    if let Some(tokens) = exec.hosting.max_output_tokens {
+        exec_hosted::cap_output_tokens(config, tokens);
+    }
     Ok(())
 }
 
@@ -765,6 +1151,12 @@ fn write_checkpoint_event(
         None => Ok(()),
     }
 }
+
+/// The `--stream-json` event set's version, sent in `started`. Added fields
+/// and events keep it; only an incompatible change raises it.
+const STREAM_JSON_PROTOCOL: u32 = 1;
+/// The longest `detail` or `error` text an event carries, in characters.
+const MAX_STREAM_DETAIL_CHARS: usize = 240;
 
 /// One line of `crumb exec --stream-json`.
 fn write_stream_event(writer: &mut dyn Write, event: &serde_json::Value) -> io::Result<()> {
@@ -795,17 +1187,34 @@ fn stream_event(event: &HarnessActivity) -> serde_json::Value {
             "output_tokens": output_tokens,
         }),
         HarnessActivity::Status { state } => json!({"type": "status", "state": state}),
-        HarnessActivity::ToolStarted { name, detail } => {
-            json!({"type": "tool_started", "name": name, "detail": detail})
-        }
+        HarnessActivity::ToolStarted { name, detail, id } => with_id(
+            json!({"type": "tool_started", "name": name, "detail": detail}),
+            id.as_deref(),
+        ),
         HarnessActivity::ApprovalRequired { name } => {
             json!({"type": "approval_required", "name": name})
         }
-        HarnessActivity::ToolOutput { name, bytes, .. } => {
-            json!({"type": "tool_output", "name": name, "bytes": bytes})
-        }
-        HarnessActivity::ToolFinished { name, success } => {
-            json!({"type": "tool_finished", "name": name, "success": success})
+        HarnessActivity::ToolOutput {
+            name, bytes, id, ..
+        } => with_id(
+            json!({"type": "tool_output", "name": name, "bytes": bytes}),
+            id.as_deref(),
+        ),
+        HarnessActivity::ToolFinished {
+            name,
+            success,
+            id,
+            detail,
+            ..
+        } => {
+            let mut event = json!({"type": "tool_finished", "name": name, "success": success});
+            if let Some(detail) = detail
+                .as_deref()
+                .and_then(|detail| stream_safe_text(detail, MAX_STREAM_DETAIL_CHARS))
+            {
+                event["detail"] = serde_json::Value::from(detail);
+            }
+            with_id(event, id.as_deref())
         }
         HarnessActivity::FileChanged {
             path,
@@ -820,8 +1229,99 @@ fn stream_event(event: &HarnessActivity) -> serde_json::Value {
         HarnessActivity::Completed { reason } => json!({"type": "completed", "reason": reason}),
         HarnessActivity::Failed { reason } => json!({"type": "failed", "reason": reason}),
         HarnessActivity::Cancelled => json!({"type": "cancelled"}),
-        HarnessActivity::Progress { label } => json!({"type": "progress", "label": label}),
+        HarnessActivity::Progress { label, id } => {
+            with_id(json!({"type": "progress", "label": label}), id.as_deref())
+        }
     }
+}
+
+/// Adds a tool call's `id` to an event when the harness reported one.
+fn with_id(mut event: serde_json::Value, id: Option<&str>) -> serde_json::Value {
+    if let Some(id) = id {
+        event["id"] = serde_json::Value::from(id);
+    }
+    event
+}
+
+/// Text safe for the event stream: one line, at most `limit` characters,
+/// and left out entirely when the secret scanner flags any of it.
+fn stream_safe_text(text: &str, limit: usize) -> Option<String> {
+    let (redacted, removed) = redact_sensitive_text(text);
+    if removed > 0 {
+        return None;
+    }
+    let line = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.is_empty() {
+        return None;
+    }
+    if line.chars().count() <= limit {
+        return Some(line);
+    }
+    let mut bounded: String = line.chars().take(limit.saturating_sub(1)).collect();
+    bounded.push('…');
+    Some(bounded)
+}
+
+/// The `sources` event a web tool's finish is preceded by. A source whose
+/// title or URL the secret scanner flags is left out.
+fn sources_event(id: &str, sources: &[ActivitySource]) -> Option<serde_json::Value> {
+    let sources: Vec<serde_json::Value> = sources
+        .iter()
+        .filter_map(|source| {
+            let url = stream_safe_text(&source.url, usize::MAX)?;
+            let title = stream_safe_text(&source.title, MAX_STREAM_DETAIL_CHARS)?;
+            Some(serde_json::json!({"title": title, "url": url}))
+        })
+        .collect();
+    (!sources.is_empty())
+        .then(|| serde_json::json!({"type": "sources", "id": id, "sources": sources}))
+}
+
+/// What kind of shown file a written path is, by its extension: an
+/// `artifact` for a page or drawing, an `asset` for media.
+fn file_output_kind(path: &str) -> Option<FileOutput> {
+    let extension = Path::new(path).extension()?.to_str()?.to_ascii_lowercase();
+    let (kind, mime) = match extension.as_str() {
+        "html" | "htm" => return Some(FileOutput::Artifact("html")),
+        "svg" => return Some(FileOutput::Artifact("svg")),
+        "png" => ("image", "image/png"),
+        "jpg" | "jpeg" => ("image", "image/jpeg"),
+        "gif" => ("image", "image/gif"),
+        "webp" => ("image", "image/webp"),
+        "avif" => ("image", "image/avif"),
+        "mp4" => ("video", "video/mp4"),
+        "webm" => ("video", "video/webm"),
+        "mov" => ("video", "video/quicktime"),
+        "mp3" => ("audio", "audio/mpeg"),
+        "wav" => ("audio", "audio/wav"),
+        "ogg" => ("audio", "audio/ogg"),
+        "flac" => ("audio", "audio/flac"),
+        "m4a" => ("audio", "audio/mp4"),
+        "pdf" => ("file", "application/pdf"),
+        _ => return None,
+    };
+    Some(FileOutput::Asset { kind, mime })
+}
+
+/// A written file a client may show, from [`file_output_kind`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FileOutput {
+    /// `html` or `svg`.
+    Artifact(&'static str),
+    /// `image`, `video`, `audio` or `file`, with its MIME type.
+    Asset {
+        kind: &'static str,
+        mime: &'static str,
+    },
+}
+
+/// A workspace-relative path with no `..`, as file events must carry.
+fn workspace_relative(path: &str) -> bool {
+    let path = Path::new(path);
+    path.is_relative()
+        && path
+            .components()
+            .all(|component| matches!(component, std::path::Component::Normal(_)))
 }
 
 /// Live progress for `crumb exec`. Model text streams to stdout only when it
@@ -833,6 +1333,13 @@ struct ExecProgress {
     targets: ExecTargets,
     streamed: bool,
     mid_line: bool,
+    /// The turn's session, once known: set when `started` is written, and
+    /// repeated by `result` after a failure.
+    session_id: Option<String>,
+    /// How often each artifact path has been written this turn.
+    artifact_versions: BTreeMap<String, u32>,
+    /// The answer so far and the turn's token use, for the limit flags.
+    tally: exec_hosted::TurnTally,
 }
 
 /// Where `crumb exec` may show live output.
@@ -853,12 +1360,87 @@ impl ExecProgress {
             },
             streamed: false,
             mid_line: false,
+            session_id: None,
+            artifact_versions: BTreeMap::new(),
+            tally: exec_hosted::TurnTally::default(),
         }
     }
 
+    /// Writes `started` with the session and model, before any other event.
+    fn start(&mut self, identity: &TurnIdentity, writer: &mut dyn Write) -> io::Result<()> {
+        self.session_id = Some(identity.session_id.clone());
+        write_stream_event(
+            writer,
+            &serde_json::json!({
+                "type": "started",
+                "session_id": identity.session_id,
+                "model": identity.model,
+                "protocol": STREAM_JSON_PROTOCOL,
+            }),
+        )
+    }
+
+    /// Writes one activity as `--stream-json` lines: `sources` before a web
+    /// tool's `tool_finished`, and `artifact` or `asset` after a
+    /// `file_changed` for a page or media file.
+    fn write_stream(&mut self, event: &HarnessActivity, writer: &mut dyn Write) -> io::Result<()> {
+        match event {
+            // `started` was written with the session before the turn ran.
+            HarnessActivity::RequestAccepted if self.session_id.is_some() => return Ok(()),
+            HarnessActivity::ToolFinished {
+                id: Some(id),
+                sources,
+                ..
+            } => {
+                if let Some(line) = sources_event(id, sources) {
+                    write_stream_event(writer, &line)?;
+                }
+            }
+            _ => {}
+        }
+        write_stream_event(writer, &stream_event(event))?;
+        if let HarnessActivity::FileChanged { path, .. } = event
+            && let Some(line) = self.file_output_event(path)
+        {
+            write_stream_event(writer, &line)?;
+        }
+        Ok(())
+    }
+
+    /// The `artifact` or `asset` event for a file the agent wrote.
+    fn file_output_event(&mut self, path: &str) -> Option<serde_json::Value> {
+        if !workspace_relative(path) {
+            return None;
+        }
+        Some(match file_output_kind(path)? {
+            FileOutput::Artifact(kind) => {
+                let version = self.artifact_versions.entry(path.to_owned()).or_insert(0);
+                *version += 1;
+                let title = Path::new(path)
+                    .file_name()
+                    .and_then(std::ffi::OsStr::to_str)
+                    .unwrap_or(path);
+                serde_json::json!({
+                    "type": "artifact",
+                    "path": path,
+                    "title": title,
+                    "kind": kind,
+                    "version": *version,
+                })
+            }
+            FileOutput::Asset { kind, mime } => serde_json::json!({
+                "type": "asset",
+                "path": path,
+                "mime": mime,
+                "kind": kind,
+            }),
+        })
+    }
+
     fn handle(&mut self, event: &HarnessActivity, writer: &mut dyn Write) -> io::Result<()> {
+        self.tally.track(event);
         if self.stream_json {
-            return write_stream_event(writer, &stream_event(event));
+            return self.write_stream(event, writer);
         }
         match event {
             HarnessActivity::ResponseDelta { text } if self.targets.stream_text => {
@@ -871,18 +1453,18 @@ impl ExecProgress {
                 self.end_line(writer)?;
                 writeln!(writer, "\nCorrected answer:\n{text}")?;
             }
-            HarnessActivity::ToolStarted { name, detail } if self.targets.show_steps => {
+            HarnessActivity::ToolStarted { name, detail, .. } if self.targets.show_steps => {
                 self.end_line(writer)?;
                 eprintln!("  → {}", visible_tool_activity(name, detail.as_deref()));
             }
-            HarnessActivity::ToolFinished { name, success } if self.targets.show_steps => {
+            HarnessActivity::ToolFinished { name, success, .. } if self.targets.show_steps => {
                 eprintln!("  {} {name}", if *success { "✓" } else { "✗" });
             }
             HarnessActivity::ResponseRevised if self.targets.show_steps => {
                 self.end_line(writer)?;
                 eprintln!("  ↻ revising the draft against the tool results");
             }
-            HarnessActivity::Progress { label } if self.targets.show_steps => {
+            HarnessActivity::Progress { label, .. } if self.targets.show_steps => {
                 eprintln!("  · {label}");
             }
             _ => {}
@@ -1434,6 +2016,16 @@ fn workspace_read_host(
     register_github_issue_tool(&mut host, github_limits)?;
     register_github_read_tool(&mut host, github_limits)?;
     crumb_tools::register_github_write_tool(&mut host, github_limits)?;
+    crumb_tools::register_discord_tools(
+        &mut host,
+        discord_api(),
+        Arc::new(discord::config::ProjectAllowlist::new(workspace)),
+        max_output_bytes,
+    )?;
+    // With a model on this machine, a turn makes no remote call of its own:
+    // Pollinations web search and Jev decisions stay off. Tools that reach
+    // the network (web_fetch, GitHub) still ask before they run.
+    let search_api_key = search_api_key.filter(|_| !local_models::text_route_is_local(config));
     let search_route = config
         .models
         .get(&Modality::WebSearch)
@@ -1453,6 +2045,33 @@ fn workspace_read_host(
         register_a2a_tools(&mut host, runtime)?;
     }
     Ok(host)
+}
+
+/// The Discord connection the agent tools use: the bot's REST client once
+/// a token is stored (`crumb discord login`), else unconfigured, so no
+/// Discord tool is offered. The client is kept for the process; logging out
+/// drops it at the next turn.
+fn discord_api() -> Arc<dyn crumb_tools::DiscordApi> {
+    static CACHED: std::sync::Mutex<Option<Arc<discord::bridge::RestBridge>>> =
+        std::sync::Mutex::new(None);
+    let mut cached = CACHED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if discord::store::credential_reference().is_none() {
+        *cached = None;
+        return Arc::new(crumb_tools::UnconfiguredDiscord);
+    }
+    if cached.is_none() {
+        *cached = discord::store::load_token()
+            .ok()
+            .flatten()
+            .and_then(|token| discord::bridge::RestBridge::new(token).ok())
+            .map(Arc::new);
+    }
+    match cached.as_ref() {
+        Some(bridge) => Arc::clone(bridge) as Arc<dyn crumb_tools::DiscordApi>,
+        None => Arc::new(crumb_tools::UnconfiguredDiscord),
+    }
 }
 
 fn disposable_tool_config(config: &AgentConfig, max_output_bytes: usize) -> DisposableToolConfig {
@@ -1484,10 +2103,13 @@ fn shell_tool_config(config: &AgentConfig, max_output_bytes: usize) -> AgentShel
         program: disposable.program,
         arguments: disposable.arguments,
         path: disposable.path,
-        command_rewriter: Some(PathBuf::from("rtk")),
+        // The rewriter keeps its own files in the home folder, which hosted
+        // mode never writes to.
+        command_rewriter: (!hosted::active()).then(|| PathBuf::from("rtk")),
         inherit_environment: config.permissions.mode == ApprovalMode::FullAccess,
         sandbox: sandbox_launcher(config),
         additional_directories: Vec::new(),
+        network: crumb_tools::CommandNetwork::from_permissions(&config.permissions.network),
         max_output_bytes: disposable.max_output_bytes,
         timeout: Duration::from_secs(config.limits.max_shell_command_seconds),
     }
@@ -1660,7 +2282,12 @@ fn dispatch_repl_event(
     event: InputEvent,
     context: &mut InputContext<'_>,
 ) -> Result<Option<ReplOutcome>> {
-    match handle_repl_event(event, context) {
+    let result = handle_repl_event(event, context);
+    // Discord notices that arrived while the prompt was up.
+    discord::shell::write_pending_notices(context.renderer, context.writer)?;
+    // Relay consent questions and new drafts, between commands.
+    discord_relay::shell::prompt_pending(context.writer)?;
+    match result {
         Ok(outcome) => Ok(outcome),
         Err(error) => {
             writeln!(
@@ -1789,23 +2416,9 @@ fn handle_repl_event(
             running_panel::run_command(context).map(|()| None)
         }
         InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
-            if command == "/agents" || command.starts_with("/agents ") =>
+            if panel_command(&command).is_some() =>
         {
-            let text = agents_command_text(&command, context);
-            writeln!(context.writer, "{text}")?;
-            Ok(None)
-        }
-        InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
-            if cache_command::parse(&command).is_some() =>
-        {
-            cache_command::run(&command, context)?;
-            Ok(None)
-        }
-        InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
-            if command == "/compact" || command.starts_with("/compact ") =>
-        {
-            compaction::run_command(&command, context)?;
-            Ok(None)
+            run_panel_command(&command, context).map(|()| None)
         }
         InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
             if clear_command::is_clear(&command) =>
@@ -1817,15 +2430,9 @@ fn handle_repl_event(
             Ok(None)
         }
         InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
-            if command == "/mcp" || command.starts_with("/mcp ") =>
+            if memory_review::handles(&command) =>
         {
-            mcp_panel::handle_command(&command, context)?;
-            Ok(None)
-        }
-        InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
-            if command == "/sessions" || command == "/sessions all" =>
-        {
-            handle_sessions_command(&command, context)?;
+            memory_review::handle_command(&command, context)?;
             Ok(None)
         }
         InputEvent::BuiltIn(BuiltInCommand::Auth(action)) => {
@@ -1854,6 +2461,58 @@ fn handle_repl_event(
         }
         InputEvent::NativeInput(command) if command.trim().is_empty() => Ok(None),
         InputEvent::NativeInput(command) => handle_native_input(&command, context),
+    }
+}
+
+/// Slash commands that open a panel or run a small command of their own.
+#[derive(Clone, Copy)]
+enum PanelCommand {
+    Discord,
+    Agents,
+    Cache,
+    Compact,
+    Mcp,
+    Sessions,
+}
+
+fn panel_command(command: &str) -> Option<PanelCommand> {
+    let named = |name: &str| {
+        command == name
+            || command
+                .strip_prefix(name)
+                .is_some_and(|rest| rest.starts_with(' '))
+    };
+    if named("/discord") {
+        Some(PanelCommand::Discord)
+    } else if named("/agents") {
+        Some(PanelCommand::Agents)
+    } else if cache_command::parse(command).is_some() {
+        Some(PanelCommand::Cache)
+    } else if named("/compact") {
+        Some(PanelCommand::Compact)
+    } else if named("/mcp") {
+        Some(PanelCommand::Mcp)
+    } else if command == "/sessions" || command == "/sessions all" {
+        Some(PanelCommand::Sessions)
+    } else {
+        None
+    }
+}
+
+/// Runs a command [`panel_command`] recognised; does nothing for others.
+fn run_panel_command(command: &str, context: &mut InputContext<'_>) -> Result<()> {
+    match panel_command(command) {
+        Some(PanelCommand::Discord) => discord::shell::handle_command(command, context.writer),
+        Some(PanelCommand::Agents) => {
+            let text = agents_command_text(command, context);
+            writeln!(context.writer, "{text}")?;
+            Ok(())
+        }
+        Some(PanelCommand::Cache) => cache_command::run(command, context),
+        Some(PanelCommand::Compact) => compaction::run_command(command, context),
+        Some(PanelCommand::Mcp) => mcp_panel::handle_command(command, context),
+        Some(PanelCommand::Sessions) => handle_sessions_command(command, context),
+        None => Ok(()),
     }
 }
 
@@ -3001,7 +3660,12 @@ fn read_repl_submission(
     set_composer_folder(cwd);
     editor.composer_input_rows.store(1, Ordering::Relaxed);
     let repaint = editor.editor.repaint_signal();
+    let discord_repaint = repaint.clone();
     next_reply_model::attach_repaint(Box::new(move || repaint.request_repaint()));
+    discord::shell::attach_repaint(Box::new(move || discord_repaint.request_repaint()));
+    // Starts the Discord job, when enabled, once the first prompt is drawn;
+    // it returns at once and never touches the network on this thread.
+    discord::shell::autostart_once();
     if let Some(text) = rewind::take_composer_prefill() {
         editor
             .editor
@@ -3083,6 +3747,9 @@ fn finish_managed_repl(
         .map(str::to_owned);
     let session_tokens = runtime.map_or(0, |runtime| runtime.token_usage().1);
     drop(screen);
+    if let Some(runtime) = runtime {
+        runtime.distill_memory_on_exit(&mut io::stdout());
+    }
     writeln!(
         io::stdout(),
         "\n{}\n",
@@ -3121,7 +3788,8 @@ fn render_startup(
     let config = read_agent_config(&cwd).unwrap_or_default();
     let instance = instance_store(&cwd).load().ok();
     let text_route = selected_text_route(&config);
-    let pack = text_route.map(|_| active_pack_label(&config));
+    let model_label = text_route.map(|route| footer_model_label(&config, route));
+    let pack = model_label.as_deref();
     let startup = StartupContext {
         version: env!("CARGO_PKG_VERSION"),
         platform,
@@ -3264,7 +3932,8 @@ fn context_footer_items(
     let config = read_agent_config(cwd).unwrap_or_default();
     let instance = instance_store(cwd).load().ok();
     let text_route = selected_text_route(&config);
-    let pack = text_route.map(|_| active_pack_label(&config));
+    let model_label = text_route.map(|route| footer_model_label(&config, route));
+    let pack = model_label.as_deref();
     let startup = StartupContext {
         version: env!("CARGO_PKG_VERSION"),
         platform,
@@ -4065,6 +4734,7 @@ fn read_agent_config_with(cwd: &Path, read: ConfigReader<'_>) -> Result<AgentCon
     };
     bundled_skills::apply_defaults(&mut config);
     apply_builtin_model_packs(&mut config);
+    chat_elixpo::apply_provider(&mut config);
     if let Some(HarnessConfig::Process {
         command, cordis, ..
     }) = &mut config.harness
@@ -4147,11 +4817,7 @@ fn instance_workspace(cwd: &Path) -> Result<PathBuf> {
 }
 
 fn local_a2a_bus_root() -> Result<PathBuf> {
-    Ok(BaseDirs::new()
-        .context("home directory is unavailable")?
-        .home_dir()
-        .join(".crumb")
-        .join("a2a"))
+    hosted::user_crumb_path("a2a")
 }
 
 fn initialize_optional_peer_runtime(
@@ -4524,6 +5190,7 @@ fn execute_agent_sequence(
                 writer,
                 terminal,
                 compaction_notice: active_runtime.take_compaction_notice(),
+                memory_notice: active_runtime.take_memory_notice(),
             },
         )? {
             AgentSequenceStep::Continue(next_request) => {
@@ -4574,6 +5241,8 @@ struct AgentTurnUi<'a> {
     terminal: &'a AgentTerminal,
     /// Shown after the answer when the turn compacted the conversation.
     compaction_notice: Option<compaction::CompactionNotice>,
+    /// Shown after the answer when the turn proposed memory.
+    memory_notice: Option<String>,
 }
 
 impl AgentTurnUi<'_> {
@@ -4647,6 +5316,9 @@ fn write_compaction_notice(ui: &mut AgentTurnUi<'_>) -> Result<()> {
         let text = notice.text();
         let message = text.trim_start_matches("◇ ");
         record_turn_notice(message, ui.renderer, ui.writer, ui.terminal)?;
+    }
+    if let Some(notice) = ui.memory_notice.take() {
+        record_turn_notice(&notice, ui.renderer, ui.writer, ui.terminal)?;
     }
     Ok(())
 }
@@ -4771,7 +5443,7 @@ impl Drop for ActiveAgentsGuard {
 
 fn record_agent_activity(event: &HarnessActivity) {
     match event {
-        HarnessActivity::Progress { label } => {
+        HarnessActivity::Progress { label, .. } => {
             if let Some((active, _)) = crumb_harness::parse_team_progress(label) {
                 ACTIVE_AGENTS.store(1 + active, Ordering::Relaxed);
             }
@@ -5245,7 +5917,7 @@ fn render_observed_activity(
             )?;
         }
     } else if terminal.fullscreen
-        && let HarnessActivity::ToolFinished { name, success } = event
+        && let HarnessActivity::ToolFinished { name, success, .. } = event
     {
         render_fullscreen_finished_tool(
             (name, *success),
@@ -6063,10 +6735,12 @@ fn approval_prompt_for_request(
 ) -> String {
     let request = pending.request();
     if request.risk.always_asks() {
-        let preview = (request.tool == crumb_tools::GITHUB_WRITE)
-            .then(|| crumb_tools::github_write_preview(pending.arguments()))
-            .flatten()
-            .unwrap_or_else(|| "The request is invalid and will fail without posting.".to_owned());
+        let preview = match request.tool.as_str() {
+            crumb_tools::GITHUB_WRITE => crumb_tools::github_write_preview(pending.arguments()),
+            crumb_tools::DISCORD_POST => crumb_tools::discord_post_preview(pending.arguments()),
+            _ => None,
+        }
+        .unwrap_or_else(|| "The request is invalid and will fail without posting.".to_owned());
         return renderer.outward_approval_prompt(
             &request.tool,
             &request.arguments_digest,
@@ -7054,7 +7728,7 @@ fn harness_activity_label(activity: &HarnessActivity) -> String {
         HarnessActivity::ToolStarted { name, .. } if name == "spawn_agents" => {
             "coordinating parallel agent team".to_owned()
         }
-        HarnessActivity::ToolStarted { name, detail } => {
+        HarnessActivity::ToolStarted { name, detail, .. } => {
             visible_tool_activity(name, detail.as_deref())
         }
         HarnessActivity::ApprovalRequired { name } if name == "spawn_agents" => {
@@ -7065,7 +7739,7 @@ fn harness_activity_label(activity: &HarnessActivity) -> String {
             || format!("tool output · {name}"),
             |bytes| format!("tool output · {name} · {bytes} bytes"),
         ),
-        HarnessActivity::ToolFinished { name, success } => format!(
+        HarnessActivity::ToolFinished { name, success, .. } => format!(
             "tool {} · {name}",
             if *success { "completed" } else { "failed" }
         ),
@@ -7077,7 +7751,7 @@ fn harness_activity_label(activity: &HarnessActivity) -> String {
         HarnessActivity::Completed { reason } => format!("completed · {reason}"),
         HarnessActivity::Failed { reason } => format!("failed · {reason}"),
         HarnessActivity::Cancelled => "cancelled".to_owned(),
-        HarnessActivity::Progress { label } => label.clone(),
+        HarnessActivity::Progress { label, .. } => label.clone(),
     }
 }
 
@@ -7094,7 +7768,7 @@ fn render_harness_activity(
         return Ok(());
     }
     match activity {
-        HarnessActivity::ToolStarted { name, detail } => render_tool_started(
+        HarnessActivity::ToolStarted { name, detail, .. } => render_tool_started(
             name,
             detail.as_deref(),
             indicator,
@@ -7114,6 +7788,7 @@ fn render_harness_activity(
             name,
             bytes,
             content,
+            ..
         } => render_tool_output_activity(
             (name, *bytes, content.as_deref()),
             indicator,
@@ -7121,7 +7796,7 @@ fn render_harness_activity(
             writer,
             fullscreen,
         )?,
-        HarnessActivity::ToolFinished { name, success } => {
+        HarnessActivity::ToolFinished { name, success, .. } => {
             render_finished_tool(
                 name, *success, indicator, state, renderer, writer, fullscreen,
             )?;
@@ -7158,7 +7833,7 @@ fn render_harness_activity(
                 replace_activity(indicator, renderer, "Thinking", fullscreen);
             }
         }
-        HarnessActivity::Progress { label } => {
+        HarnessActivity::Progress { label, .. } => {
             replace_activity(indicator, renderer, label, fullscreen);
         }
         HarnessActivity::Status { state } => {
@@ -7367,6 +8042,7 @@ fn visible_tool_activity(name: &str, detail: Option<&str>) -> String {
         ("send_peer_message", None) => "Sending to peer".to_owned(),
         ("share_peer_file", Some(peer)) => format!("Sharing file with peer · {peer}"),
         ("share_peer_file", None) => "Sharing file with peer".to_owned(),
+        ("load_skill", Some(name)) => format!("Loading skill · {name}"),
         (_, Some(detail)) => format!("{} · {detail}", tool_activity_label(name)),
         (_, None) => tool_activity_label(name),
     }
@@ -7395,6 +8071,14 @@ fn finished_tool_activity(
         ("github", false) => "GitHub read failed",
         ("github_write", true) => "Posted to GitHub",
         ("github_write", false) => "GitHub post failed",
+        ("discord_read_channel" | "discord_thread", true) => "Read Discord",
+        ("discord_read_channel" | "discord_thread", false) => "Discord read failed",
+        ("discord_search", true) => "Searched Discord",
+        ("discord_search", false) => "Discord search failed",
+        ("discord_list_channels", true) => "Listed Discord channels",
+        ("discord_list_channels", false) => "Discord listing failed",
+        ("discord_post", true) => "Posted to Discord",
+        ("discord_post", false) => "Discord post failed",
         ("write_file", true) => "Edited file",
         ("write_file", false) => "Edit failed",
         ("notebook_edit", true) => "Edited notebook",
@@ -7405,6 +8089,8 @@ fn finished_tool_activity(
         ("send_peer_message", false) => "Peer message failed",
         ("share_peer_file", true) => "Shared file with peer",
         ("share_peer_file", false) => "Peer file share failed",
+        ("load_skill", true) => "Loaded skill",
+        ("load_skill", false) => "Skill load failed",
         (_, true) => "Tool completed",
         (_, false) => "Tool failed",
     };
@@ -7672,6 +8358,8 @@ fn handle_builtin(
         BuiltInCommand::Reserved(command) => {
             if command == "/skill" || command.starts_with("/skill ") {
                 handle_skill_command(&command, cwd, writer)?;
+            } else if command == "/research" || command.starts_with("/research ") {
+                research::handle_slash(&command, cwd, writer)?;
             } else {
                 show_reserved(&command, cwd, agent_runtime, writer)?;
             }
@@ -7734,6 +8422,7 @@ const HELP_GROUPS: &[(&str, &[&str])] = &[
             "/compact",
             "/review",
             "/jobs",
+            "/research",
             "/background",
             "/pause",
             "/resume",
@@ -7769,7 +8458,14 @@ const HELP_GROUPS: &[(&str, &[&str])] = &[
     ),
     (
         "ACCOUNT & SYSTEM",
-        &["/auth", "/connectors", "/mcp", "/config", "/doctor"],
+        &[
+            "/auth",
+            "/connectors",
+            "/mcp",
+            "/discord",
+            "/config",
+            "/doctor",
+        ],
     ),
 ];
 
@@ -7871,34 +8567,48 @@ fn show_context(runtime: Option<&AgentRuntime>, cwd: &Path, writer: &mut dyn Wri
 
 fn show_skills(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
     let config = read_agent_config(cwd)?;
-    writeln!(writer, "◆ Agent skills")?;
-    for skill in &config.skills {
+    let found = skill_discovery::discover(&config, cwd, skill_discovery::home_dir().as_deref());
+    skill_discovery::write_listing(&found, config.skill_discovery.auto_discover, writer)?;
+    for skill in config.skills.iter().filter(|skill| !skill.enabled) {
         writeln!(
             writer,
-            "  {}  {}",
-            if skill.enabled {
-                "● loaded  "
-            } else {
-                "○ unloaded"
-            },
-            skill.id
+            "  ○ unloaded  {} · `/skills load {}` turns it on",
+            skill.id, skill.id
         )?;
-    }
-    for skill in bundled_skills::ALL
-        .iter()
-        .filter(|bundled| !config.skills.iter().any(|skill| skill.id == bundled.id))
-    {
-        writeln!(writer, "  ◌ bundled  {} · {}", skill.id, skill.description)?;
     }
     writeln!(
         writer,
-        "  `/skill search|inspect|install|enable|disable|run|remove|doctor`"
+        "  `/skills show <name>` prints a skill · `/skill search|inspect|install|enable|disable|run|remove|doctor`"
     )?;
     writeln!(
         writer,
         "  Legacy local registration remains under `/skills`."
     )?;
     Ok(())
+}
+
+/// `/skills <action>`: show a skill, or the legacy local registration.
+fn handle_skills_command(command: &str, cwd: &Path, writer: &mut dyn Write) -> Result<()> {
+    let action = command.split_whitespace().nth(1).unwrap_or_default();
+    match action {
+        "show" => {
+            let name = command
+                .split_whitespace()
+                .nth(2)
+                .context("usage: /skills show <name>")?;
+            let config = read_agent_config(cwd)?;
+            let home = skill_discovery::home_dir();
+            let found = skill_discovery::discover(&config, cwd, home.as_deref());
+            skill_discovery::write_skill(&found, name, writer)
+        }
+        "load" => set_skill_enabled(command, cwd, true, writer),
+        "unload" => set_skill_enabled(command, cwd, false, writer),
+        "add" => register_local_skill(command, cwd, writer),
+        "remove" => unregister_local_skill(command, cwd, writer),
+        _ => Err(anyhow!(
+            "usage: /skills [show <name> | add <id> <path> | load <id> | unload <id> | remove <id>]"
+        )),
+    }
 }
 
 fn handle_skill_command(command: &str, cwd: &Path, writer: &mut dyn Write) -> Result<()> {
@@ -8079,10 +8789,7 @@ fn verify_discovery_index_payload(
 }
 
 fn discovery_cache_root() -> Result<PathBuf> {
-    Ok(BaseDirs::new()
-        .context("home directory is unavailable")?
-        .home_dir()
-        .join(".crumb/marketplace/discovery"))
+    hosted::user_crumb_path("marketplace/discovery")
 }
 
 fn cache_discovery_index(index_bytes: &[u8], bundle: &[u8]) -> Result<()> {
@@ -8494,18 +9201,7 @@ fn show_reserved(
         command if command == "/permissions" || command.starts_with("/permissions ") => {
             configure_permissions(command, cwd, writer)?;
         }
-        command if command == "/skills load" || command.starts_with("/skills load ") => {
-            set_skill_enabled(command, cwd, true, writer)?;
-        }
-        command if command == "/skills unload" || command.starts_with("/skills unload ") => {
-            set_skill_enabled(command, cwd, false, writer)?;
-        }
-        command if command == "/skills add" || command.starts_with("/skills add ") => {
-            register_local_skill(command, cwd, writer)?;
-        }
-        command if command == "/skills remove" || command.starts_with("/skills remove ") => {
-            unregister_local_skill(command, cwd, writer)?;
-        }
+        command if command.starts_with("/skills ") => handle_skills_command(command, cwd, writer)?,
         command if command == "/config provider" || command.starts_with("/config provider ") => {
             configure_provider(command, cwd, writer)?;
         }
@@ -8990,7 +9686,7 @@ fn render_peer_turn_activity(
         HarnessActivity::ToolStarted { name, .. } => {
             (format!("{remote} · {name}"), PeerActivityState::Exchanging)
         }
-        HarnessActivity::ToolFinished { name, success } => {
+        HarnessActivity::ToolFinished { name, success, .. } => {
             let result = if success { "completed" } else { "failed" };
             (
                 format!("{remote} · {name} {result}"),
@@ -9410,6 +10106,7 @@ fn set_native_harness(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
 
 fn show_agent_tools(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
     let config = read_agent_config(cwd)?;
+    let discord = discord_api().is_configured();
     writeln!(writer, "◆ Agent tools")?;
     for (name, risk, available) in [
         ("current_time", "local time", true),
@@ -9429,6 +10126,11 @@ fn show_agent_tools(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
         ("github_issue", "network", true),
         ("github", "network", true),
         ("github_write", "posts as you · always asks", true),
+        ("discord_read_channel", "network", discord),
+        ("discord_thread", "network", discord),
+        ("discord_search", "network", discord),
+        ("discord_list_channels", "network", discord),
+        ("discord_post", "posts as your bot · always asks", discord),
         (
             "web_search",
             "network",
@@ -9443,7 +10145,16 @@ fn show_agent_tools(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
             configured_pollinations_runtime_key(&config).is_some(),
         ),
         ("ask_user", "asks you", true),
+        (
+            skill_discovery::LOAD_SKILL,
+            "reads a skill",
+            config.skill_discovery.auto_discover,
+        ),
     ] {
+        // Discord tools appear once the user's bot is set up.
+        if !available && name.starts_with("discord_") {
+            continue;
+        }
         let explicitly_granted = matches!(
             name,
             "current_time"
@@ -9454,18 +10165,20 @@ fn show_agent_tools(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
                 | "update_tasks"
                 | "check_background"
                 | "ask_user"
+                | "load_skill"
         ) || config.permissions.allow_network_tools.contains(name)
             || config.permissions.allow_workspace_tools.contains(name)
             || config.permissions.allow_execution_tools.contains(name);
-        let (marker, policy) = if name == crumb_tools::GITHUB_WRITE {
-            ("○", "")
-        } else if explicitly_granted || config.permissions.mode == ApprovalMode::FullAccess {
-            ("●", "")
-        } else if config.permissions.mode == ApprovalMode::SensitiveOnly {
-            ("◐", " · asks if sensitive")
-        } else {
-            ("○", "")
-        };
+        let (marker, policy) =
+            if name == crumb_tools::GITHUB_WRITE || name == crumb_tools::DISCORD_POST {
+                ("○", "")
+            } else if explicitly_granted || config.permissions.mode == ApprovalMode::FullAccess {
+                ("●", "")
+            } else if config.permissions.mode == ApprovalMode::SensitiveOnly {
+                ("◐", " · asks if sensitive")
+            } else {
+                ("○", "")
+            };
         writeln!(
             writer,
             "  {marker} {name:<18} {risk}{policy}{}",
@@ -9492,9 +10205,13 @@ fn configure_permissions(command: &str, cwd: &Path, writer: &mut dyn Write) -> R
         grant_all_permissions(cwd, writer)?;
         return Ok(());
     }
+    if let Some(("network", network)) = arguments.split_first().map(|(first, rest)| (*first, rest))
+    {
+        return network_permissions::configure(network, cwd, writer);
+    }
     let [action, tool] = arguments.as_slice() else {
         bail!(
-            "usage: /permissions [always-ask|sensitive|full-access|allow-network|deny-network|allow-workspace|deny-workspace|allow-execution|deny-execution <tool>]"
+            "usage: /permissions [always-ask|sensitive|full-access|allow-network|deny-network|allow-workspace|deny-workspace|allow-execution|deny-execution <tool>|network …]"
         );
     };
     let (scope, allow) = match *action {
@@ -9658,6 +10375,7 @@ fn show_permissions(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
         )?;
     }
     writeln!(writer, "  dirs       {}", add_dir::permissions_row(&config))?;
+    network_permissions::write_status(&config, writer)?;
     writeln!(
         writer,
         "  secrets    token variables (*_TOKEN, *_API_KEY, …) are never passed to agent commands"
@@ -11021,7 +11739,12 @@ where
         |config| {
             bundled_skills::apply_defaults(config);
             apply_builtin_model_packs(config);
-            mutate(config)
+            // `chat/` is offered while editing, so `/model use chat/<id>`
+            // works, but it is never written to the file.
+            let chat = chat_elixpo::apply_provider(config);
+            mutate(config)?;
+            chat_elixpo::strip_provider(config, chat);
+            Ok(())
         },
     )
 }
@@ -11203,6 +11926,9 @@ fn show_job_list(store: &JobStore, writer: &mut dyn Write) -> Result<()> {
     writeln!(writer, "◆ Local agent jobs")?;
     if jobs.is_empty() {
         writeln!(writer, "  No jobs configured")?;
+    }
+    if let Some(line) = discord::shell::jobs_line() {
+        writeln!(writer, "  {line}")?;
     }
     for job in jobs.into_iter().take(20) {
         writeln!(
@@ -11531,6 +12257,10 @@ fn show_sessions(
                 if archived { "archived" } else { "restored" }
             )?;
         }
+        ["vscode"] | ["vscode", _] => {
+            let active = runtime.as_ref().and_then(AgentRuntime::active_session_id);
+            session_teleport::open_in_vscode(cwd, arguments.get(1).copied().or(active), writer)?;
+        }
         ["export", id] => {
             let export = export_session(&root, id)?;
             serde_json::to_writer_pretty(&mut *writer, &export)?;
@@ -11545,7 +12275,7 @@ fn show_sessions(
         }
         _ => writeln!(
             writer,
-            "usage: /session [list | inspect <id> | resume <id> | search <query> | rename <id> <label> | archive <id> | restore <id> | export <id> | delete <id>]"
+            "usage: /session [list | inspect <id> | resume <id> | search <query> | rename <id> <label> | archive <id> | restore <id> | export <id> | vscode [id] | delete <id>]"
         )?,
     }
     Ok(())
@@ -11670,13 +12400,24 @@ fn show_models(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
                     .as_deref()
                     .or(config.reasoning_effort.as_deref())
                     .map_or(String::new(), |effort| format!(" · effort {effort}"));
+                let local = config
+                    .providers
+                    .get(&route.provider)
+                    .is_some_and(|provider| {
+                        local_models::is_local_provider(&route.provider, provider)
+                    });
                 writeln!(
                     writer,
-                    "  {marker} {:<13} {}/{}{}",
+                    "  {marker} {:<13} {}/{}{}{}",
                     modality_name(*modality),
                     route.provider,
                     route.model,
-                    effort
+                    effort,
+                    if local {
+                        format!(" · {}", local_models::LOCAL_LABEL)
+                    } else {
+                        String::new()
+                    }
                 )?;
             }
         }
@@ -11686,15 +12427,25 @@ fn show_models(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
     for (provider_id, provider) in &config.providers {
         writeln!(
             writer,
-            "  {provider_id:<18} {} models{}",
+            "  {provider_id:<18} {} models{}{}",
             provider.models.len(),
-            if provider.models.is_empty() {
+            if local_models::is_local_provider(provider_id, provider) {
+                format!(" · local · {}", local_models::LOCAL_LABEL)
+            } else {
+                String::new()
+            },
+            if provider_id == chat_elixpo::PROVIDER_ID && !provider.models.is_empty() {
+                " · chat.elixpo plan, remote (connected) · refresh with `crumb chat models`"
+                    .to_owned()
+            } else if provider.models.is_empty() {
                 format!(" · run `/config provider discover {provider_id}`")
             } else {
                 String::new()
             }
         )?;
     }
+    // Asked for, so a short local probe is fine here; never at startup.
+    local_models::write_local_servers(&config, writer)?;
     Ok(())
 }
 
@@ -11910,7 +12661,7 @@ fn configure_plugin(command: &str, cwd: &Path, writer: &mut dyn Write) -> Result
 const MAX_PROFILE_IMPORT_BYTES: u64 = 64 * 1024;
 
 fn show_profile(command: &str, cwd: &Path, writer: &mut dyn Write) -> Result<()> {
-    let store = ProfileStore::discover()?;
+    let store = hosted::profile_store()?;
     let (_, project_root) = agent_config_location(cwd);
     let selection = ProfileSelectionStore::for_project(&project_root);
     show_profile_with_stores(command, cwd, &store, &selection, writer)
@@ -12621,401 +13372,15 @@ const fn confidence_name(confidence: EdgeConfidence) -> &'static str {
     }
 }
 
+/// `/memory …` outside the review panel. Every form works on the unified
+/// store; the old `MEMORY.md` files are only read, by the one-time
+/// migration that runs before the first memory command.
 fn show_memory(command: &str, cwd: &Path, writer: &mut dyn Write) -> Result<()> {
-    let (_, project_root) = agent_config_location(cwd);
-    let memory = MemorySet::discover(&project_root)?;
-    match command {
-        "/memory" | "/memory status" => show_memory_status(&memory, writer),
-        "/memory show" => {
-            show_memory_store(&memory.project, writer)?;
-            show_memory_store(&memory.user, writer)
-        }
-        command if command.starts_with("/memory show ") => {
-            let store = select_memory_store(&memory, command.trim_start_matches("/memory show "))?;
-            show_memory_store(store, writer)
-        }
-        command if command.starts_with("/memory inspect ") => {
-            inspect_memory(&memory, command, writer)
-        }
-        command if command.starts_with("/memory search ") => {
-            search_memory(&memory, command, writer)
-        }
-        "/memory conflicts" => show_memory_conflicts(&memory, writer),
-        command if command.starts_with("/memory resolve keep ") => {
-            resolve_memory_keep(&memory, command, writer)
-        }
-        command if command.starts_with("/memory resolve merge ") => {
-            resolve_memory_merge(&memory, command, writer)
-        }
-        "/memory repair" | "/memory repair check" => check_memory_repair(&memory, writer),
-        command if command.starts_with("/memory remember ") => {
-            let (store, entry) = parse_memory_entry(&memory, command, "/memory remember ")?;
-            let added = store.remember_approved(entry)?;
-            writeln!(
-                writer,
-                "◆ {} memory · {}",
-                memory_scope_name(store.scope()),
-                if added {
-                    "remembered"
-                } else {
-                    "already present"
-                }
-            )?;
-            writeln!(
-                writer,
-                "  Stored only after this explicit command · secrets rejected"
-            )?;
-            Ok(())
-        }
-        command if command.starts_with("/memory forget ") => {
-            forget_memory(&memory, command, writer)
-        }
-        command if command.starts_with("/memory tag ") => {
-            update_memory_tag(&memory, command, false, writer)
-        }
-        command if command.starts_with("/memory untag ") => {
-            update_memory_tag(&memory, command, true, writer)
-        }
-        command if command.starts_with("/memory replace ") => {
-            replace_memory(&memory, command, writer)
-        }
-        command if command.starts_with("/memory compact ") => {
-            let scope = command.trim_start_matches("/memory compact ").trim();
-            let store = select_memory_store(&memory, scope)?;
-            let removed = store.compact_approved()?;
-            writeln!(
-                writer,
-                "◆ {} memory · compacted · {removed} duplicate entries removed",
-                memory_scope_name(store.scope())
-            )?;
-            Ok(())
-        }
-        _ => Err(anyhow!(
-            "usage: /memory [status | show [project|user] | inspect <scope> <id> | search <query> | conflicts | resolve keep <topic> <id> | resolve merge <topic> <scope> <text> | repair | remember <scope> <text> | tag|untag <scope> <id> <tag> | replace <scope> <id> <text> | forget <scope> <id|index> | compact <scope>]"
-        )),
+    let place = memory_migration::MemoryPlace::discover(cwd)?;
+    if let Some(notice) = memory_migration::migrate_for_command(&place) {
+        writeln!(writer, "◇ {notice}")?;
     }
-}
-
-fn inspect_memory(memory: &MemorySet, command: &str, writer: &mut dyn Write) -> Result<()> {
-    let (scope, id) = parse_memory_arguments(command, "/memory inspect ")?;
-    let record = select_memory_store(memory, scope)?
-        .record(id)?
-        .with_context(|| format!("memory record `{id}` was not found"))?;
-    show_memory_record(&record, writer)
-}
-
-fn search_memory(memory: &MemorySet, command: &str, writer: &mut dyn Write) -> Result<()> {
-    let query = command.trim_start_matches("/memory search ").trim();
-    let matches = memory.search(query, 20)?;
-    writeln!(writer, "◆ Memory search · {query}")?;
-    if matches.is_empty() {
-        writeln!(writer, "  No matching approved memory")?;
-    }
-    for candidate in matches {
-        writeln!(
-            writer,
-            "  {} [{}] · {} hit(s) · {}",
-            candidate.record.id,
-            memory_scope_name(candidate.record.scope),
-            candidate.lexical_hits,
-            candidate.record.content
-        )?;
-    }
-    Ok(())
-}
-
-fn forget_memory(memory: &MemorySet, command: &str, writer: &mut dyn Write) -> Result<()> {
-    let (scope, target) = parse_memory_arguments(command, "/memory forget ")?;
-    let store = select_memory_store(memory, scope)?;
-    if target.starts_with("mem_") {
-        store.forget_approved_id(target)?;
-    } else {
-        let index = target
-            .parse::<usize>()
-            .context("memory target must be a stable ID or positive display index")?;
-        store.forget_approved(index)?;
-    }
-    writeln!(
-        writer,
-        "◆ {} memory · forgot {target}",
-        memory_scope_name(store.scope()),
-    )?;
-    Ok(())
-}
-
-fn update_memory_tag(
-    memory: &MemorySet,
-    command: &str,
-    remove: bool,
-    writer: &mut dyn Write,
-) -> Result<()> {
-    let prefix = if remove {
-        "/memory untag "
-    } else {
-        "/memory tag "
-    };
-    let (store, id, tag) = parse_memory_record_value(memory, command, prefix)?;
-    let changed = if remove {
-        store.untag_approved(id, tag)?
-    } else {
-        store.tag_approved(id, tag)?
-    };
-    let status = match (remove, changed) {
-        (true, true) => "removed",
-        (true, false) => "was not present",
-        (false, true) => "added",
-        (false, false) => "already present",
-    };
-    writeln!(
-        writer,
-        "◆ {} memory · tag `{tag}` {status}",
-        memory_scope_name(store.scope())
-    )?;
-    Ok(())
-}
-
-fn replace_memory(memory: &MemorySet, command: &str, writer: &mut dyn Write) -> Result<()> {
-    let (store, id, entry) = parse_memory_record_value(memory, command, "/memory replace ")?;
-    let replacement = store.replace_approved(id, entry)?;
-    writeln!(
-        writer,
-        "◆ {} memory · {} replaces {id}",
-        memory_scope_name(store.scope()),
-        replacement.id
-    )?;
-    Ok(())
-}
-
-fn resolve_memory_keep(memory: &MemorySet, command: &str, writer: &mut dyn Write) -> Result<()> {
-    let arguments = command.trim_start_matches("/memory resolve keep ").trim();
-    let (topic, id) = split_memory_value(arguments, "conflict topic and stable ID")?;
-    let resolution = memory.resolve_keep(topic, id)?;
-    writeln!(
-        writer,
-        "◆ Memory conflict `{}` · kept {} · retired {} source(s)",
-        resolution.topic,
-        resolution.resolution_id,
-        resolution.retired_ids.len()
-    )?;
-    Ok(())
-}
-
-fn resolve_memory_merge(memory: &MemorySet, command: &str, writer: &mut dyn Write) -> Result<()> {
-    let arguments = command.trim_start_matches("/memory resolve merge ").trim();
-    let (topic, remaining) = split_memory_value(arguments, "conflict topic, scope, and text")?;
-    let (scope, content) = split_memory_value(remaining, "scope and merged text")?;
-    let scope = select_memory_store(memory, scope)?.scope();
-    let resolution = memory.resolve_merge(topic, scope, content)?;
-    writeln!(
-        writer,
-        "◆ Memory conflict `{}` · merged as {} · retired {} source(s)",
-        resolution.topic,
-        resolution.resolution_id,
-        resolution.retired_ids.len()
-    )?;
-    Ok(())
-}
-
-fn check_memory_repair(memory: &MemorySet, writer: &mut dyn Write) -> Result<()> {
-    let status = memory.repair_check()?;
-    writeln!(writer, "◆ Memory repair check · valid")?;
-    writeln!(
-        writer,
-        "  project  {} records · legacy backup {}",
-        status.project_records,
-        if status.project_legacy_backup {
-            "available"
-        } else {
-            "none"
-        }
-    )?;
-    writeln!(
-        writer,
-        "  user     {} records · legacy backup {}",
-        status.user_records,
-        if status.user_legacy_backup {
-            "available"
-        } else {
-            "none"
-        }
-    )?;
-    Ok(())
-}
-
-fn split_memory_value<'a>(value: &'a str, expected: &str) -> Result<(&'a str, &'a str)> {
-    let boundary = value
-        .find(char::is_whitespace)
-        .with_context(|| format!("memory command requires {expected}"))?;
-    let (first, remaining) = value.split_at(boundary);
-    let remaining = remaining.trim();
-    if first.is_empty() || remaining.is_empty() {
-        bail!("memory command requires {expected}");
-    }
-    Ok((first, remaining))
-}
-
-fn show_memory_status(memory: &MemorySet, writer: &mut dyn Write) -> Result<()> {
-    writeln!(writer, "◆ Approved memory")?;
-    for store in [&memory.project, &memory.user] {
-        let status = store.status()?;
-        writeln!(
-            writer,
-            "  {:<8} {:>3} entries · {:>5} bytes · {}",
-            memory_scope_name(store.scope()),
-            status.entries,
-            status.bytes,
-            store.path().display()
-        )?;
-    }
-    writeln!(
-        writer,
-        "  Models can read approved entries but cannot persist them."
-    )?;
-    Ok(())
-}
-
-fn show_memory_store(store: &MemoryStore, writer: &mut dyn Write) -> Result<()> {
-    writeln!(writer, "◆ {} memory", memory_scope_name(store.scope()))?;
-    let records = store.records()?;
-    if records.is_empty() {
-        writeln!(writer, "  No approved entries")?;
-    }
-    for (index, record) in records.iter().enumerate() {
-        let state = record
-            .supersedes
-            .as_deref()
-            .map_or(String::new(), |id| format!(" · replaces {id}"));
-        writeln!(
-            writer,
-            "  {}. {} · {}{state}",
-            index + 1,
-            record.id,
-            record.content
-        )?;
-        if !record.tags.is_empty() {
-            writeln!(writer, "     tags: {}", record.tags.join(", "))?;
-        }
-    }
-    Ok(())
-}
-
-fn show_memory_record(record: &MemoryRecord, writer: &mut dyn Write) -> Result<()> {
-    let provenance = match &record.provenance {
-        MemoryProvenance::Manual => "manual".to_owned(),
-        MemoryProvenance::LegacyMigration { source, index } => {
-            format!("legacy migration · {source} entry {index}")
-        }
-    };
-    writeln!(writer, "◆ Memory record · {}", record.id)?;
-    writeln!(writer, "  scope       {}", memory_scope_name(record.scope))?;
-    writeln!(writer, "  source      {provenance}")?;
-    writeln!(writer, "  created     {} ms", record.created_at_unix_ms)?;
-    writeln!(writer, "  updated     {} ms", record.updated_at_unix_ms)?;
-    writeln!(
-        writer,
-        "  tags        {}",
-        if record.tags.is_empty() {
-            "none".to_owned()
-        } else {
-            record.tags.join(", ")
-        }
-    )?;
-    writeln!(
-        writer,
-        "  supersedes  {}",
-        record.supersedes.as_deref().unwrap_or("none")
-    )?;
-    match &record.retirement {
-        Some(MemoryRetirement::ConflictResolution {
-            topic,
-            resolution_id,
-            at_unix_ms,
-        }) => writeln!(
-            writer,
-            "  retired     conflict `{topic}` → {resolution_id} at {at_unix_ms} ms"
-        )?,
-        None => writeln!(writer, "  retired     no")?,
-    }
-    writeln!(writer, "  content     {}", record.content)?;
-    Ok(())
-}
-
-fn show_memory_conflicts(memory: &MemorySet, writer: &mut dyn Write) -> Result<()> {
-    let conflicts = memory.conflicts()?;
-    writeln!(writer, "◆ Memory conflicts")?;
-    if conflicts.is_empty() {
-        writeln!(writer, "  No unresolved conflicts")?;
-    }
-    for conflict in conflicts {
-        writeln!(
-            writer,
-            "  {} · {}",
-            conflict.topic,
-            conflict.record_ids.join(", ")
-        )?;
-    }
-    writeln!(
-        writer,
-        "  Inspect IDs, then use replace, tag, untag, or forget explicitly."
-    )?;
-    Ok(())
-}
-
-fn parse_memory_entry<'a>(
-    memory: &'a MemorySet,
-    command: &'a str,
-    prefix: &str,
-) -> Result<(&'a MemoryStore, &'a str)> {
-    let (scope, entry) = parse_memory_arguments(command, prefix)?;
-    Ok((select_memory_store(memory, scope)?, entry))
-}
-
-fn parse_memory_record_value<'a>(
-    memory: &'a MemorySet,
-    command: &'a str,
-    prefix: &str,
-) -> Result<(&'a MemoryStore, &'a str, &'a str)> {
-    let (scope, remaining) = parse_memory_arguments(command, prefix)?;
-    let boundary = remaining
-        .find(char::is_whitespace)
-        .context("memory command requires a stable ID and value")?;
-    let (id, value) = remaining.split_at(boundary);
-    let value = value.trim();
-    if !id.starts_with("mem_") || value.is_empty() {
-        bail!("memory command requires a stable ID and value");
-    }
-    Ok((select_memory_store(memory, scope)?, id, value))
-}
-
-fn parse_memory_arguments<'a>(command: &'a str, prefix: &str) -> Result<(&'a str, &'a str)> {
-    let arguments = command
-        .strip_prefix(prefix)
-        .context("invalid memory command")?
-        .trim();
-    let boundary = arguments
-        .find(char::is_whitespace)
-        .context("memory command requires a scope and value")?;
-    let (scope, value) = arguments.split_at(boundary);
-    let value = value.trim();
-    if value.is_empty() {
-        bail!("memory command value cannot be empty");
-    }
-    Ok((scope, value))
-}
-
-fn select_memory_store<'a>(memory: &'a MemorySet, scope: &str) -> Result<&'a MemoryStore> {
-    match scope.trim() {
-        "project" => Ok(&memory.project),
-        "user" => Ok(&memory.user),
-        _ => Err(anyhow!("memory scope must be `project` or `user`")),
-    }
-}
-
-const fn memory_scope_name(scope: MemoryScope) -> &'static str {
-    match scope {
-        MemoryScope::Project => "project",
-        MemoryScope::User => "user",
-    }
+    memory_commands::run(command, &place, writer)
 }
 
 fn show_marketplace(command: &str, cwd: &Path, writer: &mut dyn Write) -> Result<()> {
@@ -13169,10 +13534,7 @@ fn show_marketplace_catalog(command: &str, cwd: &Path, writer: &mut dyn Write) -
 }
 
 fn remote_marketplace_cache() -> Result<RemoteCatalogCache> {
-    let root = BaseDirs::new()
-        .context("home directory is unavailable")?
-        .home_dir()
-        .join(".crumb/marketplace/catalogs");
+    let root = hosted::user_crumb_path("marketplace/catalogs")?;
     Ok(RemoteCatalogCache::new(root))
 }
 
@@ -13590,10 +13952,7 @@ fn marketplace_install_store(
 ) -> Result<InstallationStore> {
     let root = match scope {
         InstallScope::Project => project_root.join(".crumb/marketplace"),
-        InstallScope::User => BaseDirs::new()
-            .context("home directory is unavailable")?
-            .home_dir()
-            .join(".crumb/marketplace"),
+        InstallScope::User => hosted::user_crumb_path("marketplace")?,
     };
     Ok(InstallationStore::new(root))
 }
@@ -14344,6 +14703,10 @@ fn pollinations_environment_key() -> Option<String> {
 /// `/auth login` connection. The default agent config names no credential, so
 /// this is the lookup every built-in pack uses.
 fn pollinations_runtime_key() -> Option<String> {
+    // Hosted mode without a trusted workspace uses only the launcher's key.
+    if hosted::providers_locked() {
+        return None;
+    }
     pollinations_environment_key()
         .or_else(harness_runtime_key)
         .or_else(|| {
@@ -16013,7 +16376,7 @@ impl Prompt for CrumbPrompt {
         let input_rows = self.composer_input_rows.load(Ordering::Relaxed);
         let mut prompt = aligned_composer_prompt(
             &self.rendered,
-            &vim_mode::decorate_status(&self.right),
+            &discord::shell::decorate_status(&vim_mode::decorate_status(&self.right)),
             columns,
             rows,
             input_rows,
@@ -16045,7 +16408,10 @@ impl Prompt for CrumbPrompt {
         if self.anchor_to_composer {
             Cow::Borrowed("")
         } else {
-            vim_mode::decorate_status(&self.right)
+            Cow::Owned(
+                discord::shell::decorate_status(&vim_mode::decorate_status(&self.right))
+                    .into_owned(),
+            )
         }
     }
 
@@ -16144,6 +16510,21 @@ fn active_pack_label(config: &AgentConfig) -> &str {
         .map_or("Custom", |pack| pack.label.as_str())
 }
 
+/// The model shown in the footer: the pack's name, or for a model on this
+/// machine its id and the local label. Connected providers are never shown
+/// as local.
+fn footer_model_label(config: &AgentConfig, route: &ModelRoute) -> String {
+    let local = config
+        .providers
+        .get(&route.provider)
+        .is_some_and(|provider| local_models::is_local_provider(&route.provider, provider));
+    if local {
+        format!("{} · {}", route.model, local_models::LOCAL_LABEL)
+    } else {
+        active_pack_label(config).to_owned()
+    }
+}
+
 pub(crate) fn selected_text_route(config: &AgentConfig) -> Option<&ModelRoute> {
     config
         .active_model_pack
@@ -16170,7 +16551,7 @@ fn selected_profile_id(cwd: &Path) -> Option<String> {
         .load()
         .ok()?
         .profile_id?;
-    ProfileStore::discover().ok()?.load(&selection).ok()?;
+    hosted::profile_store().ok()?.load(&selection).ok()?;
     Some(selection)
 }
 
@@ -17169,7 +17550,6 @@ mod tests {
     };
     use crumb_harness_dsh::HarnessActivity;
     use crumb_marketplace::UpdateStatus;
-    use crumb_memory::{MemoryScope, MemorySet, MemoryStore};
     use crumb_profile::{ProfileSelectionStore, ProfileStore};
 
     use super::ExecCommand;
@@ -17197,15 +17577,15 @@ mod tests {
         openrouter_preset, parse_acp_command, parse_cli_skill_run, parse_credential_reference,
         parse_exec_request, parse_interactive_skill_run, parse_paused_submission,
         parse_provider_header, parse_resume_session_argument, read_agent_config,
-        read_bounded_response, register_local_skill, render_skill_discovery_search,
-        resolve_memory_keep, sandbox_status, sanitize_completion_menu_body,
-        sanitize_transcript_output, select_discovery_skill, select_text_model, selecting_text,
-        set_skill_enabled, shell_blast_radius, shell_tool_config, should_auto_enable_rtk,
-        show_graph, show_instance, show_marketplace, show_memory, show_profile_with_stores,
-        status_tone_for_output, stream_event, strip_ansi_sequences, suggestion_width,
-        transcript_activity_row, unregister_local_skill, validate_marketplace_path,
-        validate_marketplace_response, visible_tool_activity, workspace_read_host,
-        write_block_with_line_break, write_bounded_response_delta_for_width, write_stream_event,
+        read_bounded_response, register_local_skill, render_skill_discovery_search, sandbox_status,
+        sanitize_completion_menu_body, sanitize_transcript_output, select_discovery_skill,
+        select_text_model, selecting_text, set_skill_enabled, shell_blast_radius,
+        shell_tool_config, should_auto_enable_rtk, show_graph, show_instance, show_marketplace,
+        show_profile_with_stores, status_tone_for_output, stream_event, strip_ansi_sequences,
+        suggestion_width, transcript_activity_row, unregister_local_skill,
+        validate_marketplace_path, validate_marketplace_response, visible_tool_activity,
+        workspace_read_host, write_block_with_line_break, write_bounded_response_delta_for_width,
+        write_stream_event,
     };
     use super::{
         POLLINATIONS_CONNECTORS_ID, POLLINATIONS_CONNECTORS_SETUP, POLLINATIONS_CONNECTORS_URL,
@@ -17268,11 +17648,24 @@ mod tests {
             "crumb exec",
             "crumb skill",
             "crumb auth",
+            "crumb chat login",
             "crumb acp",
             "crumb mcp serve",
+            "crumb memory serve",
+            "crumb memory export",
+            "crumb memory migrate",
+            "crumb memory import",
+            "crumb provider add",
+            "crumb connectors detect",
             "crumb review export",
+            "crumb session export",
+            "crumb session import",
+            "crumb session open --vscode",
+            "--teleport",
             "crumb completions",
             "crumb jobs",
+            "crumb research",
+            "crumb discord",
             "--version",
             "--resume",
         ] {
@@ -17309,6 +17702,8 @@ mod tests {
         );
         assert_eq!(error(&["review"]), "usage: crumb review export <id|all>");
         assert_eq!(error(&["mcp"]), super::mcp_command::USAGE);
+        assert_eq!(error(&["memory"]), super::memory_command::USAGE);
+        assert_eq!(error(&["discord"]), super::discord::command::USAGE);
         assert_eq!(
             error(&["--resume", "a", "b"]),
             "usage: crumb --resume <session-id>"
@@ -17349,6 +17744,7 @@ mod tests {
             name: "run_command".to_owned(),
             bytes: Some(42),
             content: Some("TOKEN=secret".to_owned()),
+            id: None,
         });
         assert_eq!(
             output,
@@ -17396,6 +17792,8 @@ mod tests {
                 resume: None,
                 model: None,
                 approvals: None,
+                max_steps: None,
+                hosting: crate::exec_hosted::ExecHosting::default(),
                 request: text.to_owned(),
             }))
         };
@@ -17424,6 +17822,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn exec_arguments_support_plain_json_and_flag_like_requests() {
         fn parse(arguments: &[&str]) -> anyhow::Result<Option<ExecRequest>> {
             Ok(match parse_command(arguments)? {
@@ -17438,6 +17837,8 @@ mod tests {
                 resume: resume.map(str::to_owned),
                 model: model.map(|(provider, name)| (provider.to_owned(), name.to_owned())),
                 approvals: None,
+                max_steps: None,
+                hosting: crate::exec_hosted::ExecHosting::default(),
                 request: text.to_owned(),
             })
         };
@@ -17493,6 +17894,13 @@ mod tests {
         assert_eq!(full.approvals, Some(ApprovalMode::FullAccess));
         assert!(parse(&["exec", "--approvals", "yolo", "task"]).is_err());
 
+        let bounded = parse(&["exec", "--max-steps", "12", "task"])
+            .unwrap()
+            .expect("exec action");
+        assert_eq!(bounded.max_steps, Some(12));
+        assert!(parse(&["exec", "--max-steps", "0", "task"]).is_err());
+        assert!(parse(&["exec", "--max-steps=many", "task"]).is_err());
+
         // `--option=value` sets the option instead of starting the request.
         let inline = parse(&[
             "exec",
@@ -17532,6 +17940,8 @@ mod tests {
             resume: None,
             model: model.map(|(provider, name)| (provider.to_owned(), name.to_owned())),
             approvals,
+            max_steps: None,
+            hosting: crate::exec_hosted::ExecHosting::default(),
             request: "task".to_owned(),
         };
         let env = |name: &str| match name {
@@ -19374,110 +19784,6 @@ mod tests {
         assert!(output.contains("Profile renamed · reviewer → maintainer"));
         assert_eq!(profiles.list().expect("profile list"), Vec::<String>::new());
         std::fs::remove_dir_all(root).expect("temporary profiles can be removed");
-    }
-
-    #[test]
-    fn project_memory_requires_an_explicit_command_and_is_visible() {
-        let suffix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("system clock is valid")
-            .as_nanos();
-        let workspace = std::env::temp_dir().join(format!("crumb-memory-cli-{suffix}"));
-        std::fs::create_dir_all(&workspace).expect("workspace can be created");
-        let mut output = Vec::new();
-
-        show_memory(
-            "/memory remember project Run the workspace merge gate",
-            &workspace,
-            &mut output,
-        )
-        .expect("explicit memory command should persist");
-        show_memory("/memory show project", &workspace, &mut output)
-            .expect("project memory should render");
-
-        let output = String::from_utf8(output).expect("memory output is UTF-8");
-        assert!(output.contains("Run the workspace merge gate"));
-        assert!(workspace.join(".crumb/MEMORY.md").is_file());
-        std::fs::remove_dir_all(workspace).expect("temporary workspace can be removed");
-    }
-
-    #[test]
-    fn memory_commands_inspect_tag_and_replace_by_stable_id() {
-        let suffix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("system clock is valid")
-            .as_nanos();
-        let workspace = std::env::temp_dir().join(format!("crumb-memory-manage-{suffix}"));
-        std::fs::create_dir_all(&workspace).expect("workspace can be created");
-        let mut output = Vec::new();
-        show_memory(
-            "/memory remember project Use tabs for indentation",
-            &workspace,
-            &mut output,
-        )
-        .expect("memory is stored");
-        let store = MemoryStore::new(workspace.join(".crumb/MEMORY.md"), MemoryScope::Project);
-        let id = store.records().expect("records")[0].id.clone();
-
-        for command in [
-            format!("/memory tag project {id} conflict:indentation"),
-            format!("/memory inspect project {id}"),
-            format!("/memory replace project {id} Use four spaces for indentation"),
-        ] {
-            show_memory(&command, &workspace, &mut output).expect("memory command succeeds");
-        }
-
-        let output = String::from_utf8(output).expect("memory output is UTF-8");
-        assert!(output.contains(&id));
-        assert!(output.contains("conflict:indentation"));
-        let records = store.records().expect("replacement records");
-        assert_eq!(records.len(), 2);
-        assert!(
-            records
-                .iter()
-                .any(|record| record.content == "Use four spaces for indentation")
-        );
-        std::fs::remove_dir_all(workspace).expect("temporary workspace can be removed");
-    }
-
-    #[test]
-    fn memory_keep_command_resolves_an_explicit_conflict() {
-        let suffix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("system clock is valid")
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!("crumb-memory-resolve-{suffix}"));
-        let memory = MemorySet {
-            user: MemoryStore::new(root.join("user.json"), MemoryScope::User),
-            project: MemoryStore::new(root.join("project.json"), MemoryScope::Project),
-        };
-        memory
-            .project
-            .remember_approved("Use tabs for indentation")
-            .expect("first memory");
-        memory
-            .project
-            .remember_approved("Use spaces for indentation")
-            .expect("second memory");
-        let records = memory.project.records().expect("records");
-        for record in &records {
-            memory
-                .project
-                .tag_approved(&record.id, "conflict:indentation")
-                .expect("conflict tag");
-        }
-        let kept_id = &records[1].id;
-        let mut output = Vec::new();
-        resolve_memory_keep(
-            &memory,
-            &format!("/memory resolve keep indentation {kept_id}"),
-            &mut output,
-        )
-        .expect("keep command");
-
-        assert_eq!(memory.conflicts().expect("resolved conflicts").len(), 0);
-        assert!(String::from_utf8(output).expect("UTF-8").contains(kept_id));
-        std::fs::remove_dir_all(root).expect("temporary memory can be removed");
     }
 
     #[test]

@@ -12,6 +12,14 @@ Start here if you are new: [Newcomer guide](NEWCOMERS.md).
 
 - [Custom slash commands](guides/custom-commands.md): reusable prompt templates as `/` commands.
 - [Output styles](guides/output-styles.md): `/style`, the built-in styles, and writing your own.
+- [Use Crumb in your editor](guides/editors.md): `crumb acp` in Zed, JetBrains IDEs, Neovim and Emacs.
+- [Crumb builds Crumb](guides/dogfooding.md): develop this repository with Crumb on your own machine.
+- [Use your chat.elixpo plan in Crumb](guides/chat-elixpo.md): sign in, `chat/` models, credits, teleport and privacy.
+- [Share Crumb memory with other agents](guides/memory-mcp.md): `crumb memory serve` for Claude Code, Codex and other MCP clients.
+- [Limiting the network for agent commands](guides/agent-network.md): `permissions.network`, its host allowlist, and its limits.
+- [Crumb GitHub Action](guides/github-action.md): answer issue and pull request comments that mention `@crumb`.
+- [Crumb on Discord](guides/discord.md): run Crumb as your own Discord bot, with drafts you approve, rules and digests.
+- [Discord bot config reference](guides/discord-config.md): every key of `.crumb/discord.json`, rules and digests, and how to find Discord ids.
 
 ## Development
 
@@ -30,7 +38,9 @@ Start here if you are new: [Newcomer guide](NEWCOMERS.md).
 - [Terminal-configurable providers](development/provider-configuration.md): providers configured from the terminal, with OpenRouter as a preset.
 - [Parity matrix](development/parity.md): where Crumb stands against Claude Code, feature by feature, in the terminal and in VS Code.
 - [Release process](development/release-process.md): release staging for the native CLI.
+- [Release checklist](development/release-checklist.md): the gates for v2.0 and v2.5, with a [draft changelog](development/v2.5-changelog-draft.md).
 - [Rewind](development/rewind.md): per-turn checkpoints behind `/rewind` and Esc Esc.
+- [Teleport and sign-in contract](development/teleport-contract.md): the confirmed chat.elixpo API for sign-in, `chat/` models and `crumb --teleport <id>`.
 - [Terminal input and accessibility](development/terminal-input.md): native programs stay in their PTY, with Reedline for the prompt.
 - [Token optimization](development/token-optimization.md): trimming output sent to an agent while shell output stays exact.
 
@@ -40,7 +50,9 @@ Start here if you are new: [Newcomer guide](NEWCOMERS.md).
 - [Authentication](reference/authentication.md): connecting an Elixpo account to Pollinations.
 - [Custom agents](reference/custom-agents.md): Markdown-defined helper types for `spawn_agents`.
 - [Environment variables](reference/environment.md): every `CRUMB` environment variable Crumb reads.
+- [Skill format](reference/skill-format.md): the `SKILL.md` contract shared by Crumb and chat.elixpo, version 1.
 - [Pollinations chat completions](reference/pollinations.md): the OpenAI-compatible response shape.
+- [Session files](reference/session-file.md): the JSON format of `crumb session export`, `import` and `crumb --teleport`.
 - [Spawned processes](reference/spawned-processes.md): the child processes Crumb starts and the boundaries around them.
 
 ## Provider material

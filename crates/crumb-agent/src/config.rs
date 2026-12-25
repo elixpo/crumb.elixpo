@@ -378,6 +378,26 @@ const fn enabled() -> bool {
     true
 }
 
+/// Settings for automatic skill discovery.
+///
+/// When `auto_discover` is on, the native agent is shown the names and
+/// descriptions of the skills it can load and gets a read-only `load_skill`
+/// tool. Turning it off leaves explicit `@skill:<id>` references,
+/// `crumb skill run` and the built-in keyword routing unchanged.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SkillDiscoverySettings {
+    pub auto_discover: bool,
+}
+
+impl Default for SkillDiscoverySettings {
+    fn default() -> Self {
+        Self {
+            auto_discover: true,
+        }
+    }
+}
+
 /// Optional output optimizer executable.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct OptimizerConfig {
@@ -415,6 +435,10 @@ pub struct ToolPermissions {
     /// (Landlock on Linux) unless the mode is full access.
     #[serde(default = "default_true")]
     pub sandbox: bool,
+    /// Which hosts sandboxed agent shell commands may connect to. Only the
+    /// user sets this; models cannot change it.
+    #[serde(skip_serializing_if = "crate::network::NetworkPermissions::is_default")]
+    pub network: crate::network::NetworkPermissions,
 }
 
 const fn default_true() -> bool {
@@ -431,6 +455,7 @@ impl Default for ToolPermissions {
             allow_peer_tools: BTreeSet::new(),
             allow_mcp_tools: BTreeSet::new(),
             sandbox: true,
+            network: crate::network::NetworkPermissions::default(),
         }
     }
 }
@@ -459,6 +484,9 @@ pub struct AgentConfig {
     pub model_packs: BTreeMap<String, ModelPack>,
     pub active_model_pack: Option<String>,
     pub skills: Vec<SkillConfig>,
+    /// Automatic discovery of `SKILL.md` folders in `.crumb/skills/` and
+    /// `~/.crumb/skills/`.
+    pub skill_discovery: SkillDiscoverySettings,
     pub mcp_servers: Vec<crate::tools::McpServer>,
     pub optimizers: Vec<OptimizerConfig>,
     pub permissions: ToolPermissions,
@@ -678,6 +706,10 @@ impl AgentConfig {
         {
             bail!("tool permission entries must be valid identifiers");
         }
+        self.permissions
+            .network
+            .rules()
+            .map_err(anyhow::Error::msg)?;
         Ok(())
     }
 
@@ -1224,6 +1256,18 @@ mod tests {
     }
 
     #[test]
+    fn skill_discovery_defaults_on_and_can_be_turned_off() {
+        assert!(AgentConfig::default().skill_discovery.auto_discover);
+        let config =
+            serde_json::from_str::<AgentConfig>(r#"{"skill_discovery":{"auto_discover":false}}"#)
+                .expect("skill discovery settings parse");
+        assert!(!config.skill_discovery.auto_discover);
+        assert!(
+            serde_json::from_str::<AgentConfig>(r#"{"skill_discovery":{"unknown":1}}"#).is_err()
+        );
+    }
+
+    #[test]
     fn the_status_line_command_is_optional() {
         assert_eq!(AgentConfig::default().status_line.command, None);
         let config = serde_json::from_str::<AgentConfig>(
@@ -1402,6 +1446,37 @@ mod tests {
         )
         .expect("invalid grant has valid JSON shape");
         assert!(invalid.validate().is_err());
+    }
+
+    #[test]
+    fn network_permissions_default_to_any_and_are_validated() {
+        let legacy = serde_json::from_str::<AgentConfig>(r#"{"permissions":{"sandbox":true}}"#)
+            .expect("permissions without a network field parse");
+        assert_eq!(
+            legacy.permissions.network.mode,
+            crate::network::NetworkMode::Any
+        );
+        let encoded = serde_json::to_string(&legacy).expect("config serializes");
+        assert!(!encoded.contains("\"network\""), "the default is not saved");
+
+        let configured = serde_json::from_str::<AgentConfig>(
+            r#"{"permissions":{"network":{"mode":"allowlist","allow":["crates.io","*.github.com:443"]}}}"#,
+        )
+        .expect("network permissions parse");
+        configured.validate().expect("valid entries validate");
+        assert!(
+            serde_json::to_string(&configured)
+                .expect("serializes")
+                .contains("*.github.com:443")
+        );
+
+        for allow in [r#"["*"]"#, r#"["10.0.0.0/8"]"#, r#"["crates.io:0"]"#] {
+            let invalid = serde_json::from_str::<AgentConfig>(&format!(
+                r#"{{"permissions":{{"network":{{"mode":"allowlist","allow":{allow}}}}}}}"#
+            ))
+            .expect("invalid entries have a valid JSON shape");
+            assert!(invalid.validate().is_err(), "{allow} is rejected");
+        }
     }
 
     #[test]

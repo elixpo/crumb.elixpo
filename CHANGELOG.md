@@ -3,6 +3,193 @@
 This file records notable public changes to Crumb. Until the first stable
 release, behavior and interfaces may change without compatibility guarantees.
 
+## Unreleased
+
+### Headless mode
+
+These changes to `crumb exec --stream-json` only add fields and events, so
+existing readers keep working. They are aimed at `chat.elixpo`, which runs
+Crumb in a sandbox and reads this stream.
+
+- `started` is now always the first line and carries `session_id`, `model`
+  and `protocol: 1`, so a client can resume even if the process dies
+  mid-turn.
+- `tool_started`, `tool_output`, `tool_finished` and tool `progress` carry
+  the tool call's `id`, so parallel calls to one tool can be told apart.
+- `tool_finished` carries an optional `detail`: a short summary of at most
+  240 characters, such as `exit 1`, `12 lines` or `+3 -1`. It never
+  contains tool output and is left out when the secret scanner flags it.
+- New `sources` event before a `web_search` or `web_fetch` call finishes,
+  listing the pages it used as `{title, url}`.
+- New `artifact` event when the agent writes an `.html` or `.svg` file, and
+  `asset` event when it writes an image, video, audio or PDF file. Paths
+  are relative to the workspace.
+- `result` is always the last line, also after a failure or Ctrl+C, and
+  carries `outcome`: `completed`, `cancelled`, `limit` or `failed`.
+  `finish_reason` keeps its `stop`/`limit` values. A failed `result` adds a
+  short `error` when it is safe to show. `--json` output also gains
+  `outcome`.
+
+### Hosted mode
+
+For running `crumb exec` for a person inside a throwaway sandbox (#580).
+Without the new flags, `crumb exec` behaves as before.
+
+- `--input-format stream-json` (with `--stream-json`) reads approvals,
+  question answers and `cancel` from stdin. Crumb writes
+  `approval_required` with `id`, `tool_id`, `name`, `risk`, `title` and a
+  redacted `detail`, and `question` for the `ask_user` tool, which is only
+  offered with this flag. The launcher answers `allow_once`,
+  `allow_session` (this process only, never saved) or `deny`. No answer
+  within `--approval-timeout` (default 300 seconds), a closed stdin or a
+  malformed line denies; an answer for an id that is not waiting grants
+  nothing. stdin cannot change the approval mode.
+- `--max-steps`, `--max-seconds` and `--max-output-tokens` end the turn
+  with `outcome: limit` and the answer so far.
+- `--state-dir <dir>` or `CRUMB_STATE_DIR` turns on hosted mode: state
+  lives only in the workspace's `.crumb/` and that folder, the keyring is
+  never opened, nothing is written to the home folder, no browser is
+  opened, and the workspace config cannot widen the launcher's
+  `--approvals`. Copying both folders to a new machine is enough for
+  `--resume`.
+- Hosted mode does not start the programs the workspace's config names
+  (hooks, status line, post-edit check, external harness, MCP servers,
+  optimizers), since they run outside the sandbox and the repository may be
+  anyone's. A `notice` event (`code: workspace_commands_ignored`) lists
+  them. `--trust-workspace-config` runs them; `--allow-remote-mcp` keeps
+  only remote MCP servers.
+- Hosted mode also sends every model request to the launcher's `exec/`
+  provider and reads no credential but `CRUMB_EXEC_API_KEY`: the
+  workspace's providers, model routes and packs are ignored and listed in
+  a `workspace_providers_ignored` notice, and `web_search` is not offered.
+  `--trust-workspace-config` uses them.
+- `--stream-json` writes a new `sandbox` event after `started`, with
+  `available`, `mechanism` and `policy`. In hosted mode without an OS
+  sandbox, shell tools are refused with a clear tool error unless the mode
+  is `full-access` or `--allow-unconfined` is given.
+
+### Sessions
+
+- `crumb session export <id>` saves one session to an owner-only JSON file,
+  and `crumb session import <file>` adds it to the current folder under a
+  new id, ready for `crumb --resume`. The file holds the redacted
+  conversation, journal, task list, model and git position, never keys,
+  tokens or settings, and writes the workspace and home folders as `.` and
+  `~`. An import cannot change permissions, settings, hooks or tools. The format is version 1 and stays
+  a draft until chat.elixpo confirms it; see `docs/reference/session-file.md`.
+- `crumb --teleport <file | - | https://…>` imports a session file and
+  continues it at once. Downloads are HTTPS only, capped at 32 MiB, and send
+  no credentials. When the session names another git branch, Crumb offers to
+  fetch and switch to it, and only does so after you answer `y`.
+- `crumb session open --vscode <id>` and `/session vscode [id]` open a
+  session in the VS Code extension through a `vscode://` link.
+
+### chat.elixpo
+
+- `crumb chat login` signs in to chat.elixpo with a device code, so Crumb
+  can use the models of your chat.elixpo plan and charge your credits.
+  `crumb chat status`, `models`, `sessions` and `logout` show the plan and
+  credits, refresh the model list, list your code sessions and sign out.
+  The token is kept in the OS keyring (or an owner-only file in
+  `~/.crumb/chat-elixpo`), sent only to `https://chat.elixpo.com`, and hidden
+  from agent commands.
+- A `chat/` provider appears in `/model` once you are signed in. It is never
+  the default; Pollinations stays the default. Running out of credits, a
+  model that needs a higher plan, a key's spending limit, a request over
+  4 MiB, a failed upstream provider and rate limits each get their own
+  message. An expired sign-in is deleted; an error inside an answer's
+  stream fails the answer and never signs out.
+- `crumb --teleport <chat session id>` fetches a chat.elixpo session and
+  continues it here, and shows the session summary after every import.
+- Pollinations-compatible providers now wait for `Retry-After` before
+  retrying a 429, and accept tool calls streamed whole.
+
+### Added
+
+- Skill discovery. Crumb finds skills in `.crumb/skills/<name>/SKILL.md` and
+  `~/.crumb/skills/<name>/SKILL.md` without `/skills add`, next to registered,
+  marketplace and built-in skills. The native agent sees a short list of
+  names and descriptions each turn and reads a skill with the new read-only
+  `load_skill` tool. Project skills win over user, registered and built-in
+  skills of the same name. Skills written during a turn are offered from the
+  next turn. `"skill_discovery": {"auto_discover": false}` in
+  `.crumb/agent.json` turns it off.
+- `/skills` shows each skill's source, the skills it hides and the folders
+  it skipped; `/skills show <name>` prints a skill.
+- `@skill:<name>` also finds discovered project and user skills.
+
+### Changed
+
+- Built-in skills without routing words, such as `performance-profile`,
+  `docs-maintainer` and `release-readiness`, are no longer added to every
+  turn once turned on. The agent loads them when they fit, or you name them
+  with `@skill:<name>`.
+- The `skill-authoring` skill creates skills in `.crumb/skills/<name>/` or
+  `~/.crumb/skills/<name>/` following the skill format.
+
+### Changed
+
+- Memory moved to one store in `~/.crumb/memory/` (#647). The first time
+  Crumb reads memory it moves the old `MEMORY.md` files into it, once, and
+  says how many entries moved. The old files are kept and no longer written.
+  Entries that look like secrets are refused and counted, never printed.
+- `/memory remember` saves to the store, to the project in a git checkout or
+  globally with `global`. It marks instructions as rules and the rest as
+  facts. `/memory show`, `forget`, `inspect`, `replace`, `tag`, `untag`,
+  `search` and `status` work on the store too.
+- `/memory compact`, `conflicts`, `resolve` and `repair` are retired; they
+  worked on the old files only.
+
+### Added
+
+- `crumb memory migrate [--dry-run]` moves the old memory files by hand, or
+  shows what would move.
+- `crumb memory import [--from claude|agents|cursor|windsurf|all] [--dry-run]`
+  turns `CLAUDE.md`, `AGENTS.md`, Cursor and Windsurf rules and Claude Code's
+  auto memory into memory proposals for the project (#647). Nothing is active
+  until you accept it with `/memory review`; secrets are refused and the
+  files are never changed.
+- Compaction also proposes up to 3 memories from the same summary request,
+  marked tainted when the session used web, MCP or Discord content.
+  `/memory distill off` turns it off with the session-end pass.
+
+### Added
+
+- Research loops (#663): `crumb research run [--spec research.md]
+  [--background]`, `status`, `stop` and `log`, and `/research` in the
+  terminal. A Markdown spec names the only files the agent may edit, an
+  experiment command, a metric regex, a goal and budgets. Crumb runs a
+  baseline, then one agent turn and one sandboxed experiment at a time,
+  commits improvements on a research branch with the metric in the message,
+  restores everything else, logs each run to `research/<branch>/results.tsv`
+  and writes a summary with a sparkline. It runs unattended without turning
+  approvals off: writes outside the editable files are refused, only the
+  spec's command is pre-approved, every other privileged tool is denied, and
+  the spec is fixed at start. See `docs/guides/research-loop.md`, which also
+  covers running karpathy/autoresearch.
+- A built-in `research-loop` skill, off by default, that every loop turn uses.
+- The agent sandbox can block outgoing network connections
+  (`__sandbox-exec --no-network`: Landlock on Linux 6.7+, Seatbelt on macOS).
+  Research loops use it unless their spec sets `network: true`. The loop
+  reports whether network-off is actually enforced on the machine (older
+  Linux kernels cannot block it) and warns in its status and summary when it
+  is not; `require_network_off: true` makes it refuse to start instead.
+- `permissions.network` limits where agent shell commands and background
+  jobs can connect (#489). `"any"` is the default and changes nothing;
+  `"none"` blocks outgoing connections; `"allowlist"` allows only the hosts in
+  `allow` (`host`, `*.domain` or an IP, with an optional `:port`) through a
+  proxy Crumb runs on `127.0.0.1` for the session. The proxy checks the
+  CONNECT host, the Host header for plain HTTP and the TLS server name, and
+  refuses names that resolve to private, loopback, link-local or cloud
+  metadata addresses unless that address is listed. Landlock (Linux 6.7+)
+  allows outgoing TCP only to the proxy port, and Seatbelt on macOS only to
+  `localhost` on that port, so tools that ignore proxy variables fail.
+  `/permissions` shows the mode, the allowed hosts, the destinations refused
+  this session and whether the machine enforces it, saying "not enforced"
+  when it cannot; `/permissions network …` changes it, and models cannot.
+  UDP and DNS stay open on Linux, and Windows is not enforced. See
+  `docs/guides/agent-network.md`.
+
 ## 1.9.0 - 2026-12-21
 
 ### Security

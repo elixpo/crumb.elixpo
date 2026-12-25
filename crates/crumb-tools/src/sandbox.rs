@@ -59,6 +59,8 @@ const HIDDEN_IN_HOME: &[&str] = &[
     ".password-store",
     ".local/share/keyrings",
     ".crumb/mcp-oauth",
+    ".crumb/chat-elixpo",
+    ".crumb/discord",
     ".crumb/pollinations.key",
 ];
 
@@ -443,11 +445,32 @@ pub fn sandboxed_command_with(
     program: &Path,
     arguments: impl IntoIterator<Item = OsString>,
 ) -> std::process::Command {
+    sandboxed_command_networked(
+        launcher,
+        workspace,
+        additional,
+        NetworkAccess::Any,
+        program,
+        arguments,
+    )
+}
+
+/// [`sandboxed_command_with`]; `network` also limits outgoing connections
+/// where the platform can enforce it (#675, #684).
+pub(crate) fn sandboxed_command_networked(
+    launcher: &Path,
+    workspace: &Path,
+    additional: &[PathBuf],
+    network: NetworkAccess,
+    program: &Path,
+    arguments: impl IntoIterator<Item = OsString>,
+) -> std::process::Command {
     let mut command = std::process::Command::new(launcher);
-    command.args(wrapped_arguments(
+    command.args(wrapped_arguments_with(
         &writable_paths_with(workspace, additional),
         &read_only_paths(workspace),
         &hidden_paths(),
+        network,
         program,
         arguments,
     ));
@@ -532,7 +555,29 @@ pub fn read_only_paths(workspace: &Path) -> Vec<PathBuf> {
     paths
 }
 
+/// What a sandboxed command may connect to.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum NetworkAccess {
+    /// Anything (`permissions.network.mode: "any"`).
+    #[default]
+    Any,
+    /// Nothing: outgoing TCP is blocked on Linux, all network use on macOS.
+    None,
+    /// Only Crumb's loopback proxy on this port, which enforces the host
+    /// allowlist.
+    Proxy(u16),
+}
+
+impl NetworkAccess {
+    /// Whether anything is restricted.
+    #[must_use]
+    pub const fn is_restricted(self) -> bool {
+        !matches!(self, Self::Any)
+    }
+}
+
 /// Arguments for `launcher` that run `program args…` inside the sandbox.
+#[cfg(test)]
 pub(crate) fn wrapped_arguments(
     writable: &[PathBuf],
     read_only: &[PathBuf],
@@ -540,7 +585,35 @@ pub(crate) fn wrapped_arguments(
     program: &Path,
     arguments: impl IntoIterator<Item = OsString>,
 ) -> Vec<OsString> {
+    wrapped_arguments_with(
+        writable,
+        read_only,
+        hidden,
+        NetworkAccess::Any,
+        program,
+        arguments,
+    )
+}
+
+/// Like [`wrapped_arguments`]; `network` also limits outgoing connections
+/// where the platform can enforce it.
+pub(crate) fn wrapped_arguments_with(
+    writable: &[PathBuf],
+    read_only: &[PathBuf],
+    hidden: &[PathBuf],
+    network: NetworkAccess,
+    program: &Path,
+    arguments: impl IntoIterator<Item = OsString>,
+) -> Vec<OsString> {
     let mut wrapped = vec![OsString::from(SANDBOX_EXEC_ARG)];
+    match network {
+        NetworkAccess::Any => {}
+        NetworkAccess::None => wrapped.push(OsString::from(NO_NETWORK_FLAG)),
+        NetworkAccess::Proxy(port) => {
+            wrapped.push(OsString::from(NETWORK_PROXY_FLAG));
+            wrapped.push(OsString::from(port.to_string()));
+        }
+    }
     for path in writable {
         wrapped.push(OsString::from("--write"));
         wrapped.push(path.clone().into_os_string());
@@ -559,6 +632,13 @@ pub(crate) fn wrapped_arguments(
     wrapped
 }
 
+/// Flag of `__sandbox-exec` that blocks outgoing network connections.
+const NO_NETWORK_FLAG: &str = "--no-network";
+
+/// Flag of `__sandbox-exec` that allows outgoing connections only to the
+/// loopback proxy on the given port.
+const NETWORK_PROXY_FLAG: &str = "--network-proxy";
+
 /// Parsed `__sandbox-exec` invocation.
 #[derive(Debug, Eq, PartialEq)]
 pub struct SandboxExec {
@@ -566,6 +646,8 @@ pub struct SandboxExec {
     /// Paths below `writable` that stay read-only (enforced on macOS only).
     pub read_only: Vec<PathBuf>,
     pub hidden: Vec<PathBuf>,
+    /// What the command may connect to.
+    pub network: NetworkAccess,
     pub program: OsString,
     pub arguments: Vec<OsString>,
 }
@@ -582,8 +664,18 @@ pub fn parse_sandbox_exec(
     let mut writable = Vec::new();
     let mut read_only = Vec::new();
     let mut hidden = Vec::new();
+    let mut network = NetworkAccess::Any;
     loop {
         match arguments.next() {
+            Some(flag) if flag == NO_NETWORK_FLAG => network = NetworkAccess::None,
+            Some(flag) if flag == NETWORK_PROXY_FLAG => {
+                let port = arguments
+                    .next()
+                    .and_then(|port| port.to_str()?.parse::<u16>().ok())
+                    .filter(|port| *port != 0)
+                    .ok_or_else(|| "--network-proxy needs a port".to_owned())?;
+                network = NetworkAccess::Proxy(port);
+            }
             Some(flag) if flag == "--write" => {
                 let path = arguments
                     .next()
@@ -614,9 +706,48 @@ pub fn parse_sandbox_exec(
         writable,
         read_only,
         hidden,
+        network,
         program,
         arguments: arguments.collect(),
     })
+}
+
+/// Whether an agent command's network restriction (off, or only the
+/// allowlist proxy) is actually enforced. Never report a restriction as
+/// enforced unless the operating system is applying it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NetworkEnforcement {
+    /// The OS sandbox limits the command's outgoing connections: on Linux,
+    /// Landlock (ABI 4, Linux 6.7 or later) limits outgoing TCP; on macOS,
+    /// Seatbelt (`sandbox-exec`) limits all network use.
+    Enforced,
+    /// A restriction was asked for, but this system cannot apply it: the
+    /// command can still connect anywhere.
+    NotSupported,
+    /// The command may use the network; nothing was asked to be blocked.
+    NotRequested,
+}
+
+impl NetworkEnforcement {
+    /// The result where nothing could be enforced.
+    #[must_use]
+    pub const fn unenforced(network: bool) -> Self {
+        if network {
+            Self::NotRequested
+        } else {
+            Self::NotSupported
+        }
+    }
+}
+
+/// What a sandbox restriction enforced.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Restriction {
+    /// Whether the file rules (writes and hidden credential paths) are
+    /// enforced.
+    pub files: bool,
+    /// Whether the network rule is enforced.
+    pub network: NetworkEnforcement,
 }
 
 /// Restricts the calling thread, and every thread or process it starts
@@ -627,18 +758,65 @@ pub fn parse_sandbox_exec(
 /// # Errors
 ///
 /// Returns an error when Landlock is available but the ruleset fails.
-#[cfg(target_os = "linux")]
 pub fn restrict_current_thread(writable: &[PathBuf], hidden: &[PathBuf]) -> Result<bool, String> {
+    restrict_current_thread_with(writable, hidden, NetworkAccess::Any)
+        .map(|restriction| restriction.files)
+}
+
+/// The Landlock network rules for `network`: `None` when outgoing TCP is
+/// not handled at all, otherwise the only ports a command may connect to
+/// (none for [`NetworkAccess::None`], the proxy port for
+/// [`NetworkAccess::Proxy`]).
+#[must_use]
+pub fn landlock_connect_ports(network: NetworkAccess) -> Option<Vec<u16>> {
+    match network {
+        NetworkAccess::Any => None,
+        NetworkAccess::None => Some(Vec::new()),
+        NetworkAccess::Proxy(port) => Some(vec![port]),
+    }
+}
+
+/// Like [`restrict_current_thread`]; `network` also limits outgoing TCP
+/// connections. That needs Landlock ABI 4 (Linux 6.7); on older kernels
+/// only the file rules are enforced, and the result says so with
+/// [`NetworkEnforcement::NotSupported`].
+///
+/// # Errors
+///
+/// Returns an error when Landlock is available but the ruleset fails.
+#[cfg(target_os = "linux")]
+pub fn restrict_current_thread_with(
+    writable: &[PathBuf],
+    hidden: &[PathBuf],
+    network: NetworkAccess,
+) -> Result<Restriction, String> {
     use landlock::{
-        ABI, Access, AccessFs, Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetStatus,
+        ABI, Access, AccessFs, AccessNet, NetPort, Ruleset, RulesetAttr, RulesetCreatedAttr,
         path_beneath_rules,
     };
 
     let abi = ABI::V5;
     let reads = read_grants(Path::new("/"), hidden);
+    let ports = landlock_connect_ports(network);
     let status = Ruleset::default()
         .handle_access(AccessFs::from_all(abi))
+        .and_then(|ruleset| {
+            // Handling a right without granting it denies it everywhere
+            // except the ports added below. On kernels older than ABI 4
+            // this is dropped (best effort); `landlock_restriction` reports
+            // that.
+            if ports.is_some() {
+                ruleset.handle_access(AccessNet::ConnectTcp)
+            } else {
+                Ok(ruleset)
+            }
+        })
         .and_then(landlock::Ruleset::create)
+        .and_then(|ruleset| {
+            ruleset.add_rules(ports.iter().flatten().map(|port| {
+                Ok::<_, landlock::RulesetError>(NetPort::new(*port, AccessNet::ConnectTcp))
+            }))
+        })
         .and_then(|ruleset| {
             ruleset.add_rules(path_beneath_rules(&reads.full, AccessFs::from_read(abi)))
         })
@@ -650,7 +828,82 @@ pub fn restrict_current_thread(writable: &[PathBuf], hidden: &[PathBuf]) -> Resu
         })
         .and_then(landlock::RulesetCreated::restrict_self)
         .map_err(|error| error.to_string())?;
-    Ok(status.ruleset != RulesetStatus::NotEnforced)
+    Ok(landlock_restriction(
+        !network.is_restricted(),
+        &status.ruleset,
+        status.landlock,
+    ))
+}
+
+/// The Landlock ABI this kernel offers (`None` without Landlock), probed on
+/// a short-lived thread. Network rules need ABI 4. Only used to explain why
+/// network rules are unavailable, so ABIs above 5 read as 5.
+#[must_use]
+pub fn landlock_abi() -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        use landlock::{ABI, AccessFs, Ruleset, RulesetAttr, RulesetCreatedAttr};
+
+        const KNOWN: [(ABI, u32); 5] = [
+            (ABI::V5, 5),
+            (ABI::V4, 4),
+            (ABI::V3, 3),
+            (ABI::V2, 2),
+            (ABI::V1, 1),
+        ];
+
+        std::thread::Builder::new()
+            .name("crumb-landlock-probe".to_owned())
+            .spawn(|| {
+                let status = Ruleset::default()
+                    .handle_access(AccessFs::Execute)
+                    .and_then(Ruleset::create)
+                    .and_then(|ruleset| {
+                        ruleset.add_rules(landlock::path_beneath_rules(["/"], AccessFs::Execute))
+                    })
+                    .and_then(landlock::RulesetCreated::restrict_self)
+                    .ok()?;
+                match status.landlock {
+                    landlock::LandlockStatus::Available { effective_abi, .. } => KNOWN
+                        .iter()
+                        .find(|(abi, _)| effective_abi >= *abi)
+                        .map(|(_, number)| *number),
+                    _ => None,
+                }
+            })
+            .ok()
+            .and_then(|probe| probe.join().ok())
+            .flatten()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// What a Landlock ruleset enforced, from its status and the ABI the running
+/// kernel supports. Outgoing TCP rules need ABI 4; the crate drops them on
+/// older kernels without an error, so the ABI decides.
+#[cfg(target_os = "linux")]
+fn landlock_restriction(
+    network: bool,
+    ruleset: &landlock::RulesetStatus,
+    landlock: landlock::LandlockStatus,
+) -> Restriction {
+    let files = *ruleset != landlock::RulesetStatus::NotEnforced;
+    let network_rules = matches!(
+        landlock,
+        landlock::LandlockStatus::Available { effective_abi, .. }
+            if effective_abi >= landlock::ABI::V4
+    );
+    let network = if network {
+        NetworkEnforcement::NotRequested
+    } else if files && network_rules {
+        NetworkEnforcement::Enforced
+    } else {
+        NetworkEnforcement::NotSupported
+    };
+    Restriction { files, network }
 }
 
 /// On non-Linux targets, thread-level Landlock confinement is not used.
@@ -659,8 +912,46 @@ pub fn restrict_current_thread(writable: &[PathBuf], hidden: &[PathBuf]) -> Resu
 ///
 /// Never returns an error on non-Linux targets.
 #[cfg(not(target_os = "linux"))]
-pub fn restrict_current_thread(_writable: &[PathBuf], _hidden: &[PathBuf]) -> Result<bool, String> {
-    Ok(false)
+pub fn restrict_current_thread_with(
+    _writable: &[PathBuf],
+    _hidden: &[PathBuf],
+    network: NetworkAccess,
+) -> Result<Restriction, String> {
+    Ok(Restriction {
+        files: false,
+        network: NetworkEnforcement::unenforced(!network.is_restricted()),
+    })
+}
+
+/// Whether this system can block outgoing network connections for an agent
+/// command started through the sandbox with the network off. On Linux,
+/// probes Landlock on a short-lived thread (ABI 4, Linux 6.7 or later, is
+/// needed); on macOS, `sandbox-exec` must work; elsewhere it is never
+/// supported. Never [`NetworkEnforcement::NotRequested`].
+#[must_use]
+pub fn network_block_support() -> NetworkEnforcement {
+    #[cfg(target_os = "macos")]
+    {
+        if sandbox_available() {
+            NetworkEnforcement::Enforced
+        } else {
+            NetworkEnforcement::NotSupported
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        std::thread::Builder::new()
+            .name("crumb-network-probe".to_owned())
+            .spawn(|| {
+                restrict_current_thread_with(&[], &[], NetworkAccess::None)
+                    .map_or(NetworkEnforcement::NotSupported, |restriction| {
+                        restriction.network
+                    })
+            })
+            .ok()
+            .and_then(|probe| probe.join().ok())
+            .unwrap_or(NetworkEnforcement::NotSupported)
+    }
 }
 
 fn escape_seatbelt_string(value: &str) -> String {
@@ -714,9 +1005,33 @@ fn expand_seatbelt_children(paths: &[PathBuf]) -> Vec<PathBuf> {
 /// `read_only` stay unwritable even inside `writable`.
 #[must_use]
 pub fn seatbelt_profile(writable: &[PathBuf], read_only: &[PathBuf], hidden: &[PathBuf]) -> String {
+    seatbelt_profile_with(writable, read_only, hidden, NetworkAccess::Any)
+}
+
+/// Like [`seatbelt_profile`]; `network` also limits network use:
+/// [`NetworkAccess::None`] denies all of it, and [`NetworkAccess::Proxy`]
+/// denies every outgoing connection except to `localhost` on the proxy
+/// port.
+#[must_use]
+pub fn seatbelt_profile_with(
+    writable: &[PathBuf],
+    read_only: &[PathBuf],
+    hidden: &[PathBuf],
+    network: NetworkAccess,
+) -> String {
     use std::fmt::Write as _;
 
     let mut profile = String::from("(version 1)\n(allow default)\n(deny file-write*)\n");
+    match network {
+        NetworkAccess::Any => {}
+        NetworkAccess::None => profile.push_str("(deny network*)\n"),
+        NetworkAccess::Proxy(port) => {
+            let _ = writeln!(
+                profile,
+                "(deny network-outbound)\n(allow network-outbound (remote ip \"localhost:{port}\"))"
+            );
+        }
+    }
     let writable = expand_seatbelt_paths(writable);
     if !writable.is_empty() {
         profile.push_str("(allow file-write*\n");
@@ -796,6 +1111,94 @@ mod tests {
         assert_eq!(parsed.hidden, hidden);
         assert_eq!(parsed.program, "/bin/sh");
         assert_eq!(parsed.arguments, ["-c", "echo --write -- x"]);
+    }
+
+    #[test]
+    fn the_network_flag_round_trips_and_defaults_to_allowed() {
+        for network in [NetworkAccess::None, NetworkAccess::Proxy(41_234)] {
+            let wrapped = wrapped_arguments_with(
+                &[PathBuf::from("/work")],
+                &[],
+                &[],
+                network,
+                Path::new("/bin/sh"),
+                [OsString::from("-c"), OsString::from("true")],
+            );
+            let parsed = parse_sandbox_exec(wrapped.into_iter().skip(1)).expect("parses");
+            assert_eq!(parsed.network, network);
+            assert_eq!(parsed.writable, [PathBuf::from("/work")]);
+            assert_eq!(parsed.arguments, ["-c", "true"]);
+        }
+        let online = wrapped_arguments(&[], &[], &[], Path::new("/bin/sh"), []);
+        assert_eq!(
+            parse_sandbox_exec(online.into_iter().skip(1))
+                .expect("parses")
+                .network,
+            NetworkAccess::Any
+        );
+        for port in ["0", "70000", "x"] {
+            let arguments = [NETWORK_PROXY_FLAG, port, "--", "sh"].map(OsString::from);
+            assert!(parse_sandbox_exec(arguments).is_err(), "port {port}");
+        }
+        assert!(parse_sandbox_exec([OsString::from(NETWORK_PROXY_FLAG)]).is_err());
+    }
+
+    #[test]
+    fn seatbelt_profiles_follow_the_network_access() {
+        assert!(!seatbelt_profile(&[], &[], &[]).contains("network"));
+        assert!(
+            seatbelt_profile_with(&[], &[], &[], NetworkAccess::None).contains("(deny network*)\n")
+        );
+        let proxied = seatbelt_profile_with(&[], &[], &[], NetworkAccess::Proxy(41_234));
+        assert!(proxied.contains(
+            "(deny network-outbound)\n(allow network-outbound (remote ip \"localhost:41234\"))\n"
+        ));
+        assert!(!proxied.contains("(deny network*)"));
+    }
+
+    #[test]
+    fn landlock_rules_allow_only_the_proxy_port() {
+        assert_eq!(landlock_connect_ports(NetworkAccess::Any), None);
+        assert_eq!(
+            landlock_connect_ports(NetworkAccess::None),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            landlock_connect_ports(NetworkAccess::Proxy(41_234)),
+            Some(vec![41_234])
+        );
+    }
+
+    /// Needs Landlock ABI 4 (Linux 6.7); skipped with a message otherwise.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn restricted_threads_can_connect_only_to_the_proxy_port() {
+        use std::net::{TcpListener, TcpStream};
+
+        if landlock_abi().is_none_or(|abi| abi < 4) {
+            eprintln!("skipped: Landlock ABI 4 is not available on this kernel");
+            return;
+        }
+        let proxy = TcpListener::bind("127.0.0.1:0").expect("proxy listener");
+        let other = TcpListener::bind("127.0.0.1:0").expect("other listener");
+        let proxy_port = proxy.local_addr().expect("address").port();
+        let other_address = other.local_addr().expect("address");
+        let (restriction, to_proxy, to_other) = std::thread::spawn(move || {
+            let restriction =
+                restrict_current_thread_with(&[], &[], NetworkAccess::Proxy(proxy_port))
+                    .expect("ruleset");
+            let to_proxy = TcpStream::connect(("127.0.0.1", proxy_port)).is_ok();
+            let to_other = TcpStream::connect(other_address).map_err(|error| error.kind());
+            (restriction, to_proxy, to_other)
+        })
+        .join()
+        .expect("thread");
+        assert_eq!(restriction.network, NetworkEnforcement::Enforced);
+        assert!(to_proxy, "the proxy port stays reachable");
+        assert_eq!(
+            to_other.expect_err("a direct connection is refused"),
+            std::io::ErrorKind::PermissionDenied
+        );
     }
 
     #[test]
@@ -1318,6 +1721,84 @@ mod tests {
         assert!(inside, "the workspace stays writable");
         assert!(!elsewhere, "writes elsewhere are blocked");
         assert!(readable, "reading stays allowed");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn network_enforcement_follows_the_landlock_abi() {
+        use landlock::{ABI, LandlockStatus, RulesetStatus};
+
+        let available = |abi| LandlockStatus::Available {
+            effective_abi: abi,
+            kernel_abi: None,
+        };
+        let enforced =
+            |network, ruleset, landlock| landlock_restriction(network, &ruleset, landlock).network;
+        // Network asked off on a 6.7+ kernel: blocked.
+        assert_eq!(
+            enforced(false, RulesetStatus::FullyEnforced, available(ABI::V5)),
+            NetworkEnforcement::Enforced
+        );
+        assert_eq!(
+            enforced(false, RulesetStatus::PartiallyEnforced, available(ABI::V4)),
+            NetworkEnforcement::Enforced
+        );
+        // Older kernels apply the file rules only.
+        let old =
+            landlock_restriction(false, &RulesetStatus::PartiallyEnforced, available(ABI::V3));
+        assert_eq!(
+            old,
+            Restriction {
+                files: true,
+                network: NetworkEnforcement::NotSupported
+            }
+        );
+        // No Landlock at all.
+        assert_eq!(
+            landlock_restriction(
+                false,
+                &RulesetStatus::NotEnforced,
+                LandlockStatus::NotImplemented
+            ),
+            Restriction {
+                files: false,
+                network: NetworkEnforcement::NotSupported
+            }
+        );
+        assert_eq!(
+            enforced(
+                false,
+                RulesetStatus::NotEnforced,
+                LandlockStatus::NotEnabled
+            ),
+            NetworkEnforcement::NotSupported
+        );
+        // Network on: nothing to enforce, whatever the kernel.
+        assert_eq!(
+            enforced(true, RulesetStatus::FullyEnforced, available(ABI::V5)),
+            NetworkEnforcement::NotRequested
+        );
+        assert_eq!(
+            enforced(
+                true,
+                RulesetStatus::NotEnforced,
+                LandlockStatus::NotImplemented
+            ),
+            NetworkEnforcement::NotRequested
+        );
+    }
+
+    #[test]
+    fn the_network_probe_never_says_not_requested() {
+        assert_ne!(network_block_support(), NetworkEnforcement::NotRequested);
+        assert_eq!(
+            NetworkEnforcement::unenforced(false),
+            NetworkEnforcement::NotSupported
+        );
+        assert_eq!(
+            NetworkEnforcement::unenforced(true),
+            NetworkEnforcement::NotRequested
+        );
     }
 
     /// A home folder with a key folder, a token file, a config folder holding

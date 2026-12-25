@@ -117,7 +117,6 @@ export interface InitializeResult {
   protocolVersion: number;
   agentCapabilities?: { loadSession?: boolean; _meta?: Record<string, unknown> };
   agentInfo?: { name?: string; title?: string; version?: string };
-  agentCapabilities?: { _meta?: Record<string, unknown> };
   authMethods?: AuthMethod[];
 }
 
@@ -224,8 +223,8 @@ export class AgentConnection {
     return this.loadSessions;
   }
 
-  async newSession(cwd: string): Promise<NewSessionResult> {
-    return (await this.request("session/new", { cwd, mcpServers: [] })) as NewSessionResult;
+  async newSession(cwd: string, meta?: Record<string, unknown>): Promise<NewSessionResult> {
+    return (await this.request("session/new", { cwd, mcpServers: [], _meta: meta })) as NewSessionResult;
   }
 
   async setMode(sessionId: string, modeId: string): Promise<void> {

@@ -12,11 +12,14 @@ import { diffBlocks } from "./diffReview";
 import {
   InlineRequest,
   MAX_SELECTION_BYTES,
+  editedPaths,
+  filesOutside,
   inlinePrompt,
   isSecretPath,
   lineLabel,
   notificationText,
   selectedLines,
+  untouchedNote,
 } from "./inlinePrompt";
 
 /** One ask, from the input box to the end of Crumb's turn. */
@@ -24,6 +27,13 @@ interface Run {
   group: string;
   label: string;
   question: string;
+  /** The selected file on disk, the only file the ask may edit. */
+  filePath: string;
+  displayPath: string;
+  /** The workspace folder of the file, for relative paths in edits. */
+  base?: string;
+  /** Other files Crumb tried to edit; their edits were rejected. */
+  untouched: string[];
   session?: SessionSide;
   cancelled: boolean;
   /** Text Crumb wrote back. */
@@ -136,6 +146,10 @@ export class InlineAsk implements vscode.Disposable {
       group: `inline-${this.next++}`,
       label,
       question: request.question,
+      filePath: vscode.Uri.parse(request.uri).fsPath,
+      displayPath: request.displayPath,
+      base: vscode.workspace.getWorkspaceFolder(vscode.Uri.parse(request.uri))?.uri.fsPath,
+      untouched: [],
       cancelled: false,
       answer: "",
       proposed: false,
@@ -197,6 +211,10 @@ export class InlineAsk implements vscode.Disposable {
     if (run.cancelled) {
       return undefined;
     }
+    const outside = filesOutside(run.filePath, editedPaths(request.toolCall), run.base);
+    if (outside.length) {
+      return rejectOutside(run, request, outside);
+    }
     const hasDiff = diffBlocks(request.toolCall.content).length > 0;
     run.proposed ||= hasDiff;
     run.status(
@@ -222,6 +240,7 @@ export class InlineAsk implements vscode.Disposable {
   /** What the user sees when the turn ends. */
   private report(run: Run): void {
     const answer = run.answer.trim();
+    const note = untouchedNote(run.untouched, run.displayPath);
     const heading = `Inline ask about ${run.label}: ${run.question}`;
     let message: string;
     if (run.accepted) {
@@ -231,8 +250,9 @@ export class InlineAsk implements vscode.Disposable {
     } else if (run.proposed) {
       message = `Crumb did not change ${run.label}.`;
     } else {
-      message = "Crumb finished without an answer.";
+      message = note ? "" : "Crumb finished without an answer.";
     }
+    message = [message, note].filter(Boolean).join(" ");
     const actions = answer ? ["Show in Chat"] : [];
     void vscode.window.showInformationMessage(message, ...actions).then((picked) => {
       if (picked) {
@@ -240,6 +260,25 @@ export class InlineAsk implements vscode.Disposable {
       }
     });
   }
+}
+
+/**
+ * Denies an edit that touches files other than the selected one, without
+ * showing it, and remembers those files for the report. The whole request
+ * is denied, since one call cannot be approved in part.
+ */
+function rejectOutside(run: Run, request: PermissionRequest, outside: string[]): PermissionAnswer {
+  for (const file of outside) {
+    const shown = vscode.workspace.asRelativePath(file);
+    if (!run.untouched.includes(shown)) {
+      run.untouched.push(shown);
+    }
+  }
+  const reject =
+    request.options.find((option) => option.kind === "reject_once") ??
+    request.options.find((option) => option.kind.startsWith("reject"));
+  // With no deny option offered, cancelling is the only safe answer.
+  return reject?.optionId;
 }
 
 /** Keeps the text Crumb writes back. */
