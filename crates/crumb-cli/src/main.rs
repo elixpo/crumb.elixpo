@@ -9182,6 +9182,10 @@ fn show_reserved(
         command if command.starts_with("/pack use ") => {
             set_model_pack(command, cwd, writer)?;
         }
+        command if command.starts_with("/pack set ") => {
+            set_model_pack_role(command, cwd, writer)?;
+        }
+        "/pack reset" => reset_model_packs(cwd, writer)?,
         command if command.starts_with("/effort use ") => {
             set_reasoning_effort(command, cwd, writer)?;
         }
@@ -10656,8 +10660,136 @@ fn show_model_packs(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
             pack.label,
             model_pack_summary(id)
         )?;
+        for (role, route) in pack_roles(pack) {
+            let effort = route
+                .reasoning_effort
+                .as_deref()
+                .map(|effort| format!(" · effort {}", effort_display_name(effort)))
+                .unwrap_or_default();
+            writeln!(
+                writer,
+                "      {role:<13} {}/{}{effort}",
+                route.provider, route.model
+            )?;
+        }
     }
     writeln!(writer, "  Switch with `/pack use <id>`")?;
+    writeln!(
+        writer,
+        "  Change a role with `/pack set <role> <provider>/<model> [effort]`"
+    )?;
+    writeln!(writer, "  Restore the built-in packs with `/pack reset`")?;
+    Ok(())
+}
+
+fn pack_roles(pack: &ModelPack) -> impl Iterator<Item = (&'static str, &ModelRoute)> {
+    [
+        ("router", Some(&pack.router)),
+        ("coder", Some(&pack.coder)),
+        ("vision", Some(&pack.vision)),
+        ("image", Some(&pack.image_generation)),
+        ("transcription", pack.transcription.as_ref()),
+        ("speech", pack.text_to_speech.as_ref()),
+        ("voice", pack.voice.as_ref()),
+    ]
+    .into_iter()
+    .filter_map(|(role, route)| route.map(|route| (role, route)))
+}
+
+fn set_model_pack_role(command: &str, cwd: &Path, writer: &mut dyn Write) -> Result<()> {
+    const USAGE: &str = "usage: /pack set <role> <provider>/<model> [effort]";
+    let arguments = command
+        .strip_prefix("/pack set ")
+        .context(USAGE)?
+        .split_whitespace()
+        .collect::<Vec<_>>();
+    let (role, selection, effort) = match arguments[..] {
+        [role, selection] => (role, selection, None),
+        [role, selection, effort] => (role, selection, effort_wire_name(effort)?),
+        _ => bail!(USAGE),
+    };
+    let (provider_id, model_id) = selection
+        .split_once('/')
+        .filter(|(provider, model)| !provider.is_empty() && !model.is_empty())
+        .context(USAGE)?;
+    let route = ModelRoute {
+        provider: provider_id.to_owned(),
+        model: model_id.to_owned(),
+        reasoning_effort: effort,
+    };
+    let selected = update_agent_config(cwd, |config| set_pack_role(config, role, route))?;
+    let id = selected.active_model_pack.as_deref().unwrap_or_default();
+    writeln!(
+        writer,
+        "◆ Model pack · {id} · {role} is now {provider_id}/{model_id}"
+    )?;
+    Ok(())
+}
+
+/// Gives one role of the active pack another model, as `/pack set` does.
+fn set_pack_role(config: &mut AgentConfig, role: &str, route: ModelRoute) -> Result<()> {
+    let id = config
+        .active_model_pack
+        .clone()
+        .context("choose a pack with `/pack use <id>` before changing a role")?;
+    let pack = config
+        .model_packs
+        .get_mut(&id)
+        .with_context(|| format!("model pack `{id}` is not configured"))?;
+    match role {
+        "router" => pack.router = route,
+        "coder" => pack.coder = route,
+        "vision" => pack.vision = route,
+        "image" => pack.image_generation = route,
+        "transcription" => pack.transcription = Some(route),
+        "speech" => pack.text_to_speech = Some(route),
+        "voice" => pack.voice = Some(route),
+        _ => bail!("role must be router, coder, vision, image, transcription, speech, or voice"),
+    }
+    apply_model_pack(config, &id)?;
+    // Rejects an unknown model, one without the input the role needs, or an
+    // effort the model does not offer.
+    config.validate()?;
+    Ok(())
+}
+
+fn reset_model_packs(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
+    update_agent_config(cwd, restore_builtin_model_packs)?;
+    writeln!(writer, "◆ Built-in model packs restored")?;
+    show_model_packs(cwd, writer)
+}
+
+/// Replaces the built-in packs with this release's, adding the models they
+/// need. Packs under other IDs stay as they are.
+fn restore_builtin_model_packs(config: &mut AgentConfig) -> Result<()> {
+    let mut builtin = builtin_agent_config();
+    let defaults = builtin
+        .providers
+        .remove("pollinations")
+        .context("the built-in config has no Pollinations provider")?;
+    let provider = config
+        .providers
+        .get_mut("pollinations")
+        .context("the built-in packs need the `pollinations` provider")?;
+    for model in defaults.models {
+        if !provider
+            .models
+            .iter()
+            .any(|existing| existing.id == model.id)
+        {
+            provider.models.push(model);
+        }
+    }
+    for id in ["quick", "balanced", "deep"] {
+        config.model_packs.remove(id);
+    }
+    apply_builtin_model_packs(config);
+    let active = config
+        .active_model_pack
+        .clone()
+        .context("no model pack is active")?;
+    apply_model_pack(config, &active)?;
+    config.validate()?;
     Ok(())
 }
 
@@ -10746,6 +10878,24 @@ fn apply_reasoning_effort(config: &mut AgentConfig, selected: Option<&str>) -> R
     config.reasoning_effort = selected.map(str::to_owned);
     for route in config.models.values_mut().flatten() {
         route.reasoning_effort = None;
+    }
+    for pack in config.model_packs.values_mut() {
+        let optional = [
+            pack.voice.as_mut(),
+            pack.transcription.as_mut(),
+            pack.text_to_speech.as_mut(),
+        ];
+        for route in [
+            &mut pack.router,
+            &mut pack.vision,
+            &mut pack.image_generation,
+            &mut pack.coder,
+        ]
+        .into_iter()
+        .chain(optional.into_iter().flatten())
+        {
+            route.reasoning_effort = None;
+        }
     }
     Ok(())
 }
@@ -11782,9 +11932,10 @@ fn apply_builtin_model_packs(config: &mut AgentConfig) {
     // Every model here is free for Pollinations users without paid credit, so
     // a new account can use each pack before topping up.
     if ![
-        "openai/gpt-5.4-nano",
-        "openai/gpt-5.3-codex",
-        "openai/gpt-6.1-sol",
+        "openai/gpt-6-luna",
+        "openai/gpt-6.1-terra",
+        "openai/gpt-6.2-sol",
+        "openai/gpt-6.3-astra",
         "flux",
         "klein",
     ]
@@ -11798,15 +11949,31 @@ fn apply_builtin_model_packs(config: &mut AgentConfig) {
         model: model.to_owned(),
         reasoning_effort: None,
     };
-    let balanced_router = if has_model("openai/gpt-6-luna") {
-        "openai/gpt-6-luna"
-    } else {
-        "openai/gpt-5.3-codex"
-    };
-    for (id, label, router, image) in [
-        ("quick", "Quick Crumb", "openai/gpt-5.4-nano", "flux"),
-        ("balanced", "Balanced Crumb", balanced_router, "klein"),
-        ("deep", "Deep Crumb", "openai/gpt-6.1-sol", "klein"),
+    for (id, label, router, coder, vision, image) in [
+        (
+            "quick",
+            "Quick Crumb",
+            "openai/gpt-6-luna",
+            "openai/gpt-6.1-terra",
+            "openai/gpt-6-luna",
+            "flux",
+        ),
+        (
+            "balanced",
+            "Balanced Crumb",
+            "openai/gpt-6-luna",
+            "openai/gpt-6.2-sol",
+            "openai/gpt-6.2-sol",
+            "klein",
+        ),
+        (
+            "deep",
+            "Deep Crumb",
+            "openai/gpt-6.2-sol",
+            "openai/gpt-6.3-astra",
+            "openai/gpt-6.2-sol",
+            "klein",
+        ),
     ] {
         config
             .model_packs
@@ -11814,12 +11981,12 @@ fn apply_builtin_model_packs(config: &mut AgentConfig) {
             .or_insert_with(|| ModelPack {
                 label: label.to_owned(),
                 router: route(router),
-                vision: route("openai/gpt-6.1-sol"),
+                vision: route(vision),
                 image_generation: route(image),
-                coder: route("openai/gpt-5.3-codex"),
+                coder: route(coder),
                 voice: None,
                 transcription: has_model("whisper").then(|| route("whisper")),
-                text_to_speech: has_model("elevenflash").then(|| route("elevenflash")),
+                text_to_speech: has_model("openai/tts-1").then(|| route("openai/tts-1")),
             });
     }
     if config.active_model_pack.is_none() {
@@ -18142,10 +18309,10 @@ mod tests {
             "https://example.invalid/v1",
         );
         provider.models = [
-            "openai/gpt-5.4-nano",
             "openai/gpt-6-luna",
-            "openai/gpt-5.3-codex",
-            "openai/gpt-6.1-sol",
+            "openai/gpt-6.1-terra",
+            "openai/gpt-6.2-sol",
+            "openai/gpt-6.3-astra",
             "flux",
             "klein",
         ]
@@ -18169,6 +18336,32 @@ mod tests {
     }
 
     #[test]
+    fn pack_roles_change_one_at_a_time_and_reset() {
+        let route = |model: &str| ModelRoute {
+            provider: "pollinations".to_owned(),
+            model: model.to_owned(),
+            reasoning_effort: Some("high".to_owned()),
+        };
+        let mut config = super::builtin_agent_config();
+        apply_builtin_model_packs(&mut config);
+
+        super::set_pack_role(&mut config, "coder", route("openai/gpt-5.4-nano"))
+            .expect("configured model");
+        let pack = &config.model_packs["balanced"];
+        assert_eq!(pack.coder.model, "openai/gpt-5.4-nano");
+        assert_eq!(pack.coder.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(pack.router.model, "openai/gpt-6-luna");
+        assert!(super::set_pack_role(&mut config, "poet", route("flux")).is_err());
+        assert!(super::set_pack_role(&mut config, "router", route("missing")).is_err());
+
+        super::restore_builtin_model_packs(&mut config).expect("reset");
+        assert_eq!(
+            config.model_packs["balanced"].coder.model,
+            "openai/gpt-6.2-sol"
+        );
+    }
+
+    #[test]
     fn context_budget_uses_the_active_pack_router() {
         let route = |model: &str| ModelRoute {
             provider: "pollinations".to_owned(),
@@ -18184,8 +18377,9 @@ mod tests {
         provider.models = [
             ("openai/gpt-5.4-nano", 128_000),
             ("openai/gpt-6-luna", 1_048_576),
-            ("openai/gpt-5.3-codex", 262_144),
-            ("openai/gpt-6.1-sol", 262_144),
+            ("openai/gpt-6.1-terra", 262_144),
+            ("openai/gpt-6.2-sol", 128_000),
+            ("openai/gpt-6.3-astra", 262_144),
             ("flux", 32_000),
             ("klein", 32_000),
         ]
@@ -18211,9 +18405,9 @@ mod tests {
             256_000
         );
 
-        config.active_model_pack = Some("quick".to_owned());
-        let selected = super::selected_text_route(&config).expect("quick route");
-        assert_eq!(selected.model, "openai/gpt-5.4-nano");
+        config.active_model_pack = Some("deep".to_owned());
+        let selected = super::selected_text_route(&config).expect("deep route");
+        assert_eq!(selected.model, "openai/gpt-6.2-sol");
         assert_eq!(
             super::context_token_budget(&config, Some(selected)),
             128_000

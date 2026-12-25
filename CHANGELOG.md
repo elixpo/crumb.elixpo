@@ -5,6 +5,9 @@ release, behavior and interfaces may change without compatibility guarantees.
 
 ## Unreleased
 
+- The built-in packs use newer models that need no paid credit. `/pack` shows
+  the model behind each role, `/pack set` changes one, with its own reasoning
+  effort, and `/pack reset` restores the built-in packs.
 - The native agent now keeps more earlier work for models that declare a large
   context window: more conversation history, more recent tool results in full,
   and longer excerpts of older ones. Smaller and undeclared windows are

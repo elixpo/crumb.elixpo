@@ -152,6 +152,14 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         description: "switch router, vision, image, and coder models together",
     },
     SlashCommand {
+        usage: "/pack set ",
+        description: "give one role of the pack another model",
+    },
+    SlashCommand {
+        usage: "/pack reset",
+        description: "restore the built-in model packs",
+    },
+    SlashCommand {
         usage: "/effort",
         description: "inspect or set reasoning effort",
     },
