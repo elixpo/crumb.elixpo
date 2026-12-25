@@ -19,3 +19,4 @@ node_modules/
 .vercel/
 .open-next/
 *.tsbuildinfo
+__pycache__/

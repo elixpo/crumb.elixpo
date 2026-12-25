@@ -55,6 +55,20 @@ prints both files' version, model and commit, then each scenario's pass rate
 side by side and the totals over scenarios present in both. Result files from
 before runs were stamped are read as one run each.
 
+## Crumb on Crumb
+
+`self.py` runs real issues of this repository, each in a fresh clone of `HEAD`,
+and checks the change with `cargo fmt`, `clippy` and `test`.
+
+```sh
+python3 evals/self.py 567 542 519 581
+```
+
+The agent has full tool access and is not confined to the clone, so only run it
+on a machine where that is acceptable. Only maintainer-written issues are
+accepted. A pass means the checks succeeded, not that the patch is good: read
+it before using it.
+
 ## Add a scenario
 
 Create `evals/scenarios/<name>.json` with a `prompt`, the seed `files`, and at
