@@ -111,7 +111,9 @@ def run_crumb(
         return None, f"timed out after {timeout}s", time.monotonic() - started, None
     elapsed = time.monotonic() - started
     model = reported_model(completed.stdout)
-    for line in reversed(completed.stdout.splitlines()):
+    # A failed run is not a result, whatever it printed.
+    lines = completed.stdout.splitlines() if completed.returncode == 0 else []
+    for line in reversed(lines):
         line = line.strip()
         if line.startswith("{"):
             try:

@@ -100,7 +100,9 @@ your CI on the draft by hand or push to it.
 
 **Fork code is read, never run.** On pull requests the Action checks out the
 pull request's head so Crumb sees the proposed code. For a pull request from a
-fork, it forces `always-ask` and turns edits off, so the fork's code is only
+fork, it forces `always-ask`, turns edits off, and deletes every `.crumb` and
+`.claude` directory from the checkout before Crumb starts, so no hook, MCP
+server or provider configured by the fork is loaded and its code is only
 ever read. Don't use `pull_request_target` together with a checkout of the
 pull request head for this workflow: that runs untrusted code with your
 secrets and a write token. `issue_comment` already runs in your repository's

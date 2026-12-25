@@ -32,10 +32,14 @@ pub(crate) const OUTPUT: &str = "_crumb/running_output";
 /// The snapshot is checked, and a change sent, at most this often.
 pub(crate) const INTERVAL: Duration = Duration::from_millis(500);
 
+/// `session/new` `_meta` key, and the capability that says it is honoured.
+pub(crate) const ASK_EVERY_TIME: &str = "com.elixpo.crumb/ask-every-time";
+
 /// Crumb's extension capabilities for `agentCapabilities._meta`. Other
 /// extensions add their own keys to the same map.
 pub(crate) fn capability_meta() -> Map<String, Value> {
     let mut meta = Map::new();
+    meta.insert(ASK_EVERY_TIME.to_owned(), Value::Bool(true));
     meta.insert(
         CAPABILITY.to_owned(),
         json!({

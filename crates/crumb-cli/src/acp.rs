@@ -224,6 +224,9 @@ pub(crate) struct SessionSetting {
 pub(crate) trait AcpBackend {
     type Turn: AcpTurn;
     fn new_session(&mut self, cwd: &Path) -> Result<String>;
+    /// Makes every write, command and MCP call of an open session reach the
+    /// editor, ignoring the workspace's saved grants and approval mode.
+    fn ask_every_time(&mut self, session: &str) -> Result<()>;
     fn resume_session(&mut self, session: &str, cwd: &Path) -> Result<()>;
     fn close_session(&mut self, session: &str) -> Result<()>;
     fn list_sessions(&self, cwd: Option<&Path>) -> Result<Vec<ListedSession>>;
@@ -324,6 +327,15 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
                     .backend
                     .new_session(&cwd)
                     .map_err(|error| internal(&error))?;
+                if params
+                    .get("_meta")
+                    .and_then(|meta| meta.get(running::ASK_EVERY_TIME))
+                    == Some(&Value::Bool(true))
+                {
+                    self.backend
+                        .ask_every_time(&session)
+                        .map_err(|error| internal(&error))?;
+                }
                 let mut result = self.session_setup(&session);
                 result.insert("sessionId".to_owned(), Value::from(session));
                 Ok(Value::Object(result))
@@ -1321,6 +1333,8 @@ struct Session {
     /// The session's permission mode. Like a terminal session, every
     /// session starts in `default`, and only the editor's user changes it.
     mode: PermissionMode,
+    /// The editor limits this session's edits, so it must see each of them.
+    ask_every_time: bool,
     /// The runtime's helpers and commands, readable while a turn has it.
     map: crate::agent_runtime::AgentMapSource,
 }
@@ -1368,9 +1382,18 @@ impl AcpBackend for RuntimeBackend {
                 map: runtime.agent_map(String::new()),
                 runtime: Some(runtime),
                 mode: PermissionMode::Default,
+                ask_every_time: false,
             },
         );
         Ok(session)
+    }
+
+    fn ask_every_time(&mut self, session: &str) -> Result<()> {
+        self.sessions
+            .get_mut(session)
+            .ok_or_else(|| anyhow!("unknown session `{session}`"))?
+            .ask_every_time = true;
+        Ok(())
     }
 
     fn resume_session(&mut self, session: &str, cwd: &Path) -> Result<()> {
@@ -1386,6 +1409,7 @@ impl AcpBackend for RuntimeBackend {
                 map: runtime.agent_map(String::new()),
                 runtime: Some(runtime),
                 mode: PermissionMode::Default,
+                ask_every_time: false,
             },
         );
         Ok(())
@@ -1501,6 +1525,13 @@ impl AcpBackend for RuntimeBackend {
                 config.permissions.mode = mode;
             }
             open.config = config;
+        }
+        if open.ask_every_time {
+            let permissions = &mut open.config.permissions;
+            permissions.mode = ApprovalMode::AlwaysAsk;
+            permissions.allow_workspace_tools.clear();
+            permissions.allow_execution_tools.clear();
+            permissions.allow_mcp_tools.clear();
         }
         let mut runtime = open
             .runtime
@@ -1919,6 +1950,10 @@ mod tests {
         fn new_session(&mut self, _cwd: &Path) -> Result<String> {
             self.sessions += 1;
             Ok(format!("s{}", self.sessions))
+        }
+
+        fn ask_every_time(&mut self, _session: &str) -> Result<()> {
+            Ok(())
         }
 
         fn resume_session(&mut self, session: &str, _cwd: &Path) -> Result<()> {

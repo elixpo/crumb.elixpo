@@ -42,10 +42,12 @@ github_git() {
     GIT_CONFIG_VALUE_0="$header" git "$@"
 }
 
-if [ "$IS_PR" = true ] && [ "${CHECKOUT_PR_HEAD:-true}" = true ]; then
+fork=false
+if [ "$IS_PR" = true ]; then
   pr=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$NUMBER")
   head_repo=$(jq -r '.head.repo.full_name // ""' <<<"$pr")
   if [ "$head_repo" != "$GITHUB_REPOSITORY" ]; then
+    fork=true
     # A fork's code is untrusted: Crumb may read it but never runs commands
     # or writes while it is checked out.
     approvals=always-ask
@@ -53,16 +55,23 @@ if [ "$IS_PR" = true ] && [ "${CHECKOUT_PR_HEAD:-true}" = true ]; then
       echo "This pull request comes from a fork, so Crumb answered read-only and made no changes." >>"$notes"
     fi
     allow_edits=false
-  else
+  elif [ "${CHECKOUT_PR_HEAD:-true}" = true ]; then
     base_branch=$(jq -r '.head.ref' <<<"$pr")
   fi
-  if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    github_git fetch --no-tags --depth=1 origin "pull/$NUMBER/head"
-    git checkout --quiet --detach FETCH_HEAD
-    echo "Checked out pull request #$NUMBER at $(git rev-parse HEAD)"
-  else
-    echo "::warning::The workspace is not a git checkout; add actions/checkout before the Crumb action."
+  if [ "${CHECKOUT_PR_HEAD:-true}" = true ]; then
+    if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+      github_git fetch --no-tags --depth=1 origin "pull/$NUMBER/head"
+      git checkout --quiet --detach FETCH_HEAD
+      echo "Checked out pull request #$NUMBER at $(git rev-parse HEAD)"
+    else
+      echo "::warning::The workspace is not a git checkout; add actions/checkout before the Crumb action."
+    fi
   fi
+fi
+if [ "$fork" = true ]; then
+  # Workspace config can start processes (hooks, MCP servers, checks) and pick
+  # where the API key is sent, so none of the fork's is left to load.
+  find . \( -iname .crumb -o -iname .claude \) -prune -exec rm -rf {} +
 fi
 
 {

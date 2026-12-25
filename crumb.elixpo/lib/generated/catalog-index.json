@@ -953,6 +953,39 @@
       }
     },
     {
+      "slug": "research-loop",
+      "id": "research-loop",
+      "name": "research-loop",
+      "summary": "Make one small reviewable change per experiment inside a research loop.",
+      "description": "Behave well inside an unattended Crumb research loop that keeps or discards one change per experiment.",
+      "author": "Elixpo",
+      "license": "MIT",
+      "version": null,
+      "source": "bundled",
+      "type": "skill",
+      "category": "General",
+      "capabilities": [],
+      "contents": {
+        "skills": 1,
+        "commands": 0,
+        "agents": 0,
+        "hooks": 0,
+        "mcp_servers": 0
+      },
+      "install": {
+        "note": "Ships with Crumb. Turn it on to use it.",
+        "commands": [
+          "crumb skill enable research-loop",
+          "@skill:research-loop <your request>"
+        ]
+      },
+      "repository_path": "skills/core/research-loop/SKILL.md",
+      "document": {
+        "path": "SKILL.md",
+        "markdown": "You are one step in a long, unattended experiment loop. Nobody will answer\nquestions or approve actions until it ends. After your turn the loop runs a\nfixed experiment command, reads one metric, and keeps your change as a commit\nonly if the metric improves. Otherwise it puts the files back.\n\n1. Make exactly one small, focused change per experiment. Several ideas at\n   once make it impossible to tell which one helped.\n2. Read the results table first. Do not repeat a change that was already\n   discarded unless you have a concrete reason it will behave differently now,\n   and say what that reason is.\n3. Build on kept changes. The files you see already contain every change that\n   improved the metric so far.\n4. Change only the files listed as editable. Writes to any other file are\n   refused, and other shell commands are denied. Do not try to work around\n   this, and do not edit the spec, the results or the loop's settings.\n5. Do not run the experiment yourself; the loop runs it after your turn,\n   within a fixed time budget. Keep the change cheap enough to finish inside\n   that budget.\n6. Keep changes reviewable: readable code, no unrelated reformatting, no\n   deleted safeguards or tests, no hard-coded answers to the metric.\n7. Prefer ideas with a clear reason to help, and mix small parameter changes\n   with structural ideas when small changes stop paying off.\n8. End your answer with one line, `DESCRIPTION: ` followed by what you\n   changed in under 80 characters. The loop records it in its results."
+      }
+    },
+    {
       "slug": "crumb-rust-quality",
       "id": "crumb/rust-quality",
       "name": "Rust quality",

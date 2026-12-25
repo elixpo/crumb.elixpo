@@ -320,13 +320,20 @@ export class DiscordInbox implements vscode.TreeDataProvider<DiscordDraft>, vsco
     card?.post({ type: "busy", busy: true });
     try {
       await act(source);
-      card?.settle(outcome, false);
+      // The panel may show another draft by now.
+      if (card?.shows(draft.id)) {
+        card.settle(outcome, false);
+      }
     } catch (error) {
       const message = describe(error);
-      card?.settle(message, true);
+      if (card?.shows(draft.id)) {
+        card.settle(message, true);
+      }
       void vscode.window.showErrorMessage(`Discord draft: ${message}`);
     } finally {
-      card?.post({ type: "busy", busy: false });
+      if (card?.shows(draft.id)) {
+        card.post({ type: "busy", busy: false });
+      }
       await this.refresh();
     }
   }
