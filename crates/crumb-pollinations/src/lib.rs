@@ -2,10 +2,14 @@
 
 mod decisions;
 mod lazy_client;
+mod messages;
+mod protocol;
+mod responses;
 mod search;
 mod wire;
 
 pub use decisions::{JevDecisionConfig, register_jev_decision_tool};
+pub use protocol::{ApiProtocol, ProtocolProvider};
 pub use search::{PollinationsSearchConfig, register_web_search_tool};
 pub use wire::{PromptCacheLifetime, prompt_cache_lifetime};
 
@@ -216,9 +220,10 @@ impl PollinationsProvider {
     async fn list_models_inner(&self) -> ProviderResult<Vec<ModelInfo>> {
         let endpoint = self.config.endpoint("/text/models");
         let client = self.client()?;
-        let response = self
-            .send_with_retry(|| client.get(&endpoint).timeout(self.config.request_timeout))
-            .await?;
+        let response = send_with_retry(self.config.retry, || {
+            client.get(&endpoint).timeout(self.config.request_timeout)
+        })
+        .await?;
         let payload = response
             .json::<TextModelsResponse>()
             .await
@@ -236,9 +241,10 @@ impl PollinationsProvider {
         let client = self.client()?;
         // Retrying is safe: it only happens before any response arrives, and
         // Pollinations documents that resending an identical request is fine.
-        let response = self
-            .send_with_retry(|| self.config.authorize(client.post(&endpoint)).json(&body))
-            .await?;
+        let response = send_with_retry(self.config.retry, || {
+            self.config.authorize(client.post(&endpoint)).json(&body)
+        })
+        .await?;
         Ok(Box::new(PollinationsChatStream::new(
             response.bytes_stream(),
             self.config.strict_stream,
@@ -273,39 +279,39 @@ impl PollinationsProvider {
             .map_err(|error| map_reqwest_error(&error))?;
         checked_response(response).await
     }
+}
 
-    async fn send_with_retry(
-        &self,
-        build_request: impl Fn() -> RequestBuilder,
-    ) -> ProviderResult<Response> {
-        let attempts = self.config.retry.max_attempts.max(1);
-        for attempt in 0..attempts {
-            let (result, retry_after) = match build_request().send().await {
-                Ok(response) => {
-                    let wait = retry_after(response.headers().get(RETRY_AFTER));
-                    (checked_response(response).await, wait)
-                }
-                Err(error) => (Err(map_reqwest_error(&error)), None),
-            };
-            match result {
-                Ok(response) => return Ok(response),
-                Err(error) if error.retryable && attempt + 1 < attempts => {
-                    let multiplier = 1_u32 << u32::from(attempt.min(16));
-                    let backoff = self.config.retry.base_delay.saturating_mul(multiplier);
-                    // A server that asks for a longer wait than Crumb is
-                    // willing to block for gets its error reported instead.
-                    let wait = match retry_after {
-                        Some(wait) if wait > MAX_RETRY_AFTER => return Err(error),
-                        Some(wait) => wait.max(backoff),
-                        None => backoff,
-                    };
-                    tokio::time::sleep(wait).await;
-                }
-                Err(error) => return Err(error),
+async fn send_with_retry(
+    retry: RetryPolicy,
+    build_request: impl Fn() -> RequestBuilder,
+) -> ProviderResult<Response> {
+    let attempts = retry.max_attempts.max(1);
+    for attempt in 0..attempts {
+        let (result, retry_after) = match build_request().send().await {
+            Ok(response) => {
+                let wait = retry_after(response.headers().get(RETRY_AFTER));
+                (checked_response(response).await, wait)
             }
+            Err(error) => (Err(map_reqwest_error(&error)), None),
+        };
+        match result {
+            Ok(response) => return Ok(response),
+            Err(error) if error.retryable && attempt + 1 < attempts => {
+                let multiplier = 1_u32 << u32::from(attempt.min(16));
+                let backoff = retry.base_delay.saturating_mul(multiplier);
+                // A server that asks for a longer wait than Crumb is
+                // willing to block for gets its error reported instead.
+                let wait = match retry_after {
+                    Some(wait) if wait > MAX_RETRY_AFTER => return Err(error),
+                    Some(wait) => wait.max(backoff),
+                    None => backoff,
+                };
+                tokio::time::sleep(wait).await;
+            }
+            Err(error) => return Err(error),
         }
-        unreachable!("retry loop executes at least once")
     }
+    unreachable!("retry loop executes at least once")
 }
 
 impl fmt::Debug for PollinationsProvider {

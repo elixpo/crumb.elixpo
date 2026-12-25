@@ -640,7 +640,7 @@ impl SseDecoder {
     }
 }
 
-fn find_event_boundary(bytes: &[u8]) -> Option<(usize, usize)> {
+pub(crate) fn find_event_boundary(bytes: &[u8]) -> Option<(usize, usize)> {
     let lf = bytes.windows(2).position(|window| window == b"\n\n");
     let crlf = bytes.windows(4).position(|window| window == b"\r\n\r\n");
     match (lf, crlf) {
@@ -686,7 +686,7 @@ fn stream_error(error: &serde_json::Value) -> ProviderError {
     ProviderError::new(ProviderErrorKind::Other, message, false)
 }
 
-fn protocol_error(message: &'static str) -> ProviderError {
+pub(crate) fn protocol_error(message: &'static str) -> ProviderError {
     ProviderError::new(ProviderErrorKind::Protocol, message, false)
 }
 
