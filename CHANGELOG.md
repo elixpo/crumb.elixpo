@@ -3,6 +3,13 @@
 This file records notable public changes to Crumb. Until the first stable
 release, behavior and interfaces may change without compatibility guarantees.
 
+## Unreleased
+
+- The native agent now keeps more earlier work for models that declare a large
+  context window: more conversation history, more recent tool results in full,
+  and longer excerpts of older ones. Smaller and undeclared windows are
+  unchanged. Lower `limits.max_context_tokens` to spend fewer tokens.
+
 ## 2.5.0 - 2026-12-25
 
 This release covers the 2.0 and 2.5 milestones. There is no separate 2.0

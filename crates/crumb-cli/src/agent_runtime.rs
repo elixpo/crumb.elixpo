@@ -20,8 +20,9 @@ use crumb_agent::{
     session_summary,
 };
 use crumb_harness::{
-    Conversation, EventSink, HarnessEvent, HarnessLimits, HarnessTurn, NativeHarness,
-    ParallelAgentConfig, ParallelAgentLimits, SelectedSkill, register_parallel_agent_tool,
+    ContextBudget, Conversation, EventSink, HarnessEvent, HarnessLimits, HarnessTurn,
+    NativeHarness, ParallelAgentConfig, ParallelAgentLimits, SelectedSkill,
+    register_parallel_agent_tool,
 };
 use crumb_harness_cli::{CodingCliLaunch, run_text as run_coding_cli_text};
 use crumb_harness_dsh::{
@@ -324,6 +325,26 @@ fn native_harness_limits(config: &AgentConfig) -> Result<HarnessLimits> {
         max_history_turns: NonZeroUsize::new(12).expect("constant is non-zero"),
         turn_timeout: Duration::from_secs(config.limits.max_wall_time_seconds),
     })
+}
+
+/// Retention for the route's declared window, capped by `max_context_tokens`.
+/// An undeclared window keeps the small default.
+fn native_context_budget(config: &AgentConfig, route: &crumb_agent::ModelRoute) -> ContextBudget {
+    let declared = config
+        .providers
+        .get(&route.provider)
+        .is_some_and(|provider| {
+            provider.default_context_window.is_some()
+                || provider
+                    .models
+                    .iter()
+                    .any(|model| model.id == route.model && model.context_window.is_some())
+        });
+    if declared {
+        ContextBudget::for_window(context_token_budget(config, route))
+    } else {
+        ContextBudget::default()
+    }
 }
 
 fn parallel_harness_limits(parent: HarnessLimits) -> HarnessLimits {
@@ -2952,7 +2973,9 @@ impl AgentRuntime {
         )?;
         self.restrict_tools(&mut tools);
         let harness = with_turn_checks(
-            NativeHarness::new(provider, tools, approvals, harness_limits).with_task_board(tasks),
+            NativeHarness::new(provider, tools, approvals, harness_limits)
+                .with_context_budget(native_context_budget(config, route))
+                .with_task_board(tasks),
             config,
             &workspace,
         );
