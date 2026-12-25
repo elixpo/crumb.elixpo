@@ -26,6 +26,7 @@ use crossterm::terminal::{
     enable_raw_mode, size,
 };
 use crumb_a2a_runtime::A2aRuntime;
+use crumb_agent::session_models::SessionModels;
 use crumb_agent::{
     AgentConfig, AgentMode, ApprovalMode, BackendDiscovery, CacheRetention, CancellationToken,
     CommandCatalog, CompatibilityFlag, ConfiguredApprovals, CredentialReference, HarnessConfig,
@@ -155,6 +156,7 @@ mod running;
 mod running_panel;
 mod session_file;
 mod session_resume;
+mod session_selection;
 mod session_teleport;
 mod sessions_view;
 mod shell_command;
@@ -3929,7 +3931,7 @@ fn context_footer_items(
     cwd: &Path,
     usage: FooterUsage,
 ) -> Vec<(FooterItem, String)> {
-    let config = read_agent_config(cwd).unwrap_or_default();
+    let config = read_session_config(cwd).unwrap_or_default();
     let instance = instance_store(cwd).load().ok();
     let text_route = selected_text_route(&config);
     let model_label = text_route.map(|route| footer_model_label(&config, route));
@@ -4704,7 +4706,8 @@ fn load_agent_config(cwd: &Path, writer: &mut dyn Write) -> AgentConfig {
 }
 
 fn load_effective_agent_config(cwd: &Path, writer: &mut dyn Write) -> Result<AgentConfig> {
-    let config = load_agent_config(cwd, writer);
+    let mut config = load_agent_config(cwd, writer);
+    session_selection::overlay(&mut config, cwd);
     match apply_selected_profile(&config, cwd) {
         Ok(application) => Ok(application.config),
         Err(error) => {
@@ -4721,6 +4724,58 @@ fn load_effective_agent_config(cwd: &Path, writer: &mut dyn Write) -> Result<Age
 /// changed during an agent turn are not applied until the user confirms.
 fn read_agent_config(cwd: &Path) -> Result<AgentConfig> {
     read_agent_config_with(cwd, &config_guard::read)
+}
+
+/// The project config with the current session's model selection over it, for
+/// display. Edits start from [`read_agent_config`].
+fn read_session_config(cwd: &Path) -> Result<AgentConfig> {
+    let mut config = read_agent_config(cwd)?;
+    session_selection::overlay(&mut config, cwd);
+    Ok(config)
+}
+
+/// Changes the models of the current session only. `/model save` makes them
+/// the project default.
+fn change_session_models<F>(
+    cwd: &Path,
+    runtime: &mut AgentRuntime,
+    mutate: F,
+) -> Result<AgentConfig>
+where
+    F: FnOnce(&mut AgentConfig) -> Result<()>,
+{
+    let mut config = read_agent_config(cwd)?;
+    if let Some(models) = runtime.session_models(cwd) {
+        // A selection naming a removed provider must still be replaceable.
+        let _ = models.apply(&mut config);
+    }
+    mutate(&mut config)?;
+    config.validate()?;
+    runtime.set_session_models(cwd, SessionModels::of(&config))?;
+    Ok(config)
+}
+
+fn command_runtime(runtime: &mut Option<AgentRuntime>) -> Result<&mut AgentRuntime> {
+    if runtime.is_none() {
+        *runtime = Some(AgentRuntime::new()?);
+    }
+    runtime.as_mut().context("agent runtime is unavailable")
+}
+
+fn save_session_models(
+    cwd: &Path,
+    runtime: Option<&AgentRuntime>,
+    writer: &mut dyn Write,
+) -> Result<()> {
+    let models = runtime
+        .and_then(|runtime| runtime.session_models(cwd))
+        .context("this session has no model selection to save yet")?;
+    update_agent_config(cwd, |config| models.apply(config))?;
+    writeln!(
+        writer,
+        "◆ Saved this session's models as the project default"
+    )?;
+    Ok(())
 }
 
 /// Reads a file's bytes; `None` when it does not exist.
@@ -8534,7 +8589,7 @@ fn show_reference_help(writer: &mut dyn Write) -> Result<()> {
 }
 
 fn show_context(runtime: Option<&AgentRuntime>, cwd: &Path, writer: &mut dyn Write) -> Result<()> {
-    let config = read_agent_config(cwd).unwrap_or_default();
+    let config = read_session_config(cwd).unwrap_or_default();
     let footer = FooterUsage::of(runtime);
     let usage = context_breakdown::Usage {
         last: runtime.and_then(AgentRuntime::last_request),
@@ -9162,7 +9217,7 @@ fn show_reserved(
         "/model" => show_models(cwd, writer)?,
         "/pack" => show_model_packs(cwd, writer)?,
         "/effort" => {
-            let config = read_agent_config(cwd)?;
+            let config = read_session_config(cwd)?;
             let text_route = selected_text_route(&config);
             let effort = text_route
                 .and_then(|route| config.reasoning_effort_for(route))
@@ -9177,17 +9232,18 @@ fn show_reserved(
             set_agent_mode(command, cwd, writer)?;
         }
         command if command.starts_with("/model use ") => {
-            set_text_model(command, cwd, writer)?;
+            set_text_model(command, cwd, command_runtime(runtime)?, writer)?;
         }
+        "/model save" => save_session_models(cwd, runtime.as_ref(), writer)?,
         command if command.starts_with("/pack use ") => {
-            set_model_pack(command, cwd, writer)?;
+            set_model_pack(command, cwd, command_runtime(runtime)?, writer)?;
         }
         command if command.starts_with("/pack set ") => {
-            set_model_pack_role(command, cwd, writer)?;
+            set_model_pack_role(command, cwd, command_runtime(runtime)?, writer)?;
         }
-        "/pack reset" => reset_model_packs(cwd, writer)?,
+        "/pack reset" => reset_model_packs(cwd, command_runtime(runtime)?, writer)?,
         command if command.starts_with("/effort use ") => {
-            set_reasoning_effort(command, cwd, writer)?;
+            set_reasoning_effort(command, cwd, command_runtime(runtime)?, writer)?;
         }
         command if command == "/attach" || command.starts_with("/attach ") => {
             configure_session_attachment(command, cwd, runtime, true, writer)?;
@@ -10047,7 +10103,7 @@ fn show_provider_usage(
     runtime: Option<&AgentRuntime>,
     writer: &mut dyn Write,
 ) -> Result<()> {
-    let config = read_agent_config(cwd)?;
+    let config = read_session_config(cwd)?;
     let provider = selected_text_route(&config).map_or("provider", |route| route.provider.as_str());
     let (input, cached, output) = runtime.map_or((0, 0, 0), AgentRuntime::provider_token_usage);
     let uncached = input.saturating_sub(cached);
@@ -10598,7 +10654,12 @@ fn set_agent_mode(command: &str, cwd: &Path, writer: &mut dyn Write) -> Result<(
     Ok(())
 }
 
-fn set_text_model(command: &str, cwd: &Path, writer: &mut dyn Write) -> Result<()> {
+fn set_text_model(
+    command: &str,
+    cwd: &Path,
+    runtime: &mut AgentRuntime,
+    writer: &mut dyn Write,
+) -> Result<()> {
     let selection = command
         .strip_prefix("/model use ")
         .context("usage: /model use <provider>/<model>")?
@@ -10607,10 +10668,13 @@ fn set_text_model(command: &str, cwd: &Path, writer: &mut dyn Write) -> Result<(
         .split_once('/')
         .filter(|(provider, model)| !provider.is_empty() && !model.is_empty())
         .context("usage: /model use <provider>/<model>")?;
-    update_agent_config(cwd, |config| {
+    change_session_models(cwd, runtime, |config| {
         select_text_model(config, provider_id, model_id)
     })?;
-    writeln!(writer, "◆ Text model · {provider_id}/{model_id}")?;
+    writeln!(
+        writer,
+        "◆ Text model · {provider_id}/{model_id} · this session"
+    )?;
     Ok(())
 }
 
@@ -10642,7 +10706,7 @@ fn select_text_model(config: &mut AgentConfig, provider_id: &str, model_id: &str
 }
 
 fn show_model_packs(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
-    let config = read_agent_config(cwd)?;
+    let config = read_session_config(cwd)?;
     writeln!(writer, "◆ Model packs")?;
     if config.model_packs.is_empty() {
         writeln!(writer, "  No packs configured")?;
@@ -10696,7 +10760,12 @@ fn pack_roles(pack: &ModelPack) -> impl Iterator<Item = (&'static str, &ModelRou
     .filter_map(|(role, route)| route.map(|route| (role, route)))
 }
 
-fn set_model_pack_role(command: &str, cwd: &Path, writer: &mut dyn Write) -> Result<()> {
+fn set_model_pack_role(
+    command: &str,
+    cwd: &Path,
+    runtime: &mut AgentRuntime,
+    writer: &mut dyn Write,
+) -> Result<()> {
     const USAGE: &str = "usage: /pack set <role> <provider>/<model> [effort]";
     let arguments = command
         .strip_prefix("/pack set ")
@@ -10717,7 +10786,8 @@ fn set_model_pack_role(command: &str, cwd: &Path, writer: &mut dyn Write) -> Res
         model: model_id.to_owned(),
         reasoning_effort: effort,
     };
-    let selected = update_agent_config(cwd, |config| set_pack_role(config, role, route))?;
+    let selected =
+        change_session_models(cwd, runtime, |config| set_pack_role(config, role, route))?;
     let id = selected.active_model_pack.as_deref().unwrap_or_default();
     writeln!(
         writer,
@@ -10756,8 +10826,9 @@ fn set_pack_role(config: &mut AgentConfig, role: &str, route: ModelRoute) -> Res
     Ok(())
 }
 
-fn reset_model_packs(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
-    update_agent_config(cwd, restore_builtin_model_packs)?;
+fn reset_model_packs(cwd: &Path, runtime: &mut AgentRuntime, writer: &mut dyn Write) -> Result<()> {
+    let restored = update_agent_config(cwd, restore_builtin_model_packs)?;
+    runtime.set_session_models(cwd, SessionModels::of(&restored))?;
     writeln!(writer, "◆ Built-in model packs restored")?;
     show_model_packs(cwd, writer)
 }
@@ -10796,13 +10867,18 @@ fn restore_builtin_model_packs(config: &mut AgentConfig) -> Result<()> {
     Ok(())
 }
 
-fn set_model_pack(command: &str, cwd: &Path, writer: &mut dyn Write) -> Result<()> {
+fn set_model_pack(
+    command: &str,
+    cwd: &Path,
+    runtime: &mut AgentRuntime,
+    writer: &mut dyn Write,
+) -> Result<()> {
     let id = command
         .strip_prefix("/pack use ")
         .map(str::trim)
         .filter(|id| !id.is_empty())
         .context("usage: /pack use <id>")?;
-    let selected = update_agent_config(cwd, |config| apply_model_pack(config, id))?;
+    let selected = change_session_models(cwd, runtime, |config| apply_model_pack(config, id))?;
     let pack = selected
         .model_packs
         .get(id)
@@ -10855,7 +10931,12 @@ fn promote_model_route(
     candidates.insert(0, route);
 }
 
-fn set_reasoning_effort(command: &str, cwd: &Path, writer: &mut dyn Write) -> Result<()> {
+fn set_reasoning_effort(
+    command: &str,
+    cwd: &Path,
+    runtime: &mut AgentRuntime,
+    writer: &mut dyn Write,
+) -> Result<()> {
     let value = command
         .strip_prefix("/effort use ")
         .context("usage: /effort use <level|default>")?
@@ -10865,7 +10946,7 @@ fn set_reasoning_effort(command: &str, cwd: &Path, writer: &mut dyn Write) -> Re
     }
     let selected = effort_wire_name(value)?;
     let display = selected.as_deref().map_or("default", effort_display_name);
-    update_agent_config(cwd, |config| {
+    change_session_models(cwd, runtime, |config| {
         apply_reasoning_effort(config, selected.as_deref())
     })?;
     writeln!(writer, "◆ Reasoning effort · {display}")?;
@@ -12557,7 +12638,7 @@ const fn turn_status_name(status: Option<TurnStatus>) -> &'static str {
 }
 
 fn show_models(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
-    let config = read_agent_config(cwd)?;
+    let config = read_session_config(cwd)?;
     writeln!(writer, "◆ Model routes")?;
     if config.models.values().all(Vec::is_empty) {
         writeln!(writer, "  No model routes configured in .crumb/agent.json")?;
@@ -12639,7 +12720,7 @@ fn reload_protected_config(writer: &mut dyn Write) -> Result<()> {
 
 fn show_config_summary(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
     let (path, _) = agent_config_location(cwd);
-    let config = read_agent_config(cwd)?;
+    let config = read_session_config(cwd)?;
     let routes = config.models.values().map(Vec::len).sum::<usize>();
     let enabled_skills = config.skills.iter().filter(|skill| skill.enabled).count();
     let enabled_plugins = config
@@ -16639,7 +16720,7 @@ impl Prompt for CrumbPrompt {
 }
 
 fn prompt_model_status(cwd: &Path) -> String {
-    let Ok(config) = read_agent_config(cwd) else {
+    let Ok(config) = read_session_config(cwd) else {
         return "native".to_owned();
     };
     let mut status = selected_text_route(&config).map_or_else(

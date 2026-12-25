@@ -146,6 +146,7 @@ The live terminal mutation surface includes:
 - `/config provider model set|modality|effort|compatibility|compatibility-field`
 - `/model use <provider>/<model>`
 - `/effort use <level|default>`
+- `/model save`
 - `/mode use <auto|negotiate|plan>`
 
 Provider creation accepts only `env:NAME` or `keyring:SERVICE/ACCOUNT`
@@ -187,3 +188,10 @@ commands do not run through the native shell parser.
 /model use openrouter/vendor/model
 /effort use high
 ```
+
+`/model use`, `/pack use`, `/pack set` and `/effort use` change the current
+session only. The choice is saved with the session and restored on resume, so
+two sessions in one workspace can use different models from different
+providers. `/model save` writes the current choice to the project's agent
+config for new sessions. A session naming a provider that has since been
+removed stops with an error instead of using another one.

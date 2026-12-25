@@ -5,6 +5,9 @@ release, behavior and interfaces may change without compatibility guarantees.
 
 ## Unreleased
 
+- Each session keeps its own models. `/model use`, `/pack use`, `/pack set`
+  and `/effort use` change only the current session, resuming a session
+  restores its choice, and `/model save` makes it the project default.
 - The native agent now runs providers that use the OpenAI Responses or
   Anthropic Messages APIs, not only chat completions. Set a provider's
   `protocol` to `responses` or `anthropic`.

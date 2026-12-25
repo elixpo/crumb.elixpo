@@ -12,6 +12,7 @@ use crumb_a2a_inbound::{ClaimedInbound, InboundCoordinator};
 use crumb_a2a_runtime::{A2aRuntime, ReceivedDelivery, RuntimeOptions};
 use crumb_agent::config::SkillConfig;
 use crumb_agent::session::TurnStatus;
+use crumb_agent::session_models::SessionModels;
 use crumb_agent::{
     AgentConfig, AgentLimits, AgentMode, AgentSession, ApprovalBroker, ApprovalDecision,
     ApprovalInbox, ApprovalRequest, BackendDiscovery, CancellationToken, ConfiguredApprovals,
@@ -668,6 +669,8 @@ impl AgentTurnTask {
 pub struct AgentRuntime {
     active_cancellation: Arc<Mutex<Option<CancellationToken>>>,
     session: Option<AgentSession>,
+    /// The model combination of the session in this workspace.
+    session_models: Option<(PathBuf, SessionModels)>,
     supervisor: Option<HarnessSupervisor>,
     supervisor_limits: Option<SupervisorLimits>,
     native_conversation: Option<Conversation>,
@@ -1180,6 +1183,7 @@ impl AgentRuntime {
         Ok(Self {
             active_cancellation,
             session: None,
+            session_models: None,
             supervisor: None,
             supervisor_limits: None,
             native_conversation: None,
@@ -1739,6 +1743,7 @@ impl AgentRuntime {
             return Ok(ResumeContinuity::AlreadyActive);
         }
         let journal = SessionJournal::open(&root, &summary.id)?;
+        let models = crumb_agent::session::session_models(&root, &target_key.session_id)?;
         if let Some(supervisor) = self.supervisor.as_mut() {
             supervisor.shutdown()?;
         }
@@ -1746,6 +1751,7 @@ impl AgentRuntime {
         self.supervisor_limits = None;
         self.park_active_session_state();
         self.environment_revision = self.environment_revision.saturating_add(1);
+        self.adopt_session_models(&target_key.workspace, models);
         self.session = Some(AgentSession::resume(
             summary.id,
             summary.mode,
@@ -1800,6 +1806,9 @@ impl AgentRuntime {
         self.park_active_session_state();
         self.restore_active_state(SessionRuntimeState::default());
         self.session = None;
+        if let Some((workspace, _)) = self.session_models.take() {
+            crate::session_selection::show(&workspace, None);
+        }
         self.environment_revision = self.environment_revision.saturating_add(1);
         self.compaction_notice = None;
         self.resume_brief = None;
@@ -1913,6 +1922,45 @@ impl AgentRuntime {
     #[must_use]
     pub fn active_session_id(&self) -> Option<&str> {
         self.session.as_ref().map(|session| session.id().as_str())
+    }
+
+    /// The model combination the session in `workspace` uses, if it has one.
+    #[must_use]
+    pub fn session_models(&self, workspace: &Path) -> Option<&SessionModels> {
+        let workspace = std::fs::canonicalize(workspace).ok()?;
+        self.session_models
+            .as_ref()
+            .filter(|(folder, _)| *folder == workspace)
+            .map(|(_, models)| models)
+    }
+
+    /// Gives the session its own model combination. Before the first turn it
+    /// is held until the session starts.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the workspace or session metadata is unavailable.
+    pub fn set_session_models(&mut self, workspace: &Path, models: SessionModels) -> Result<()> {
+        let workspace = std::fs::canonicalize(workspace)
+            .with_context(|| format!("failed to resolve workspace `{}`", workspace.display()))?;
+        if let Some(session) = self
+            .session
+            .as_ref()
+            .filter(|session| session.workspace() == workspace)
+        {
+            let root = session_root(&workspace);
+            let id = session.id().as_str();
+            if crumb_agent::session::session_models(&root, id)?.as_ref() != Some(&models) {
+                crumb_agent::session::set_session_models(&root, id, &models)?;
+            }
+        }
+        self.adopt_session_models(&workspace, Some(models));
+        Ok(())
+    }
+
+    fn adopt_session_models(&mut self, workspace: &Path, models: Option<SessionModels>) {
+        crate::session_selection::show(workspace, models.as_ref());
+        self.session_models = models.map(|models| (workspace.to_path_buf(), models));
     }
 
     fn active_session_key(&self) -> Option<SessionRuntimeKey> {
@@ -2418,8 +2466,12 @@ impl AgentRuntime {
         // Settings the agent changes during this turn are held back until
         // the user applies them; see `config_guard`.
         let _settings_guard = crate::config_guard::TurnScope::begin(&workspace, config);
+        let mut selected = config.clone();
+        if let Some(models) = self.session_models(&workspace) {
+            models.apply(&mut selected)?;
+        }
         let application = self
-            .turn_profile(config, &workspace)
+            .turn_profile(&selected, &workspace)
             .context("selected persona profile could not be applied")?;
         let config = &application.config;
         config.validate()?;
@@ -2428,6 +2480,16 @@ impl AgentRuntime {
         connect_native_mcp_servers(&mut tools, &workspace, config, &mut on_activity)?;
         let approvals = self.approvals_for_turn(config, interaction.interactive, &workspace);
         self.ensure_session(&workspace, config.mode)?;
+        // A persona's model is not pinned, so leaving the persona drops it.
+        let models = self.session_models(&workspace).cloned().or_else(|| {
+            application
+                .profile
+                .is_none()
+                .then(|| SessionModels::of(&selected))
+        });
+        if let Some(models) = models {
+            self.set_session_models(&workspace, models)?;
+        }
         let background = self.background_jobs(&workspace, config)?;
         crumb_tools::register_background_tools(&mut tools, background.clone())?;
         let route = select_request_route(config, request)
@@ -4924,6 +4986,7 @@ mod tests {
         AgentRuntime {
             active_cancellation: std::sync::Arc::new(std::sync::Mutex::new(None)),
             session: None,
+            session_models: None,
             supervisor: None,
             supervisor_limits: None,
             native_conversation: None,
