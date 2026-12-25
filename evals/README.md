@@ -45,6 +45,28 @@ One run is noisy: models vary between calls. Use `--repeat` to measure pass
 rates; the token cap (`--max-total-tokens`, default 600000 per repeat) covers
 the whole run.
 
+## Model settings
+
+`run.py` and `self.py` take the same options. Without them they use the
+built-in config, whose text chain can fall back to a second model, so pass
+`--model` when benchmarking.
+
+| Option | Sets |
+|---|---|
+| `--config FILE` | an `agent.json` with your own providers and models |
+| `--model PROVIDER/MODEL` | the only text model |
+| `--effort LEVEL` | reasoning effort |
+| `--context-window N` | the model's context window, in tokens |
+| `--max-output-tokens N` | the model's output limit |
+
+`self.py` also takes `--max-steps`, `--max-tool-calls` and `--max-seconds`.
+The built-in harness supports only OpenAI chat-completions providers.
+Permissions in `--config` are replaced with full access.
+
+```sh
+python3 evals/run.py --model pollinations/openai/gpt-5.4-nano --effort high --repeat 3
+```
+
 ## Compare two runs
 
 ```sh

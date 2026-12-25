@@ -31,6 +31,7 @@ def load(path: Path) -> dict:
         "crumb_version": data.get("crumb_version", "unknown"),
         "model": data.get("model", "unknown"),
         "commit": data.get("commit", "unknown"),
+        "settings": data.get("settings", "unknown"),
         "date": data.get("date", "unknown"),
         "repeat": data.get("repeat", 1),
         "scenarios": scenarios,
@@ -57,6 +58,7 @@ def main() -> int:
     for name, result in (("baseline", baseline), ("candidate", candidate)):
         print(f"{name:<10} {result['label']}: {result['crumb_version']} · {result['model']} · "
               f"{result['commit'][:12]} · {result['date']} · repeat {result['repeat']}")
+        print(f"{'':<10} {result['settings']}")
     print()
     names = sorted(set(baseline["scenarios"]) | set(candidate["scenarios"]))
     width = max([len(name) for name in names] + [8])

@@ -37,15 +37,69 @@ REPO = ROOT.parent
 DEFAULT_CONFIG = REPO / "crates/crumb-cli/assets/default-agent.json"
 
 
-def workspace_config() -> dict:
-    """The built-in default config with full tool access, safe only because
+def add_model_arguments(parser: argparse.ArgumentParser) -> None:
+    group = parser.add_argument_group("model settings")
+    group.add_argument("--config", type=Path, help="agent.json with your providers (default: built-in)")
+    group.add_argument("--model", help="provider/model; replaces the text chain, so no fallback")
+    group.add_argument("--effort", help="reasoning effort, such as low, medium or high")
+    group.add_argument("--context-window", type=int, help="context window of the model, in tokens")
+    group.add_argument("--max-output-tokens", type=int, help="output token limit of the model")
+
+
+def workspace_config(options: argparse.Namespace | None = None) -> dict:
+    """The built-in or given config with full tool access, safe only because
     every scenario runs in a throwaway folder."""
-    config = json.loads(DEFAULT_CONFIG.read_text())
+    path = getattr(options, "config", None) or DEFAULT_CONFIG
+    config = json.loads(path.read_text())
     # Crumb defines the built-in packs only when no config file exists, so a
     # written config names no pack and routes through `models` directly.
     config.pop("active_model_pack", None)
     config["permissions"] = {"mode": "full-access"}
+    if options is None:
+        return config
+    if options.model:
+        provider, _, model = options.model.partition("/")
+        if not model:
+            raise ValueError("--model takes provider/model")
+        config.setdefault("models", {})["text"] = [{"provider": provider, "model": model}]
+    routes = config.get("models", {}).get("text", [])
+    if not routes:
+        raise ValueError("the config has no text model; pass --model")
+    for route in routes:
+        known = config.get("providers", {}).get(route["provider"], {}).get("models", [])
+        entry = next((item for item in known if item["id"] == route["model"]), None)
+        if entry is None:
+            names = ", ".join(item["id"] for item in known) or "none"
+            raise ValueError(
+                f"{route['provider']}/{route['model']} is not in the config (models: {names})"
+            )
+        if options.effort:
+            route["effort"] = options.effort
+        if options.context_window:
+            entry["context_window"] = options.context_window
+        if options.max_output_tokens:
+            entry["max_output_tokens"] = options.max_output_tokens
+    if options.context_window:
+        # Otherwise the default 256000 ceiling caps a larger window.
+        config.setdefault("limits", {})["max_context_tokens"] = options.context_window
     return config
+
+
+def describe_settings(config: dict) -> str:
+    """Effort, window and output limit per text route, for result files."""
+    described = []
+    for route in config.get("models", {}).get("text", []):
+        provider = config.get("providers", {}).get(route.get("provider"), {})
+        entry = next(
+            (item for item in provider.get("models", []) if item["id"] == route.get("model")), {}
+        )
+        described.append(
+            f"{route.get('provider')}/{route.get('model')}"
+            f" effort={route.get('effort') or config.get('effort') or 'default'}"
+            f" context={entry.get('context_window') or 'default'}"
+            f" output={entry.get('max_output_tokens') or 'default'}"
+        )
+    return "; ".join(described)
 
 
 def describe_model(config: dict) -> str:
@@ -76,7 +130,7 @@ def git_commit() -> str:
     return os.environ.get("GITHUB_SHA", "unknown")
 
 
-def prepare(scenario: dict, folder: Path) -> None:
+def prepare(scenario: dict, folder: Path, config: dict) -> None:
     for relative, content in scenario.get("files", {}).items():
         path = folder / relative
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -84,7 +138,7 @@ def prepare(scenario: dict, folder: Path) -> None:
         if relative.endswith(".sh"):
             path.chmod(0o755)
     (folder / ".crumb").mkdir(exist_ok=True)
-    (folder / ".crumb/agent.json").write_text(json.dumps(workspace_config(), indent=2))
+    (folder / ".crumb/agent.json").write_text(json.dumps(config, indent=2))
     subprocess.run(["git", "init", "-q"], cwd=folder, check=True)
     subprocess.run(["git", "add", "-A"], cwd=folder, check=True)
     subprocess.run(
@@ -203,9 +257,14 @@ def main() -> int:
     parser.add_argument("--max-total-tokens", type=int, default=None,
                         help="token cap for the whole run (default 600000 per repeat)")
     parser.add_argument("--keep", action="store_true", help="keep workspaces for inspection")
+    add_model_arguments(parser)
     arguments = parser.parse_args()
     if arguments.repeat < 1:
         parser.error("--repeat must be at least 1")
+    try:
+        config = workspace_config(arguments)
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
     if arguments.max_total_tokens is None:
         arguments.max_total_tokens = 600_000 * arguments.repeat
     arguments.crumb = str(Path(arguments.crumb).resolve())
@@ -217,7 +276,8 @@ def main() -> int:
         scenarios = [path for path in scenarios if path.stem in arguments.only]
     run = {
         "crumb_version": crumb_version(arguments.crumb),
-        "model": describe_model(workspace_config()),
+        "model": describe_model(config),
+        "settings": describe_settings(config),
         "commit": git_commit(),
         "date": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "repeat": arguments.repeat,
@@ -238,7 +298,7 @@ def main() -> int:
                 continue
             folder = Path(tempfile.mkdtemp(prefix=f"crumb-eval-{path.stem}-"))
             try:
-                prepare(scenario, folder)
+                prepare(scenario, folder, config)
                 result, log, elapsed, model = run_crumb(
                     arguments.crumb, folder, scenario["prompt"], arguments.timeout
                 )

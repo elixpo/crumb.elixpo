@@ -25,7 +25,16 @@ import tempfile
 import time
 from pathlib import Path
 
-from run import REPO, ROOT, crumb_version, git_commit, run_crumb, workspace_config
+from run import (
+    REPO,
+    ROOT,
+    add_model_arguments,
+    crumb_version,
+    describe_settings,
+    git_commit,
+    run_crumb,
+    workspace_config,
+)
 
 GITHUB_REPO = "elixpo/crumb.elixpo"
 MAINTAINERS = {"Circuit-Overtime"}
@@ -59,16 +68,12 @@ def issue_prompt(number: int) -> str:
     )
 
 
-def clone(folder: Path, base: str) -> None:
+def clone(folder: Path, base: str, config: dict) -> None:
     subprocess.run(
         ["git", "clone", "--quiet", "--no-hardlinks", str(REPO), str(folder)], check=True
     )
     git(folder, "checkout", "--quiet", "--detach", base)
     git(folder, "remote", "remove", "origin")
-    config = workspace_config()
-    config.setdefault("limits", {}).update(
-        max_steps=150, max_tool_calls=400, max_wall_time_seconds=3600
-    )
     (folder / ".crumb").mkdir(exist_ok=True)
     (folder / ".crumb/agent.json").write_text(json.dumps(config, indent=2))
 
@@ -97,7 +102,20 @@ def main() -> int:
     parser.add_argument("--crumb", default=str(REPO / "target/release/crumb"))
     parser.add_argument("--timeout", type=int, default=3900)
     parser.add_argument("--no-checks", action="store_true", help="only collect patches")
+    parser.add_argument("--max-steps", type=int, default=150)
+    parser.add_argument("--max-tool-calls", type=int, default=400)
+    parser.add_argument("--max-seconds", type=int, default=3600)
+    add_model_arguments(parser)
     arguments = parser.parse_args()
+    try:
+        config = workspace_config(arguments)
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
+    config.setdefault("limits", {}).update(
+        max_steps=arguments.max_steps,
+        max_tool_calls=arguments.max_tool_calls,
+        max_wall_time_seconds=arguments.max_seconds,
+    )
     crumb = Path(arguments.crumb).resolve()
     if not crumb.is_file():
         print(f"crumb binary not found: {crumb} (build with cargo build --release -p crumb-cli)")
@@ -111,7 +129,7 @@ def main() -> int:
             folder = Path(temporary) / "repo"
             try:
                 prompt = issue_prompt(number)
-                clone(folder, base)
+                clone(folder, base, config)
                 result, log, elapsed, model = run_crumb(
                     str(crumb), folder, prompt, arguments.timeout
                 )
@@ -143,6 +161,7 @@ def main() -> int:
         (output / "result.json").write_text(json.dumps({
             "crumb_version": crumb_version(str(crumb)),
             "commit": base,
+            "settings": describe_settings(config),
             "results": results,
         }, indent=2))
     passes = sum(result["passed"] for result in results)
