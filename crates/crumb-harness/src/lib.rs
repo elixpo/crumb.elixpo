@@ -84,14 +84,14 @@ impl ContextBudget {
     /// The budget for a model with a context window of `tokens`.
     #[must_use]
     pub fn for_window(tokens: u64) -> Self {
-        let (history_kib, fresh_rounds, stale_kib) = match tokens {
-            200_000.. => (96, 6, 4),
-            128_000.. => (48, 4, 2),
+        let (history_kib, extra_rounds, stale_kib) = match tokens {
+            200_000.. => (96, 4, 4),
+            128_000.. => (48, 2, 2),
             _ => return Self::default(),
         };
         Self {
             history_bytes: history_kib * 1024,
-            fresh_tool_rounds: NonZeroUsize::new(fresh_rounds).expect("constant is non-zero"),
+            fresh_tool_rounds: FRESH_TOOL_ROUNDS.saturating_add(extra_rounds),
             stale_tool_result_bytes: stale_kib * 1024,
         }
     }
