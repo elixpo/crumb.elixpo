@@ -2197,7 +2197,7 @@ fn run_managed_repl(resume_session: Option<&str>) -> Result<ReplOutcome> {
         let cwd = active_cwd(session.as_ref())?;
         let status = permission_mode::decorate_status(repl_prompt_status(&cwd, fullscreen));
         let prompt = render_repl_prompt(renderer, &cwd, platform, last_exit_code, fullscreen);
-        transcript.position_composer()?;
+        transcript.prepare_composer(agent_runtime.as_ref())?;
         let submission = read_repl_submission(
             line_editor.as_mut(),
             &stdin,
@@ -2210,7 +2210,7 @@ fn run_managed_repl(resume_session: Option<&str>) -> Result<ReplOutcome> {
         let (event, submitted_input) = match next_repl_action(submission, &mut exit_gesture) {
             ReplLoopAction::Input(event, input) => (event, input),
             ReplLoopAction::Transcript(action) => {
-                transcript.apply(action)?;
+                apply_repl_transcript_action(&mut transcript, action, agent_runtime.as_ref())?;
                 continue;
             }
             ReplLoopAction::Continue => continue,
@@ -2773,6 +2773,14 @@ const SEARCH_TRANSCRIPT: &str = "crumb:search-transcript";
 
 /// Selection mode: mouse capture is off, so the terminal itself selects and
 /// copies text. The wheel and clicks reach Crumb again when it is switched off.
+/// The host command the Ctrl+T key binding sends.
+const TOGGLE_TASK_PANEL: &str = "crumb:toggle-task-panel";
+/// Most rows the task list panel takes from the transcript.
+const TASK_PANEL_MAX_ROWS: usize = 12;
+/// Whether the last frame drew the panel, so Esc at the prompt can close it.
+static TASK_PANEL_SHOWN: AtomicBool = AtomicBool::new(false);
+
+/// copies text. The wheel and clicks reach Crumb again when it is switched off.
 static SELECTING_TEXT: AtomicBool = AtomicBool::new(false);
 
 fn selecting_text() -> bool {
@@ -2814,6 +2822,8 @@ enum TranscriptAction {
     ToggleSelection,
     /// Ctrl+F: search the fullscreen transcript.
     Search,
+    /// Ctrl+T: open or close the task list panel.
+    ToggleTaskPanel,
 }
 
 #[derive(Default)]
@@ -2880,7 +2890,46 @@ impl FullscreenTranscript {
             TranscriptAction::Redraw => self.redraw(),
             TranscriptAction::ToggleSelection => self.toggle_selection(),
             TranscriptAction::Search => self.run_search(),
+            TranscriptAction::ToggleTaskPanel => self.toggle_task_panel(Vec::new()),
         }
+    }
+
+    fn toggle_task_panel(&mut self, tasks: Vec<crumb_agent::Task>) -> io::Result<()> {
+        if !self.enabled {
+            println!("{}", render_task_list_plain(&tasks));
+            return Ok(());
+        }
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.tasks = tasks;
+        state.task_panel_open = !state.task_panel_open;
+        render_transcript_view(&state, self.renderer, self.header_rows)
+    }
+
+    /// Gets the screen ready for the next prompt. An open task panel is
+    /// repainted first when the list changed, for example after `/new`.
+    fn prepare_composer(&mut self, runtime: Option<&AgentRuntime>) -> io::Result<()> {
+        if let Some(runtime) = runtime {
+            self.sync_task_panel(runtime.task_snapshot())?;
+        }
+        self.position_composer()
+    }
+
+    fn sync_task_panel(&mut self, tasks: Vec<crumb_agent::Task>) -> io::Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !state.task_panel_open || state.tasks == tasks {
+            return Ok(());
+        }
+        state.tasks = tasks;
+        render_transcript_view(&state, self.renderer, self.header_rows)
     }
 
     fn position_composer(&self) -> io::Result<()> {
@@ -3044,6 +3093,8 @@ struct TranscriptState {
     /// Trailing lines that belong to the response block still streaming.
     live_lines: usize,
     search: TranscriptSearchState,
+    task_panel_open: bool,
+    tasks: Vec<crumb_agent::Task>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -3259,7 +3310,7 @@ impl TranscriptState {
         if row < top || row > bottom {
             return false;
         }
-        let height = bottom.saturating_sub(top) as usize + 1;
+        let height = self.rows_above_panel(bottom.saturating_sub(top) as usize + 1);
         let Some(&(index, _)) = self
             .visible_rows(height, width)
             .get(usize::from(row.saturating_sub(top)))
@@ -3423,9 +3474,21 @@ impl TranscriptState {
         self.scroll_offset = self.lines.len().saturating_sub(end).min(max_offset);
     }
 
+    /// Transcript rows left once the task list panel takes its share of
+    /// `height`.
+    fn rows_above_panel(&self, height: usize) -> usize {
+        if !self.task_panel_open {
+            return height;
+        }
+        let panel = (self.tasks.len().max(1) + 1)
+            .min(TASK_PANEL_MAX_ROWS)
+            .min(height.saturating_sub(1));
+        height - panel
+    }
+
     fn scroll(&mut self, direction: TranscriptScroll, header_rows: u16) {
         let viewport_rows = fullscreen_rows(header_rows).map_or(1, |(top, bottom, _, _)| {
-            bottom.saturating_sub(top) as usize + 1
+            self.rows_above_panel(bottom.saturating_sub(top) as usize + 1)
         });
         self.scroll_within(direction, viewport_rows, transcript_width());
     }
@@ -3688,6 +3751,13 @@ fn read_repl_submission(
         Signal::CtrlD => {
             editor.discard_pastes();
             ReplSubmission::Exit
+        }
+        Signal::HostCommand(command)
+            if command == TOGGLE_TASK_PANEL
+                || (command == rewind::ESCAPE_HOST_COMMAND
+                    && TASK_PANEL_SHOWN.load(Ordering::Relaxed)) =>
+        {
+            ReplSubmission::Transcript(TranscriptAction::ToggleTaskPanel)
         }
         Signal::HostCommand(command) if command == rewind::ESCAPE_HOST_COMMAND => {
             if rewind::register_escape(editor.editor.current_buffer_contents().is_empty()) {
@@ -5843,6 +5913,17 @@ fn render_pending_activity(
             Err(std::sync::mpsc::RecvTimeoutError::Timeout)
         };
     }
+    if received_any && context.terminal.fullscreen {
+        let mut state = context
+            .terminal
+            .transcript
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.task_panel_open {
+            state.tasks = task.task_snapshot();
+            render_state.transcript_dirty = true;
+        }
+    }
     // A quiet poll still paints a frame the throttle held back.
     if received_any || render_state.transcript_dirty {
         flush_live_transcript(
@@ -6319,7 +6400,44 @@ fn handle_active_terminal_event(
     writer: &mut dyn Write,
     terminal: &AgentTerminal,
 ) -> Result<bool> {
-    if let Some(action) = active_transcript_action(event) {
+    // Esc closes an open task panel before it can interrupt the turn.
+    let closes_panel = terminal.fullscreen
+        && !input.is_editing()
+        && matches!(
+            event,
+            TerminalEvent::Key(key)
+                if key.kind == KeyEventKind::Press && key.code == TerminalKeyCode::Esc
+        )
+        && terminal
+            .transcript
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .task_panel_open;
+    let action = if closes_panel {
+        Some(TranscriptAction::ToggleTaskPanel)
+    } else {
+        active_transcript_action(event)
+    };
+    if let Some(action) = action {
+        if matches!(action, TranscriptAction::ToggleTaskPanel) {
+            let tasks = task.task_snapshot();
+            if !terminal.fullscreen {
+                record_turn_notice(
+                    &render_task_list_plain(&tasks),
+                    input.renderer,
+                    writer,
+                    terminal,
+                )?;
+                return Ok(false);
+            }
+            terminal
+                .transcript
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .tasks = tasks;
+            apply_active_transcript_action(action, input, activity, terminal)?;
+            return Ok(false);
+        }
         if matches!(action, TranscriptAction::Search) && terminal.fullscreen {
             let activity_label = activity.as_ref().map(|active| active.label().to_owned());
             if let Some(active) = activity.take() {
@@ -6437,6 +6555,13 @@ fn active_transcript_action(event: &TerminalEvent) -> Option<TranscriptAction> {
         {
             Some(TranscriptAction::Search)
         }
+        TerminalEvent::Key(key)
+            if key.kind == KeyEventKind::Press
+                && matches!(key.code, TerminalKeyCode::Char('t' | 'T'))
+                && key.modifiers.contains(TerminalModifiers::CONTROL) =>
+        {
+            Some(TranscriptAction::ToggleTaskPanel)
+        }
         _ => None,
     }
 }
@@ -6481,6 +6606,10 @@ fn apply_active_transcript_action(
             false
         }
         TranscriptAction::Search => false,
+        TranscriptAction::ToggleTaskPanel => {
+            state.task_panel_open = !state.task_panel_open;
+            true
+        }
     };
     if changed {
         render_transcript_view(&state, input.renderer, terminal.header_rows)?;
@@ -8484,6 +8613,7 @@ const HELP_GROUPS: &[(&str, &[&str])] = &[
             "/compact",
             "/review",
             "/jobs",
+            "/tasks",
             "/research",
             "/background",
             "/pause",
@@ -9296,6 +9426,7 @@ fn show_reserved(
         command if command == "/jobs" || command.starts_with("/jobs ") => {
             show_jobs(command, cwd, runtime, writer)?;
         }
+        "/tasks" => show_tasks_command(runtime.as_ref(), writer)?,
         command if command == "/session" || command.starts_with("/session ") => {
             show_sessions(command, cwd, runtime, writer)?;
         }
@@ -15705,6 +15836,7 @@ fn crumb_keybindings() -> reedline::Keybindings {
         ),
         (KeyModifiers::NONE, KeyCode::F(9), TOGGLE_SELECTION),
         (KeyModifiers::CONTROL, KeyCode::Char('f'), SEARCH_TRANSCRIPT),
+        (KeyModifiers::CONTROL, KeyCode::Char('t'), TOGGLE_TASK_PANEL),
     ] {
         keybindings.add_binding(
             modifiers,
@@ -17136,14 +17268,97 @@ fn transcript_width() -> usize {
     size().map_or(80, |(columns, _)| usize::from(columns))
 }
 
+fn render_task_list_plain(tasks: &[crumb_agent::Task]) -> String {
+    if tasks.is_empty() {
+        return "No tasks yet.".to_owned();
+    }
+    sanitize_terminal_text(&crumb_agent::render_tasks(tasks), false)
+}
+
+/// One panel row: task text comes from the model, so escape sequences and
+/// line breaks are removed before it is cut to the terminal width.
+fn fit_panel_line(text: &str, width: usize) -> String {
+    let line = sanitize_terminal_text(text, false).replace(['\n', '\t'], " ");
+    let mut rows = crumb_ui::wrap_styled_line(&line, width);
+    if rows.len() == 1 {
+        return rows.remove(0);
+    }
+    let mut clipped = crumb_ui::wrap_styled_line(&line, width.saturating_sub(1)).remove(0);
+    clipped.push('…');
+    clipped
+}
+
+fn render_task_panel_rows(
+    tasks: &[crumb_agent::Task],
+    width: usize,
+    max_rows: usize,
+) -> Vec<String> {
+    use crumb_agent::TaskStatus;
+    let done = tasks
+        .iter()
+        .filter(|task| task.status == TaskStatus::Completed)
+        .count();
+    let header = if tasks.is_empty() {
+        "Tasks · none yet (Ctrl+T / Esc close)".to_owned()
+    } else {
+        format!("Tasks · {done}/{} done (Ctrl+T / Esc close)", tasks.len())
+    };
+    let mut rows = vec![header];
+    if tasks.is_empty() {
+        rows.push("  No tasks yet.".to_owned());
+    }
+    rows.extend(tasks.iter().map(|task| {
+        let (marker, status) = match task.status {
+            TaskStatus::Pending => ("[ ]", "pending"),
+            TaskStatus::InProgress => ("[~]", "in progress"),
+            TaskStatus::Completed => ("[x]", "done"),
+            TaskStatus::Blocked => ("[!]", "blocked"),
+        };
+        let note = task
+            .note
+            .as_ref()
+            .map(|note| format!(" ({note})"))
+            .unwrap_or_default();
+        format!("  {marker} [{status}] {}{note}", task.content)
+    }));
+    if rows.len() > max_rows && max_rows > 1 {
+        let hidden = rows.len() - (max_rows - 1);
+        rows.truncate(max_rows - 1);
+        rows.push(format!("  … {hidden} more (/tasks lists all)"));
+    }
+    rows.truncate(max_rows);
+    rows.iter().map(|row| fit_panel_line(row, width)).collect()
+}
+
+fn apply_repl_transcript_action(
+    transcript: &mut FullscreenTranscript,
+    action: TranscriptAction,
+    runtime: Option<&AgentRuntime>,
+) -> io::Result<()> {
+    if matches!(action, TranscriptAction::ToggleTaskPanel) {
+        transcript.toggle_task_panel(runtime.map_or_else(Vec::new, AgentRuntime::task_snapshot))
+    } else {
+        transcript.apply(action)
+    }
+}
+
+fn show_tasks_command(runtime: Option<&AgentRuntime>, writer: &mut dyn Write) -> Result<()> {
+    let tasks = runtime.map_or_else(Vec::new, AgentRuntime::task_snapshot);
+    writeln!(writer, "{}", render_task_list_plain(&tasks))?;
+    Ok(())
+}
+
 fn render_transcript_view(
     state: &TranscriptState,
     renderer: Renderer,
     header_rows: u16,
 ) -> io::Result<()> {
+    TASK_PANEL_SHOWN.store(state.task_panel_open, Ordering::Relaxed);
     let (top, bottom, _, _) = fullscreen_rows(header_rows)?;
-    let height = bottom.saturating_sub(top) as usize + 1;
-    let visible = state.visible_rows(height, transcript_width());
+    let full_height = bottom.saturating_sub(top) as usize + 1;
+    let height = state.rows_above_panel(full_height);
+    let width = transcript_width();
+    let visible = state.visible_rows(height, width);
     let mut frame = Vec::new();
     // Synchronized output lets supporting terminals swap the whole frame at
     // once instead of showing rows being cleared and redrawn.
@@ -17157,6 +17372,14 @@ fn render_transcript_view(
     for (row, (_, text)) in (top..=bottom).zip(visible) {
         crossterm::execute!(frame, MoveTo(0, row))?;
         write!(frame, "{text}")?;
+    }
+    if height < full_height {
+        let panel_top = top.saturating_add(u16::try_from(height).unwrap_or(u16::MAX));
+        let panel = render_task_panel_rows(&state.tasks, width, full_height - height);
+        for (row, text) in (panel_top..=bottom).zip(panel) {
+            crossterm::execute!(frame, MoveTo(0, row))?;
+            write!(frame, "{text}")?;
+        }
     }
     for (row, text) in (bottom.saturating_add(1)..).zip(queue_stack_lines(renderer)) {
         crossterm::execute!(frame, MoveTo(0, row), Clear(ClearType::CurrentLine))?;
@@ -17173,7 +17396,9 @@ fn render_transcript_view(
 
 fn position_after_transcript(state: &TranscriptState, header_rows: u16) -> io::Result<()> {
     let (top, bottom, _, _) = fullscreen_rows(header_rows)?;
-    let height = bottom.saturating_sub(top) as usize + 1;
+    let height = state.rows_above_panel(bottom.saturating_sub(top) as usize + 1);
+    // The scroll region stops above the task panel so output cannot run into it.
+    let bottom = top.saturating_add(u16::try_from(height.saturating_sub(1)).unwrap_or(u16::MAX));
     // Rows, not lines: a wrapped line takes several.
     let visible_lines = state.visible_rows(height, transcript_width()).len();
     let mut writer = io::stdout();
@@ -17386,11 +17611,11 @@ fn run_transcript_search_loop(
             continue;
         }
         let (top, bottom, _, _) = fullscreen_rows(header_rows)?;
-        let height = bottom.saturating_sub(top) as usize + 1;
         let width = transcript_width();
         let mut state = transcript
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let height = state.rows_above_panel(bottom.saturating_sub(top) as usize + 1);
         match key.code {
             TerminalKeyCode::Esc | TerminalKeyCode::Char('c' | 'C')
                 if key.code == TerminalKeyCode::Esc
@@ -20704,5 +20929,40 @@ mod tests {
         assert_eq!(state.scroll_offset, 1);
         let rows = state.visible_rows(6, 10);
         assert!(rows.iter().any(|(index, _)| *index == 6));
+    }
+
+    #[test]
+    fn task_panel_rows_are_safe_and_take_space_from_the_transcript() {
+        use super::{render_task_list_plain, render_task_panel_rows};
+        use crumb_agent::{Task, TaskStatus};
+
+        assert_eq!(render_task_list_plain(&[]), "No tasks yet.");
+        assert!(render_task_panel_rows(&[], 80, 10)[1].contains("No tasks yet."));
+
+        let task = |content: &str, status| Task {
+            content: content.to_owned(),
+            status,
+            note: None,
+        };
+        let tasks = vec![
+            task("Read code", TaskStatus::Completed),
+            task("Edit\n\x1b[2Jhandler", TaskStatus::InProgress),
+            task("Run tests", TaskStatus::Pending),
+        ];
+        assert!(render_task_list_plain(&tasks).contains("Tasks 1/3 done"));
+        let rows = render_task_panel_rows(&tasks, 80, 10);
+        assert!(rows[0].contains("1/3 done"));
+        assert_eq!(rows[2], "  [~] [in progress] Edit handler");
+        assert!(render_task_panel_rows(&tasks, 80, 3)[2].contains("2 more"));
+        assert!(render_task_panel_rows(&tasks, 12, 10)[1].ends_with('…'));
+
+        let mut state = TranscriptState {
+            tasks,
+            ..TranscriptState::default()
+        };
+        assert_eq!(state.rows_above_panel(20), 20);
+        state.task_panel_open = true;
+        assert_eq!(state.rows_above_panel(20), 16);
+        assert_eq!(state.rows_above_panel(2), 1);
     }
 }
