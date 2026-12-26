@@ -387,10 +387,9 @@ def main() -> int:
     # Each run spends real tokens; repeat to tell a flaky scenario from a
     # broken one.
     parser.add_argument("--repeat", type=int, default=1, help="runs per scenario (default 1)")
-    # A full run uses about 430k tokens; this stops a misbehaving model from
-    # draining the credential. The default scales with --repeat.
+    # Stops a misbehaving model from draining the credential.
     parser.add_argument("--max-total-tokens", type=int, default=None,
-                        help="token cap for the whole run (default 600000 per repeat)")
+                        help="token cap for the whole run (default: the scenario budgets, per repeat)")
     parser.add_argument("--keep", action="store_true", help="keep workspaces for inspection")
     parser.add_argument("--list", action="store_true",
                         help="validate and list scenarios without running them")
@@ -404,8 +403,6 @@ def main() -> int:
         config = workspace_config(arguments)
     except (OSError, ValueError) as error:
         parser.error(str(error))
-    if arguments.max_total_tokens is None:
-        arguments.max_total_tokens = 600_000 * arguments.repeat
     scenarios = sorted((ROOT / "scenarios").glob("*.json"))
     try:
         scenarios = filter_scenarios(scenarios, arguments.only)
@@ -413,6 +410,9 @@ def main() -> int:
     except ValueError as err:
         print(f"error: {err}", file=sys.stderr)
         return 2
+    if arguments.max_total_tokens is None:
+        budgets = sum(scenario.get("max_tokens", 0) for _, scenario in loaded_scenarios)
+        arguments.max_total_tokens = budgets * arguments.repeat
     if not arguments.crumb:
         print("crumb binary not found (build with cargo build --release -p crumb-cli)", file=sys.stderr)
         return 2

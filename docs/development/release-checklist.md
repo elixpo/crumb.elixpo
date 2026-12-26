@@ -56,7 +56,7 @@ They call the real model provider, so they spend tokens. In CI the
 credential is the repository secret **`CRUMB_EVAL_POLLINATIONS_KEY`**, which
 `.github/workflows/evals.yml` passes to Crumb as `POLLINATIONS_API_KEY`. The
 run stops spending at `--max-total-tokens`, set from the repository variable
-`CRUMB_EVAL_MAX_TOKENS` (default 600000; a full run uses about 430k).
+`CRUMB_EVAL_MAX_TOKENS` (default: the scenarios' own budgets, per repeat).
 
 The scenario set is the same in `v1.9.0` and on `main` today
 (`git diff v1.9.0 origin/main -- evals/` is empty). If the release changes
