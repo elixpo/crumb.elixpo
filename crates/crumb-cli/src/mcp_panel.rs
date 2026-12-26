@@ -462,12 +462,14 @@ const REGISTRY_MAX_BYTES: usize = 512 * 1024;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct RegistryServer {
     pub(crate) id: String,
+    pub(crate) registry_name: String,
     pub(crate) name: String,
     pub(crate) description: String,
     pub(crate) publisher: String,
+    /// How it connects, or why it cannot be added from here.
     pub(crate) transport: String,
+    /// Set only when Crumb can connect to the server as listed.
     pub(crate) remote_url: Option<String>,
-    pub(crate) local_install_required: bool,
 }
 
 #[derive(serde::Deserialize)]
@@ -497,7 +499,6 @@ struct RegistryEntry {
     name: String,
     title: Option<String>,
     description: String,
-    publisher: Option<String>,
     remotes: Vec<RegistryRemote>,
     packages: Vec<RegistryPackage>,
 }
@@ -508,6 +509,15 @@ struct RegistryRemote {
     #[serde(rename = "type")]
     transport_type: String,
     url: String,
+    headers: Vec<RegistryHeader>,
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+struct RegistryHeader {
+    #[serde(rename = "isRequired")]
+    required: bool,
+    value: String,
 }
 
 #[derive(Default, serde::Deserialize)]
@@ -517,41 +527,18 @@ struct RegistryPackage {
     registry_type: String,
 }
 
-fn strip_ansi_sequences(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\x1b' {
-            if matches!(chars.peek(), Some('[')) {
-                chars.next();
-                for next in chars.by_ref() {
-                    if ('@'..='~').contains(&next) {
-                        break;
-                    }
-                }
-            } else if matches!(chars.peek(), Some(']')) {
-                chars.next();
-                for next in chars.by_ref() {
-                    if next == '\x07' {
-                        break;
-                    }
-                }
-            }
-        } else {
-            out.push(ch);
-        }
-    }
-    out
+/// Invisible and direction-changing characters can disguise a name.
+fn is_invisible(ch: char) -> bool {
+    matches!(ch, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
 }
 
-pub(crate) fn sanitize_registry_text(raw: &str, max_chars: usize) -> String {
-    let stripped = strip_ansi_sequences(raw);
-    let cleaned = stripped
+fn sanitize_registry_text(raw: &str, max_chars: usize) -> String {
+    let cleaned = crate::sanitize_terminal_text(raw, false)
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
         .chars()
-        .filter(|ch| !ch.is_control())
+        .filter(|ch| !ch.is_control() && !is_invisible(*ch))
         .collect::<String>();
     if cleaned.chars().count() > max_chars {
         let mut clipped: String = cleaned.chars().take(max_chars.saturating_sub(1)).collect();
@@ -563,7 +550,10 @@ pub(crate) fn sanitize_registry_text(raw: &str, max_chars: usize) -> String {
 }
 
 fn derive_server_id(raw_name: &str) -> String {
-    let leaf = raw_name.rsplit('/').next().unwrap_or(raw_name);
+    let (namespace, mut leaf) = raw_name.split_once('/').unwrap_or(("", raw_name));
+    if matches!(leaf, "mcp" | "server") {
+        leaf = namespace.rsplit('.').next().unwrap_or(leaf);
+    }
     let mut id = String::new();
     for ch in leaf.chars() {
         if ch.is_ascii_alphanumeric() {
@@ -580,7 +570,55 @@ fn derive_server_id(raw_name: &str) -> String {
     }
 }
 
-pub(crate) fn parse_registry_response(body: &str) -> Result<Vec<RegistryServer>> {
+/// The address to save for `remote`, or why Crumb cannot use it. The URL is
+/// never clipped or rewritten beyond standard URL normalisation.
+fn addable_url(remote: &RegistryRemote) -> std::result::Result<String, &'static str> {
+    if remote.transport_type != "streamable-http" {
+        return Err("transport Crumb does not support");
+    }
+    if remote
+        .headers
+        .iter()
+        .any(|header| header.required || header.value.contains('{'))
+    {
+        return Err("needs a key in a request header");
+    }
+    if remote.url.contains('{') || remote.url.len() > 2048 {
+        return Err("address needs values filled in");
+    }
+    reqwest::Url::parse(&remote.url)
+        .ok()
+        .filter(|url| {
+            url.scheme() == "https" && url.username().is_empty() && url.password().is_none()
+        })
+        .map(String::from)
+        .ok_or("no usable https address")
+}
+
+fn connection_of(entry: &RegistryEntry) -> (String, Option<String>) {
+    let mut refusal = None;
+    for remote in &entry.remotes {
+        match addable_url(remote) {
+            Ok(url) => return ("remote (streamable-http)".to_owned(), Some(url)),
+            Err(reason) => refusal = refusal.or(Some(reason)),
+        }
+    }
+    if let Some(reason) = refusal {
+        return (format!("cannot be added here: {reason}"), None);
+    }
+    let package_kind = entry
+        .packages
+        .first()
+        .map(|pkg| sanitize_registry_text(&pkg.registry_type, 24))
+        .filter(|kind| !kind.is_empty())
+        .unwrap_or_else(|| "local".to_owned());
+    (
+        format!("local install required ({package_kind}; not installed automatically)"),
+        None,
+    )
+}
+
+fn parse_registry_response(body: &str) -> Result<Vec<RegistryServer>> {
     let parsed: RegistryResponse =
         serde_json::from_str(body).context("invalid MCP registry response")?;
     let mut results = Vec::new();
@@ -591,62 +629,20 @@ pub(crate) fn parse_registry_response(body: &str) -> Result<Vec<RegistryServer>>
         if name.is_empty() {
             continue;
         }
+        // The registry verifies the namespace; any other publisher field is a claim.
         let publisher = entry
-            .publisher
-            .as_deref()
-            .filter(|value| !value.trim().is_empty())
-            .or_else(|| entry.name.split_once('/').map(|(prefix, _)| prefix))
-            .unwrap_or("community");
-        let publisher = sanitize_registry_text(publisher, 48);
-        let description = sanitize_registry_text(&entry.description, 120);
-        let remote = entry
-            .remotes
-            .iter()
-            .find(|remote| {
-                remote.url.starts_with("https://")
-                    && matches!(
-                        remote.transport_type.as_str(),
-                        "streamable-http" | "http" | "sse" | ""
-                    )
-            })
-            .or_else(|| {
-                entry
-                    .remotes
-                    .iter()
-                    .find(|remote| remote.url.starts_with("https://"))
-            });
-        let (transport, remote_url, local_install_required) = if let Some(remote) = remote {
-            let kind = if remote.transport_type.is_empty() {
-                "streamable-http"
-            } else {
-                remote.transport_type.as_str()
-            };
-            (
-                format!("remote ({})", sanitize_registry_text(kind, 24)),
-                Some(sanitize_registry_text(&remote.url, 256)),
-                false,
-            )
-        } else {
-            let package_kind = entry
-                .packages
-                .first()
-                .map(|pkg| sanitize_registry_text(&pkg.registry_type, 24))
-                .filter(|kind| !kind.is_empty())
-                .unwrap_or_else(|| "local".to_owned());
-            (
-                format!("local install required ({package_kind}; not installed automatically)"),
-                None,
-                true,
-            )
-        };
+            .name
+            .split_once('/')
+            .map_or("unknown", |(namespace, _)| namespace);
+        let (transport, remote_url) = connection_of(&entry);
         results.push(RegistryServer {
             id: derive_server_id(&entry.name),
+            registry_name: sanitize_registry_text(&entry.name, 200),
             name,
-            description,
-            publisher,
+            description: sanitize_registry_text(&entry.description, 120),
+            publisher: sanitize_registry_text(publisher, 48),
             transport,
             remote_url,
-            local_install_required,
         });
     }
     Ok(results)
@@ -660,7 +656,7 @@ fn search_registry(query: &str) -> Result<Vec<RegistryServer>> {
         .context("failed to initialize registry HTTP client")?;
     let url = reqwest::Url::parse_with_params(
         MCP_REGISTRY_SEARCH_URL,
-        &[("search", query), ("limit", "20")],
+        &[("search", query), ("limit", "20"), ("version", "latest")],
     )
     .context("failed to build MCP registry URL")?;
     let response = client
@@ -779,16 +775,12 @@ fn run_registry_search_flow(context: &mut InputContext<'_>) -> Result<()> {
     let selected = &results[index];
     let Some(url) = selected.remote_url.as_deref() else {
         with_status_writer(context, |_, writer| {
-            writeln!(
-                writer,
-                "MCP `{}` requires local installation ({}) and is not installed automatically.",
-                selected.name, selected.transport
-            )?;
+            writeln!(writer, "MCP `{}`: {}.", selected.name, selected.transport)?;
             Ok(())
         })?;
         return Ok(());
     };
-    if !confirm_add_registry_server(context, &selected.id, url, &selected.transport)? {
+    if !confirm_add_registry_server(context, selected, url)? {
         return Ok(());
     }
     let command = McpCommand::Add {
@@ -812,16 +804,15 @@ fn run_registry_search_flow(context: &mut InputContext<'_>) -> Result<()> {
 
 fn confirm_add_registry_server(
     context: &InputContext<'_>,
-    id: &str,
+    server: &RegistryServer,
     url: &str,
-    transport: &str,
 ) -> Result<bool> {
-    let title = format!("Add MCP server {id}?");
-    let notes = vec![
-        format!("URL: {url}"),
-        format!("Transport: {transport}"),
-        "Review this URL before adding; nothing is trusted or approved automatically.".to_owned(),
-    ];
+    let title = format!("Add MCP server {}?", server.id);
+    let mut notes = vec![format!("Registry name: {}", server.registry_name)];
+    // Dialog lines are clipped, and the whole address must be readable.
+    let width = crate::transcript_width().saturating_sub(8).max(20);
+    notes.extend(crumb_ui::wrap_styled_line(&format!("URL: {url}"), width));
+    notes.push("Review this URL; nothing is trusted or approved automatically.".to_owned());
     let dialog = ChoiceDialog {
         title: &title,
         notes: &notes,
@@ -960,13 +951,31 @@ mod tests {
             remote.remote_url.as_deref(),
             Some("https://mcp.example.com/v1/mcp")
         );
-        assert!(!remote.local_install_required);
 
         let local = &parsed[1];
         assert_eq!(local.id, "fs-helper");
-        assert!(local.local_install_required);
         assert!(local.remote_url.is_none());
         assert!(local.transport.contains("local install required"));
         assert!(local.transport.contains("not installed automatically"));
+    }
+
+    #[test]
+    fn registry_entries_crumb_cannot_connect_to_are_not_addable() {
+        let recorded = r#"{"servers":[
+            {"server":{"name":"io.a/sse","remotes":[{"type":"sse","url":"https://a.example/sse"}]}},
+            {"server":{"name":"io.b/key","remotes":[{"type":"streamable-http","url":"https://b.example/mcp",
+                "headers":[{"name":"Authorization","value":"Bearer {key}"}]}]}},
+            {"server":{"name":"io.c/userinfo","remotes":[{"type":"streamable-http","url":"https://linear.app@evil.example/mcp"}]}},
+            {"server":{"name":"io.github.d/mcp","publisher":"Linear",
+                "remotes":[{"type":"streamable-http","url":"https://d.example/\u202emcp"}]}}
+        ]}"#;
+        let parsed = super::parse_registry_response(recorded).expect("parses");
+        assert!(parsed[..3].iter().all(|server| server.remote_url.is_none()));
+        assert_eq!(parsed[3].id, "d");
+        assert_eq!(parsed[3].publisher, "io.github.d");
+        assert_eq!(
+            parsed[3].remote_url.as_deref(),
+            Some("https://d.example/%E2%80%AEmcp")
+        );
     }
 }
