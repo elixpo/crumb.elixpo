@@ -42,6 +42,7 @@ ALLOWED_SCENARIO_KEYS = frozenset({
     "prompt",
     "category",
     "files",
+    "setup",
     "answer_contains",
     "answer_matches",
     "answer_excludes",
@@ -205,6 +206,8 @@ def prepare(scenario: dict, folder: Path, config: dict) -> None:
          "commit", "-qm", "seed"],
         cwd=folder, check=True,
     )
+    for command in scenario.get("setup", []):
+        subprocess.run(command, cwd=folder, shell=True, check=True)
 
 
 def run_crumb(
