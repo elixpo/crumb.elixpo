@@ -4,6 +4,10 @@ All notable changes to the Crumb extension for VS Code. Its major and minor
 version match the Crumb release it is built for; each entry states the minimum
 Crumb version it needs.
 
+## 2.6.2 - 2026-12-26
+
+- The extension now uses the same panda icon as the Crumb website.
+
 ## 2.6.1 - 2026-12-26
 
 - Published as `elixpo.crumb-agent` ("Crumb Agent"), because the name
