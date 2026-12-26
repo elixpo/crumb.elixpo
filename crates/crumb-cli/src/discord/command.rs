@@ -357,7 +357,7 @@ fn serve(writer: &mut dyn Write) -> Result<()> {
     };
     let workspace = std::env::current_dir().context("no current folder")?;
     let (stop_sender, stop) = watch::channel(false);
-    if ctrlc::set_handler(move || {
+    if crate::agent_runtime::on_interrupt(move || {
         let _ = stop_sender.send(true);
     })
     .is_err()

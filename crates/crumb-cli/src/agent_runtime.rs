@@ -46,6 +46,7 @@ use crate::provider_projection::project_provider;
 type TurnThreadResult = (AgentRuntime, Result<RunResult>);
 static ACTIVE_CANCELLATION: OnceLock<Arc<Mutex<Option<CancellationToken>>>> = OnceLock::new();
 static CANCELLATION_INSTALL_LOCK: Mutex<()> = Mutex::new(());
+static INTERRUPT_HOOK: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 const MAX_WARM_SESSION_STATES: usize = 8;
 
 struct TurnApprovals {
@@ -1142,6 +1143,14 @@ fn profile_effort_wire_name(effort: &str) -> Option<&'static str> {
     }
 }
 
+/// Runs `hook` on Ctrl+C through the one handler a process may register.
+pub(crate) fn on_interrupt(hook: impl Fn() + Send + Sync + 'static) -> Result<()> {
+    INTERRUPT_HOOK
+        .set(Box::new(hook))
+        .map_err(|_| anyhow::anyhow!("an interrupt hook is already set"))?;
+    install_cancellation_handler().map(drop)
+}
+
 fn install_cancellation_handler() -> Result<Arc<Mutex<Option<CancellationToken>>>> {
     let _install_guard = CANCELLATION_INSTALL_LOCK
         .lock()
@@ -1152,6 +1161,9 @@ fn install_cancellation_handler() -> Result<Arc<Mutex<Option<CancellationToken>>
     let slot: Arc<Mutex<Option<CancellationToken>>> = Arc::new(Mutex::new(None));
     let signal_slot = Arc::clone(&slot);
     ctrlc::set_handler(move || {
+        if let Some(hook) = INTERRUPT_HOOK.get() {
+            hook();
+        }
         if let Ok(active) = signal_slot.lock()
             && let Some(cancellation) = active.as_ref()
         {

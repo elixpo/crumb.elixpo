@@ -7,6 +7,8 @@ release, behavior and interfaces may change without compatibility guarantees.
 
 - `crumb discord serve` no longer stops answering after a message: its
   notices from background threads were blocked on the output lock.
+- `crumb discord serve` turns no longer fail with "Ctrl-C signal handler
+  already registered": the bot and the agent share one handler.
 - The Discord bot has no slash commands: mention it or DM it. Commands it
   registered earlier are removed when it next connects.
 - You can link your Discord account to Crumb on the website, and a new relay
