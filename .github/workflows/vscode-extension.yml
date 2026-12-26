@@ -8,6 +8,10 @@ on:
   push:
     tags:
       - "vscode-v*"
+  pull_request:
+    paths:
+      - "editors/vscode/**"
+      - ".github/workflows/vscode-extension.yml"
   workflow_dispatch:
 
 concurrency:
