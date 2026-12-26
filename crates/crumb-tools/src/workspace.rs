@@ -441,20 +441,30 @@ fn read_file(
     } else {
         ""
     };
+    let head = format!(
+        "path: {path}\noffset_bytes: {offset}\nlines: {}{range}",
+        content.lines().count(),
+    );
+    let body = format!("\n{numbered}{suffix}");
     // Models read a bare count as the file's length, so say there is more.
     let next = offset.saturating_add(u64::try_from(content.len()).unwrap_or(u64::MAX));
     let more = if !truncated {
         String::new()
-    } else if numbered.len() + path.len() + 160 <= boundary.limits.max_output_bytes {
-        format!("; the file continues, read on with offset_bytes={next}")
-    } else {
+    } else if head.len() + body.len() > boundary.limits.max_output_bytes {
+        // The tail will be cut, so only a note in the header survives.
         "; the file continues, read a smaller range with limit_bytes".to_owned()
+    } else {
+        let room = boundary.limits.max_output_bytes - head.len() - body.len();
+        [
+            format!("; the file continues, read on with offset_bytes={next}"),
+            "; the file continues".to_owned(),
+        ]
+        .into_iter()
+        .find(|note| note.len() <= room)
+        .unwrap_or_default()
     };
     Ok(ToolOutput::text(bounded_text(
-        format!(
-            "path: {path}\noffset_bytes: {offset}\nlines: {}{range}{more}\n{numbered}{suffix}",
-            content.lines().count(),
-        ),
+        format!("{head}{more}{body}"),
         boundary.limits.max_output_bytes,
     )))
 }

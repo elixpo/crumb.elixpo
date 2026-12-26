@@ -19329,13 +19329,14 @@ mod tests {
         let raw = reedline::ReedlineRawEvent::try_from(TerminalEvent::Mouse(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             column: 8,
-            row: 12,
+            // With no header rows, row 0 is in the transcript at any terminal height.
+            row: 0,
             modifiers: KeyModifiers::NONE,
         }))
         .expect("mouse event is accepted");
         assert_eq!(
             reedline::EditMode::parse_event(&mut mode, raw),
-            reedline::ReedlineEvent::ExecuteHostCommand("crumb:toggle-tool-output:12".to_owned())
+            reedline::ReedlineEvent::ExecuteHostCommand("crumb:toggle-tool-output:0".to_owned())
         );
     }
 
