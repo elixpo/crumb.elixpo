@@ -41,7 +41,7 @@ export default function ShortcutsPage() {
       [<span key="5"><K>←</K> / <K>→</K> / <K>Ctrl + W</K> / <K>↑</K></span>, 'Move and edit in the follow-up as at the prompt; Up brings back an earlier follow-up.'],
       [<span key="6"><K>Esc</K> or <K>Ctrl + C</K></span>, 'Cancel the request, its tools and any command running underneath. Press it again to get the prompt back at once. With a follow-up typed, Esc clears it first.'],
       [<span key="7"><K>PgUp</K> / <K>PgDn</K> / <K>Ctrl + O</K> / <K>F9</K></span>, 'Scroll the conversation, expand tool output and select text, as while typing.'],
-      [<K key="8">Ctrl + B</K>, 'Detach a request to another Crumb instance into the background.'],
+      [<K key="8">Ctrl + B</K>, 'Move your running turn (or detach a peer turn) into the background and return to the prompt.'],
     ]} />
     <p>Queued follow-ups can be changed before they run. In full screen they show just above the input, and <K>↑</K> on an empty follow-up line loads the last one for editing. <code>/queued</code> lists them all; <code>/queued edit N</code> loads one into the line, where <K>Enter</K> saves it in place and <K>Esc</K> keeps it as it was; <code>/queued edit N text</code> replaces it directly; <code>/queued drop N</code>, <code>/queued move N M</code> and <code>/queued clear</code> remove, reorder and empty the queue. The same commands work while a request is paused.</p>
 
