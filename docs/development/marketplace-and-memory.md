@@ -98,7 +98,8 @@ The unified store in `~/.crumb/memory/` adds a write path for agents that never 
 active on its own:
 
 - The `propose_memory` tool writes only into `proposals/`. It is a workspace-write tool, so it
-  follows the current mode's approval rules, and helper agents do not get it.
+  follows the current mode's approval rules. Helper agents get their own copy whose proposals
+  always wait for review, even with auto-accept on; unattended turns give helpers none.
 - When you leave the interactive terminal, one bounded request (15 seconds, about 400 output
   tokens) over the redacted conversation proposes up to 5 entries. Ctrl+C skips it, and so do
   `/memory distill off` and `CRUMB_MEMORY_DISTILL=off`. Any failure is silent.

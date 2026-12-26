@@ -21,9 +21,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use crumb_agent::{
-    AgentMode, AgentSession, ApprovalBroker, CancellationToken, DenyAllApprovals, RiskClass,
-    SessionId, SessionJournal, ToolDescriptor, ToolHandler, ToolHost, ToolOutput, ToolTransport,
-    tool_activity_label,
+    AgentMode, AgentSession, ApprovalBroker, ApprovalDecision, ApprovalRequest, CancellationToken,
+    DenyAllApprovals, RiskClass, SessionId, SessionJournal, ToolDescriptor, ToolHandler, ToolHost,
+    ToolOutput, ToolTransport, tool_activity_label,
 };
 use crumb_llm::{LlmProvider, TokenUsage};
 use serde_json::{Value, json};
@@ -39,13 +39,16 @@ use crate::{
 pub type WriteToolFactory = Arc<dyn Fn(&Path) -> Result<ToolHost> + Send + Sync>;
 
 const SPAWN_AGENTS: &str = "spawn_agents";
+const PROPOSE_MEMORY: &str = "propose_memory";
 const NAMES: [&str; 8] = ["Koi", "Nyx", "Rune", "Echo", "Lux", "Mica", "Rook", "Zed"];
 const LOGOS: [&str; 4] = ["◆", "●", "▲", "■"];
 const HARD_MAX_AGENTS: usize = 4;
 /// Tools that stay with the parent: helpers cannot spawn helpers, ask the
 /// user directly, edit the parent's task list, or own background jobs.
-const PARENT_ONLY_TOOLS: [&str; 9] = [
+const PARENT_ONLY_TOOLS: [&str; 10] = [
     SPAWN_AGENTS,
+    // Helpers only get their own review-only version.
+    PROPOSE_MEMORY,
     "ask_user",
     "update_tasks",
     "start_background",
@@ -101,7 +104,12 @@ pub struct ParallelAgentConfig {
     pub hooks: Option<Arc<dyn ToolHooks>>,
     /// Told the model and tokens of each helper's turn.
     pub record_usage: Option<UsageRecorder>,
+    /// Gives a helper its own `propose_memory`, when the parent has that tool.
+    pub memory_proposals: Option<MemoryProposalRegistrar>,
 }
+
+/// Registers a helper's memory proposal tool; entries wait for user review.
+pub type MemoryProposalRegistrar = Arc<dyn Fn(&mut ToolHost) -> Result<()> + Send + Sync>;
 
 /// Saves the tokens a model reported.
 pub type UsageRecorder = Arc<dyn Fn(&str, TokenUsage) + Send + Sync>;
@@ -110,6 +118,7 @@ pub type UsageRecorder = Arc<dyn Fn(&str, TokenUsage) + Send + Sync>;
 ///
 /// The supplied host is cloned before registration and narrowed to read-only tools,
 /// so children cannot mutate the workspace, use network tools, or spawn more agents.
+/// The one exception is `memory_proposals`, which only writes to the review queue.
 ///
 /// # Errors
 ///
@@ -162,6 +171,7 @@ pub fn register_parallel_agent_tool_with_context(
         .map(|descriptor| descriptor.name.clone())
         .chain(std::iter::once(SPAWN_AGENTS.to_owned()))
         .collect();
+    let may_propose = host.tools().any(|tool| tool.name == PROPOSE_MEMORY);
     host.register(
         descriptor(config.team_limits, &config.custom_agents.agents),
         Arc::new(ParallelAgentTool {
@@ -172,6 +182,7 @@ pub fn register_parallel_agent_tool_with_context(
             shared_context,
             config: ParallelAgentConfig {
                 workspace,
+                memory_proposals: config.memory_proposals.filter(|_| may_propose),
                 ..config
             },
         }),
@@ -220,14 +231,7 @@ fn run_team(
         tool.config.team_limits,
         &tool.config.custom_agents,
     )?;
-    let approvals: Arc<dyn ApprovalBroker> = if request.write {
-        tool.config
-            .approvals
-            .clone()
-            .context("write access needs an approval channel; run a read-only team instead")?
-    } else {
-        Arc::new(DenyAllApprovals)
-    };
+    let approvals = team_approvals(&tool.config, request.write)?;
     let team = team_id();
     let assignments = request.assignments;
     let mut isolation = if request.write {
@@ -315,6 +319,46 @@ fn run_team(
     ))
 }
 
+/// Who decides a team's tool calls. A read-only team may only reach the
+/// parent's broker to propose memory.
+fn team_approvals(config: &ParallelAgentConfig, write: bool) -> Result<Arc<dyn ApprovalBroker>> {
+    if write {
+        return config
+            .approvals
+            .clone()
+            .context("write access needs an approval channel; run a read-only team instead");
+    }
+    Ok(match (&config.approvals, &config.memory_proposals) {
+        (Some(parent), Some(_)) => Arc::new(ProposalsOnly(Arc::clone(parent))),
+        _ => Arc::new(DenyAllApprovals),
+    })
+}
+
+struct ProposalsOnly(Arc<dyn ApprovalBroker>);
+
+impl ApprovalBroker for ProposalsOnly {
+    fn decide(
+        &self,
+        request: &ApprovalRequest,
+        arguments: &Value,
+        cancellation: &CancellationToken,
+    ) -> ApprovalDecision {
+        if request.tool == PROPOSE_MEMORY {
+            self.0.decide(request, arguments, cancellation)
+        } else {
+            ApprovalDecision::Deny
+        }
+    }
+
+    fn denial_message(&self, request: &ApprovalRequest) -> String {
+        if request.tool == PROPOSE_MEMORY {
+            self.0.denial_message(request)
+        } else {
+            DenyAllApprovals.denial_message(request)
+        }
+    }
+}
+
 /// The tools for helper `index`, narrowed by its custom agent type, with a
 /// warning about unknown allowlist entries. Points `config` at the helper's
 /// worktree and model.
@@ -334,10 +378,22 @@ fn helper_tools(
         None if write => tool.write_tools.clone(),
         None => tool.child_tools.clone(),
     };
-    Ok(match &assignment.agent {
+    let (mut tools, warning) = match &assignment.agent {
         Some(agent) => apply_agent_type(agent, &tools, &tool.known_tools, config),
         None => (tools, None),
-    })
+    };
+    // A custom agent's allowlist applies to proposals too.
+    let allowed = assignment
+        .agent
+        .as_ref()
+        .and_then(|agent| agent.tools.as_ref())
+        .is_none_or(|names| names.iter().any(|name| name == PROPOSE_MEMORY));
+    if let Some(register) = &tool.config.memory_proposals
+        && allowed
+    {
+        register(&mut tools)?;
+    }
+    Ok((tools, warning))
 }
 
 /// Applies a custom agent type to one helper: its tool allowlist (which only
@@ -1364,6 +1420,7 @@ mod tests {
                 custom_agents: crate::CustomAgentSet::default(),
                 hooks: None,
                 record_usage: None,
+                memory_proposals: None,
             },
         )
         .expect("parallel tool registers");
@@ -1497,6 +1554,7 @@ mod tests {
                 custom_agents: crate::CustomAgentSet::default(),
                 hooks: None,
                 record_usage: None,
+                memory_proposals: None,
             },
         )
         .expect("parallel tool registers");
@@ -1750,6 +1808,7 @@ mod tests {
                 custom_agents: crate::CustomAgentSet::default(),
                 hooks: Some(hooks),
                 record_usage: Some(record_usage),
+                memory_proposals: None,
             },
         )
         .expect("parallel tool registers");
@@ -1831,6 +1890,92 @@ mod tests {
     }
 
     #[test]
+    fn helpers_get_proposals_only_when_their_allowlist_has_them() {
+        let workspace = TempDir::new().expect("workspace");
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let register: super::MemoryProposalRegistrar = Arc::new(|host: &mut ToolHost| {
+            host.register(
+                crumb_agent::ToolDescriptor {
+                    name: super::PROPOSE_MEMORY.to_owned(),
+                    description: "propose".to_owned(),
+                    input_schema: json!({"type": "object"}),
+                    risk: crumb_agent::RiskClass::WriteWorkspace,
+                    transport: crumb_agent::ToolTransport::Native,
+                },
+                Arc::new(NoteWrite(Arc::default())),
+            )
+        });
+        let tool = super::ParallelAgentTool {
+            provider: Arc::new(ToolThenAnswer),
+            child_tools: ToolHost::default(),
+            write_tools: ToolHost::default(),
+            known_tools: BTreeSet::default(),
+            shared_context: Vec::new(),
+            config: ParallelAgentConfig {
+                workspace: workspace.path().to_path_buf(),
+                journal_root: workspace.path().join("agents"),
+                model: "fixture".to_owned(),
+                max_output_tokens: None,
+                harness_limits: HarnessLimits::default(),
+                team_limits: ParallelAgentLimits::default(),
+                approvals: Some(Arc::new(CountingApprovals(Arc::clone(&asked)))),
+                registry: None,
+                project_instructions: Vec::new(),
+                write_tools_for: None,
+                custom_agents: reviewer(Some(vec!["read_file"])),
+                hooks: None,
+                record_usage: None,
+                memory_proposals: Some(register),
+            },
+        };
+        let tools_for = |arguments: serde_json::Value| {
+            let request = super::parse_request(
+                &arguments,
+                ParallelAgentLimits::default(),
+                &tool.config.custom_agents,
+            )
+            .expect("request");
+            let mut config = tool.config.clone();
+            super::helper_tools(
+                &tool,
+                &super::HelperIsolation::default(),
+                0,
+                false,
+                &request.assignments[0],
+                &mut config,
+            )
+            .expect("tools")
+            .0
+        };
+        assert_eq!(tools_for(json!({"tasks": ["a", "b"]})).tools().count(), 1);
+        assert_eq!(
+            tools_for(json!({"tasks": [{"agent": "reviewer", "task": "a"}]}))
+                .tools()
+                .count(),
+            0
+        );
+
+        let approvals = super::team_approvals(&tool.config, false).expect("broker");
+        let decide = |name: &str| {
+            approvals.decide(
+                &crumb_agent::ApprovalRequest {
+                    tool: name.to_owned(),
+                    risk: crumb_agent::RiskClass::WriteWorkspace,
+                    arguments_digest: String::new(),
+                },
+                &json!({}),
+                &CancellationToken::default(),
+            )
+        };
+        assert_eq!(decide("note_write"), crumb_agent::ApprovalDecision::Deny);
+        assert_eq!(
+            decide(super::PROPOSE_MEMORY),
+            crumb_agent::ApprovalDecision::AllowOnce
+        );
+        assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    #[test]
     fn typed_assignments_may_run_alone_and_default_their_names() {
         let limits = ParallelAgentLimits::default();
         let custom = reviewer(None);
@@ -1896,6 +2041,7 @@ mod tests {
             custom_agents: crate::CustomAgentSet::default(),
             hooks: None,
             record_usage: None,
+            memory_proposals: None,
         };
         let known = host
             .tools()
@@ -1952,6 +2098,7 @@ mod tests {
                 custom_agents: reviewer(Some(vec!["read_file", "ghost_tool"])),
                 hooks: None,
                 record_usage: None,
+                memory_proposals: None,
             },
         )
         .expect("parallel tool registers");

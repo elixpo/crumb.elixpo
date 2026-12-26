@@ -3173,6 +3173,12 @@ impl AgentRuntime {
             &mut tools,
             Arc::clone(&provider),
             ParallelAgentConfig {
+                // Unattended filters run after helpers copy the parent's tools.
+                memory_proposals: self
+                    .unattended
+                    .is_none()
+                    .then(|| crate::memory_proposals::helper_proposals(&workspace, &self.memory))
+                    .flatten(),
                 journal_root: session_root(&workspace).join("agents"),
                 workspace: workspace.clone(),
                 model: route.model.clone(),

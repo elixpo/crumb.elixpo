@@ -21,7 +21,7 @@ use anyhow::{Context, Result};
 use crumb_agent::{
     CancellationToken, RiskClass, ToolDescriptor, ToolHandler, ToolHost, ToolOutput, ToolTransport,
 };
-use crumb_harness::ConversationSnapshot;
+use crumb_harness::{ConversationSnapshot, MemoryProposalRegistrar};
 use crumb_harness_dsh::HarnessActivity;
 use crumb_llm::{ChatMessage, ChatRequest, ChatRole, ToolChoice};
 use crumb_memory::store::{
@@ -235,6 +235,49 @@ pub(crate) fn register_tool_with(
     project: ProjectId,
     memory: &SessionMemory,
 ) -> Result<()> {
+    register_proposal_tool(
+        host,
+        ProposeMemory {
+            store,
+            project,
+            memory: memory.clone(),
+            helper_tainted: None,
+        },
+    )
+}
+
+/// `propose_memory` for subagents: their proposals always wait for review.
+/// `None` when the store cannot be found.
+pub(crate) fn helper_proposals(
+    workspace: &Path,
+    memory: &SessionMemory,
+) -> Option<MemoryProposalRegistrar> {
+    let store = EntryStore::discover().ok()?;
+    let project = ProjectId::for_workspace(workspace);
+    Some(helper_proposals_with(store, project, memory))
+}
+
+fn helper_proposals_with(
+    store: EntryStore,
+    project: ProjectId,
+    memory: &SessionMemory,
+) -> MemoryProposalRegistrar {
+    let memory = memory.clone();
+    Arc::new(move |host: &mut ToolHost| {
+        let tainted = host.tools().any(|tool| is_untrusted_tool(&tool.name));
+        register_proposal_tool(
+            host,
+            ProposeMemory {
+                store: store.clone(),
+                project: project.clone(),
+                memory: memory.clone(),
+                helper_tainted: Some(tainted),
+            },
+        )
+    })
+}
+
+fn register_proposal_tool(host: &mut ToolHost, handler: ProposeMemory) -> Result<()> {
     let types = EntryType::ALL
         .iter()
         .map(|kind| kind.as_str())
@@ -262,11 +305,7 @@ pub(crate) fn register_tool_with(
             risk: RiskClass::WriteWorkspace,
             transport: ToolTransport::Native,
         },
-        Arc::new(ProposeMemory {
-            store,
-            project,
-            memory: memory.clone(),
-        }),
+        Arc::new(handler),
     )
 }
 
@@ -274,17 +313,26 @@ struct ProposeMemory {
     store: EntryStore,
     project: ProjectId,
     memory: SessionMemory,
+    /// `Some` for a subagent: whether it can read outside content.
+    helper_tainted: Option<bool>,
 }
 
 impl ToolHandler for ProposeMemory {
     fn call(&self, arguments: &Value, _cancellation: &CancellationToken) -> Result<ToolOutput> {
-        let draft = match parse_proposal(arguments, &self.project, self.memory.provenance()) {
+        let mut provenance = self.memory.provenance();
+        provenance.tainted |= self.helper_tainted == Some(true);
+        let draft = match parse_proposal(arguments, &self.project, provenance) {
             Ok(draft) => draft,
             Err(error) => return Ok(ToolOutput::error(format!("{error:#}"))),
         };
         // A broken settings file never widens auto-accept: the defaults
         // accept nothing automatically.
-        let settings = self.store.settings().unwrap_or_default();
+        // A subagent's proposal is never auto-accepted.
+        let settings = if self.helper_tainted.is_some() {
+            MemorySettings::default()
+        } else {
+            self.store.settings().unwrap_or_default()
+        };
         let outcome = match self.store.submit_proposal(draft, &settings) {
             Ok(outcome) => outcome,
             Err(error) => {
@@ -631,8 +679,8 @@ mod tests {
     use tempfile::{TempDir, tempdir};
 
     use super::{
-        PROPOSE_MEMORY, SessionMemory, distill_request, is_untrusted_tool, notice_text,
-        parse_proposal, register_tool_with, save_candidates,
+        PROPOSE_MEMORY, SessionMemory, distill_request, helper_proposals_with, is_untrusted_tool,
+        notice_text, parse_proposal, register_tool_with, save_candidates,
     };
 
     const TOKEN: &str = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
@@ -733,6 +781,37 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn helper_proposals_wait_for_review_and_refuse_secrets() {
+        let (_directory, store) = store();
+        let mut settings = MemorySettings::default();
+        settings
+            .set_auto_accept(&AUTO_ACCEPT_TYPES)
+            .expect("allowed");
+        store.save_settings(&settings).expect("save");
+        let memory = SessionMemory::default();
+        let mut host = ToolHost::default();
+        helper_proposals_with(store.clone(), project(), &memory)(&mut host).expect("register");
+        let approvals =
+            ConfiguredApprovals::new(BTreeSet::new()).with_mode(ApprovalMode::FullAccess);
+        let call = |summary: &str| {
+            host.call(
+                PROPOSE_MEMORY,
+                &json!({"type": "fact", "summary": summary}),
+                AgentMode::Auto,
+                &approvals,
+                &CancellationToken::default(),
+            )
+            .expect("call")
+        };
+
+        assert!(!call("Tests run with cargo nextest").is_error);
+        assert!(call(&format!("The token is {TOKEN}")).is_error);
+        let scope = EntryScope::Project(project());
+        assert!(store.list(&scope).expect("list").entries.is_empty());
+        assert_eq!(store.proposals(&scope).expect("proposals").entries.len(), 1);
     }
 
     #[test]

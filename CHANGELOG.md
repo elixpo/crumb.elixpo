@@ -19,6 +19,7 @@ release, behavior and interfaces may change without compatibility guarantees.
 - Session token totals include subagents, compaction summaries and the memory
   summary on exit; their turn counts include only your turns.
 - Session details say when a model's context window is not declared.
+- Subagents can propose memory entries, which always wait for your review.
 
 ## 2.6.0 - 2026-12-26
 
