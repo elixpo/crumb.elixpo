@@ -5,8 +5,38 @@ release, behavior and interfaces may change without compatibility guarantees.
 
 ## Unreleased
 
-### Changed
-
+- Discord: your own DMs are answered directly, and replies no longer mention
+  drafts, rules or message ids.
+- `crumb discord post CHANNEL_ID TEXT` sends a message from the terminal to a
+  channel listed in `discord.json`.
+- `crumb discord serve` no longer stops answering after a message: its
+  notices from background threads were blocked on the output lock.
+- `crumb discord serve` turns no longer fail with "Ctrl-C signal handler
+  already registered": the bot and the agent share one handler.
+- The Discord bot has no slash commands: mention it or DM it. Commands it
+  registered earlier are removed when it next connects.
+- You can link your Discord account to Crumb on the website, and a new relay
+  Worker routes mentions of a self-hosted bot to your own Crumb. The relay is
+  deployed separately.
+- Sessions now keep the tokens each provider and model reported for the main
+  agent's turns, and the session details show the totals.
+- Helper agents now get the same approved memory as the turn that starts them.
+- Each session keeps its own models. `/model use`, `/pack use`, `/pack set`
+  and `/effort use` change only the current session, resuming a session
+  restores its choice, and `/model save` makes it the project default.
+- The native agent now runs providers that use the OpenAI Responses or
+  Anthropic Messages APIs, not only chat completions. Set a provider's
+  `protocol` to `responses` or `anthropic`.
+- The built-in packs use newer models that need no paid credit. `/pack` shows
+  the model behind each role, `/pack set` changes one, with its own reasoning
+  effort, and `/pack reset` restores the built-in packs.
+- The native agent now keeps more earlier work for models that declare a large
+  context window: more conversation history, more recent tool results in full,
+  and longer excerpts of older ones. Smaller and undeclared windows are
+  unchanged. Lower `limits.max_context_tokens` to spend fewer tokens.
+- Subagents get 24 model rounds, 48 tool calls and 256 KiB of tool output
+  instead of 4, 8 and 16 KiB. Set `limits.max_subagent_steps` and
+  `limits.max_subagent_tool_calls` to change them.
 - Every on/off `CRUMB_*` variable is read the same way: `0`, `off`, `false`
   and `no` mean off, in any case. `CRUMB_PLAIN`, `CRUMB_SCREEN_READER` and
   `CRUMB_REDUCED_MOTION` no longer treat `off` or `OFF` as on (#417).

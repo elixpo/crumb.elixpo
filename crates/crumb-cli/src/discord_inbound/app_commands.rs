@@ -12,8 +12,6 @@ use super::ports::CommandRegistry;
 
 /// Longest `/summarize` span: one week.
 const MAX_SINCE_MINUTES: u64 = 7 * 24 * 60;
-/// Longest `/ask` question Discord will accept from the command.
-const MAX_QUESTION_CHARS: u64 = 1_500;
 
 /// A parsed `/ask` or `/summarize`.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -22,44 +20,13 @@ pub enum SlashCommand {
     Summarize { since_minutes: Option<u64> },
 }
 
-/// The global command definitions, for `PUT /applications/{id}/commands`.
-/// They work in servers (context 0) and in DMs with the bot (context 1).
+/// The bot is used by mention and DM, so it offers no commands.
 #[must_use]
 pub fn global_command_definitions() -> Value {
-    json!([
-        {
-            "name": "ask",
-            "type": 1,
-            "description": "Ask Crumb. The answer is a draft the bot owner approves.",
-            "contexts": [0, 1],
-            "integration_types": [0],
-            "options": [{
-                "type": 3,
-                "name": "question",
-                "description": "What to ask",
-                "required": true,
-                "max_length": MAX_QUESTION_CHARS
-            }]
-        },
-        {
-            "name": "summarize",
-            "type": 1,
-            "description": "Summarise this channel. The summary is a draft the bot owner approves.",
-            "contexts": [0, 1],
-            "integration_types": [0],
-            "options": [{
-                "type": 3,
-                "name": "since",
-                "description": "How far back, such as 30m, 2h or 1d (default: the last messages)",
-                "required": false,
-                "max_length": 8
-            }]
-        }
-    ])
+    json!([])
 }
 
-/// Registers (overwrites) the global commands. `crumb discord setup` calls
-/// this once the bot token works; re-running it is harmless.
+/// Overwrites the global commands, which removes ones registered earlier.
 ///
 /// # Errors
 ///
@@ -192,19 +159,12 @@ mod tests {
     }
 
     #[test]
-    fn registration_overwrites_both_global_commands() {
+    fn registration_clears_the_global_commands() {
         let recorder = Recorder(RefCell::new(Vec::new()));
         register_global_commands(&recorder, "123").expect("registers");
         assert!(register_global_commands(&recorder, "../x").is_err());
         let calls = recorder.0.borrow();
         assert_eq!(calls.len(), 1);
-        let names: Vec<_> = calls[0]
-            .1
-            .as_array()
-            .expect("array")
-            .iter()
-            .map(|command| command["name"].as_str().expect("name"))
-            .collect();
-        assert_eq!(names, ["ask", "summarize"]);
+        assert_eq!(calls[0].1, json!([]));
     }
 }

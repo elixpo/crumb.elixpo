@@ -1475,9 +1475,16 @@ impl AcpBackend for RuntimeBackend {
             .get(session)
             .ok_or_else(|| anyhow!("unknown session `{session}`"))?;
         let mut settings = vec![mode_setting(open.mode)];
-        // The model and effort live in the workspace's agent config, shared
-        // with the terminal; without a readable config only the mode is offered.
-        if let Ok(config) = crate::read_agent_config(&open.cwd) {
+        // The model and effort belong to this session; without a readable
+        // config only the mode is offered.
+        if let Ok(mut config) = crate::read_agent_config(&open.cwd) {
+            if let Some(models) = open
+                .runtime
+                .as_ref()
+                .and_then(|runtime| runtime.session_models(&open.cwd))
+            {
+                let _ = models.apply(&mut config);
+            }
             settings.extend(model_setting(&config));
             settings.extend(effort_setting(&config));
         }
@@ -1500,10 +1507,20 @@ impl AcpBackend for RuntimeBackend {
                     crate::permission_mode::set(mode);
                 }
             }
-            MODEL_SETTING => select_model(&open.cwd, value)?,
+            MODEL_SETTING => {
+                let runtime = open
+                    .runtime
+                    .as_mut()
+                    .ok_or_else(|| anyhow!("session `{session}` is running a turn"))?;
+                select_model(&open.cwd, runtime, value)?;
+            }
             EFFORT_SETTING => {
                 let effort = (value != DEFAULT_EFFORT).then_some(value);
-                crate::update_agent_config(&open.cwd, |config| {
+                let runtime = open
+                    .runtime
+                    .as_mut()
+                    .ok_or_else(|| anyhow!("session `{session}` is running a turn"))?;
+                crate::change_session_models(&open.cwd, runtime, |config| {
                     crate::apply_reasoning_effort(config, effort)
                 })?;
             }
@@ -1537,6 +1554,10 @@ impl AcpBackend for RuntimeBackend {
             .runtime
             .take()
             .ok_or_else(|| anyhow!("session `{session}` is already running a turn"))?;
+        if let Some(models) = runtime.session_models(&open.cwd) {
+            // A removed provider is reported by the turn itself.
+            let _ = models.apply(&mut open.config);
+        }
         let capacity = usize::try_from(open.config.limits.max_activity_events)
             .unwrap_or(usize::MAX)
             .max(1);
@@ -1711,14 +1732,14 @@ fn effort_setting(config: &AgentConfig) -> Option<SessionSetting> {
 
 /// Selects a model pack or one model, through the same config update as
 /// `/pack use` and `/model use`, so the terminal sees the same choice.
-fn select_model(cwd: &Path, value: &str) -> Result<()> {
+fn select_model(cwd: &Path, runtime: &mut AgentRuntime, value: &str) -> Result<()> {
     if let Some(pack) = value.strip_prefix(PACK_PREFIX) {
-        crate::update_agent_config(cwd, |config| crate::apply_model_pack(config, pack))?;
+        crate::change_session_models(cwd, runtime, |config| crate::apply_model_pack(config, pack))?;
     } else {
         let (provider, model) = value
             .split_once('/')
             .ok_or_else(|| anyhow!("model `{value}` is not `<provider>/<model>`"))?;
-        crate::update_agent_config(cwd, |config| {
+        crate::change_session_models(cwd, runtime, |config| {
             crate::select_text_model(config, provider, model)
         })?;
     }

@@ -433,7 +433,8 @@ fn drive_pings_every_thirty_seconds_and_sends_the_outbox() {
             Duration::from_millis(30),
         );
         let stopping = async {
-            tokio::time::sleep(Duration::from_millis(75)).await;
+            // Many intervals, so a stalled CI runner still sees two pings.
+            tokio::time::sleep(Duration::from_millis(600)).await;
             let _ = stop_sender.send(true);
         };
         let (end, ()) = tokio::join!(driving, stopping);

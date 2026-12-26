@@ -45,6 +45,28 @@ One run is noisy: models vary between calls. Use `--repeat` to measure pass
 rates; the token cap (`--max-total-tokens`, default 600000 per repeat) covers
 the whole run.
 
+## Model settings
+
+`run.py` and `self.py` take the same options. Without them they use the
+built-in config and Crumb's own "balanced" model pack picks the model, so
+pass `--model` when benchmarking.
+
+| Option | Sets |
+|---|---|
+| `--config FILE` | an `agent.json` with your own providers and models |
+| `--model PROVIDER/MODEL` | the only text model |
+| `--effort LEVEL` | reasoning effort |
+| `--context-window N` | the model's context window, in tokens |
+| `--max-output-tokens N` | the model's output limit |
+
+`self.py` also takes `--max-steps`, `--max-tool-calls` and `--max-seconds`.
+The built-in harness supports only OpenAI chat-completions providers.
+Permissions in `--config` are replaced with full access.
+
+```sh
+python3 evals/run.py --model pollinations/openai/gpt-5.4-nano --effort high --repeat 3
+```
+
 ## Compare two runs
 
 ```sh
@@ -54,6 +76,20 @@ python3 evals/compare.py evals/results/v1.9.0.json evals/results/v2.5.0-rc.1.jso
 prints both files' version, model and commit, then each scenario's pass rate
 side by side and the totals over scenarios present in both. Result files from
 before runs were stamped are read as one run each.
+
+## Crumb on Crumb
+
+`self.py` runs real issues of this repository, each in a fresh clone of `HEAD`,
+and checks the change with `cargo fmt`, `clippy` and `test`.
+
+```sh
+python3 evals/self.py 567 542 519 581
+```
+
+The agent has full tool access and is not confined to the clone, so only run it
+on a machine where that is acceptable. Only maintainer-written issues are
+accepted. A pass means the checks succeeded, not that the patch is good: read
+it before using it.
 
 ## Add a scenario
 

@@ -21,6 +21,10 @@ Start here if you are new: [Newcomer guide](NEWCOMERS.md).
 - [Crumb on Discord](guides/discord.md): run Crumb as your own Discord bot, with drafts you approve, rules and digests.
 - [Discord bot config reference](guides/discord-config.md): every key of `.crumb/discord.json`, rules and digests, and how to find Discord ids.
 
+## Design proposals
+
+- [Unified memory across projects, sessions and agents](design/unified-memory.md): draft proposal for #647; not implemented.
+
 ## Development
 
 - [Development TODO](development/TODO.md): current work package and upcoming implementation order.
@@ -59,4 +63,4 @@ Start here if you are new: [Newcomer guide](NEWCOMERS.md).
 
 - [Pollinations models](pollinations_models.md): provider model catalogue, copied for reference.
 
-Documentation should live in the narrowest applicable folder. User guides belong in `guides`, product decisions in `product`, active engineering notes in `development`, and copied or integration-specific material in `reference`.
+Documentation should live in the narrowest applicable folder. User guides belong in `guides`, product decisions in `product`, active engineering notes in `development`, proposals awaiting a decision in `design`, and copied or integration-specific material in `reference`.

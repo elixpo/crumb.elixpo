@@ -1,6 +1,6 @@
 //! The whole bot in one loop, shared by `crumb discord serve` and the
 //! interactive shell's background job: the Gateway client, the inbound
-//! service (mentions, DMs, `/ask`, `/summarize`, draft buttons, rules and
+//! service (mentions, DMs, draft buttons, rules and
 //! digests) on its own thread, and the turn worker behind it.
 //!
 //! ```text
@@ -99,7 +99,7 @@ pub(crate) fn inbound_service(
     )
 }
 
-/// Registers `/ask` and `/summarize` once per process, when READY names the
+/// Clears the slash commands once per process, when READY names the
 /// application.
 fn register_commands_once(bridge: &Arc<RestBridge>, application_id: &str, notify: &Notify) {
     static REGISTERED: AtomicBool = AtomicBool::new(false);
@@ -116,7 +116,7 @@ fn register_commands_once(bridge: &Arc<RestBridge>, application_id: &str, notify
             if let Err(error) = app_commands::register_global_commands(registry, &application_id) {
                 REGISTERED.store(false, Ordering::SeqCst);
                 notify(&format!(
-                    "Discord: could not register /ask and /summarize: {error:#}"
+                    "Discord: could not remove the slash commands: {error:#}"
                 ));
             }
         });

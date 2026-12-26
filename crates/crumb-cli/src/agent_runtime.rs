@@ -12,16 +12,18 @@ use crumb_a2a_inbound::{ClaimedInbound, InboundCoordinator};
 use crumb_a2a_runtime::{A2aRuntime, ReceivedDelivery, RuntimeOptions};
 use crumb_agent::config::SkillConfig;
 use crumb_agent::session::TurnStatus;
+use crumb_agent::session_models::SessionModels;
 use crumb_agent::{
-    AgentConfig, AgentMode, AgentSession, ApprovalBroker, ApprovalDecision, ApprovalInbox,
-    ApprovalRequest, BackendDiscovery, CancellationToken, ConfiguredApprovals, HarnessConfig,
-    InteractiveApprovalBroker, Modality, SessionAttachment, SessionId, SessionJournal, ToolHost,
-    approval_channel, attach_session_context, detach_session_context, session_attachments,
-    session_summary,
+    AgentConfig, AgentLimits, AgentMode, AgentSession, ApprovalBroker, ApprovalDecision,
+    ApprovalInbox, ApprovalRequest, BackendDiscovery, CancellationToken, ConfiguredApprovals,
+    HarnessConfig, InteractiveApprovalBroker, Modality, SessionAttachment, SessionId,
+    SessionJournal, ToolHost, approval_channel, attach_session_context, detach_session_context,
+    session_attachments, session_summary,
 };
 use crumb_harness::{
-    Conversation, EventSink, HarnessEvent, HarnessLimits, HarnessTurn, NativeHarness,
-    ParallelAgentConfig, ParallelAgentLimits, SelectedSkill, register_parallel_agent_tool,
+    ContextBudget, Conversation, EventSink, HarnessEvent, HarnessLimits, HarnessTurn,
+    NativeHarness, ParallelAgentConfig, ParallelAgentLimits, SelectedSkill,
+    register_parallel_agent_tool_with_context,
 };
 use crumb_harness_cli::{CodingCliLaunch, run_text as run_coding_cli_text};
 use crumb_harness_dsh::{
@@ -44,6 +46,7 @@ use crate::provider_projection::project_provider;
 type TurnThreadResult = (AgentRuntime, Result<RunResult>);
 static ACTIVE_CANCELLATION: OnceLock<Arc<Mutex<Option<CancellationToken>>>> = OnceLock::new();
 static CANCELLATION_INSTALL_LOCK: Mutex<()> = Mutex::new(());
+static INTERRUPT_HOOK: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 const MAX_WARM_SESSION_STATES: usize = 8;
 
 struct TurnApprovals {
@@ -152,16 +155,24 @@ fn with_turn_checks(
 }
 
 /// Builds a write helper's tools rooted at its own worktree. Helpers get the
-/// workspace tools but no peer (A2A) runtime.
-fn helper_tool_factory(config: &AgentConfig) -> crumb_harness::WriteToolFactory {
+/// workspace tools but no peer (A2A) runtime, and can read the same approved
+/// memory as the parent turn.
+fn helper_tool_factory(
+    config: &AgentConfig,
+    memory: Option<Arc<TurnMemory>>,
+) -> crumb_harness::WriteToolFactory {
     let config = config.clone();
     Arc::new(move |root: &Path| {
-        crate::workspace_read_host(
+        let mut host = crate::workspace_read_host(
             root,
             &config,
             crate::configured_pollinations_runtime_key(&config),
             None,
-        )
+        )?;
+        if let Some(memory) = &memory {
+            crate::memory_recall::register_recall_memory_tool(&mut host, Arc::clone(memory))?;
+        }
+        Ok(host)
     })
 }
 
@@ -219,14 +230,50 @@ pub(crate) fn native_chat_provider(
     name: &str,
     provider_config: &crumb_agent::ProviderConfig,
 ) -> Result<Arc<dyn crumb_llm::LlmProvider>> {
-    if provider_config.protocol != crumb_agent::ProviderProtocol::OpenAiCompletions {
-        bail!(
-            "native Harness supports OpenAI chat-completions providers; `{name}` uses {:?}",
-            provider_config.protocol
-        );
-    }
+    chat_provider_with_effort(name, provider_config, None)
+}
+
+/// The chat provider for one route, carrying the route's reasoning effort.
+fn native_route_provider(
+    config: &AgentConfig,
+    route: &crumb_agent::ModelRoute,
+    provider_config: &crumb_agent::ProviderConfig,
+) -> Result<Arc<dyn crumb_llm::LlmProvider>> {
+    let effort = wire_reasoning_effort(config, route);
+    chat_provider_with_effort(&route.provider, provider_config, effort)
+}
+
+/// A model may rename an effort on the wire, or map it to nothing.
+fn wire_reasoning_effort(config: &AgentConfig, route: &crumb_agent::ModelRoute) -> Option<String> {
+    let effort = config.reasoning_effort_for(route)?;
+    let mapped = config.providers.get(&route.provider).and_then(|provider| {
+        provider
+            .models
+            .iter()
+            .find(|model| model.id == route.model)
+            .and_then(|model| model.reasoning_efforts.get(effort))
+    });
+    mapped.map_or_else(|| Some(effort.to_owned()), Clone::clone)
+}
+
+fn chat_provider_with_effort(
+    name: &str,
+    provider_config: &crumb_agent::ProviderConfig,
+    effort: Option<String>,
+) -> Result<Arc<dyn crumb_llm::LlmProvider>> {
+    let api = match provider_config.protocol {
+        crumb_agent::ProviderProtocol::OpenAiCompletions => None,
+        crumb_agent::ProviderProtocol::OpenAiResponses => {
+            Some(crumb_pollinations::ApiProtocol::Responses)
+        }
+        crumb_agent::ProviderProtocol::AnthropicMessages => {
+            Some(crumb_pollinations::ApiProtocol::Messages)
+        }
+    };
     // chat.elixpo's own provider brings its own token, for its origin only.
-    if let Some(provider) = crate::chat_elixpo::native_provider(name, provider_config)? {
+    if api.is_none()
+        && let Some(provider) = crate::chat_elixpo::native_provider(name, provider_config)?
+    {
         return Ok(provider);
     }
     let configured = provider_config
@@ -258,7 +305,11 @@ pub(crate) fn native_chat_provider(
         )?
         .with_base_url(base_url)?;
     apply_client_settings(&mut client, provider_config);
-    let provider: Arc<dyn crumb_llm::LlmProvider> = Arc::new(PollinationsProvider::new(client)?);
+    client.reasoning_effort = effort;
+    let provider: Arc<dyn crumb_llm::LlmProvider> = match api {
+        Some(api) => Arc::new(crumb_pollinations::ProtocolProvider::new(api, client)?),
+        None => Arc::new(PollinationsProvider::new(client)?),
+    };
     // A local server's failures name the fix: start it, pull the model, or
     // pick one that can call tools.
     Ok(
@@ -326,13 +377,37 @@ fn native_harness_limits(config: &AgentConfig) -> Result<HarnessLimits> {
     })
 }
 
-fn parallel_harness_limits(parent: HarnessLimits) -> HarnessLimits {
+/// Retention for the route's declared window, capped by `max_context_tokens`.
+/// An undeclared window keeps the small default.
+fn native_context_budget(config: &AgentConfig, route: &crumb_agent::ModelRoute) -> ContextBudget {
+    let declared = config
+        .providers
+        .get(&route.provider)
+        .is_some_and(|provider| {
+            provider.default_context_window.is_some()
+                || provider
+                    .models
+                    .iter()
+                    .any(|model| model.id == route.model && model.context_window.is_some())
+        });
+    if declared {
+        ContextBudget::for_window(context_token_budget(config, route))
+    } else {
+        ContextBudget::default()
+    }
+}
+
+fn parallel_harness_limits(parent: HarnessLimits, limits: &AgentLimits) -> HarnessLimits {
+    let capped = |parent: NonZeroUsize, child: u32| {
+        usize::try_from(child)
+            .ok()
+            .and_then(NonZeroUsize::new)
+            .map_or(NonZeroUsize::MIN, |child| child.min(parent))
+    };
     HarnessLimits {
-        max_model_rounds: NonZeroUsize::new(parent.max_model_rounds.get().min(4))
-            .expect("parent limits are non-zero"),
-        max_tool_calls: NonZeroUsize::new(parent.max_tool_calls.get().min(8))
-            .expect("parent limits are non-zero"),
-        max_output_bytes: NonZeroUsize::new(parent.max_output_bytes.get().min(16 * 1024))
+        max_model_rounds: capped(parent.max_model_rounds, limits.max_subagent_steps),
+        max_tool_calls: capped(parent.max_tool_calls, limits.max_subagent_tool_calls),
+        max_output_bytes: NonZeroUsize::new(parent.max_output_bytes.get().min(256 * 1024))
             .expect("parent limits are non-zero"),
         max_history_turns: NonZeroUsize::MIN,
         turn_timeout: parent.turn_timeout,
@@ -603,6 +678,10 @@ impl AgentTurnTask {
 pub struct AgentRuntime {
     active_cancellation: Arc<Mutex<Option<CancellationToken>>>,
     session: Option<AgentSession>,
+    /// The model combination of the session in this workspace.
+    session_models: Option<(PathBuf, SessionModels)>,
+    /// The current turn's approved memory, for the helpers it spawns.
+    helper_memory: (Option<String>, Option<Arc<TurnMemory>>),
     supervisor: Option<HarnessSupervisor>,
     supervisor_limits: Option<SupervisorLimits>,
     native_conversation: Option<Conversation>,
@@ -1064,6 +1143,14 @@ fn profile_effort_wire_name(effort: &str) -> Option<&'static str> {
     }
 }
 
+/// Runs `hook` on Ctrl+C through the one handler a process may register.
+pub(crate) fn on_interrupt(hook: impl Fn() + Send + Sync + 'static) -> Result<()> {
+    INTERRUPT_HOOK
+        .set(Box::new(hook))
+        .map_err(|_| anyhow::anyhow!("an interrupt hook is already set"))?;
+    install_cancellation_handler().map(drop)
+}
+
 fn install_cancellation_handler() -> Result<Arc<Mutex<Option<CancellationToken>>>> {
     let _install_guard = CANCELLATION_INSTALL_LOCK
         .lock()
@@ -1074,6 +1161,9 @@ fn install_cancellation_handler() -> Result<Arc<Mutex<Option<CancellationToken>>
     let slot: Arc<Mutex<Option<CancellationToken>>> = Arc::new(Mutex::new(None));
     let signal_slot = Arc::clone(&slot);
     ctrlc::set_handler(move || {
+        if let Some(hook) = INTERRUPT_HOOK.get() {
+            hook();
+        }
         if let Ok(active) = signal_slot.lock()
             && let Some(cancellation) = active.as_ref()
         {
@@ -1115,6 +1205,8 @@ impl AgentRuntime {
         Ok(Self {
             active_cancellation,
             session: None,
+            session_models: None,
+            helper_memory: (None, None),
             supervisor: None,
             supervisor_limits: None,
             native_conversation: None,
@@ -1674,6 +1766,7 @@ impl AgentRuntime {
             return Ok(ResumeContinuity::AlreadyActive);
         }
         let journal = SessionJournal::open(&root, &summary.id)?;
+        let models = crumb_agent::session::session_models(&root, &target_key.session_id)?;
         if let Some(supervisor) = self.supervisor.as_mut() {
             supervisor.shutdown()?;
         }
@@ -1681,6 +1774,7 @@ impl AgentRuntime {
         self.supervisor_limits = None;
         self.park_active_session_state();
         self.environment_revision = self.environment_revision.saturating_add(1);
+        self.adopt_session_models(&target_key.workspace, models);
         self.session = Some(AgentSession::resume(
             summary.id,
             summary.mode,
@@ -1735,6 +1829,9 @@ impl AgentRuntime {
         self.park_active_session_state();
         self.restore_active_state(SessionRuntimeState::default());
         self.session = None;
+        if let Some((workspace, _)) = self.session_models.take() {
+            crate::session_selection::show(&workspace, None);
+        }
         self.environment_revision = self.environment_revision.saturating_add(1);
         self.compaction_notice = None;
         self.resume_brief = None;
@@ -1848,6 +1945,45 @@ impl AgentRuntime {
     #[must_use]
     pub fn active_session_id(&self) -> Option<&str> {
         self.session.as_ref().map(|session| session.id().as_str())
+    }
+
+    /// The model combination the session in `workspace` uses, if it has one.
+    #[must_use]
+    pub fn session_models(&self, workspace: &Path) -> Option<&SessionModels> {
+        let workspace = std::fs::canonicalize(workspace).ok()?;
+        self.session_models
+            .as_ref()
+            .filter(|(folder, _)| *folder == workspace)
+            .map(|(_, models)| models)
+    }
+
+    /// Gives the session its own model combination. Before the first turn it
+    /// is held until the session starts.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the workspace or session metadata is unavailable.
+    pub fn set_session_models(&mut self, workspace: &Path, models: SessionModels) -> Result<()> {
+        let workspace = std::fs::canonicalize(workspace)
+            .with_context(|| format!("failed to resolve workspace `{}`", workspace.display()))?;
+        if let Some(session) = self
+            .session
+            .as_ref()
+            .filter(|session| session.workspace() == workspace)
+        {
+            let root = session_root(&workspace);
+            let id = session.id().as_str();
+            if crumb_agent::session::session_models(&root, id)?.as_ref() != Some(&models) {
+                crumb_agent::session::set_session_models(&root, id, &models)?;
+            }
+        }
+        self.adopt_session_models(&workspace, Some(models));
+        Ok(())
+    }
+
+    fn adopt_session_models(&mut self, workspace: &Path, models: Option<SessionModels>) {
+        crate::session_selection::show(workspace, models.as_ref());
+        self.session_models = models.map(|models| (workspace.to_path_buf(), models));
     }
 
     fn active_session_key(&self) -> Option<SessionRuntimeKey> {
@@ -2353,8 +2489,9 @@ impl AgentRuntime {
         // Settings the agent changes during this turn are held back until
         // the user applies them; see `config_guard`.
         let _settings_guard = crate::config_guard::TurnScope::begin(&workspace, config);
+        let selected = self.with_session_models(config, &workspace)?;
         let application = self
-            .turn_profile(config, &workspace)
+            .turn_profile(&selected, &workspace)
             .context("selected persona profile could not be applied")?;
         let config = &application.config;
         config.validate()?;
@@ -2363,6 +2500,7 @@ impl AgentRuntime {
         connect_native_mcp_servers(&mut tools, &workspace, config, &mut on_activity)?;
         let approvals = self.approvals_for_turn(config, interaction.interactive, &workspace);
         self.ensure_session(&workspace, config.mode)?;
+        self.pin_session_models(&workspace, application.profile.is_some(), &selected)?;
         let background = self.background_jobs(&workspace, config)?;
         crumb_tools::register_background_tools(&mut tools, background.clone())?;
         let route = select_request_route(config, request)
@@ -2386,6 +2524,7 @@ impl AgentRuntime {
             &mut on_activity,
         )?;
         let memory_bytes = memory.context.as_ref().map_or(0, String::len);
+        self.helper_memory = (memory.context.clone(), memory.turn.clone());
         let skill_context =
             self.load_skill_context_for_turn(config, &workspace, request, &mut tools)?;
         let prepared_request = attach_skill_context(&memory.request, &skill_context.instructions);
@@ -2428,17 +2567,11 @@ impl AgentRuntime {
         self.retain_loaded_skill_receipts();
         self.record_recalled_memory(memory.turn.as_deref());
         let status = turn_status(&result, cancellation);
-        let compacted = self.record_token_estimate(
-            &prepared_request,
-            result.as_ref().ok(),
-            context_token_budget(config, route),
-            matches!(
-                config.harness.as_ref(),
-                Some(HarnessConfig::Native | HarnessConfig::Process { .. })
-            ),
-        ) && native;
-        self.note_cache_write(native, (config, route), result.as_ref().ok());
-        self.auto_compact(compacted, (config, route, &workspace), &mut on_activity);
+        self.account_turn(
+            (&prepared_request, result.as_ref().ok()),
+            (config, route, &workspace, native),
+            &mut on_activity,
+        );
         if !native {
             self.session
                 .as_mut()
@@ -2446,6 +2579,63 @@ impl AgentRuntime {
                 .record_turn_end(status, 0, 0)?;
         }
         result
+    }
+
+    /// This session's model selection applied over `config`.
+    fn with_session_models(&self, config: &AgentConfig, workspace: &Path) -> Result<AgentConfig> {
+        let mut selected = config.clone();
+        if let Some(models) = self.session_models(workspace) {
+            models.apply(&mut selected)?;
+        }
+        Ok(selected)
+    }
+
+    // A persona's model is not pinned, so leaving the persona drops it.
+    fn pin_session_models(
+        &mut self,
+        workspace: &Path,
+        profiled: bool,
+        selected: &AgentConfig,
+    ) -> Result<()> {
+        let models = self
+            .session_models(workspace)
+            .cloned()
+            .or_else(|| (!profiled).then(|| SessionModels::of(selected)));
+        if let Some(models) = models {
+            self.set_session_models(workspace, models)?;
+        }
+        Ok(())
+    }
+
+    /// Records what a finished turn used and compacts a nearly full context.
+    fn account_turn(
+        &mut self,
+        (request, run): (&str, Option<&RunResult>),
+        (config, route, workspace, native): (&AgentConfig, &crumb_agent::ModelRoute, &Path, bool),
+        on_activity: &mut impl FnMut(HarnessActivity) -> Result<()>,
+    ) {
+        if let (Some(run), Some(session)) = (run, self.session.as_ref())
+            && run.input_tokens.saturating_add(run.output_tokens) > 0
+        {
+            // Accounting must not fail a finished turn.
+            let _ = crumb_agent::usage::record_usage(
+                &session_root(workspace),
+                session.id().as_str(),
+                (&route.provider, &route.model),
+                (run.input_tokens, run.cached_input_tokens, run.output_tokens),
+            );
+        }
+        let compacted = self.record_token_estimate(
+            request,
+            run,
+            context_token_budget(config, route),
+            matches!(
+                config.harness.as_ref(),
+                Some(HarnessConfig::Native | HarnessConfig::Process { .. })
+            ),
+        ) && native;
+        self.note_cache_write(native, (config, route), run);
+        self.auto_compact(compacted, (config, route, workspace), on_activity);
     }
 
     /// Adds approved memory to the turn and records which entries it used.
@@ -2917,9 +3107,10 @@ impl AgentRuntime {
             .providers
             .get(&route.provider)
             .with_context(|| crate::chat_elixpo::missing_provider(&route.provider))?;
-        let provider = native_chat_provider(&route.provider, provider_config)?;
+        let provider = native_route_provider(config, route, provider_config)?;
         let max_output_tokens = configured_max_output_tokens(config, route);
         let team_limits = ParallelAgentLimits::default();
+        let (helper_context, helper_recall) = std::mem::take(&mut self.helper_memory);
         let child_output_tokens = max_output_tokens.map(|tokens| {
             tokens.div_ceil(u32::try_from(team_limits.max_agents.get()).unwrap_or(u32::MAX))
         });
@@ -2932,7 +3123,7 @@ impl AgentRuntime {
         crumb_agent::register_update_tasks_tool(&mut tools, tasks.clone())?;
         let harness_limits = native_harness_limits(config)?;
         let project_instructions = crate::project_instructions::load(&workspace);
-        register_parallel_agent_tool(
+        register_parallel_agent_tool_with_context(
             &mut tools,
             Arc::clone(&provider),
             ParallelAgentConfig {
@@ -2940,19 +3131,22 @@ impl AgentRuntime {
                 workspace: workspace.clone(),
                 model: route.model.clone(),
                 max_output_tokens: child_output_tokens,
-                harness_limits: parallel_harness_limits(harness_limits),
+                harness_limits: parallel_harness_limits(harness_limits, &config.limits),
                 team_limits,
                 approvals: Some(Arc::clone(&approvals)),
                 registry: Some(self.team.clone()),
                 project_instructions: project_instructions.clone(),
-                write_tools_for: Some(helper_tool_factory(config)),
+                write_tools_for: Some(helper_tool_factory(config, helper_recall)),
                 custom_agents: crate::custom_agents::load(&workspace),
                 hooks: crate::hooks::tool_hooks(config, &workspace),
             },
+            helper_context.into_iter().collect(),
         )?;
         self.restrict_tools(&mut tools);
         let harness = with_turn_checks(
-            NativeHarness::new(provider, tools, approvals, harness_limits).with_task_board(tasks),
+            NativeHarness::new(provider, tools, approvals, harness_limits)
+                .with_context_budget(native_context_budget(config, route))
+                .with_task_board(tasks),
             config,
             &workspace,
         );
@@ -3245,7 +3439,7 @@ fn execute_isolated_peer_turn(
         .providers
         .get(&route.provider)
         .context("native Harness provider is not configured")?;
-    let provider = native_chat_provider(&route.provider, provider_config)?;
+    let provider = native_route_provider(config, &route, provider_config)?;
 
     let mut tools = ToolHost::default();
     register_current_time_tool(&mut tools)?;
@@ -4857,6 +5051,8 @@ mod tests {
         AgentRuntime {
             active_cancellation: std::sync::Arc::new(std::sync::Mutex::new(None)),
             session: None,
+            session_models: None,
+            helper_memory: (None, None),
             supervisor: None,
             supervisor_limits: None,
             native_conversation: None,
@@ -5502,10 +5698,14 @@ mod tests {
             ProviderProtocol::OpenAiResponses,
             "http://localhost:8080/v1",
         );
-        let error = super::native_chat_provider("responses", &responses)
-            .err()
-            .expect("only chat-completions providers run natively");
-        assert!(error.to_string().contains("chat-completions"));
+        assert!(super::native_chat_provider("responses", &responses).is_ok());
+
+        let messages = ProviderConfig::new(
+            "Messages",
+            ProviderProtocol::AnthropicMessages,
+            "http://localhost:8080",
+        );
+        assert!(super::native_chat_provider("messages", &messages).is_ok());
     }
 
     #[test]

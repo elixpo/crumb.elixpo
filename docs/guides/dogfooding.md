@@ -20,6 +20,23 @@ With no `.crumb/agent.json`, Crumb uses its built-in settings: the native
 harness and Pollinations models. `/pack` lists the model packs and
 `/pack use <name>` switches to another one.
 
+A pack names a model for each job:
+
+| Role | Used for |
+| --- | --- |
+| `router` | Requests that no other role takes |
+| `coder` | Requests to implement, fix, debug or refactor code |
+| `vision` | Requests that refer to an image |
+| `image` | Image generation |
+| `transcription`, `speech`, `voice` | Audio |
+
+`/pack set <role> <provider>/<model> [effort]` changes one role of the active
+pack, for example `/pack set coder pollinations/openai/gpt-6.3-astra high`.
+`/pack reset` restores the built-in `quick`, `balanced` and `deep` packs, which
+is also how a saved `.crumb/agent.json` picks up the packs of a newer release.
+`/model use <provider>/<model>` turns packs off and uses one model for
+everything.
+
 ### Claude Code, Codex or OpenCode underneath
 
 Crumb can run an installed coding CLI as its harness, one call per turn. The

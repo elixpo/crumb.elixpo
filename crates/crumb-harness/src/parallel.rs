@@ -114,6 +114,21 @@ pub fn register_parallel_agent_tool(
     provider: Arc<dyn LlmProvider>,
     config: ParallelAgentConfig,
 ) -> Result<()> {
+    register_parallel_agent_tool_with_context(host, provider, config, Vec::new())
+}
+
+/// [`register_parallel_agent_tool`], with trusted context every helper also
+/// receives, such as the parent turn's approved memory.
+///
+/// # Errors
+///
+/// As [`register_parallel_agent_tool`].
+pub fn register_parallel_agent_tool_with_context(
+    host: &mut ToolHost,
+    provider: Arc<dyn LlmProvider>,
+    config: ParallelAgentConfig,
+    shared_context: Vec<String>,
+) -> Result<()> {
     if config.team_limits.max_agents.get() > HARD_MAX_AGENTS {
         bail!("parallel agent limit cannot exceed the hard maximum of {HARD_MAX_AGENTS}");
     }
@@ -149,6 +164,7 @@ pub fn register_parallel_agent_tool(
             child_tools,
             write_tools,
             known_tools,
+            shared_context,
             config: ParallelAgentConfig {
                 workspace,
                 ..config
@@ -164,6 +180,7 @@ struct ParallelAgentTool {
     /// Every tool name the parent has, for warning about unknown allowlist
     /// entries in custom agent definitions.
     known_tools: std::collections::BTreeSet<String>,
+    shared_context: Vec<String>,
     config: ParallelAgentConfig,
 }
 
@@ -259,6 +276,7 @@ fn run_team(
             isolated,
             helper,
             config,
+            shared_context: tool.shared_context.clone(),
             cancellation: stop.clone(),
             activity: activity_tx.clone(),
         };
@@ -653,6 +671,7 @@ struct WorkerSpec {
     isolated: bool,
     helper: Option<(TeamRegistry, u64)>,
     config: ParallelAgentConfig,
+    shared_context: Vec<String>,
     cancellation: CancellationToken,
     activity: SyncSender<String>,
 }
@@ -675,6 +694,7 @@ fn run_worker(worker: WorkerSpec) -> Result<Finding> {
         isolated,
         helper,
         config,
+        shared_context,
         cancellation,
         activity,
     } = worker;
@@ -706,7 +726,7 @@ fn run_worker(worker: WorkerSpec) -> Result<Finding> {
         output_style: None,
         static_context: Vec::new(),
         selected_skills: Vec::new(),
-        trusted_context: Vec::new(),
+        trusted_context: shared_context,
         max_output_tokens: config.max_output_tokens,
     };
     let runtime = tokio::runtime::Builder::new_current_thread()

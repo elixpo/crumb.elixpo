@@ -258,7 +258,8 @@ pub struct PostRecord {
     pub channel_id: String,
     pub message_id: Option<String>,
     /// What allowed the post: `draft-approved`, `draft-edited`,
-    /// `terminal-approved`, `auto-post`, `rule-auto-post`, `route-reply`, or
+    /// `terminal-approved`, `auto-post`, `rule-auto-post`, `route-reply`,
+    /// `owner-dm`, `terminal-post`, or
     /// `relay-approved` (a reply the asker approved on their own Crumb,
     /// posted through the relay).
     pub rule: &'static str,

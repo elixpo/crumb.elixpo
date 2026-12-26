@@ -32,7 +32,7 @@ use super::BotToken;
 #[derive(Debug)]
 pub(crate) struct InstanceLock {
     /// `None` only where the platform has no file locks.
-    _file: Option<File>,
+    file: Option<File>,
     info: PathBuf,
 }
 
@@ -69,8 +69,11 @@ pub(crate) enum Claim {
 
 impl Drop for InstanceLock {
     fn drop(&mut self) {
-        // The OS lock goes with the file handle; the info file goes now.
         let _ = fs::remove_file(&self.info);
+        // A child forked meanwhile shares the handle, so closing it may not unlock.
+        if let Some(file) = &self.file {
+            let _ = file.unlock();
+        }
     }
 }
 
@@ -128,7 +131,7 @@ pub(crate) fn acquire_in(directory: &Path, token: &BotToken) -> Result<Claim> {
     if let Ok(text) = serde_json::to_vec(&holder) {
         let _ = fs::write(&info, text);
     }
-    Ok(Claim::Held(InstanceLock { _file: file, info }))
+    Ok(Claim::Held(InstanceLock { file, info }))
 }
 
 fn read_holder(info: &Path) -> Holder {

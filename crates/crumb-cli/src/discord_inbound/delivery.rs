@@ -42,16 +42,47 @@ impl InboundService {
         };
         let reply = match runner.run(&request) {
             Ok(reply) => sanitize_reply(&reply, MAX_DRAFT_CHARS),
-            Err(_) => String::new(),
+            Err(error) => {
+                (self.notify)(&format!("Discord: the turn failed: {error:#}"));
+                String::new()
+            }
         };
         if reply.is_empty() {
             self.tell_invoker(job, "Crumb could not answer this time.");
+            return;
+        }
+        if self.reply_to_owner_dm(job, &reply) {
             return;
         }
         if self.try_auto_post(job, &config, &reply) {
             return;
         }
         self.deliver_draft(job, &config, reply);
+    }
+
+    /// Only the owner reads their own DM, so there is nothing to approve.
+    fn reply_to_owner_dm(&self, job: &TurnJob, reply: &str) -> bool {
+        if job.caller != Caller::Owner
+            || job.guild_id.is_some()
+            || !matches!(job.origin, Origin::Message { .. })
+        {
+            return false;
+        }
+        let reply_to = reply_target(job);
+        let target = PostTarget {
+            guild_id: None,
+            channel_id: &job.channel_id,
+            reply_to: reply_to.as_deref(),
+        };
+        post_reply(
+            self.channel.as_ref(),
+            self.audit.as_ref(),
+            &target,
+            reply,
+            "owner-dm",
+            self.clock.now_unix(),
+        )
+        .is_ok()
     }
 
     fn read_context(&self, job: &TurnJob) -> Vec<ContextMessage> {
@@ -160,7 +191,11 @@ impl InboundService {
             return;
         }
         // Without a DM the draft still waits in `/discord drafts`.
-        let _ = self.send_review(&draft, config);
+        if let Err(error) = self.send_review(&draft, config) {
+            (self.notify)(&format!(
+                "Discord: could not DM the draft, see /discord drafts: {error:#}"
+            ));
+        }
         self.tell_invoker(
             job,
             "Thanks. The bot owner reviews answers before they are posted.",
