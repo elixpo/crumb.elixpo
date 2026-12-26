@@ -15,7 +15,7 @@ Marketplace does not show relative or SVG images in a README.
 
 ## Requirements
 
-- **Crumb 1.4.1 or later**, installed and on your `PATH`, or the `crumb.path`
+- **Crumb 2.6.0 or later**, installed and on your `PATH`, or the `crumb.path`
   setting pointing at the executable. See
   [crumb.elixpo.com](https://crumb.elixpo.com) for install options. Check
   with `crumb --version`.
@@ -47,16 +47,14 @@ as VSCodium, Cursor and Windsurf.
 - **Logs.** **Crumb: Show Log** shows what `crumb acp` wrote to stderr.
 - Once a session starts, the composer footer shows the pickers Crumb offers:
   the permission mode (default, accept edits, plan), the model or model pack,
-  and the reasoning effort when the model has levels. Model and effort are
-  saved to the workspace's Crumb config, so the terminal uses them too.
-  Shift+Tab in the message box, or **Crumb: Cycle Mode**, moves to the next
-  mode. These need a Crumb with session modes in `crumb acp` (after 1.9);
-  older versions offer none and the footer stays empty.
+  and the reasoning effort when the model has levels. Model and effort
+  belong to the session, as `/model use` does in the terminal; resuming a
+  session restores them. Shift+Tab in the message box, or **Crumb: Cycle
+  Mode**, moves to the next mode.
 - **Resume Session** (the history button in the view title, or
   **Crumb: Resume Session**) lists this workspace's sessions, newest first,
-  and continues the one you pick. Its earlier messages are shown again when
-  Crumb supports `session/load`; Crumb 1.9 continues the session without
-  showing them. A session started in the terminal can be resumed here, and a
+  and continues the one you pick, showing its earlier messages again. A
+  session started in the terminal can be resumed here, and a
   session from the editor continues in the terminal with
   `crumb --resume <session-id>` or the `/sessions` picker.
 - **Continue in Terminal** (the terminal button in the view title, or

@@ -2,7 +2,7 @@
   "name": "crumb",
   "displayName": "Crumb",
   "description": "Chat with Crumb's coding agent in the VS Code sidebar. Runs the crumb CLI you already have installed, with Crumb's own permissions, tools and sessions.",
-  "version": "0.1.0",
+  "version": "2.6.0",
   "publisher": "elixpo",
   "license": "MIT",
   "icon": "media/icon.png",
