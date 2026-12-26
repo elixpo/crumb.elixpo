@@ -4772,7 +4772,8 @@ fn ensure_shell_session(
     platform: Platform,
 ) -> Result<&mut ShellSession> {
     if session.is_none() {
-        let (cols, rows) = size()?;
+        // Piped runs have no terminal to measure.
+        let (cols, rows) = size().unwrap_or((80, 24));
         let shell = shell_for(platform);
         *session = Some(ShellSession::start(
             shell.as_ref(),

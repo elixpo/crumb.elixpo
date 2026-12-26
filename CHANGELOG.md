@@ -5,6 +5,9 @@ release, behavior and interfaces may change without compatibility guarantees.
 
 ## Unreleased
 
+- A locked or unresponsive system keyring no longer hangs Crumb: it gives up
+  after 30 seconds and says to unlock it or use an environment credential.
+- Shell commands run when input is piped and there is no terminal to measure.
 - VS Code: in a multi-root workspace you choose the folder Crumb works in.
 - `/reasoning on` keeps each step's model reasoning as a collapsed block in the
   transcript; off by default and never saved (#485).

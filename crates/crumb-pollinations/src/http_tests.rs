@@ -247,6 +247,62 @@ fn chat_request() -> ChatRequest {
     }
 }
 
+fn impatient_provider(origin: &str) -> PollinationsProvider {
+    let mut config = PollinationsConfig::new("sk_fixture")
+        .expect("config should be valid")
+        .with_base_url(origin)
+        .expect("fixture URL should be valid");
+    config.request_timeout = Duration::from_millis(300);
+    config.stream_idle_timeout = Duration::from_millis(300);
+    config.retry = RetryPolicy {
+        max_attempts: 1,
+        base_delay: Duration::ZERO,
+    };
+    PollinationsProvider::new(config).expect("provider should build")
+}
+
+#[test]
+fn a_server_that_never_answers_times_out() {
+    // The kernel accepts from the backlog; nothing ever reads or replies.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("silent server should bind");
+    let origin = format!("http://{}", listener.local_addr().expect("silent address"));
+    let provider = impatient_provider(&origin);
+    let started = std::time::Instant::now();
+
+    let chat = runtime()
+        .block_on(provider.chat_stream(chat_request()))
+        .err()
+        .expect("chat must give up");
+    let models = runtime()
+        .block_on(provider.list_models())
+        .expect_err("model discovery must give up");
+
+    assert!(started.elapsed() < Duration::from_mins(1));
+    assert_eq!(chat.kind, ProviderErrorKind::Timeout);
+    assert_eq!(models.kind, ProviderErrorKind::Timeout);
+}
+
+#[test]
+fn a_closed_port_is_reported_as_unavailable() {
+    let origin = {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("port should bind");
+        format!("http://{}", listener.local_addr().expect("closed address"))
+    };
+    let mut config = PollinationsConfig::new("sk_fixture")
+        .expect("config should be valid")
+        .with_base_url(&origin)
+        .expect("fixture URL should be valid");
+    config.retry.base_delay = Duration::ZERO;
+    let provider = PollinationsProvider::new(config).expect("provider should build");
+
+    let error = runtime()
+        .block_on(provider.chat_stream(chat_request()))
+        .err()
+        .expect("nothing is listening");
+
+    assert_eq!(error.kind, ProviderErrorKind::Unavailable);
+}
+
 async fn collect_text(provider: &PollinationsProvider) -> String {
     let mut stream = provider
         .chat_stream(chat_request())
