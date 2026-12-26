@@ -29,10 +29,10 @@ export default function EditorsPage() {
       ['Diffs', 'Yes: file edits carry a diff, before approval when one is needed and after the edit.'],
       ['Sessions', 'Yes: new, load (replays the conversation), resume, list, close and cancel.'],
       ['Sign-in', <>Yes: in the browser, or with <code>crumb auth login</code> in the editor&apos;s terminal when it supports that.</>],
-      ['Plans', 'Not yet: coming in the next release (PRs #556 and #570).'],
-      ['Slash commands', 'Not yet: Crumb does not advertise any yet. Coming in the next release (PRs #556 and #570).'],
-      ['Modes and model pickers', 'Not yet: coming in the next release (PRs #556 and #570).'],
-      ['Images and audio in prompts', 'No.'],
+      ['Plans', 'Yes.'],
+      ['Slash commands', 'Yes: Crumb advertises its commands to the editor.'],
+      ['Modes and model pickers', 'Yes.'],
+      ['Images and audio in prompts', 'Yes, when the selected model accepts them.'],
       ['MCP servers from the editor', <>No: ignored with a warning. Put MCP servers in the project&apos;s <code>.crumb/agent.json</code>.</>],
     ]} />
     <p>Crumb runs its own tools under its own permissions and sandbox. It does not use the editor&apos;s file system or terminal.</p>

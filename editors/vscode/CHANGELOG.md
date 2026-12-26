@@ -6,6 +6,8 @@ Crumb version it needs.
 
 ## Unreleased
 
+## 2.7.0 - 2026-12-26
+
 - In a multi-root workspace you choose the folder Crumb works in; **Crumb:
   Select Workspace Folder** changes it.
 
