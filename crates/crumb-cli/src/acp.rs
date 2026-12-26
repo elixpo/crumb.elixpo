@@ -18,6 +18,7 @@
 
 pub(crate) mod diff;
 pub(crate) mod discord;
+pub(crate) mod memory;
 pub(crate) mod running;
 
 use std::collections::{BTreeMap, VecDeque};
@@ -317,6 +318,7 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
                 let mut result = rewind::advertise(initialize_result(params));
                 let supported = self.backend.discord_drafts().is_some();
                 self.discord_notify = discord::advertise(&mut result, supported);
+                result["agentCapabilities"]["_meta"][memory::CAPABILITY] = Value::Bool(true);
                 Ok(result)
             }
             "authenticate" => authenticate(params),
@@ -398,6 +400,9 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
             extension if extension.starts_with(discord::METHOD_PREFIX) => {
                 self.discord_request(extension, params)
             }
+            extension if extension.starts_with(memory::METHOD_PREFIX) => {
+                self.memory_request(extension, params)
+            }
             other => Err((METHOD_NOT_FOUND, format!("method not found: {other}"))),
         }
     }
@@ -477,6 +482,19 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
             Some(store) => discord::request(store, method, params),
             None => Err((METHOD_NOT_FOUND, format!("method not found: {method}"))),
         }
+    }
+
+    /// Answers a `_crumb/memory/*` request for an open session's project.
+    fn memory_request(&self, method: &str, params: &Value) -> Result<Value, (i64, String)> {
+        let session = session_param(params)?;
+        let cwd = self
+            .backend
+            .session_cwd(&session)
+            .ok_or_else(|| (INVALID_PARAMS, "unknown session".to_owned()))?;
+        let store =
+            crumb_memory::store::EntryStore::discover().map_err(|error| internal(&error))?;
+        let project = crumb_memory::store::ProjectId::for_workspace(&cwd);
+        memory::request(&store, &project, method, params)
     }
 
     /// Tells the editor when the pending Discord drafts changed.

@@ -139,7 +139,7 @@ fn review_text(
 }
 
 /// A pending proposal this project may review: global or its own.
-fn pending_proposal(store: &EntryStore, project: &ProjectId, id: &str) -> Result<Entry> {
+pub(crate) fn pending_proposal(store: &EntryStore, project: &ProjectId, id: &str) -> Result<Entry> {
     let proposal = store
         .read_proposal(id)?
         .with_context(|| format!("memory proposal `{id}` was not found"))?;
@@ -330,7 +330,7 @@ pub(crate) fn entry_line(entry: &Entry) -> String {
     )
 }
 
-fn scope_label(scope: &EntryScope) -> &'static str {
+pub(crate) fn scope_label(scope: &EntryScope) -> &'static str {
     match scope {
         EntryScope::Global => "global",
         EntryScope::Project(_) => "project",

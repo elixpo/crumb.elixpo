@@ -89,6 +89,14 @@ as VSCodium, Cursor and Windsurf.
   file at that line. Relative paths are looked up in the workspace; paths
   that do not exist do nothing. Code blocks are left as they are.
 
+## Memory
+
+When your `crumb` supports it, a **Memory** view lists the proposals waiting
+for review and the active memory for this project, including global memory.
+Accept, edit or reject a proposal, or forget an entry. These are the same
+choices as `/memory` in the terminal. The view appears once a session starts
+and reloads after each turn.
+
 ## Attach context
 
 Attached items show as chips above the message box and go with your next
