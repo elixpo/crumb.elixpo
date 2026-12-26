@@ -6,6 +6,7 @@ mod messages;
 mod protocol;
 mod responses;
 mod search;
+mod transcription;
 mod wire;
 
 pub use decisions::{JevDecisionConfig, register_jev_decision_tool};
@@ -23,10 +24,11 @@ use crumb_agent::CacheRetention;
 use crumb_llm::{
     ChatEvent, ChatRequest, ChatStream, EmbeddingRequest, EmbeddingResponse, LlmProvider,
     ModelInfo, ProviderError, ProviderErrorKind, ProviderFuture, ProviderResult,
+    TranscriptionRequest,
 };
 use futures_util::{Stream, StreamExt};
 use lazy_client::LazyClient;
-use reqwest::header::{HeaderValue, RETRY_AFTER};
+use reqwest::header::{CONTENT_TYPE, HeaderValue, RETRY_AFTER};
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use wire::{
     ChatCompletionRequest, SseDecoder, TextModelsResponse, WireEmbeddingRequest,
@@ -272,6 +274,27 @@ impl PollinationsProvider {
         Ok(payload.into())
     }
 
+    async fn transcribe_inner(&self, request: &TranscriptionRequest) -> ProviderResult<String> {
+        let endpoint = self.config.endpoint("/v1/audio/transcriptions");
+        let form = transcription::form(request);
+        let client = self.client()?;
+        let response = send_with_retry(self.config.retry, || {
+            self.config.authorize(
+                client
+                    .post(&endpoint)
+                    .timeout(self.config.request_timeout)
+                    .header(CONTENT_TYPE, &form.content_type)
+                    .body(form.body.clone()),
+            )
+        })
+        .await?;
+        let payload = response
+            .json::<transcription::WireTranscription>()
+            .await
+            .map_err(|error| map_reqwest_error(&error))?;
+        Ok(payload.text)
+    }
+
     async fn send_once(&self, request: RequestBuilder) -> ProviderResult<Response> {
         let response = request
             .send()
@@ -338,6 +361,10 @@ impl LlmProvider for PollinationsProvider {
 
     fn embeddings(&self, request: EmbeddingRequest) -> ProviderFuture<'_, EmbeddingResponse> {
         Box::pin(async move { self.embeddings_inner(&request).await })
+    }
+
+    fn transcribe(&self, request: TranscriptionRequest) -> ProviderFuture<'_, String> {
+        Box::pin(async move { self.transcribe_inner(&request).await })
     }
 }
 

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use crumb_llm::{
     ChatEvent, ChatMessage, ChatRequest, ChatRole, EmbeddingRequest, FinishReason, LlmProvider,
-    ModelCapability, ProviderErrorKind, TokenUsage, ToolChoice,
+    ModelCapability, ProviderErrorKind, TokenUsage, ToolChoice, TranscriptionRequest,
 };
 
 use crate::{PollinationsConfig, PollinationsProvider, RetryPolicy};
@@ -201,6 +201,40 @@ fn provider_maps_models_chat_and_embeddings_over_http() {
         assert_eq!(embeddings.vectors, vec![vec![0.25, 0.75]]);
         assert_eq!(embeddings.usage.input_tokens, 3);
     });
+    server.finish();
+}
+
+#[test]
+fn recordings_are_transcribed_and_a_busy_server_is_retried() {
+    let fixture = |status, body| Fixture {
+        method: "POST",
+        path: "/v1/audio/transcriptions",
+        authenticated: true,
+        status,
+        content_type: "application/type",
+        body,
+    };
+
+    let server = FixtureServer::spawn(vec![
+        fixture("503 Service Unavailable", "{}"),
+        fixture("200 OK", r#"{"text":" run the tests "}"#),
+    ]);
+    let mut config = PollinationsConfig::new("sk_fixture")
+        .expect("config should be valid")
+        .with_base_url(&server.origin)
+        .expect("fixture URL should be valid");
+    config.retry = RetryPolicy {
+        max_attempts: 2,
+        base_delay: Duration::ZERO,
+    };
+    let provider = PollinationsProvider::new(config).expect("provider should build");
+    let text = runtime()
+        .block_on(provider.transcribe(TranscriptionRequest {
+            model: "whisper".to_owned(),
+            wav: b"RIFF".to_vec(),
+        }))
+        .expect("recording should be transcribed");
+    assert_eq!(text, " run the tests ");
     server.finish();
 }
 
