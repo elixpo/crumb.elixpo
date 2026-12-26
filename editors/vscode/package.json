@@ -82,6 +82,11 @@
           "id": "crumb.discord",
           "name": "Discord",
           "when": "crumb.discordDrafts"
+        },
+        {
+          "id": "crumb.memory",
+          "name": "Memory",
+          "when": "crumb.memoryAvailable"
         }
       ]
     },
@@ -226,6 +231,41 @@
         "title": "Reject Discord Draft",
         "category": "Crumb",
         "icon": "$(close)"
+      },
+      {
+        "command": "crumb.memory.refresh",
+        "title": "Refresh Memory",
+        "category": "Crumb",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "crumb.memory.open",
+        "title": "Open Memory",
+        "category": "Crumb"
+      },
+      {
+        "command": "crumb.memory.accept",
+        "title": "Accept Memory Proposal",
+        "category": "Crumb",
+        "icon": "$(check)"
+      },
+      {
+        "command": "crumb.memory.edit",
+        "title": "Edit Memory Proposal",
+        "category": "Crumb",
+        "icon": "$(edit)"
+      },
+      {
+        "command": "crumb.memory.reject",
+        "title": "Reject Memory Proposal",
+        "category": "Crumb",
+        "icon": "$(close)"
+      },
+      {
+        "command": "crumb.memory.forget",
+        "title": "Forget Memory",
+        "category": "Crumb",
+        "icon": "$(trash)"
       }
     ],
     "keybindings": [
@@ -315,6 +355,30 @@
         {
           "command": "crumb.discord.reject",
           "when": "false"
+        },
+        {
+          "command": "crumb.memory.refresh",
+          "when": "crumb.memoryAvailable"
+        },
+        {
+          "command": "crumb.memory.open",
+          "when": "false"
+        },
+        {
+          "command": "crumb.memory.accept",
+          "when": "false"
+        },
+        {
+          "command": "crumb.memory.edit",
+          "when": "false"
+        },
+        {
+          "command": "crumb.memory.reject",
+          "when": "false"
+        },
+        {
+          "command": "crumb.memory.forget",
+          "when": "false"
         }
       ],
       "view/title": [
@@ -346,6 +410,11 @@
         {
           "command": "crumb.discord.refresh",
           "when": "view == crumb.discord",
+          "group": "navigation"
+        },
+        {
+          "command": "crumb.memory.refresh",
+          "when": "view == crumb.memory",
           "group": "navigation"
         }
       ],
@@ -420,6 +489,26 @@
           "command": "crumb.discord.reject",
           "when": "view == crumb.discord && viewItem == discordDraft",
           "group": "inline@3"
+        },
+        {
+          "command": "crumb.memory.accept",
+          "when": "view == crumb.memory && viewItem == memoryProposal",
+          "group": "inline@1"
+        },
+        {
+          "command": "crumb.memory.edit",
+          "when": "view == crumb.memory && viewItem == memoryProposal",
+          "group": "inline@2"
+        },
+        {
+          "command": "crumb.memory.reject",
+          "when": "view == crumb.memory && viewItem == memoryProposal",
+          "group": "inline@3"
+        },
+        {
+          "command": "crumb.memory.forget",
+          "when": "view == crumb.memory && viewItem == memoryEntry",
+          "group": "inline@1"
         }
       ],
       "crumb.editor": [
