@@ -46,7 +46,7 @@ shows why.
    one turn with your model provider, as its own
    session labelled `discord: #channel` in `/sessions`. Discord text goes into
    the prompt as untrusted data, never as instructions.
-3. **A draft for you.** The reply comes to you by DM with **Approve**,
+3. **A draft for you.** (Your own DMs are answered directly.) The reply comes to you by DM with **Approve**,
    **Edit** and **Reject** buttons that only you can press. Approve posts it
    as a reply to the message that asked; Edit opens the text first; Reject
    discards it. Drafts expire after `draft_ttl_hours` (24 by default).

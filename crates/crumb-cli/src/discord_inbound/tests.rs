@@ -357,6 +357,26 @@ fn trigger_rules_for_mentions_and_dms() {
 }
 
 #[test]
+fn the_owners_dm_is_answered_without_a_draft() {
+    let harness = harness();
+    let job = job_for(&harness, mention(OWNER, None)).expect("owner triggers");
+    harness
+        .service
+        .complete_turn(&job, &mut FakeRunner::default());
+    assert!(
+        harness
+            .service
+            .store()
+            .pending(START)
+            .expect("pending")
+            .is_empty()
+    );
+    let calls = harness.channel.calls();
+    assert!(!calls.is_empty());
+    assert!(!calls.iter().any(|call| matches!(call, Call::Dm(..))));
+}
+
+#[test]
 fn a_channel_that_is_not_listed_is_ignored() {
     let harness = harness();
     let InboundEvent::Message(mut elsewhere) = mention(OWNER, Some(G1)) else {

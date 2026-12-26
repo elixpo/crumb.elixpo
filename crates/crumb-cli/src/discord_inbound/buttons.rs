@@ -125,11 +125,7 @@ impl InboundService {
             now,
         );
         if posted.is_ok() {
-            close(&format!(
-                "Posted in <#{}>. {}",
-                draft.channel_id,
-                draft.link()
-            ));
+            close(&format!("Posted: {}", draft.link()));
         } else {
             // Put it back so the owner can try again.
             let mut review = review_message(&draft);

@@ -5,6 +5,8 @@ release, behavior and interfaces may change without compatibility guarantees.
 
 ## Unreleased
 
+- Discord: your own DMs are answered directly, and replies no longer mention
+  drafts, rules or message ids.
 - `crumb discord post CHANNEL_ID TEXT` sends a message from the terminal to a
   channel listed in `discord.json`.
 - `crumb discord serve` no longer stops answering after a message: its
