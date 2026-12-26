@@ -5,9 +5,11 @@ on:
   push:
     branches: [main]
 
+# Pull requests cancel their own superseded runs. Pushes to main each get a
+# group of their own, so every merged commit is checked on all three systems.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -32,7 +34,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # macOS runners queue for long, so only main and release pull requests use them.
+        os: ${{ fromJSON(github.event_name == 'pull_request' && !startsWith(github.head_ref, 'release/') && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest","macos-latest","windows-latest"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7

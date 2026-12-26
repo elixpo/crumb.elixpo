@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use crumb_agent::{
-    CancellationToken, McpServer, McpTransport, RiskClass, ToolDescriptor, ToolHandler, ToolHost,
-    ToolOutput, ToolTransport,
+    CancellationToken, McpServer, McpToolHints, McpTransport, RiskClass, ToolDescriptor,
+    ToolHandler, ToolHost, ToolOutput, ToolTransport,
 };
 use serde_json::{Value, json};
 
@@ -99,6 +99,7 @@ fn register_server(
             risk: RiskClass::ProcessExecution,
             transport: ToolTransport::Mcp {
                 server_id: server.id.clone(),
+                hints: tool.hints,
             },
         };
         host.register(
@@ -116,6 +117,8 @@ pub(crate) struct DiscoveredTool {
     pub(crate) name: String,
     pub(crate) description: String,
     pub(crate) input_schema: Value,
+    /// The server's `annotations` hints; untrusted, see [`McpToolHints`].
+    pub(crate) hints: McpToolHints,
 }
 
 struct StdioMcpClient {
@@ -374,6 +377,7 @@ pub(crate) fn parse_tool(value: &Value) -> Result<DiscoveredTool> {
         name: name.to_owned(),
         description,
         input_schema,
+        hints: McpToolHints::from_annotations(value.get("annotations")),
     })
 }
 
@@ -838,6 +842,19 @@ mod tests {
             .map(|tool| tool.name)
             .collect::<Vec<_>>();
         assert_eq!(names, ["ok"]);
+    }
+
+    #[test]
+    fn discovery_keeps_annotation_hints() {
+        let read = parse_tool(&json!({
+            "name": "get_issue",
+            "annotations": {"readOnlyHint": true, "destructiveHint": false}
+        }))
+        .expect("tool parses");
+        assert_eq!(read.hints.read_only, Some(true));
+        assert_eq!(read.hints.destructive, Some(false));
+        let bare = parse_tool(&json!({"name": "list"})).expect("tool parses");
+        assert!(bare.hints.is_empty());
     }
 
     #[test]

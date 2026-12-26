@@ -3,6 +3,7 @@
 use std::error::Error;
 use std::fmt;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(feature = "native-keyring")]
 use keyring::{Entry, Error as KeyringError};
@@ -15,6 +16,24 @@ const POLLINATIONS_ACCOUNT: &str = "pollinations-api-key";
 const ACCOUNT_REFRESH_TOKEN: &str = "account-refresh-token";
 
 pub type AuthResult<T> = Result<T, AuthError>;
+
+/// Set once by [`disable_native_store`]; never cleared in a process.
+static NATIVE_STORE_DISABLED: AtomicBool = AtomicBool::new(false);
+
+/// Turns the operating system credential store off for the rest of this
+/// process. Every [`OsCredentialStore`] then fails as unavailable without
+/// touching the keyring, so callers fall back to environment credentials.
+/// Hosted `crumb exec` uses this: a sandbox has no keyring and must never
+/// prompt for one.
+pub fn disable_native_store() {
+    NATIVE_STORE_DISABLED.store(true, Ordering::SeqCst);
+}
+
+/// Whether [`disable_native_store`] has been called in this process.
+#[must_use]
+pub fn native_store_disabled() -> bool {
+    NATIVE_STORE_DISABLED.load(Ordering::SeqCst)
+}
 
 /// Stable category for authentication and credential-store failures.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -145,6 +164,12 @@ impl OsCredentialStore {
     ///
     /// Returns a redacted error if the platform has no usable secure store.
     pub fn named(service: &str, account: &str) -> AuthResult<Self> {
+        if native_store_disabled() {
+            return Err(AuthError::new(
+                AuthErrorKind::StoreUnavailable,
+                "the credential store is off in hosted mode; use an environment credential",
+            ));
+        }
         #[cfg(feature = "native-keyring")]
         {
             let entry = Entry::new(service, account).map_err(|error| map_keyring_error(&error))?;
@@ -328,6 +353,20 @@ mod tests {
         AuthErrorKind, CredentialSource, CredentialStore, MemoryCredentialStore, SecretString,
         credential_status, login,
     };
+
+    #[test]
+    fn a_disabled_native_store_fails_closed_without_touching_the_keyring() {
+        super::disable_native_store();
+        assert!(super::native_store_disabled());
+        for store in [
+            super::OsCredentialStore::new(),
+            super::OsCredentialStore::account(),
+            super::OsCredentialStore::named("crumb.elixpo", "fixture"),
+        ] {
+            let error = store.err().expect("the keyring is off");
+            assert_eq!(error.kind, AuthErrorKind::StoreUnavailable);
+        }
+    }
 
     #[test]
     fn memory_store_round_trips_and_deletes_secret() {

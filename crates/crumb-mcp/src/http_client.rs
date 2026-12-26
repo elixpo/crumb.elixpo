@@ -181,6 +181,7 @@ fn register_tool(
             risk: RiskClass::NetworkAccess,
             transport: ToolTransport::Mcp {
                 server_id: server.id.clone(),
+                hints: tool.hints,
             },
         },
         Arc::new(HttpToolHandler {
