@@ -1899,7 +1899,7 @@ fn launch_due_jobs(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
 }
 
 // `StdinLock` is not `Send`, and the server reads on its own thread.
-#[allow(clippy::bufreader_stdin)]
+#[allow(unknown_lints, clippy::bufreader_stdin)]
 fn serve_mcp() -> Result<()> {
     let workspace = current_process_dir()?;
     let mut config = read_agent_config(&workspace)?;
@@ -2215,12 +2215,8 @@ fn run_managed_repl(resume_session: Option<&str>) -> Result<ReplOutcome> {
     let (renderer, fullscreen) = session_display(interactive);
     let screen = AlternateScreenGuard::enter(fullscreen)?;
     let (platform, initial_cwd) = (Platform::current(), current_process_dir()?);
-    if interactive && !confirm_folder_trust(renderer, &initial_cwd, fullscreen)? {
+    if !confirm_folder_trust(renderer, &initial_cwd, interactive, fullscreen)? {
         return Ok(ReplOutcome::Exit);
-    }
-    if !interactive {
-        // Piped input gets no trust question.
-        workspace_trust::enforce(hosted::WorkspaceTrust::None);
     }
     config_guard::set_interactive(interactive);
     warn_if_instance_unavailable(&initial_cwd, &mut stdout.lock())?;
@@ -4173,7 +4169,17 @@ impl FooterUsage {
     }
 }
 
-fn confirm_folder_trust(renderer: Renderer, workspace: &Path, fullscreen: bool) -> Result<bool> {
+fn confirm_folder_trust(
+    renderer: Renderer,
+    workspace: &Path,
+    interactive: bool,
+    fullscreen: bool,
+) -> Result<bool> {
+    if !interactive {
+        // Piped input gets no trust question.
+        workspace_trust::enforce(hosted::WorkspaceTrust::None);
+        return Ok(true);
+    }
     if !fullscreen {
         write!(
             io::stdout(),

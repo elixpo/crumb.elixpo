@@ -295,10 +295,10 @@ mod tests {
 
         let ignored = restrict(&mut config, WorkspaceTrust::None);
 
-        assert!(config.hooks.session_start.is_empty());
+        assert_eq!(config.hooks.session_start.len(), 0);
         assert!(config.status_line.command.is_none());
         assert!(config.permissions.sandbox);
-        assert!(config.additional_directories.is_empty());
+        assert_eq!(config.additional_directories.len(), 0);
         assert_eq!(config.providers, crate::default_config().providers);
         assert!(ignored.iter().any(|item| item == "hooks.session_start"));
     }
