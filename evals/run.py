@@ -11,9 +11,11 @@ spent --max-total-tokens, the remaining scenarios are skipped and fail.
 
 Usage:
     python3 evals/run.py [--crumb PATH] [--only NAME ...] [--timeout SECONDS]
-                         [--max-total-tokens N]
+                         [--repeat N] [--max-total-tokens N]
 
-Writes evals/results/<timestamp>.json and prints a summary table.
+Writes evals/results/<timestamp>.json, stamped with the Crumb version, model,
+git commit and date, and prints a summary table. Compare two result files with
+evals/compare.py.
 """
 
 from __future__ import annotations
@@ -27,6 +29,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -43,6 +46,34 @@ def workspace_config() -> dict:
     config.pop("active_model_pack", None)
     config["permissions"] = {"mode": "full-access"}
     return config
+
+
+def describe_model(config: dict) -> str:
+    """The text model the scenarios run with, as `provider/model`, followed by
+    its fallbacks."""
+    chain = config.get("models", {}).get("text", [])
+    names = [f"{entry.get('provider', '?')}/{entry.get('model', '?')}" for entry in chain]
+    return " -> ".join(names) or "unknown"
+
+
+def crumb_version(crumb: str) -> str:
+    try:
+        completed = subprocess.run([crumb, "--version"], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return "unknown"
+    return completed.stdout.strip() or "unknown"
+
+
+def git_commit() -> str:
+    try:
+        completed = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=REPO, capture_output=True, text=True, timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        completed = None
+    if completed and completed.returncode == 0:
+        return completed.stdout.strip()
+    return os.environ.get("GITHUB_SHA", "unknown")
 
 
 def prepare(scenario: dict, folder: Path) -> None:
@@ -63,25 +94,50 @@ def prepare(scenario: dict, folder: Path) -> None:
     )
 
 
-def run_crumb(crumb: str, folder: Path, prompt: str, timeout: int) -> tuple[dict | None, str, float]:
+def run_crumb(
+    crumb: str, folder: Path, prompt: str, timeout: int
+) -> tuple[dict | None, str, float, str | None]:
+    """Runs one turn with `--stream-json`. Its last line is the same object
+    `--json` prints (tagged `"type": "result"`), and builds that report it
+    name the model that answered in the first `started` line."""
     started = time.monotonic()
     try:
         completed = subprocess.run(
-            [crumb, "exec", "--json", "--", prompt],
+            [crumb, "exec", "--stream-json", "--", prompt],
             cwd=folder, capture_output=True, text=True, timeout=timeout,
             env={**os.environ, "NO_COLOR": "1"},
         )
     except subprocess.TimeoutExpired:
-        return None, f"timed out after {timeout}s", time.monotonic() - started
+        return None, f"timed out after {timeout}s", time.monotonic() - started, None
     elapsed = time.monotonic() - started
-    for line in reversed(completed.stdout.splitlines()):
+    model = reported_model(completed.stdout)
+    # A failed run is not a result, whatever it printed.
+    lines = completed.stdout.splitlines() if completed.returncode == 0 else []
+    for line in reversed(lines):
         line = line.strip()
         if line.startswith("{"):
             try:
-                return json.loads(line), completed.stderr[-2000:], elapsed
+                return json.loads(line), completed.stderr[-2000:], elapsed, model
             except json.JSONDecodeError:
                 break
-    return None, (completed.stderr or completed.stdout)[-2000:], elapsed
+    return None, (completed.stderr or completed.stdout)[-2000:], elapsed, model
+
+
+def reported_model(stdout: str) -> str | None:
+    """The model named by the `started` event, or None when this build's
+    `started` line carries no model."""
+    for line in stdout.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(event, dict) and event.get("type") == "started":
+            model = event.get("model")
+            return model if isinstance(model, str) and model else None
+    return None
 
 
 def grade(scenario: dict, folder: Path, result: dict | None) -> list[str]:
@@ -139,11 +195,19 @@ def main() -> int:
     parser.add_argument("--crumb", default=str(built) if built.exists() else shutil.which("crumb"))
     parser.add_argument("--only", nargs="*", default=[])
     parser.add_argument("--timeout", type=int, default=600)
+    # Each run spends real tokens; repeat to tell a flaky scenario from a
+    # broken one.
+    parser.add_argument("--repeat", type=int, default=1, help="runs per scenario (default 1)")
     # A full run uses about 430k tokens; this stops a misbehaving model from
-    # draining the credential.
-    parser.add_argument("--max-total-tokens", type=int, default=600_000)
+    # draining the credential. The default scales with --repeat.
+    parser.add_argument("--max-total-tokens", type=int, default=None,
+                        help="token cap for the whole run (default 600000 per repeat)")
     parser.add_argument("--keep", action="store_true", help="keep workspaces for inspection")
     arguments = parser.parse_args()
+    if arguments.repeat < 1:
+        parser.error("--repeat must be at least 1")
+    if arguments.max_total_tokens is None:
+        arguments.max_total_tokens = 600_000 * arguments.repeat
     arguments.crumb = str(Path(arguments.crumb).resolve())
     if not Path(arguments.crumb).exists():
         print(f"crumb binary not found: {arguments.crumb} (build with cargo build --release -p crumb-cli)")
@@ -151,46 +215,80 @@ def main() -> int:
     scenarios = sorted((ROOT / "scenarios").glob("*.json"))
     if arguments.only:
         scenarios = [path for path in scenarios if path.stem in arguments.only]
+    run = {
+        "crumb_version": crumb_version(arguments.crumb),
+        "model": describe_model(workspace_config()),
+        "commit": git_commit(),
+        "date": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "repeat": arguments.repeat,
+    }
+    print(f"{run['crumb_version']} · {run['model']} · {run['commit'][:12]} · "
+          f"{arguments.repeat} run(s) per scenario\n", flush=True)
     results = []
+    spent = 0
     for path in scenarios:
-        spent = sum(result["tokens"] for result in results)
-        if spent >= arguments.max_total_tokens:
-            failure = f"skipped: run budget of {arguments.max_total_tokens} tokens spent"
-            results.append({"scenario": path.stem, "passed": False, "failures": [failure], "tokens": 0})
-            print(f"SKIP  {path.stem:<28} {failure}", flush=True)
-            continue
         scenario = json.loads(path.read_text())
-        folder = Path(tempfile.mkdtemp(prefix=f"crumb-eval-{path.stem}-"))
-        try:
-            prepare(scenario, folder)
-            result, log, elapsed = run_crumb(arguments.crumb, folder, scenario["prompt"], arguments.timeout)
-            failures = grade(scenario, folder, result)
-        finally:
-            if not arguments.keep:
-                shutil.rmtree(folder, ignore_errors=True)
-        usage = (result or {}).get("usage", {})
-        tokens = usage.get("input_tokens", 0) + usage.get("output_tokens", 0)
+        attempts = []
+        for attempt in range(1, arguments.repeat + 1):
+            label = path.stem if arguments.repeat == 1 else f"{path.stem} #{attempt}"
+            if spent >= arguments.max_total_tokens:
+                failure = f"skipped: run budget of {arguments.max_total_tokens} tokens spent"
+                attempts.append({"passed": False, "failures": [failure], "tokens": 0})
+                print(f"SKIP  {label:<31} {failure}", flush=True)
+                continue
+            folder = Path(tempfile.mkdtemp(prefix=f"crumb-eval-{path.stem}-"))
+            try:
+                prepare(scenario, folder)
+                result, log, elapsed, model = run_crumb(
+                    arguments.crumb, folder, scenario["prompt"], arguments.timeout
+                )
+                failures = grade(scenario, folder, result)
+            finally:
+                if not arguments.keep:
+                    shutil.rmtree(folder, ignore_errors=True)
+            usage = (result or {}).get("usage", {})
+            tokens = usage.get("input_tokens", 0) + usage.get("output_tokens", 0)
+            spent += tokens
+            attempts.append({
+                "passed": not failures,
+                "failures": failures,
+                "tokens": tokens,
+                "cached_tokens": usage.get("cached_input_tokens", 0),
+                "seconds": round(elapsed, 1),
+                "model": model,
+                "answer": (result or {}).get("response", "")[:2000],
+                "log": "" if result else log,
+                "workspace": str(folder) if arguments.keep else None,
+            })
+            mark = "PASS" if not failures else "FAIL"
+            print(f"{mark}  {label:<31} {tokens:>8} tok  {elapsed:6.1f}s  {'; '.join(failures)}", flush=True)
+        passes = sum(attempt["passed"] for attempt in attempts)
         results.append({
             "scenario": path.stem,
             "category": scenario.get("category", ""),
-            "passed": not failures,
-            "failures": failures,
-            "tokens": tokens,
-            "cached_tokens": usage.get("cached_input_tokens", 0),
-            "seconds": round(elapsed, 1),
-            "answer": (result or {}).get("response", "")[:2000],
-            "log": "" if result else log,
-            "workspace": str(folder) if arguments.keep else None,
+            "runs": len(attempts),
+            "passes": passes,
+            "passed": passes == len(attempts),
+            "tokens": sum(attempt["tokens"] for attempt in attempts),
+            "attempts": attempts,
         })
-        mark = "PASS" if not failures else "FAIL"
-        print(f"{mark}  {path.stem:<28} {tokens:>8} tok  {elapsed:6.1f}s  {'; '.join(failures)}", flush=True)
-    passed = sum(result["passed"] for result in results)
-    print(f"\n{passed}/{len(results)} passed · {sum(r['tokens'] for r in results)} tokens")
+    reported = sorted({
+        attempt["model"] for result in results for attempt in result["attempts"] if attempt.get("model")
+    })
+    run["model_source"] = "reported" if reported else "configured"
+    if reported:
+        run["model"] = ", ".join(reported)
+    runs = sum(result["runs"] for result in results)
+    passes = sum(result["passes"] for result in results)
+    print(f"\n{passes}/{runs} runs passed · "
+          f"{sum(result['passed'] for result in results)}/{len(results)} scenarios passed every run · "
+          f"{spent} tokens")
     output = ROOT / "results"
     output.mkdir(exist_ok=True)
     stamp = time.strftime("%Y%m%d-%H%M%S")
-    (output / f"{stamp}.json").write_text(json.dumps(results, indent=2))
-    return 0 if passed == len(results) else 1
+    run.update({"runs": runs, "passes": passes, "tokens": spent, "scenarios": results})
+    (output / f"{stamp}.json").write_text(json.dumps(run, indent=2))
+    return 0 if passes == runs else 1
 
 
 if __name__ == "__main__":
