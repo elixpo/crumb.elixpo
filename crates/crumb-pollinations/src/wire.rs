@@ -92,20 +92,7 @@ impl<'a> ChatCompletionMessage<'a> {
                 let mut parts = vec![ChatContentBlock::Text {
                     text: &message.content,
                 }];
-                parts.extend(
-                    message
-                        .images
-                        .iter()
-                        .map(|image| ChatContentBlock::ImageUrl {
-                            image_url: ImageUrl {
-                                url: format!(
-                                    "data:{};base64,{}",
-                                    image.media_type,
-                                    base64::engine::general_purpose::STANDARD.encode(&image.data)
-                                ),
-                            },
-                        }),
-                );
+                parts.extend(message.images.iter().map(ChatContentBlock::media));
                 ChatCompletionContent::Parts(parts)
             } else if let Some(cache_control) = cache_control {
                 ChatCompletionContent::Cached([CachedTextBlock {
@@ -139,6 +126,33 @@ enum ChatCompletionContent<'a> {
 enum ChatContentBlock<'a> {
     Text { text: &'a str },
     ImageUrl { image_url: ImageUrl },
+    InputAudio { input_audio: InputAudio },
+}
+
+impl ChatContentBlock<'_> {
+    fn media(media: &crumb_llm::ImageInput) -> Self {
+        let data = base64::engine::general_purpose::STANDARD.encode(&media.data);
+        let format = match media.media_type.as_str() {
+            "audio/wav" => "wav",
+            "audio/mpeg" => "mp3",
+            media_type => {
+                return Self::ImageUrl {
+                    image_url: ImageUrl {
+                        url: format!("data:{media_type};base64,{data}"),
+                    },
+                };
+            }
+        };
+        Self::InputAudio {
+            input_audio: InputAudio { data, format },
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct InputAudio {
+    data: String,
+    format: &'static str,
 }
 
 #[derive(Debug, Serialize)]

@@ -5,6 +5,8 @@ release, behavior and interfaces may change without compatibility guarantees.
 
 ## Unreleased
 
+- `crumb exec --attach <file>` and ACP image and audio blocks send files to
+  models that take them (#579).
 - `crumb mcp serve` acts on `notifications/cancelled` while a call is running
   (#567).
 - A locked or unresponsive system keyring no longer hangs Crumb: it gives up

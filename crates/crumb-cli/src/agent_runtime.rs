@@ -3275,6 +3275,11 @@ impl AgentRuntime {
             trusted_context: trusted_context.to_vec(),
             max_output_tokens,
         };
+        for image in &turn.images {
+            if let Some((.., kind)) = crate::media::sniff(&image.data) {
+                crate::media::check_model(config, route, kind)?;
+            }
+        }
         let mut events = NativeEventBridge::new(on_activity);
         let runtime = native_turn_runtime()?;
         // Saved state lets an interrupted session resume where it stopped.
@@ -3769,16 +3774,20 @@ fn request_has_image_reference(request: &str) -> bool {
     request.split_whitespace().any(|token| {
         token
             .strip_prefix("@file:")
-            .map(|path| path.trim_matches(['\'', '"', ',', ';']))
-            .and_then(|path| Path::new(path).extension())
-            .and_then(std::ffi::OsStr::to_str)
-            .is_some_and(|extension| {
-                matches!(
-                    extension.to_ascii_lowercase().as_str(),
-                    "png" | "jpg" | "jpeg" | "webp" | "gif"
-                )
-            })
+            .is_some_and(|path| has_image_extension(path.trim_matches(['\'', '"', ',', ';'])))
     })
+}
+
+fn has_image_extension(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|extension| {
+            matches!(
+                extension.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "webp" | "gif"
+            )
+        })
 }
 
 const MAX_REQUEST_IMAGES: usize = 5;
@@ -3799,9 +3808,10 @@ fn load_request_images(
             continue;
         };
         let path = path.trim_matches(['\'', '"', ',', ';']);
-        let Some((media_type, _)) = image_media_type(Path::new(path)) else {
+        // Images by name, and audio that was attached; other files stay text.
+        if !has_image_extension(path) && !path.starts_with(crate::media::AUDIO_DIR) {
             continue;
-        };
+        }
         let candidate = if Path::new(path).is_absolute() {
             PathBuf::from(path)
         } else {
@@ -3825,22 +3835,14 @@ fn load_request_images(
         if total > limit {
             bail!("image attachments exceed the configured {limit}-byte request limit");
         }
+        let (media_type, ..) = crate::media::sniff(&data)
+            .with_context(|| format!("`{path}` is not a supported image or audio file"))?;
         images.push(ImageInput {
             media_type: media_type.to_owned(),
             data,
         });
     }
     Ok(images)
-}
-
-fn image_media_type(path: &Path) -> Option<(&'static str, &'static str)> {
-    match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
-        "png" => Some(("image/png", "png")),
-        "jpg" | "jpeg" => Some(("image/jpeg", "jpeg")),
-        "webp" => Some(("image/webp", "webp")),
-        "gif" => Some(("image/gif", "gif")),
-        _ => None,
-    }
 }
 
 fn runtime_session_context(
@@ -5343,14 +5345,15 @@ mod tests {
     #[test]
     fn image_attachments_are_loaded_as_bounded_binary_inputs() {
         let workspace = tempfile::tempdir().expect("workspace");
-        std::fs::write(workspace.path().join("screen.png"), [0, 1, 2]).expect("image fixture");
+        std::fs::write(workspace.path().join("screen.png"), b"\x89PNG\r\n\x1a\n")
+            .expect("image fixture");
 
         let images = load_request_images(workspace.path(), "inspect @file:screen.png", Some(16))
             .expect("image loads");
 
         assert_eq!(images.len(), 1);
         assert_eq!(images[0].media_type, "image/png");
-        assert_eq!(images[0].data, [0, 1, 2]);
+        assert_eq!(images[0].data, b"\x89PNG\r\n\x1a\n");
     }
 
     #[test]
@@ -5359,7 +5362,8 @@ mod tests {
         let mut request = String::from("inspect");
         for index in 0..=MAX_REQUEST_IMAGES {
             let filename = format!("screen-{index}.png");
-            std::fs::write(workspace.path().join(&filename), [0]).expect("image fixture");
+            std::fs::write(workspace.path().join(&filename), b"\x89PNG\r\n\x1a\n")
+                .expect("image fixture");
             request.push(' ');
             request.push_str("@file:");
             request.push_str(&filename);
@@ -5374,7 +5378,8 @@ mod tests {
     #[test]
     fn repeated_image_reference_only_counts_once() {
         let workspace = tempfile::tempdir().expect("workspace");
-        std::fs::write(workspace.path().join("screen.png"), [0, 1, 2]).expect("image fixture");
+        std::fs::write(workspace.path().join("screen.png"), b"\x89PNG\r\n\x1a\n")
+            .expect("image fixture");
         let request = "inspect @file:screen.png @file:screen.png";
 
         let images = load_request_images(workspace.path(), request, None).expect("image loads");

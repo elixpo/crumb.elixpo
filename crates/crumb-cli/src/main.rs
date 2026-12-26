@@ -130,6 +130,7 @@ mod init_command;
 mod local_models;
 mod mcp_command;
 mod mcp_panel;
+mod media;
 mod memory_command;
 mod memory_commands;
 mod memory_import;
@@ -381,6 +382,7 @@ exec options:
   --json | --stream-json        Machine-readable output
   --resume <session-id>         Continue a saved session
   --model <provider>/<model>    Use a configured model for this turn
+  --attach <file>               Send an image or audio file; repeat for more
   --approvals always-ask|sensitive-only|full-access
   --max-steps <n>               Stop the turn after at most n model steps
   --max-seconds <n>             Stop the turn after n seconds, keeping its text
@@ -687,7 +689,7 @@ enum ExecOutput {
 }
 
 const EXEC_USAGE: &str = "usage: crumb exec [--json | --stream-json] [--resume <session-id>] \
-                          [--model <provider>/<model>] \
+                          [--model <provider>/<model>] [--attach <file>]... \
                           [--approvals always-ask|sensitive-only|full-access] \
                           [--max-steps <n>] [--max-seconds <n>] [--max-output-tokens <n>] \
                           [--input-format stream-json] [--approval-timeout <secs>] \
@@ -711,6 +713,8 @@ struct ExecRequest {
     resume: Option<String>,
     /// Use this `<provider>/<model>` for the turn, without changing the config.
     model: Option<(String, String)>,
+    /// Image and audio files to send with the request.
+    attach: Vec<PathBuf>,
     /// The approval mode for this turn, set by whoever launches Crumb.
     approvals: Option<ApprovalMode>,
     /// Lower the step limit for this turn, as CI runs do to bound cost.
@@ -739,6 +743,7 @@ fn parse_exec_request(arguments: &[OsString]) -> Result<Option<ExecCommand>> {
         output: ExecOutput::Text,
         resume: None,
         model: None,
+        attach: Vec::new(),
         approvals: None,
         max_steps: None,
         hosting: exec_hosted::ExecHosting::default(),
@@ -796,7 +801,7 @@ fn parse_exec_request(arguments: &[OsString]) -> Result<Option<ExecCommand>> {
 fn exec_option_takes_value(option: &str) -> bool {
     matches!(
         option,
-        "--resume" | "--model" | "--approvals" | "--max-steps"
+        "--resume" | "--model" | "--attach" | "--approvals" | "--max-steps"
     ) || exec_hosted::VALUE_OPTIONS.contains(&option)
 }
 
@@ -804,6 +809,7 @@ fn exec_option_takes_value(option: &str) -> bool {
 fn set_exec_option(exec: &mut ExecRequest, option: &str, value: &str) -> Result<()> {
     match option {
         "--resume" => exec.resume = Some(value.to_owned()),
+        "--attach" => exec.attach.push(PathBuf::from(value)),
         "--approvals" => {
             exec.approvals = Some(
                 parse_approval_flag(value)
@@ -944,7 +950,6 @@ fn run_exec_turn(
     progress: &mut ExecProgress,
     writer: &mut dyn Write,
 ) -> Result<crumb_harness_dsh::RunResult> {
-    let request = exec.request.as_str();
     let env = |name: &str| std::env::var(name).ok();
     if let Some(dir) = hosted::requested_state_dir(exec.hosting.state_dir.as_deref(), &env) {
         hosted::activate(&dir)?;
@@ -961,6 +966,8 @@ fn run_exec_turn(
     {
         bail!("{message}");
     }
+    let exec = &media::attach_to_exec(exec, cwd, &config)?;
+    let request = exec.request.as_str();
     let mut runtime = exec_runtime(cwd)?;
     if let Some(session) = &exec.resume {
         runtime
@@ -1114,7 +1121,6 @@ fn apply_exec_overrides(
                         name: EXEC_API_KEY_ENV.to_owned(),
                     });
             let mut entry = ProviderModel::new(model);
-            entry.input.insert(Modality::Text);
             entry.tool_calling = true;
             provider.models.push(entry);
             config
@@ -18448,6 +18454,7 @@ mod tests {
                 output: ExecOutput::Text,
                 resume: None,
                 model: None,
+                attach: Vec::new(),
                 approvals: None,
                 max_steps: None,
                 hosting: crate::exec_hosted::ExecHosting::default(),
@@ -18493,6 +18500,7 @@ mod tests {
                 output,
                 resume: resume.map(str::to_owned),
                 model: model.map(|(provider, name)| (provider.to_owned(), name.to_owned())),
+                attach: Vec::new(),
                 approvals: None,
                 max_steps: None,
                 hosting: crate::exec_hosted::ExecHosting::default(),
@@ -18596,6 +18604,7 @@ mod tests {
             output: ExecOutput::Json,
             resume: None,
             model: model.map(|(provider, name)| (provider.to_owned(), name.to_owned())),
+            attach: Vec::new(),
             approvals,
             max_steps: None,
             hosting: crate::exec_hosted::ExecHosting::default(),

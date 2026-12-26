@@ -28,9 +28,10 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
+use base64::Engine as _;
 use crumb_agent::{
-    AgentConfig, ApprovalMode, ApprovalRequest, PendingApproval, PermissionMode, QuestionAnswer,
-    RiskClass,
+    AgentConfig, ApprovalMode, ApprovalRequest, Modality, PendingApproval, PermissionMode,
+    QuestionAnswer, RiskClass,
 };
 use crumb_harness::ConversationSnapshot;
 use crumb_harness_dsh::HarnessActivity;
@@ -243,6 +244,14 @@ pub(crate) trait AcpBackend {
     /// that the value was offered before calling this.
     fn set_session_setting(&mut self, session: &str, setting: &str, value: &str) -> Result<()>;
     fn start_turn(&mut self, session: &str, prompt: String) -> Result<Self::Turn>;
+    /// Whether a prompt may carry images and audio.
+    fn prompt_inputs(&self) -> (bool, bool) {
+        (false, false)
+    }
+    /// Refuses a session that cannot send images or audio at all.
+    fn accepts_media(&self, _session: &str) -> Result<()> {
+        Ok(())
+    }
     fn finish_turn(&mut self, session: &str, turn: Self::Turn, cancelled: bool) -> TurnEnd;
     /// What this connection's sessions are running, for `_crumb/running`.
     fn running(&self) -> crate::running::RunningBoard {
@@ -309,18 +318,24 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
         }
     }
 
+    fn initialize(&mut self, params: &Value) -> Value {
+        let mut result = rewind::advertise(initialize_result(params));
+        let (image, audio) = self.backend.prompt_inputs();
+        let capabilities = &mut result["agentCapabilities"]["promptCapabilities"];
+        capabilities["image"] = Value::Bool(image);
+        capabilities["audio"] = Value::Bool(audio);
+        let supported = self.backend.discord_drafts().is_some();
+        self.discord_notify = discord::advertise(&mut result, supported);
+        result["agentCapabilities"]["_meta"][memory::CAPABILITY] = Value::Bool(true);
+        result
+    }
+
     fn request(&mut self, method: &str, params: &Value) -> Result<Value, (i64, String)> {
         if let Some(reply) = self.running_request(method, params) {
             return reply;
         }
         match method {
-            "initialize" => {
-                let mut result = rewind::advertise(initialize_result(params));
-                let supported = self.backend.discord_drafts().is_some();
-                self.discord_notify = discord::advertise(&mut result, supported);
-                result["agentCapabilities"]["_meta"][memory::CAPABILITY] = Value::Bool(true);
-                Ok(result)
-            }
+            "initialize" => Ok(self.initialize(params)),
             "authenticate" => authenticate(params),
             "session/new" => {
                 let cwd = cwd_param(params)?;
@@ -535,14 +550,29 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
         }
     }
 
+    /// Turns a prompt's blocks into a request, keeping its images and audio
+    /// in the workspace, and starts the turn.
+    fn start_prompt(&mut self, session: &str, params: &Value) -> Result<B::Turn, (i64, String)> {
+        let invalid = |error: anyhow::Error| (INVALID_PARAMS, format!("{error:#}"));
+        let (text, media) = prompt_text(params.get("prompt").unwrap_or(&Value::Null))?;
+        let mut text = self.expand_command(session, text)?;
+        if !media.is_empty() {
+            let cwd = self
+                .backend
+                .session_cwd(session)
+                .ok_or_else(|| (INVALID_PARAMS, format!("unknown session `{session}`")))?;
+            self.backend.accepts_media(session).map_err(invalid)?;
+            for data in &media {
+                let (_, reference) = crate::media::save(&cwd, data).map_err(invalid)?;
+                crate::media::append_reference(&mut text, &reference);
+            }
+        }
+        self.backend.start_turn(session, text).map_err(invalid)
+    }
+
     fn prompt(&mut self, id: &Value, params: &Value, incoming: &Receiver<Incoming>) -> Result<()> {
         let started = session_param(params).and_then(|session| {
-            let text = prompt_text(params.get("prompt").unwrap_or(&Value::Null))?;
-            let text = self.expand_command(&session, text)?;
-            let turn = self
-                .backend
-                .start_turn(&session, text)
-                .map_err(|error| (INVALID_PARAMS, format!("{error:#}")))?;
+            let turn = self.start_prompt(&session, params)?;
             Ok((session, turn))
         });
         let (session, mut turn) = match started {
@@ -959,12 +989,16 @@ pub(crate) fn initialize_result(params: &Value) -> Value {
     })
 }
 
-/// Flattens a prompt's content blocks into the text of one Crumb request.
-pub(crate) fn prompt_text(blocks: &Value) -> Result<String, (i64, String)> {
+/// A prompt's flattened text, and the bytes of its images and audio.
+type Prompt = (String, Vec<Vec<u8>>);
+
+/// Flattens a prompt's content blocks into one Crumb request.
+pub(crate) fn prompt_text(blocks: &Value) -> Result<Prompt, (i64, String)> {
     let blocks = blocks
         .as_array()
         .ok_or_else(|| (INVALID_PARAMS, "prompt must be an array".to_owned()))?;
     let mut parts = Vec::new();
+    let mut media = Vec::new();
     for block in blocks {
         match block.get("type").and_then(Value::as_str) {
             Some("text") => {
@@ -991,6 +1025,17 @@ pub(crate) fn prompt_text(blocks: &Value) -> Result<String, (i64, String)> {
                 };
                 parts.push(format!("<context uri=\"{uri}\">\n{text}\n</context>"));
             }
+            Some(kind @ ("image" | "audio")) => {
+                if media.len() == crate::media::MAX_ATTACHMENTS {
+                    return Err((INVALID_PARAMS, "prompt has too many attachments".to_owned()));
+                }
+                let kind = if kind == "image" {
+                    Modality::Image
+                } else {
+                    Modality::Audio
+                };
+                media.push(media_block(block, kind)?);
+            }
             Some(other) => {
                 return Err((
                     INVALID_PARAMS,
@@ -1001,10 +1046,31 @@ pub(crate) fn prompt_text(blocks: &Value) -> Result<String, (i64, String)> {
         }
     }
     let text = parts.join("\n\n");
-    if text.trim().is_empty() {
+    if text.trim().is_empty() && media.is_empty() {
         return Err((INVALID_PARAMS, "prompt is empty".to_owned()));
     }
-    Ok(text)
+    Ok((text, media))
+}
+
+/// The bytes of an `image` or `audio` block: bounded, and of the kind it says.
+fn media_block(block: &Value, kind: Modality) -> Result<Vec<u8>, (i64, String)> {
+    let invalid = |message: &str| (INVALID_PARAMS, message.to_owned());
+    let data = block
+        .get("data")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if data.len() > crate::media::MAX_ATTACHMENT_BYTES / 3 * 4 + 4 {
+        return Err(invalid("attachment is too large"));
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .map_err(|_| invalid("attachment data is not base64"))?;
+    if crate::media::sniff(&bytes).is_none_or(|(.., found)| found != kind) {
+        return Err(invalid(
+            "attachment is not a supported file of its content block's type",
+        ));
+    }
+    Ok(bytes)
 }
 
 /// ACP's `availableCommands` for Crumb's custom commands. A command with
@@ -1388,6 +1454,22 @@ impl RuntimeBackend {
 
 impl AcpBackend for RuntimeBackend {
     type Turn = RuntimeTurn;
+
+    fn prompt_inputs(&self) -> (bool, bool) {
+        crate::current_process_dir()
+            .and_then(|cwd| crate::read_agent_config(&cwd))
+            .map_or((false, false), |config| {
+                crate::media::prompt_inputs(&config)
+            })
+    }
+
+    fn accepts_media(&self, session: &str) -> Result<()> {
+        let open = self
+            .sessions
+            .get(session)
+            .ok_or_else(|| anyhow!("unknown session `{session}`"))?;
+        crate::media::require_native(&open.config)
+    }
 
     fn new_session(&mut self, cwd: &Path) -> Result<String> {
         let (cwd, config, mut runtime) = self.open(cwd)?;
@@ -2600,7 +2682,7 @@ mod tests {
 
     #[test]
     fn prompt_blocks_become_one_request() {
-        let text = prompt_text(&json!([
+        let (text, _) = prompt_text(&json!([
             {"type": "text", "text": "explain this"},
             {"type": "resource_link", "name": "lib.rs", "uri": "file:///w/lib.rs"},
             {"type": "resource", "resource": {"uri": "file:///w/a.rs", "text": "fn a() {}"}},
@@ -2614,6 +2696,11 @@ mod tests {
         assert!(
             prompt_text(&json!([{"type": "image", "data": "", "mimeType": "image/png"}])).is_err()
         );
+        // PNG bytes, sent once as what they are and once as audio.
+        let png = "iVBORw0KGgo=";
+        let (_, media) = prompt_text(&json!([{"type": "image", "data": png}])).unwrap();
+        assert_eq!(media, [b"\x89PNG\r\n\x1a\n"]);
+        assert!(prompt_text(&json!([{"type": "audio", "data": png}])).is_err());
         assert!(prompt_text(&json!([{"type": "text", "text": "  "}])).is_err());
     }
 

@@ -694,6 +694,7 @@ version = "2.6.0"
 dependencies = [
  "anyhow",
  "arboard",
+ "base64 0.22.1",
  "chrono",
  "crossterm",
  "crumb-a2a",

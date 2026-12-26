@@ -85,7 +85,7 @@ impl ChatMessage {
     }
 }
 
-/// One trusted, bounded image supplied to a vision-capable chat model.
+/// One trusted, bounded image (or audio file) supplied to a model that takes it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ImageInput {
     pub media_type: String,
