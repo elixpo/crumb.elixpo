@@ -194,6 +194,11 @@ def prepare(scenario: dict, folder: Path, config: dict) -> None:
     (folder / ".crumb").mkdir(exist_ok=True)
     (folder / ".crumb/agent.json").write_text(json.dumps(config, indent=2))
     subprocess.run(["git", "init", "-q"], cwd=folder, check=True)
+    # A runner has no global git identity, so the agent's own commit would fail
+    # with "Please tell me who you are" and the scenario would grade recovery
+    # from that instead of the fix. Give the seeded repo a local identity.
+    subprocess.run(["git", "config", "user.name", "eval"], cwd=folder, check=True)
+    subprocess.run(["git", "config", "user.email", "eval@example.invalid"], cwd=folder, check=True)
     subprocess.run(["git", "add", "-A"], cwd=folder, check=True)
     subprocess.run(
         ["git", "-c", "user.name=eval", "-c", "user.email=eval@example.invalid",
