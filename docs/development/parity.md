@@ -74,7 +74,7 @@ PR.
 | Search the transcript | ✅ | ✅ | n/a | Ctrl+F |
 | Search input history | ✅ | ✅ | n/a | Ctrl+R, `/history search` |
 | Syntax highlighting in answers | ✅ | ✅ | n/a | |
-| Themes | ✅ | ❌ | n/a | #482 |
+| Themes | ✅ | ✅ | n/a | `/theme` |
 | Copy an answer or code block | 🟡 | ✅ | n/a | `/copy` |
 | Custom status line | ✅ | ✅ | n/a | `status_line.command` |
 | Terminal setup helper | ✅ | ✅ | n/a | `/terminal-setup` |

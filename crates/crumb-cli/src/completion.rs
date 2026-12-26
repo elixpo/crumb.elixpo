@@ -280,6 +280,9 @@ fn slash_suggestions(prefix: &str, pos: usize, workspace: &Path) -> Vec<Suggesti
     if prefix.starts_with("/style") {
         commands.extend(crate::output_styles::completion_entries(workspace));
     }
+    if prefix.starts_with("/theme") {
+        commands.extend(crate::theme_command::completion_entries());
+    }
     commands
         .into_iter()
         .filter(|(usage, _)| usage.starts_with(prefix))

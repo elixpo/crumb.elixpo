@@ -5,6 +5,8 @@ release, behavior and interfaces may change without compatibility guarantees.
 
 ## Unreleased
 
+- `/theme` switches between the default, dim, high-contrast and colour-blind
+  palettes; `CRUMB_THEME` overrides the saved choice (#482).
 - Ctrl+B moves your running turn to the background.
 - `/queue` opens a panel to edit, delete, reorder, clear or send queued
   follow-ups; `/queue edit N` and `/queue drop N` work inline (#518).

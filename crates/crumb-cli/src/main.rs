@@ -83,10 +83,10 @@ use crumb_tools::{
     register_workspace_read_tools_with_dirs, register_workspace_write_tool_with_dirs,
 };
 use crumb_ui::{
-    FooterItem, GitSegment, PeerActivity, PeerActivityState, PromptContext, Renderer,
-    StartupContext, StatusTone, UiSettings, display_path, footer_item_at, footer_items,
+    BARE_RESET, FooterItem, GitSegment, PeerActivity, PeerActivityState, PromptContext, RESET,
+    Renderer, Role, StartupContext, StatusTone, UiSettings, active_theme, display_path,
+    footer_item_at, footer_items,
 };
-use nu_ansi_term::{Color, Style};
 use reedline::{
     Completer, DefaultHinter, EditCommand, EditMode, Editor, FileBackedHistory, Highlighter,
     Hinter, History, HistoryItem, IdeMenu, KeyCode, KeyModifiers, Menu, MenuBuilder, MenuEvent,
@@ -166,6 +166,7 @@ mod skill_discovery;
 mod status_line;
 mod steering_line;
 mod terminal_setup;
+mod theme_command;
 mod unsandboxed_scripts;
 mod usage_cost;
 mod user_settings;
@@ -214,6 +215,7 @@ fn main() -> Result<()> {
     {
         return sandbox_exec(std::env::args_os().skip(2).collect());
     }
+    theme_command::load();
     let mut resume_session = resume_session_argument()?;
     if resume_session.is_none() {
         resume_session = session_teleport::from_command_line()?;
@@ -2376,6 +2378,7 @@ fn is_standalone_command(command: &str) -> bool {
     command == "/terminal-setup"
         || is_command(command, "/vim")
         || is_command(command, "/style")
+        || is_command(command, "/theme")
         || copy_command::parse(command).is_some()
         || export_command::parse(command).is_some()
         || pr_comments::matches(command)
@@ -2389,6 +2392,8 @@ fn run_standalone_command(command: &str, context: &mut InputContext<'_>) -> Resu
         vim_mode::run_command(command, context.writer)
     } else if is_command(command, "/style") {
         output_styles::run_command(command, context.cwd, context.writer)
+    } else if is_command(command, "/theme") {
+        theme_command::run_command(command, context.renderer.has_color(), context.writer)
     } else if export_command::parse(command).is_some() {
         export_command::run(command, context)
     } else if pr_comments::matches(command) {
@@ -8684,6 +8689,7 @@ const HELP_GROUPS: &[(&str, &[&str])] = &[
             "/version",
             "/shell",
             "/vim",
+            "/theme",
             "/terminal-setup",
             "/exit",
         ],
@@ -15432,7 +15438,7 @@ impl Highlighter for CrumbHighlighter {
         // Never inherit the terminal's previous foreground. Some emulators
         // restore the color saved while Crumb repaints its fixed footer,
         // making an otherwise unstyled Reedline buffer match the background.
-        text.push((Style::new().fg(Color::Fixed(252)), line.to_owned()));
+        text.push((theme_command::style(Role::ComposerText), line.to_owned()));
         text
     }
 }
@@ -15808,19 +15814,12 @@ fn create_line_editor(
     let menu_width = u16::try_from(suggestion_width(size()?.0)).unwrap_or(1);
     let menu = IdeMenu::default()
         .with_name("completion_menu")
-        .with_text_style(Style::new().fg(Color::Fixed(245)))
-        .with_selected_text_style(
-            Style::new()
-                .fg(Color::Fixed(252))
-                .on(Color::Fixed(238))
-                .bold(),
-        )
-        .with_description_text_style(Style::new().fg(Color::Fixed(243)))
-        .with_match_text_style(Style::new().fg(Color::Fixed(250)).underline())
+        .with_text_style(theme_command::style(Role::MenuText))
+        .with_selected_text_style(theme_command::style(Role::MenuSelected).bold())
+        .with_description_text_style(theme_command::style(Role::MenuDescription))
+        .with_match_text_style(theme_command::style(Role::MenuMatch).underline())
         .with_selected_match_text_style(
-            Style::new()
-                .fg(Color::Fixed(255))
-                .on(Color::Fixed(238))
+            theme_command::style(Role::MenuSelectedMatch)
                 .bold()
                 .underline(),
         )
@@ -16669,7 +16668,9 @@ fn completion_menu_composer_frame(
     }
     let line = truncate_chars(line, available_width);
     let rendered_line = if color {
-        Style::new().fg(Color::Fixed(252)).paint(&line).to_string()
+        theme_command::style(Role::ComposerText)
+            .paint(&line)
+            .to_string()
     } else {
         line.clone()
     };
@@ -16680,8 +16681,7 @@ fn completion_menu_composer_frame(
         available_width.saturating_sub(line.chars().count()),
     );
     let rendered_placeholder = if color {
-        Style::new()
-            .fg(Color::DarkGray)
+        theme_command::style(Role::ComposerHint)
             .bold()
             .paint(placeholder)
             .to_string()
@@ -16696,7 +16696,9 @@ fn completion_menu_composer_frame(
     let border_width = usize::from(terminal_columns.saturating_sub(6));
     let border = format!("  ╭{}╮", "─".repeat(border_width));
     let border = if color {
-        Style::new().fg(Color::DarkGray).paint(border).to_string()
+        theme_command::style(Role::ComposerHint)
+            .paint(border)
+            .to_string()
     } else {
         border
     };
@@ -16744,7 +16746,7 @@ impl CrumbHinter {
         composer_input_rows: Arc<AtomicU16>,
     ) -> Self {
         Self {
-            history: DefaultHinter::default().with_style(Style::new().fg(Color::DarkGray)),
+            history: DefaultHinter::default().with_style(theme_command::style(Role::ComposerHint)),
             placeholder_visible: false,
             prediction: None,
             paste_artifacts,
@@ -16809,7 +16811,9 @@ impl Hinter for CrumbHinter {
             self.placeholder_visible = true;
             self.prediction = Some(prediction);
             return if use_ansi_coloring {
-                Style::new().fg(Color::DarkGray).paint(shown).to_string()
+                theme_command::style(Role::ComposerHint)
+                    .paint(shown)
+                    .to_string()
             } else {
                 shown
             };
@@ -16819,8 +16823,7 @@ impl Hinter for CrumbHinter {
         {
             self.placeholder_visible = true;
             let hint = if use_ansi_coloring {
-                Style::new()
-                    .fg(Color::DarkGray)
+                theme_command::style(Role::ComposerHint)
                     .bold()
                     .paint(&placeholder)
                     .to_string()
@@ -17276,7 +17279,7 @@ fn aligned_composer_prompt(
     }
     let column = terminal_columns.saturating_sub(right_width).max(1);
     let right = if color {
-        Style::new().fg(Color::Magenta).paint(right).to_string()
+        theme_command::style(Role::Accent).paint(right).to_string()
     } else {
         right.to_owned()
     };
@@ -17639,14 +17642,19 @@ fn highlight_line_matches(
     let mut plain_idx = 0_usize;
     let mut range_idx = 0_usize;
     let mut in_highlight = false;
-    let mut highlight_code = "\x1b[7m";
+    let theme = active_theme();
+    let (current_code, match_code) = (
+        theme.start(Role::SearchCurrent),
+        theme.start(Role::SearchMatch),
+    );
+    let mut highlight_code = current_code.as_str();
     let mut active_sgr: Vec<String> = Vec::new();
     let mut chars = styled.chars().peekable();
     while let Some(ch) = chars.next() {
         if ch == '\x1b' {
             let (seq, is_sgr) = consume_escape_sequence(&mut chars);
             if is_sgr {
-                if seq == "\x1b[0m" || seq == "\x1b[m" {
+                if seq == RESET || seq == BARE_RESET {
                     active_sgr.clear();
                 } else {
                     active_sgr.push(seq.clone());
@@ -17664,9 +17672,9 @@ fn highlight_line_matches(
             && plain_idx < ranges[range_idx].1
         {
             highlight_code = if active_range == Some(ranges[range_idx]) {
-                "\x1b[43;30m"
+                &current_code
             } else {
-                "\x1b[7m"
+                &match_code
             };
             out.push_str(highlight_code);
             in_highlight = true;
@@ -17674,7 +17682,7 @@ fn highlight_line_matches(
         out.push(ch);
         plain_idx += ch.len_utf8();
         if in_highlight && range_idx < ranges.len() && plain_idx >= ranges[range_idx].1 {
-            out.push_str("\x1b[0m");
+            out.push_str(RESET);
             for sgr in &active_sgr {
                 out.push_str(sgr);
             }
@@ -17683,7 +17691,7 @@ fn highlight_line_matches(
         }
     }
     if in_highlight {
-        out.push_str("\x1b[0m");
+        out.push_str(RESET);
         for sgr in &active_sgr {
             out.push_str(sgr);
         }

@@ -69,6 +69,21 @@ works in insert mode. Normal mode keeps the ones that do not type text, such
 as `Tab`, `Ctrl+G`, `Ctrl+O` and transcript scrolling, and leaves the rest of the keys
 to Vim's own commands.
 
+## Themes
+
+`/theme` lists the colour palettes with a preview and `/theme <name>` switches
+at once. The choice is saved as `"theme"` in `~/.crumb/settings.json`;
+`CRUMB_THEME` overrides it at startup.
+
+| Theme | Look |
+| --- | --- |
+| `default` | Crumb's standard colours |
+| `dim` | Softer colours without bold |
+| `high-contrast` | No grey or faint text |
+| `colour-blind` | Blue and orange instead of green and red |
+
+`NO_COLOR` and `CRUMB_PLAIN` remove colour whatever the theme.
+
 ## Accessibility environment
 
 - `NO_COLOR=1` removes ANSI color.

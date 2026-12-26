@@ -11,6 +11,8 @@
 //! works on one wrapped chunk at a time and carries its state (an open
 //! string or comment) from chunk to chunk and from line to line.
 
+use crate::{active_theme, theme};
+
 /// What a token is, which decides its colour.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Role {
@@ -26,15 +28,15 @@ enum Role {
 
 impl Role {
     /// Colours from the same small palette as the rest of the UI.
-    const fn sgr(self) -> &'static str {
-        match self {
-            Self::Keyword => "35",
-            Self::Literal | Self::Number => "33",
-            Self::String => "32",
-            Self::Comment => "2",
-            Self::Type | Self::Variable => "36",
-            Self::Key => "34",
-        }
+    fn sgr(self) -> &'static str {
+        active_theme().code(match self {
+            Self::Keyword => theme::Role::CodeKeyword,
+            Self::Literal | Self::Number => theme::Role::CodeLiteral,
+            Self::String => theme::Role::CodeString,
+            Self::Comment => theme::Role::Muted,
+            Self::Type | Self::Variable => theme::Role::Code,
+            Self::Key => theme::Role::CodeKey,
+        })
     }
 }
 
@@ -612,7 +614,7 @@ fn push(output: &mut String, text: &[char], role: Option<Role>) {
             output.push_str(role.sgr());
             output.push('m');
             output.extend(text);
-            output.push_str("\x1b[0m");
+            output.push_str(crate::RESET);
         }
         None => output.extend(text),
     }

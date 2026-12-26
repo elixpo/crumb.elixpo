@@ -180,6 +180,14 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         description: "make Shift+Enter insert a new line in VS Code's terminal",
     },
     SlashCommand {
+        usage: "/theme",
+        description: "list colour themes with a preview",
+    },
+    SlashCommand {
+        usage: "/theme ",
+        description: "switch theme: default, dim, high-contrast or colour-blind",
+    },
+    SlashCommand {
         usage: "/vim",
         description: "toggle Vim editing in the composer (/vim on, /vim off)",
     },
