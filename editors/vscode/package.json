@@ -547,6 +547,8 @@
     "compile": "tsc -p .",
     "watch": "tsc -watch -p .",
     "check": "tsc -p . --noEmit",
+    "pretest": "npm run compile",
+    "test": "node --test test/*.test.js",
     "package": "vsce package"
   },
   "devDependencies": {

@@ -55,7 +55,7 @@ jobs:
 
       - run: npm ci
       - run: npm run check
-      - run: npm run compile
+      - run: npm test
 
       - name: Package
         id: pack

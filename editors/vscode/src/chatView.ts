@@ -659,6 +659,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   private html(webview: vscode.Webview, media: vscode.Uri): string {
     const nonce = makeNonce();
     const script = webview.asWebviewUri(vscode.Uri.joinPath(media, "chat.js"));
+    const markdown = webview.asWebviewUri(vscode.Uri.joinPath(media, "markdown.js"));
     const links = webview.asWebviewUri(vscode.Uri.joinPath(media, "links.js"));
     const pickers = webview.asWebviewUri(vscode.Uri.joinPath(media, "pickers.js"));
     const style = webview.asWebviewUri(vscode.Uri.joinPath(media, "chat.css"));
@@ -695,6 +696,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
 </div>
 </form>
 <script nonce="${nonce}" src="${links}"></script>
+<script nonce="${nonce}" src="${markdown}"></script>
 <script nonce="${nonce}" src="${pickers}"></script>
 <script nonce="${nonce}" src="${script}"></script>
 <script nonce="${nonce}" src="${approvalScript}"></script>
