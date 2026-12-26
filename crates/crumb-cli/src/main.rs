@@ -1898,7 +1898,7 @@ fn serve_mcp() -> Result<()> {
     let cancellation = CancellationToken::default();
     serve_stdio(
         &dispatcher,
-        &mut io::stdin().lock(),
+        io::BufReader::new(io::stdin()),
         &mut io::stdout().lock(),
         &cancellation,
     )

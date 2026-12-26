@@ -5,6 +5,8 @@ release, behavior and interfaces may change without compatibility guarantees.
 
 ## Unreleased
 
+- `crumb mcp serve` acts on `notifications/cancelled` while a call is running
+  (#567).
 - A locked or unresponsive system keyring no longer hangs Crumb: it gives up
   after 30 seconds and says to unlock it or use an environment credential.
 - Shell commands run when input is piped and there is no terminal to measure.
