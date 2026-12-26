@@ -1,6 +1,6 @@
 # Releasing the VS Code extension
 
-The extension lives in `editors/vscode/` and is published as `elixpo.crumb`
+The extension lives in `editors/vscode/` and is published as `elixpo.crumb-agent`
 to the VS Code Marketplace and to Open VSX (for VSCodium, Cursor, Windsurf
 and other forks). `.github/workflows/vscode-extension.yml` builds, packages
 and publishes it.

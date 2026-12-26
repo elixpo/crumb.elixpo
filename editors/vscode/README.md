@@ -63,7 +63,7 @@ as VSCodium, Cursor and Windsurf.
   `crumb --resume <session-id>`.
 - In the terminal, `crumb session open --vscode <session-id>` or
   `/session vscode` opens a session here through a link such as
-  `vscode://elixpo.crumb/session?id=<session-id>&cwd=<folder>`. The
+  `vscode://elixpo.crumb-agent/session?id=<session-id>&cwd=<folder>`. The
   extension checks that the id is a Crumb session id and that the folder holds
   that session. If the folder is not open in this window, it asks before it
   opens it, here or in a new window, and then continues the session there.

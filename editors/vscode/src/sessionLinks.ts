@@ -1,5 +1,5 @@
 // Links that open a Crumb session in VS Code:
-//   vscode://elixpo.crumb/session?id=<session id>&cwd=<folder>
+//   vscode://elixpo.crumb-agent/session?id=<session id>&cwd=<folder>
 // `crumb session open --vscode <id>` and `/session vscode` in the terminal
 // build them. Everything in a link is untrusted: the id must look like a
 // Crumb session id, the folder must hold that session, and a folder that is
