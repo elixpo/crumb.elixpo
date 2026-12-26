@@ -137,10 +137,6 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     this.post({ type: "focusInput" });
   }
 
-  async reveal(): Promise<void> {
-    await vscode.commands.executeCommand(`${ChatViewProvider.viewType}.focus`);
-  }
-
   /**
    * Starts a session of its own on the chat's `crumb acp`, for a turn the
    * chat does not show. Crumb runs one turn at a time per process, so this
