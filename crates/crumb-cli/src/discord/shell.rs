@@ -177,12 +177,7 @@ pub(crate) fn push_notice(text: String) {
 
 /// Whether `CRUMB_DISCORD` turns the background job off for this session.
 fn disabled_by_environment(value: Option<&str>) -> bool {
-    value.is_some_and(|value| {
-        matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "0" | "off" | "false" | "no"
-        )
-    })
+    !crumb_ui::env_flag_enabled(value, true)
 }
 
 /// Starts the background job once per shell, after the first prompt is up,

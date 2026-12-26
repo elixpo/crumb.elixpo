@@ -99,12 +99,7 @@ fn send_desktop_notification(message: &str) {
 /// Returns the escape sequence for the current terminal, or `None` when
 /// notifications are disabled.
 fn sequence(env: &dyn Fn(&str) -> Option<String>, message: &str) -> Option<String> {
-    if env("CRUMB_NOTIFICATIONS").is_some_and(|value| {
-        matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "0" | "off" | "false" | "no"
-        )
-    }) {
+    if !crumb_ui::env_flag_enabled(env("CRUMB_NOTIFICATIONS").as_deref(), true) {
         return None;
     }
     let message = sanitize(message);

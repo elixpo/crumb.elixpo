@@ -3,6 +3,14 @@
 This file records notable public changes to Crumb. Until the first stable
 release, behavior and interfaces may change without compatibility guarantees.
 
+## Unreleased
+
+### Changed
+
+- Every on/off `CRUMB_*` variable is read the same way: `0`, `off`, `false`
+  and `no` mean off, in any case. `CRUMB_PLAIN`, `CRUMB_SCREEN_READER` and
+  `CRUMB_REDUCED_MOTION` no longer treat `off` or `OFF` as on (#417).
+
 ## 2.5.0 - 2026-12-25
 
 This release covers the 2.0 and 2.5 milestones. There is no separate 2.0
