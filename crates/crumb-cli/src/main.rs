@@ -40,14 +40,14 @@ use crumb_agent::{
 use crumb_auth::{CredentialStore, OsCredentialStore, credential_status, login};
 use crumb_core::{
     AuthAction, BlastRadiusAssessment, BuiltInCommand, HistoryAction, InputEvent, Severity,
-    assess_shell_command,
+    assess_shell_command, redact_sensitive_text,
 };
 use crumb_graph::{
     EdgeConfidence, EvidenceFreshness, GraphEvidence, GraphLimits, GraphSettingsStore,
     GraphifyAdapter, NativeSearchEvidence, NativeSearchLimits, ProjectGraph, native_project_search,
 };
 use crumb_harness::SelectedSkill;
-use crumb_harness_dsh::HarnessActivity;
+use crumb_harness_dsh::{ActivitySource, HarnessActivity};
 use crumb_history::{HistoryEntry, HistoryMode, HistoryStore, RecordContext};
 use crumb_instance::InstanceStore;
 use crumb_marketplace::{
@@ -60,9 +60,6 @@ use crumb_marketplace::{
 use crumb_mcp::{
     McpDiagnostic, McpDispatcher, StdioMcpLimits, StreamableHttpLimits, register_stdio_servers,
     register_streamable_http_servers, serve_stdio,
-};
-use crumb_memory::{
-    MemoryProvenance, MemoryRecord, MemoryRetirement, MemoryScope, MemorySet, MemoryStore,
 };
 use crumb_native::session::{CommandOutcome, ShellSession};
 use crumb_native::shell_for;
@@ -78,17 +75,16 @@ use crumb_repl::{ReplOutcome, read_classified_line};
 use crumb_tools::{
     AgentShellConfig, CheckpointDecision, CheckpointStatus, CheckpointStore, CodeSearchLimits,
     DisposableToolConfig, GitHubIssueLimits, StackDetectionLimits, WaitToolLimits, WebFetchLimits,
-    WorkspaceToolLimits, WorkspaceWriteLimits, register_a2a_tools, register_code_search_tool,
-    register_current_time_tool, register_disposable_tool, register_github_issue_tool,
-    register_github_read_tool, register_shell_tool_with_optimizer, register_stack_detection_tool,
-    register_wait_tool, register_web_fetch_tool, register_workspace_read_tools,
-    register_workspace_write_tool,
+    WorkspaceToolLimits, WorkspaceWriteLimits, register_a2a_tools,
+    register_code_search_tool_with_dirs, register_current_time_tool, register_disposable_tool,
+    register_github_issue_tool, register_github_read_tool, register_shell_tool_with_optimizer,
+    register_stack_detection_tool, register_wait_tool, register_web_fetch_tool,
+    register_workspace_read_tools_with_dirs, register_workspace_write_tool_with_dirs,
 };
 use crumb_ui::{
     FooterItem, GitSegment, PeerActivity, PeerActivityState, PromptContext, Renderer,
     StartupContext, StatusTone, UiSettings, display_path, footer_item_at, footer_items,
 };
-use directories::BaseDirs;
 use nu_ansi_term::{Color, Style};
 use reedline::{
     Completer, DefaultHinter, EditCommand, EditMode, Editor, FileBackedHistory, Highlighter,
@@ -100,43 +96,87 @@ use reedline::{
 use sha2::{Digest, Sha256};
 
 mod acp;
+mod add_dir;
 mod agent_runtime;
 mod agent_tool;
 mod bundled_skills;
+mod cache_command;
+mod cache_timer;
+mod chat_elixpo;
 mod choice_dialog;
+mod clear_command;
 mod compaction;
 mod completion;
 mod composer_artifacts;
+mod config_guard;
+mod connectors_command;
 mod context;
+mod context_breakdown;
+mod copy_command;
 mod custom_agents;
 mod custom_commands;
 mod device_auth;
+mod discord;
+mod discord_inbound;
+mod discord_init;
+mod discord_relay;
+mod discord_rules;
+mod exec_hosted;
+mod export_command;
 mod hooks;
+mod hosted;
 mod init_command;
+mod local_models;
 mod mcp_command;
 mod mcp_panel;
+mod memory_command;
+mod memory_commands;
+mod memory_import;
+mod memory_migration;
+mod memory_proposals;
+mod memory_recall;
+mod memory_review;
+mod memory_serve;
+mod network_permissions;
 mod next_reply;
 mod next_reply_model;
 mod notify;
+mod output_styles;
 mod permission_mode;
 mod post_edit_check;
+mod pr_comments;
 mod project_instructions;
 mod provider_discovery;
 mod provider_projection;
+mod queue_command;
+mod research;
 mod rewind;
+mod running;
+mod running_panel;
+mod session_file;
 mod session_resume;
+mod session_teleport;
 mod sessions_view;
 mod shell_command;
 mod shell_completion;
+mod skill_discovery;
 mod status_line;
 mod steering_line;
 mod terminal_setup;
+mod unsandboxed_scripts;
+mod usage_cost;
+mod user_settings;
 mod vim_mode;
+
+#[cfg(test)]
+mod exec_hosted_tests;
+#[cfg(test)]
+mod exec_stream_tests;
 
 use agent_runtime::{
     AgentRuntime, PeerDeliveryInspection, PeerDiscardedFile, PeerImportedFile, PeerInspectionKind,
     PeerInspectionPart, PeerQuarantinedFile, PeerResponseSummary, PeerTaskSummary, PeerTurnStatus,
-    ResumeContinuity, apply_selected_profile, validate_skill_path,
+    ResumeContinuity, TurnIdentity, apply_selected_profile, validate_skill_path,
 };
 use completion::{COMPLETION_PALETTE_ROWS, CompletionWorkspace, CrumbCompleter};
 use composer_artifacts::{
@@ -171,7 +211,10 @@ fn main() -> Result<()> {
     {
         return sandbox_exec(std::env::args_os().skip(2).collect());
     }
-    let resume_session = resume_session_argument()?;
+    let mut resume_session = resume_session_argument()?;
+    if resume_session.is_none() {
+        resume_session = session_teleport::from_command_line()?;
+    }
     if resume_session.is_none() && run_command_line_action()? {
         return Ok(());
     }
@@ -189,7 +232,12 @@ fn sandbox_exec(arguments: Vec<std::ffi::OsString>) -> Result<()> {
     #[cfg(target_os = "macos")]
     if crumb_tools::sandbox_available() {
         use std::os::unix::process::CommandExt;
-        let profile = crumb_tools::seatbelt_profile(&exec.writable, &exec.hidden);
+        let profile = crumb_tools::seatbelt_profile_with(
+            &exec.writable,
+            &exec.read_only,
+            &exec.hidden,
+            exec.network,
+        );
         let mut command = std::process::Command::new(crumb_tools::SEATBELT_EXEC);
         command
             .arg("-p")
@@ -200,8 +248,24 @@ fn sandbox_exec(arguments: Vec<std::ffi::OsString>) -> Result<()> {
         return Err(error).context("failed to start the sandboxed command");
     }
     #[cfg(not(target_os = "macos"))]
-    crumb_tools::restrict_current_thread(&exec.writable, &exec.hidden)
-        .map_err(|error| anyhow::anyhow!("could not apply the agent command sandbox: {error}"))?;
+    {
+        let restriction =
+            crumb_tools::restrict_current_thread_with(&exec.writable, &exec.hidden, exec.network)
+                .map_err(|error| {
+                anyhow::anyhow!("could not apply the agent command sandbox: {error}")
+            })?;
+        if restriction.network == crumb_tools::NetworkEnforcement::NotSupported {
+            // Never run a restricted command as if it were confined.
+            let what = if exec.network == crumb_tools::NetworkAccess::None {
+                "network-off"
+            } else {
+                "the network allowlist (permissions.network)"
+            };
+            eprintln!(
+                "crumb: {what} is not enforced on this system (Linux needs Landlock ABI 4, kernel 6.7 or later); this command can still connect to any host"
+            );
+        }
+    }
     let mut command = std::process::Command::new(&exec.program);
     command.args(&exec.arguments);
     #[cfg(unix)]
@@ -259,18 +323,50 @@ Your terminal, with an AI agent built in.
 Usage:
   crumb                         Start the interactive terminal
   crumb --resume <session-id>   Resume a saved session
+  crumb session checkpoints <session-id>
+                                List a session's rewind checkpoints (JSON)
+  crumb session rewind <session-id> <checkpoint-id> [--force] [--dry-run]
+                                Undo Crumb's file edits back to a checkpoint
+  crumb --teleport <chat-session-id|file|-|https-url>
+                                Import a session and continue it
   crumb exec [options] <request>
                                 Run one agent request and exit
   crumb skill <operation>       List, install and run skills
   crumb auth login|status|logout
                                 Sign in to your crumb.elixpo account
+  crumb chat login|status|models|sessions|logout
+                                Use your chat.elixpo plan in Crumb
   crumb acp                     Run as an Agent Client Protocol agent (for editors)
   crumb mcp serve               Run Crumb as an MCP server (stdio)
   crumb mcp list|add|login|logout|remove
                                 Manage remote MCP servers and their sign-ins
+  crumb memory serve [--scope read|propose]
+                                Serve Crumb memory to other agents over MCP (stdio)
+  crumb memory export [--target agents|claude] [--dry-run]
+                                Write project memory into AGENTS.md or CLAUDE.md
+  crumb memory migrate [--dry-run]
+                                Move old MEMORY.md files into the memory store
+  crumb memory import [--from claude|agents|cursor|windsurf|all] [--dry-run]
+                                Propose memories from CLAUDE.md, AGENTS.md and rules
+  crumb provider add <server> [--url <url>] [--model <model>] [--yes]
+                                Set up a model that runs on this machine
+                                (ollama, lmstudio, llamacpp or vllm)
+  crumb connectors detect [--open] [--json]
+                                Find coding agents on this machine and show
+                                the Crumb setup for each; nothing is uploaded
+  crumb discord setup|login|logout|status|init|serve|drafts
+                                Run Crumb as your own Discord bot
   crumb review export <id|all>  Export edit checkpoints for review
+  crumb session export <id> [-o <file>] [--force]
+                                Save a session to one file
+  crumb session import <file> [--keep-id]
+                                Add a session from a file to this folder
+  crumb session open --vscode <id>
+                                Open a session in VS Code
   crumb completions <shell>     Print a completion script (bash, zsh, fish, powershell)
   crumb jobs list|tick|run <id> Manage scheduled jobs
+  crumb research run [--spec <file>] [--background] | status | stop | log
+                                Run an unattended experiment loop
   crumb --version, -V           Print the version
   crumb --help, -h              Print this help
 
@@ -279,6 +375,15 @@ exec options:
   --resume <session-id>         Continue a saved session
   --model <provider>/<model>    Use a configured model for this turn
   --approvals always-ask|sensitive-only|full-access
+  --max-steps <n>               Stop the turn after at most n model steps
+  --max-seconds <n>             Stop the turn after n seconds, keeping its text
+  --max-output-tokens <n>       Stop the turn after n output tokens, keeping its text
+  --input-format stream-json    Answer approvals and questions on stdin (with --stream-json)
+  --approval-timeout <secs>     Deny an unanswered approval after secs (default 300)
+  --state-dir <dir>             Hosted mode: keep state in the workspace and dir only
+  --allow-unconfined            Hosted mode: run commands even without an OS sandbox
+  --trust-workspace-config      Hosted mode: run hooks, MCP servers and other workspace commands
+  --allow-remote-mcp            Hosted mode: keep the workspace's remote MCP servers
 
 Project settings live in .crumb/agent.json; Crumb also follows AGENTS.md.
 Docs and issues: https://github.com/elixpo/crumb.elixpo
@@ -336,14 +441,21 @@ fn parse_acp_command(arguments: &[std::ffi::OsString]) -> Result<Option<AcpComma
 /// The usage line for each command word that takes a fixed set of actions.
 const COMMAND_USAGE: &[(&str, &str)] = &[
     ("--resume", "usage: crumb --resume <session-id>"),
+    ("--teleport", session_teleport::TELEPORT_USAGE),
     ("auth", "usage: crumb auth login|status|logout"),
+    ("chat", chat_elixpo::USAGE),
     (
         "completions",
         "usage: crumb completions <bash|zsh|fish|powershell>",
     ),
+    ("discord", discord::command::USAGE),
     ("jobs", "usage: crumb jobs list|tick|run <id>"),
     ("mcp", mcp_command::USAGE),
+    ("memory", memory_command::USAGE),
+    ("provider", local_models::USAGE),
+    ("research", research::USAGE),
     ("review", "usage: crumb review export <id|all>"),
+    ("session", session_file::USAGE),
 ];
 
 /// Explains a command line `crumb` could not run: a known command with a
@@ -360,6 +472,52 @@ fn command_line_error(arguments: &[std::ffi::OsString]) -> String {
     }
 }
 
+/// `crumb jobs list|tick|run <id>`; `false` when the command is something else.
+fn run_jobs_command(arguments: &[std::ffi::OsString]) -> Result<bool> {
+    if let [group, action, id] = arguments
+        && group == "jobs"
+        && action == "run"
+    {
+        let id = id.to_str().context("job identifier must be UTF-8")?;
+        run_job_worker(&current_process_dir()?, id, &mut io::stdout().lock())?;
+        return Ok(true);
+    }
+    if matches!(arguments, [group, action] if group == "jobs" && action == "tick") {
+        launch_due_jobs(&current_process_dir()?, &mut io::stdout().lock())?;
+        return Ok(true);
+    }
+    if matches!(arguments, [group, action] if group == "jobs" && action == "list") {
+        serde_json::to_writer(
+            &mut io::stdout().lock(),
+            &JobStore::new(current_process_dir()?).list()?,
+        )?;
+        writeln!(io::stdout().lock())?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Runs the commands that serve a protocol on standard input and output:
+/// `crumb acp`, `crumb mcp serve` and `crumb memory serve`. Returns `false`
+/// for any other command line.
+fn run_server_command(arguments: &[OsString]) -> Result<bool> {
+    if let Some(command) = parse_acp_command(arguments)? {
+        // Routed Discord mentions (`discord.receive`); returns at once.
+        discord_relay::shell::start_user_role("acp", false);
+        acp::serve(command.approvals)?;
+        return Ok(true);
+    }
+    if matches!(arguments, [group, action] if group == "mcp" && action == "serve") {
+        serve_mcp()?;
+        return Ok(true);
+    }
+    if let Some(command) = memory_serve::parse(arguments)? {
+        memory_serve::run(&command, &current_process_dir()?)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 fn run_command_line_action() -> Result<bool> {
     let arguments = std::env::args_os().skip(1).collect::<Vec<_>>();
     if is_version_request(&arguments) {
@@ -374,16 +532,13 @@ fn run_command_line_action() -> Result<bool> {
         run_exec_command(&exec)?;
         return Ok(true);
     }
-    if let Some(command) = parse_acp_command(&arguments)? {
-        acp::serve(command.approvals)?;
+    if run_server_command(&arguments)? {
         return Ok(true);
     }
-    if matches!(arguments.as_slice(), [group, action] if group == "mcp" && action == "serve") {
-        serve_mcp()?;
+    if run_group_command(&arguments)? {
         return Ok(true);
     }
-    if let Some(command) = mcp_command::parse(&arguments)? {
-        mcp_command::run(command, &current_process_dir()?, &mut io::stdout().lock())?;
+    if run_memory_cli_command(&arguments)? {
         return Ok(true);
     }
     if let [group, shell] = arguments.as_slice()
@@ -393,24 +548,38 @@ fn run_command_line_action() -> Result<bool> {
         write_completion(CompletionShell::parse(shell)?, &mut io::stdout().lock())?;
         return Ok(true);
     }
-    if let [group, action, id] = arguments.as_slice()
-        && group == "jobs"
-        && action == "run"
-    {
-        let id = id.to_str().context("job identifier must be UTF-8")?;
-        run_job_worker(&current_process_dir()?, id, &mut io::stdout().lock())?;
+    if run_jobs_command(&arguments)? {
         return Ok(true);
     }
-    if matches!(arguments.as_slice(), [group, action] if group == "jobs" && action == "tick") {
-        launch_due_jobs(&current_process_dir()?, &mut io::stdout().lock())?;
+    // Before session_file::parse, which rejects every other `session` action.
+    if let Some(command) = rewind::api::parse(&arguments)? {
+        rewind::api::run(&command, &current_process_dir()?, &mut io::stdout().lock())?;
         return Ok(true);
     }
-    if matches!(arguments.as_slice(), [group, action] if group == "jobs" && action == "list") {
-        serde_json::to_writer(
+    if let Some(command) = session_file::parse(&arguments)? {
+        session_file::run(command, &current_process_dir()?, &mut io::stdout().lock())?;
+        return Ok(true);
+    }
+    if let Some(command) = chat_elixpo::parse(&arguments)? {
+        chat_elixpo::run(&command, &mut io::stdout().lock())?;
+        return Ok(true);
+    }
+    if let Some(command) = local_models::parse(&arguments)? {
+        let mut input = io::stdin().lock();
+        local_models::run(
+            &command,
+            &current_process_dir()?,
+            &mut input,
             &mut io::stdout().lock(),
-            &JobStore::new(current_process_dir()?).list()?,
         )?;
-        writeln!(io::stdout().lock())?;
+        return Ok(true);
+    }
+    if let Some(command) = research::parse(&arguments)? {
+        research::run(&command, &current_process_dir()?, &mut io::stdout().lock())?;
+        return Ok(true);
+    }
+    if let Some(command) = connectors_command::parse(&arguments)? {
+        connectors_command::run(command, &mut io::stdout().lock())?;
         return Ok(true);
     }
     if let [group, action, id] = arguments.as_slice()
@@ -421,32 +590,7 @@ fn run_command_line_action() -> Result<bool> {
         export_reviews(&current_process_dir()?, id, &mut io::stdout().lock())?;
         return Ok(true);
     }
-    if arguments.first().is_some_and(|group| group == "skill") {
-        let arguments = arguments
-            .iter()
-            .skip(1)
-            .map(|argument| {
-                argument
-                    .to_str()
-                    .context("skill arguments must be valid UTF-8")
-            })
-            .collect::<Result<Vec<_>>>()?;
-        if arguments.first().is_some_and(|action| *action == "run") {
-            let (selector, request) = parse_cli_skill_run(&arguments)?;
-            run_skill_job(
-                &current_process_dir()?,
-                selector,
-                &request,
-                &mut io::stdout().lock(),
-            )?;
-            return Ok(true);
-        }
-        let command = if arguments.is_empty() {
-            "/skill".to_owned()
-        } else {
-            format!("/skill {}", arguments.join(" "))
-        };
-        handle_skill_command(&command, &current_process_dir()?, &mut io::stdout().lock())?;
+    if run_skill_cli_command(&arguments)? {
         return Ok(true);
     }
     let action = match arguments.as_slice() {
@@ -460,6 +604,66 @@ fn run_command_line_action() -> Result<bool> {
     };
     handle_auth(action, &mut io::stdout().lock())?;
     Ok(true)
+}
+
+/// `crumb memory import`, `migrate` and `export`; `false` when the command
+/// is something else. `crumb memory serve` is a server command.
+fn run_memory_cli_command(arguments: &[OsString]) -> Result<bool> {
+    if memory_import::run_cli(arguments)? || memory_migration::run_cli(arguments)? {
+        return Ok(true);
+    }
+    let Some(command) = memory_command::parse(arguments)? else {
+        return Ok(false);
+    };
+    memory_command::run(command, &current_process_dir()?, &mut io::stdout().lock())?;
+    Ok(true)
+}
+
+/// `crumb skill ...`; `false` when the command is something else.
+fn run_skill_cli_command(arguments: &[OsString]) -> Result<bool> {
+    if arguments.first().is_none_or(|group| group != "skill") {
+        return Ok(false);
+    }
+    let arguments = arguments
+        .iter()
+        .skip(1)
+        .map(|argument| {
+            argument
+                .to_str()
+                .context("skill arguments must be valid UTF-8")
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if arguments.first().is_some_and(|action| *action == "run") {
+        let (selector, request) = parse_cli_skill_run(&arguments)?;
+        run_skill_job(
+            &current_process_dir()?,
+            selector,
+            &request,
+            &mut io::stdout().lock(),
+        )?;
+        return Ok(true);
+    }
+    let command = if arguments.is_empty() {
+        "/skill".to_owned()
+    } else {
+        format!("/skill {}", arguments.join(" "))
+    };
+    handle_skill_command(&command, &current_process_dir()?, &mut io::stdout().lock())?;
+    Ok(true)
+}
+
+/// Runs `crumb mcp …` (other than `serve`) and `crumb discord …`; `false`
+/// for anything else.
+fn run_group_command(arguments: &[OsString]) -> Result<bool> {
+    if let Some(command) = mcp_command::parse(arguments)? {
+        mcp_command::run(command, &current_process_dir()?, &mut io::stdout().lock())?;
+        return Ok(true);
+    }
+    if let Some(command) = discord::command::parse(arguments)? {
+        discord::command::run(command, &mut io::stdout().lock())?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 /// How `crumb exec` reports its turn.
@@ -476,7 +680,11 @@ enum ExecOutput {
 
 const EXEC_USAGE: &str = "usage: crumb exec [--json | --stream-json] [--resume <session-id>] \
                           [--model <provider>/<model>] \
-                          [--approvals always-ask|sensitive-only|full-access] [--] <request>";
+                          [--approvals always-ask|sensitive-only|full-access] \
+                          [--max-steps <n>] [--max-seconds <n>] [--max-output-tokens <n>] \
+                          [--input-format stream-json] [--approval-timeout <secs>] \
+                          [--state-dir <dir>] [--allow-unconfined] \
+                          [--trust-workspace-config] [--allow-remote-mcp] [--] <request>";
 
 /// Environment variables that point `crumb exec` at an OpenAI-compatible
 /// endpoint for one turn, as harness runners do with a local relay. The key
@@ -497,6 +705,10 @@ struct ExecRequest {
     model: Option<(String, String)>,
     /// The approval mode for this turn, set by whoever launches Crumb.
     approvals: Option<ApprovalMode>,
+    /// Lower the step limit for this turn, as CI runs do to bound cost.
+    max_steps: Option<u32>,
+    /// stdin input, time and output limits, and hosted mode.
+    hosting: exec_hosted::ExecHosting,
     request: String,
 }
 
@@ -515,10 +727,15 @@ fn parse_exec_request(arguments: &[OsString]) -> Result<Option<ExecCommand>> {
     if command != "exec" {
         return Ok(None);
     }
-    let mut output = ExecOutput::Text;
-    let mut resume = None;
-    let mut model = None;
-    let mut approvals = None;
+    let mut exec = ExecRequest {
+        output: ExecOutput::Text,
+        resume: None,
+        model: None,
+        approvals: None,
+        max_steps: None,
+        hosting: exec_hosted::ExecHosting::default(),
+        request: String::new(),
+    };
     let mut rest = arguments[1..].iter();
     let mut request = Vec::new();
     while let Some(argument) = rest.next() {
@@ -527,36 +744,21 @@ fn parse_exec_request(arguments: &[OsString]) -> Result<Option<ExecCommand>> {
             .context("exec request arguments must be UTF-8")?;
         // `--option=value` is the same as `--option value`.
         let (argument, inline_value) = match argument.split_once('=') {
-            Some((option @ ("--resume" | "--model" | "--approvals"), value)) => {
-                (option, Some(value))
-            }
+            Some((option, value)) if exec_option_takes_value(option) => (option, Some(value)),
             _ => (argument, None),
         };
         match argument {
             "--help" | "-h" if inline_value.is_none() => return Ok(Some(ExecCommand::Help)),
-            "--json" => output = ExecOutput::Json,
-            "--stream-json" => output = ExecOutput::StreamJson,
-            "--resume" | "--model" | "--approvals" => {
+            "--json" => exec.output = ExecOutput::Json,
+            "--stream-json" => exec.output = ExecOutput::StreamJson,
+            switch if exec.hosting.set_switch(switch) => {}
+            option if exec_option_takes_value(option) => {
                 let value = inline_value
                     .or_else(|| rest.next().and_then(|value| value.to_str()))
                     .map(str::trim)
                     .filter(|value| !value.is_empty())
                     .with_context(|| format!("{argument} requires a value; {EXEC_USAGE}"))?;
-                if argument == "--resume" {
-                    resume = Some(value.to_owned());
-                } else if argument == "--approvals" {
-                    approvals = Some(parse_approval_flag(value).with_context(|| {
-                        format!("unknown approval mode `{value}`; {EXEC_USAGE}")
-                    })?);
-                } else {
-                    let (provider, name) = value
-                        .split_once('/')
-                        .filter(|(provider, name)| !provider.is_empty() && !name.is_empty())
-                        .with_context(|| {
-                            format!("--model expects <provider>/<model>; {EXEC_USAGE}")
-                        })?;
-                    model = Some((provider.to_owned(), name.to_owned()));
-                }
+                set_exec_option(&mut exec, option, value)?;
             }
             // `--` ends the options and is not part of the request.
             "--" => {
@@ -570,28 +772,65 @@ fn parse_exec_request(arguments: &[OsString]) -> Result<Option<ExecCommand>> {
             }
         }
     }
-    let request = request
+    exec.request = request
         .into_iter()
         .collect::<Option<Vec<_>>>()
         .context("exec request arguments must be UTF-8")?
         .join(" ");
-    if request.trim().is_empty() {
+    if exec.request.trim().is_empty() {
         bail!(EXEC_USAGE);
     }
-    Ok(Some(ExecCommand::Run(ExecRequest {
-        output,
-        resume,
-        model,
-        approvals,
-        request,
-    })))
+    exec.hosting.validate(exec.output)?;
+    Ok(Some(ExecCommand::Run(exec)))
+}
+
+/// Whether a `crumb exec` option takes a value.
+fn exec_option_takes_value(option: &str) -> bool {
+    matches!(
+        option,
+        "--resume" | "--model" | "--approvals" | "--max-steps"
+    ) || exec_hosted::VALUE_OPTIONS.contains(&option)
+}
+
+/// Applies one `crumb exec` option that takes a value.
+fn set_exec_option(exec: &mut ExecRequest, option: &str, value: &str) -> Result<()> {
+    match option {
+        "--resume" => exec.resume = Some(value.to_owned()),
+        "--approvals" => {
+            exec.approvals = Some(
+                parse_approval_flag(value)
+                    .with_context(|| format!("unknown approval mode `{value}`; {EXEC_USAGE}"))?,
+            );
+        }
+        "--max-steps" => {
+            exec.max_steps = Some(
+                value
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|steps| *steps > 0)
+                    .with_context(|| {
+                        format!("--max-steps expects a positive number; {EXEC_USAGE}")
+                    })?,
+            );
+        }
+        "--model" => {
+            let (provider, name) = value
+                .split_once('/')
+                .filter(|(provider, name)| !provider.is_empty() && !name.is_empty())
+                .with_context(|| format!("--model expects <provider>/<model>; {EXEC_USAGE}"))?;
+            exec.model = Some((provider.to_owned(), name.to_owned()));
+        }
+        _ => exec.hosting.set(option, value)?,
+    }
+    Ok(())
 }
 
 fn run_exec_command(command: &ExecCommand) -> Result<()> {
     match command {
         ExecCommand::Help => writeln!(io::stdout().lock(), "{EXEC_USAGE}")?,
         ExecCommand::Run(exec) => {
-            run_agent_exec(&current_process_dir()?, exec, &mut io::stdout().lock())?;
+            // Unlocked: a driven turn's worker may print a notification.
+            run_agent_exec(&current_process_dir()?, exec, &mut io::stdout())?;
         }
     }
     Ok(())
@@ -604,34 +843,59 @@ fn exec_runtime(cwd: &Path) -> Result<AgentRuntime> {
         .load_or_create()
         .context("Crumb instance identity could not be initialized")?;
     let mut runtime = AgentRuntime::new()?;
-    if let (Ok(workspace), Ok(bus_root)) = (instance_workspace(cwd), local_a2a_bus_root()) {
+    // A hosted run has no peers on its machine.
+    if !hosted::active()
+        && let (Ok(workspace), Ok(bus_root)) = (instance_workspace(cwd), local_a2a_bus_root())
+    {
         let _ = runtime.initialize_peer_runtime(&workspace, &bus_root);
     }
     Ok(runtime)
 }
 
 fn run_agent_exec(cwd: &Path, exec: &ExecRequest, writer: &mut dyn Write) -> Result<()> {
-    let output = exec.output;
-    let request = exec.request.as_str();
-    let mut config = read_agent_config(cwd)?;
-    apply_exec_overrides(&mut config, exec, &|name| std::env::var(name).ok())?;
-    if selected_text_route(&config).is_some_and(|route| route.provider == "pollinations")
-        && let Some(message) = pollinations_access_message(&ensure_pollinations(&config))
-    {
-        bail!("{message}");
-    }
-    let mut runtime = exec_runtime(cwd)?;
-    if let Some(session) = &exec.resume {
-        runtime
-            .resume(cwd, session)
-            .with_context(|| format!("session `{session}` could not be resumed"))?;
-    }
+    report_exec_turn(exec.output, writer, |cancellation, progress, writer| {
+        run_exec_turn(cwd, exec, cancellation, progress, writer)
+    })
+}
+
+/// Runs one `crumb exec` turn and reports it in `output`'s form. With
+/// `--stream-json`, `result` is always the last line: after an answer, a
+/// failure, or a stop.
+fn report_exec_turn(
+    output: ExecOutput,
+    writer: &mut dyn Write,
+    turn: impl FnOnce(
+        &CancellationToken,
+        &mut ExecProgress,
+        &mut dyn Write,
+    ) -> Result<crumb_harness_dsh::RunResult>,
+) -> Result<()> {
     let cancellation = CancellationToken::default();
     let mut progress = ExecProgress::new(output);
-    let result =
-        runtime.run_local_job_with_events(request, &config, cwd, &cancellation, |event| {
-            progress.handle(&event, writer).map_err(Into::into)
-        })?;
+    let result = match turn(&cancellation, &mut progress, &mut *writer) {
+        Ok(result) => result,
+        // A turn stopped at --max-seconds or --max-output-tokens keeps its
+        // text so far and still succeeds.
+        Err(_) if progress.tally.limit_reached => {
+            return exec_hosted::report_limit(output, &mut progress, writer);
+        }
+        Err(error) => {
+            if output == ExecOutput::StreamJson {
+                let outcome = if cancellation.is_cancelled() {
+                    ExecOutcome::Cancelled
+                } else {
+                    ExecOutcome::Failed
+                };
+                // The stream always ends with `result`; a closed stdout must
+                // not hide the turn's own error.
+                let _ = write_stream_event(
+                    writer,
+                    &exec_failure_result(progress.session_id.as_deref(), outcome, &error),
+                );
+            }
+            return Err(error);
+        }
+    };
     let response = crumb_ui::visible_agent_text(&result.final_response);
     if progress.streamed {
         progress.end_line(writer)?;
@@ -641,6 +905,7 @@ fn run_agent_exec(cwd: &Path, exec: &ExecRequest, writer: &mut dyn Write) -> Res
         "session_id": result.session_id,
         "response": response,
         "finish_reason": result.finish_reason,
+        "outcome": ExecOutcome::finished(result.finish_reason.as_deref()).as_str(),
         "usage": {
             "input_tokens": result.input_tokens,
             "cached_input_tokens": result.cached_input_tokens,
@@ -660,6 +925,155 @@ fn run_agent_exec(cwd: &Path, exec: &ExecRequest, writer: &mut dyn Write) -> Res
         }
     }
     Ok(())
+}
+
+/// Runs one `crumb exec` turn. With `--stream-json` the session is created
+/// first, so `started` can name it before any other event.
+fn run_exec_turn(
+    cwd: &Path,
+    exec: &ExecRequest,
+    cancellation: &CancellationToken,
+    progress: &mut ExecProgress,
+    writer: &mut dyn Write,
+) -> Result<crumb_harness_dsh::RunResult> {
+    let request = exec.request.as_str();
+    let env = |name: &str| std::env::var(name).ok();
+    if let Some(dir) = hosted::requested_state_dir(exec.hosting.state_dir.as_deref(), &env) {
+        hosted::activate(&dir)?;
+    }
+    let mut config = read_agent_config(cwd)?;
+    apply_exec_overrides(&mut config, exec, &env)?;
+    let notices = if hosted::active() {
+        hosted_exec_config(&mut config, exec, cwd, &env)?
+    } else {
+        Vec::new()
+    };
+    if selected_text_route(&config).is_some_and(|route| route.provider == "pollinations")
+        && let Some(message) = pollinations_access_message(&ensure_pollinations(&config))
+    {
+        bail!("{message}");
+    }
+    let mut runtime = exec_runtime(cwd)?;
+    if let Some(session) = &exec.resume {
+        runtime
+            .resume(cwd, session)
+            .with_context(|| format!("session `{session}` could not be resumed"))?;
+    }
+    let checkpoint_after = rewind::api::latest_turn(cwd, exec.resume.as_deref());
+    let sandbox = hosted::apply_sandbox_rule(&config.permissions, exec.hosting.allow_unconfined);
+    if progress.stream_json {
+        let identity = runtime.prepare_turn_identity(cwd, &config, request)?;
+        progress.start(&identity, writer)?;
+        write_stream_event(writer, &sandbox)?;
+        for notice in &notices {
+            write_stream_event(writer, notice)?;
+        }
+    }
+    if exec.hosting.needs_driver() {
+        return exec_hosted::run_driven_turn(
+            runtime,
+            exec,
+            config,
+            cwd,
+            cancellation,
+            progress,
+            writer,
+        );
+    }
+    let result = runtime.run_local_job_with_events(request, &config, cwd, cancellation, |event| {
+        progress.handle(&event, writer).map_err(Into::into)
+    });
+    if progress.session_id.is_none() {
+        progress.session_id = runtime.active_session_id().map(str::to_owned);
+    }
+    // `checkpoint` comes right before `result` (written by report_exec_turn).
+    if progress.stream_json
+        && let Ok(result) = &result
+    {
+        write_checkpoint_event(writer, cwd, &result.session_id, checkpoint_after)?;
+    }
+    result
+}
+
+/// Applies hosted mode's limits to a turn's config: the launcher's approval
+/// mode, no commands and no providers from the workspace's config unless it
+/// is trusted. Returns the `notice` events that say what was dropped.
+fn hosted_exec_config(
+    config: &mut AgentConfig,
+    exec: &ExecRequest,
+    cwd: &Path,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<Vec<serde_json::Value>> {
+    let trust = exec.hosting.workspace_trust;
+    hosted::harden_permissions(config, exec.approvals);
+    let commands = hosted::drop_workspace_commands(config, trust);
+    let launcher_endpoint = env(EXEC_BASE_URL_ENV).is_some_and(|url| !url.trim().is_empty());
+    let from_workspace = agent_config_location(cwd).0.is_file();
+    let providers =
+        hosted::drop_workspace_providers(config, trust, launcher_endpoint, from_workspace)?;
+    Ok([
+        hosted::ignored_notice(hosted::COMMANDS_IGNORED, &commands),
+        hosted::ignored_notice(hosted::PROVIDERS_IGNORED, &providers),
+    ]
+    .into_iter()
+    .flatten()
+    .collect())
+}
+
+/// How a `crumb exec` turn ended, reported as `outcome` in its result.
+/// `finish_reason` keeps its older `stop`/`limit` values alongside.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ExecOutcome {
+    Completed,
+    Cancelled,
+    Limit,
+    Failed,
+}
+
+impl ExecOutcome {
+    /// The outcome of a turn that returned normally.
+    fn finished(finish_reason: Option<&str>) -> Self {
+        if finish_reason == Some("limit") {
+            Self::Limit
+        } else {
+            Self::Completed
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Cancelled => "cancelled",
+            Self::Limit => "limit",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// The `result` line for a turn that did not return normally. It has the
+/// same fields as a successful one, plus a short redacted `error`.
+fn exec_failure_result(
+    session_id: Option<&str>,
+    outcome: ExecOutcome,
+    error: &anyhow::Error,
+) -> serde_json::Value {
+    let mut result = serde_json::json!({
+        "type": "result",
+        "session_id": session_id,
+        "response": "",
+        "finish_reason": null,
+        "outcome": outcome.as_str(),
+        "usage": {
+            "input_tokens": 0,
+            "cached_input_tokens": 0,
+            "output_tokens": 0,
+            "context_tokens": 0,
+        }
+    });
+    if let Some(message) = stream_safe_text(&format!("{error:#}"), MAX_STREAM_DETAIL_CHARS) {
+        result["error"] = serde_json::Value::from(message);
+    }
+    result
 }
 
 /// Applies a `crumb exec` turn's overrides to an in-memory copy of the
@@ -713,8 +1127,36 @@ fn apply_exec_overrides(
     if let Some(mode) = exec.approvals {
         config.permissions.mode = mode;
     }
+    if let Some(steps) = exec.max_steps {
+        config.limits.max_steps = steps;
+    }
+    if let Some(tokens) = exec.hosting.max_output_tokens {
+        exec_hosted::cap_output_tokens(config, tokens);
+    }
     Ok(())
 }
+
+/// The `checkpoint` line of `crumb exec --stream-json`, written before
+/// `result` when the turn changed files with Crumb's write tools:
+/// `{"type":"checkpoint","id":"t-00000003","turn":3,"files":["src/a.rs"]}`.
+/// `after` is the session's newest turn before this one.
+fn write_checkpoint_event(
+    writer: &mut dyn Write,
+    cwd: &Path,
+    session: &str,
+    after: u64,
+) -> io::Result<()> {
+    match rewind::api::checkpoint_event(cwd, session, after) {
+        Some(event) => write_stream_event(writer, &event),
+        None => Ok(()),
+    }
+}
+
+/// The `--stream-json` event set's version, sent in `started`. Added fields
+/// and events keep it; only an incompatible change raises it.
+const STREAM_JSON_PROTOCOL: u32 = 1;
+/// The longest `detail` or `error` text an event carries, in characters.
+const MAX_STREAM_DETAIL_CHARS: usize = 240;
 
 /// One line of `crumb exec --stream-json`.
 fn write_stream_event(writer: &mut dyn Write, event: &serde_json::Value) -> io::Result<()> {
@@ -745,17 +1187,34 @@ fn stream_event(event: &HarnessActivity) -> serde_json::Value {
             "output_tokens": output_tokens,
         }),
         HarnessActivity::Status { state } => json!({"type": "status", "state": state}),
-        HarnessActivity::ToolStarted { name, detail } => {
-            json!({"type": "tool_started", "name": name, "detail": detail})
-        }
+        HarnessActivity::ToolStarted { name, detail, id } => with_id(
+            json!({"type": "tool_started", "name": name, "detail": detail}),
+            id.as_deref(),
+        ),
         HarnessActivity::ApprovalRequired { name } => {
             json!({"type": "approval_required", "name": name})
         }
-        HarnessActivity::ToolOutput { name, bytes, .. } => {
-            json!({"type": "tool_output", "name": name, "bytes": bytes})
-        }
-        HarnessActivity::ToolFinished { name, success } => {
-            json!({"type": "tool_finished", "name": name, "success": success})
+        HarnessActivity::ToolOutput {
+            name, bytes, id, ..
+        } => with_id(
+            json!({"type": "tool_output", "name": name, "bytes": bytes}),
+            id.as_deref(),
+        ),
+        HarnessActivity::ToolFinished {
+            name,
+            success,
+            id,
+            detail,
+            ..
+        } => {
+            let mut event = json!({"type": "tool_finished", "name": name, "success": success});
+            if let Some(detail) = detail
+                .as_deref()
+                .and_then(|detail| stream_safe_text(detail, MAX_STREAM_DETAIL_CHARS))
+            {
+                event["detail"] = serde_json::Value::from(detail);
+            }
+            with_id(event, id.as_deref())
         }
         HarnessActivity::FileChanged {
             path,
@@ -770,8 +1229,99 @@ fn stream_event(event: &HarnessActivity) -> serde_json::Value {
         HarnessActivity::Completed { reason } => json!({"type": "completed", "reason": reason}),
         HarnessActivity::Failed { reason } => json!({"type": "failed", "reason": reason}),
         HarnessActivity::Cancelled => json!({"type": "cancelled"}),
-        HarnessActivity::Progress { label } => json!({"type": "progress", "label": label}),
+        HarnessActivity::Progress { label, id } => {
+            with_id(json!({"type": "progress", "label": label}), id.as_deref())
+        }
     }
+}
+
+/// Adds a tool call's `id` to an event when the harness reported one.
+fn with_id(mut event: serde_json::Value, id: Option<&str>) -> serde_json::Value {
+    if let Some(id) = id {
+        event["id"] = serde_json::Value::from(id);
+    }
+    event
+}
+
+/// Text safe for the event stream: one line, at most `limit` characters,
+/// and left out entirely when the secret scanner flags any of it.
+fn stream_safe_text(text: &str, limit: usize) -> Option<String> {
+    let (redacted, removed) = redact_sensitive_text(text);
+    if removed > 0 {
+        return None;
+    }
+    let line = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.is_empty() {
+        return None;
+    }
+    if line.chars().count() <= limit {
+        return Some(line);
+    }
+    let mut bounded: String = line.chars().take(limit.saturating_sub(1)).collect();
+    bounded.push('…');
+    Some(bounded)
+}
+
+/// The `sources` event a web tool's finish is preceded by. A source whose
+/// title or URL the secret scanner flags is left out.
+fn sources_event(id: &str, sources: &[ActivitySource]) -> Option<serde_json::Value> {
+    let sources: Vec<serde_json::Value> = sources
+        .iter()
+        .filter_map(|source| {
+            let url = stream_safe_text(&source.url, usize::MAX)?;
+            let title = stream_safe_text(&source.title, MAX_STREAM_DETAIL_CHARS)?;
+            Some(serde_json::json!({"title": title, "url": url}))
+        })
+        .collect();
+    (!sources.is_empty())
+        .then(|| serde_json::json!({"type": "sources", "id": id, "sources": sources}))
+}
+
+/// What kind of shown file a written path is, by its extension: an
+/// `artifact` for a page or drawing, an `asset` for media.
+fn file_output_kind(path: &str) -> Option<FileOutput> {
+    let extension = Path::new(path).extension()?.to_str()?.to_ascii_lowercase();
+    let (kind, mime) = match extension.as_str() {
+        "html" | "htm" => return Some(FileOutput::Artifact("html")),
+        "svg" => return Some(FileOutput::Artifact("svg")),
+        "png" => ("image", "image/png"),
+        "jpg" | "jpeg" => ("image", "image/jpeg"),
+        "gif" => ("image", "image/gif"),
+        "webp" => ("image", "image/webp"),
+        "avif" => ("image", "image/avif"),
+        "mp4" => ("video", "video/mp4"),
+        "webm" => ("video", "video/webm"),
+        "mov" => ("video", "video/quicktime"),
+        "mp3" => ("audio", "audio/mpeg"),
+        "wav" => ("audio", "audio/wav"),
+        "ogg" => ("audio", "audio/ogg"),
+        "flac" => ("audio", "audio/flac"),
+        "m4a" => ("audio", "audio/mp4"),
+        "pdf" => ("file", "application/pdf"),
+        _ => return None,
+    };
+    Some(FileOutput::Asset { kind, mime })
+}
+
+/// A written file a client may show, from [`file_output_kind`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FileOutput {
+    /// `html` or `svg`.
+    Artifact(&'static str),
+    /// `image`, `video`, `audio` or `file`, with its MIME type.
+    Asset {
+        kind: &'static str,
+        mime: &'static str,
+    },
+}
+
+/// A workspace-relative path with no `..`, as file events must carry.
+fn workspace_relative(path: &str) -> bool {
+    let path = Path::new(path);
+    path.is_relative()
+        && path
+            .components()
+            .all(|component| matches!(component, std::path::Component::Normal(_)))
 }
 
 /// Live progress for `crumb exec`. Model text streams to stdout only when it
@@ -783,6 +1333,13 @@ struct ExecProgress {
     targets: ExecTargets,
     streamed: bool,
     mid_line: bool,
+    /// The turn's session, once known: set when `started` is written, and
+    /// repeated by `result` after a failure.
+    session_id: Option<String>,
+    /// How often each artifact path has been written this turn.
+    artifact_versions: BTreeMap<String, u32>,
+    /// The answer so far and the turn's token use, for the limit flags.
+    tally: exec_hosted::TurnTally,
 }
 
 /// Where `crumb exec` may show live output.
@@ -803,12 +1360,87 @@ impl ExecProgress {
             },
             streamed: false,
             mid_line: false,
+            session_id: None,
+            artifact_versions: BTreeMap::new(),
+            tally: exec_hosted::TurnTally::default(),
         }
     }
 
+    /// Writes `started` with the session and model, before any other event.
+    fn start(&mut self, identity: &TurnIdentity, writer: &mut dyn Write) -> io::Result<()> {
+        self.session_id = Some(identity.session_id.clone());
+        write_stream_event(
+            writer,
+            &serde_json::json!({
+                "type": "started",
+                "session_id": identity.session_id,
+                "model": identity.model,
+                "protocol": STREAM_JSON_PROTOCOL,
+            }),
+        )
+    }
+
+    /// Writes one activity as `--stream-json` lines: `sources` before a web
+    /// tool's `tool_finished`, and `artifact` or `asset` after a
+    /// `file_changed` for a page or media file.
+    fn write_stream(&mut self, event: &HarnessActivity, writer: &mut dyn Write) -> io::Result<()> {
+        match event {
+            // `started` was written with the session before the turn ran.
+            HarnessActivity::RequestAccepted if self.session_id.is_some() => return Ok(()),
+            HarnessActivity::ToolFinished {
+                id: Some(id),
+                sources,
+                ..
+            } => {
+                if let Some(line) = sources_event(id, sources) {
+                    write_stream_event(writer, &line)?;
+                }
+            }
+            _ => {}
+        }
+        write_stream_event(writer, &stream_event(event))?;
+        if let HarnessActivity::FileChanged { path, .. } = event
+            && let Some(line) = self.file_output_event(path)
+        {
+            write_stream_event(writer, &line)?;
+        }
+        Ok(())
+    }
+
+    /// The `artifact` or `asset` event for a file the agent wrote.
+    fn file_output_event(&mut self, path: &str) -> Option<serde_json::Value> {
+        if !workspace_relative(path) {
+            return None;
+        }
+        Some(match file_output_kind(path)? {
+            FileOutput::Artifact(kind) => {
+                let version = self.artifact_versions.entry(path.to_owned()).or_insert(0);
+                *version += 1;
+                let title = Path::new(path)
+                    .file_name()
+                    .and_then(std::ffi::OsStr::to_str)
+                    .unwrap_or(path);
+                serde_json::json!({
+                    "type": "artifact",
+                    "path": path,
+                    "title": title,
+                    "kind": kind,
+                    "version": *version,
+                })
+            }
+            FileOutput::Asset { kind, mime } => serde_json::json!({
+                "type": "asset",
+                "path": path,
+                "mime": mime,
+                "kind": kind,
+            }),
+        })
+    }
+
     fn handle(&mut self, event: &HarnessActivity, writer: &mut dyn Write) -> io::Result<()> {
+        self.tally.track(event);
         if self.stream_json {
-            return write_stream_event(writer, &stream_event(event));
+            return self.write_stream(event, writer);
         }
         match event {
             HarnessActivity::ResponseDelta { text } if self.targets.stream_text => {
@@ -821,18 +1453,18 @@ impl ExecProgress {
                 self.end_line(writer)?;
                 writeln!(writer, "\nCorrected answer:\n{text}")?;
             }
-            HarnessActivity::ToolStarted { name, detail } if self.targets.show_steps => {
+            HarnessActivity::ToolStarted { name, detail, .. } if self.targets.show_steps => {
                 self.end_line(writer)?;
                 eprintln!("  → {}", visible_tool_activity(name, detail.as_deref()));
             }
-            HarnessActivity::ToolFinished { name, success } if self.targets.show_steps => {
+            HarnessActivity::ToolFinished { name, success, .. } if self.targets.show_steps => {
                 eprintln!("  {} {name}", if *success { "✓" } else { "✗" });
             }
             HarnessActivity::ResponseRevised if self.targets.show_steps => {
                 self.end_line(writer)?;
                 eprintln!("  ↻ revising the draft against the tool results");
             }
-            HarnessActivity::Progress { label } if self.targets.show_steps => {
+            HarnessActivity::Progress { label, .. } if self.targets.show_steps => {
                 eprintln!("  · {label}");
             }
             _ => {}
@@ -1272,9 +1904,12 @@ fn register_external_mcp_servers(
         .context("max_output_bytes exceeds this platform's address space")?;
     let startup_timeout = Duration::from_secs(config.limits.max_harness_initialize_seconds);
     let request_timeout = Duration::from_secs(config.limits.max_wall_time_seconds);
+    // A local server whose script changed during a turn waits for the user.
+    let (startable, held) =
+        unsandboxed_scripts::startable_mcp_servers(&config.mcp_servers, workspace);
     let mut diagnostics = register_stdio_servers(
         host,
-        &config.mcp_servers,
+        &startable,
         workspace,
         StdioMcpLimits {
             startup_timeout,
@@ -1284,6 +1919,7 @@ fn register_external_mcp_servers(
             max_tools: 256,
         },
     );
+    diagnostics.extend(held);
     diagnostics.extend(register_streamable_http_servers(
         host,
         &config.mcp_servers,
@@ -1312,6 +1948,8 @@ fn workspace_read_host(
         .map_err(|_| anyhow!("max_directory_entries exceeds this platform's address space"))?;
     let max_file_write_bytes = usize::try_from(config.limits.max_file_write_bytes)
         .map_err(|_| anyhow!("max_file_write_bytes exceeds this platform's address space"))?;
+    // Directories the user added with /add-dir get what the workspace gets.
+    let additional = add_dir::effective(config);
     let mut host = ToolHost::default();
     register_current_time_tool(&mut host)?;
     register_wait_tool(
@@ -1321,27 +1959,35 @@ fn workspace_read_host(
             ..WaitToolLimits::default()
         },
     )?;
-    register_workspace_read_tools(
+    register_workspace_read_tools_with_dirs(
         &mut host,
         workspace,
+        &additional,
         WorkspaceToolLimits {
             max_output_bytes,
             max_directory_entries,
         },
     )?;
-    register_workspace_write_tool(
+    register_workspace_write_tool_with_dirs(
         &mut host,
         workspace,
+        &additional,
         WorkspaceWriteLimits {
             max_file_bytes: max_file_write_bytes,
         },
+        crumb_tools::TurnCheckpoints::default(),
     )?;
     register_stack_detection_tool(
         &mut host,
         workspace,
         StackDetectionLimits { max_output_bytes },
     )?;
-    register_code_search_tool(&mut host, workspace, CodeSearchLimits { max_output_bytes })?;
+    register_code_search_tool_with_dirs(
+        &mut host,
+        workspace,
+        &additional,
+        CodeSearchLimits { max_output_bytes },
+    )?;
     register_disposable_tool(
         &mut host,
         workspace,
@@ -1350,7 +1996,10 @@ fn workspace_read_host(
     register_shell_tool_with_optimizer(
         &mut host,
         workspace,
-        shell_tool_config(config, max_output_bytes),
+        AgentShellConfig {
+            additional_directories: additional,
+            ..shell_tool_config(config, max_output_bytes)
+        },
         Arc::new(configured_optimization_pipeline(config)),
     )?;
     register_web_fetch_tool(
@@ -1367,6 +2016,16 @@ fn workspace_read_host(
     register_github_issue_tool(&mut host, github_limits)?;
     register_github_read_tool(&mut host, github_limits)?;
     crumb_tools::register_github_write_tool(&mut host, github_limits)?;
+    crumb_tools::register_discord_tools(
+        &mut host,
+        discord_api(),
+        Arc::new(discord::config::ProjectAllowlist::new(workspace)),
+        max_output_bytes,
+    )?;
+    // With a model on this machine, a turn makes no remote call of its own:
+    // Pollinations web search and Jev decisions stay off. Tools that reach
+    // the network (web_fetch, GitHub) still ask before they run.
+    let search_api_key = search_api_key.filter(|_| !local_models::text_route_is_local(config));
     let search_route = config
         .models
         .get(&Modality::WebSearch)
@@ -1386,6 +2045,33 @@ fn workspace_read_host(
         register_a2a_tools(&mut host, runtime)?;
     }
     Ok(host)
+}
+
+/// The Discord connection the agent tools use: the bot's REST client once
+/// a token is stored (`crumb discord login`), else unconfigured, so no
+/// Discord tool is offered. The client is kept for the process; logging out
+/// drops it at the next turn.
+fn discord_api() -> Arc<dyn crumb_tools::DiscordApi> {
+    static CACHED: std::sync::Mutex<Option<Arc<discord::bridge::RestBridge>>> =
+        std::sync::Mutex::new(None);
+    let mut cached = CACHED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if discord::store::credential_reference().is_none() {
+        *cached = None;
+        return Arc::new(crumb_tools::UnconfiguredDiscord);
+    }
+    if cached.is_none() {
+        *cached = discord::store::load_token()
+            .ok()
+            .flatten()
+            .and_then(|token| discord::bridge::RestBridge::new(token).ok())
+            .map(Arc::new);
+    }
+    match cached.as_ref() {
+        Some(bridge) => Arc::clone(bridge) as Arc<dyn crumb_tools::DiscordApi>,
+        None => Arc::new(crumb_tools::UnconfiguredDiscord),
+    }
 }
 
 fn disposable_tool_config(config: &AgentConfig, max_output_bytes: usize) -> DisposableToolConfig {
@@ -1417,9 +2103,13 @@ fn shell_tool_config(config: &AgentConfig, max_output_bytes: usize) -> AgentShel
         program: disposable.program,
         arguments: disposable.arguments,
         path: disposable.path,
-        command_rewriter: Some(PathBuf::from("rtk")),
+        // The rewriter keeps its own files in the home folder, which hosted
+        // mode never writes to.
+        command_rewriter: (!hosted::active()).then(|| PathBuf::from("rtk")),
         inherit_environment: config.permissions.mode == ApprovalMode::FullAccess,
         sandbox: sandbox_launcher(config),
+        additional_directories: Vec::new(),
+        network: crumb_tools::CommandNetwork::from_permissions(&config.permissions.network),
         max_output_bytes: disposable.max_output_bytes,
         timeout: Duration::from_secs(config.limits.max_shell_command_seconds),
     }
@@ -1428,10 +2118,16 @@ fn shell_tool_config(config: &AgentConfig, max_output_bytes: usize) -> AgentShel
 /// Crumb's own executable, used to start sandboxed agent commands. Linux uses
 /// Landlock and macOS uses Seatbelt (`sandbox-exec`); full access and
 /// `permissions.sandbox = false` run commands unconfined.
+///
+/// Also used for the checks after edits. While the sandbox is wanted, the
+/// toolchain cache folders and lock files it may write are created first.
 fn sandbox_launcher(config: &AgentConfig) -> Option<PathBuf> {
     let wanted = cfg!(any(target_os = "linux", target_os = "macos"))
         && config.permissions.sandbox
         && config.permissions.mode != ApprovalMode::FullAccess;
+    if wanted {
+        crumb_tools::prepare_toolchain_caches();
+    }
     wanted.then(std::env::current_exe).and_then(Result::ok)
 }
 
@@ -1463,6 +2159,7 @@ fn run_managed_repl(resume_session: Option<&str>) -> Result<ReplOutcome> {
     if interactive && !confirm_folder_trust(renderer, &initial_cwd, fullscreen)? {
         return Ok(ReplOutcome::Exit);
     }
+    config_guard::set_interactive(interactive);
     warn_if_instance_unavailable(&initial_cwd, &mut stdout.lock())?;
     let command_catalog = native_command_catalog(platform);
     let (mut session, mut agent_runtime) =
@@ -1578,7 +2275,12 @@ fn dispatch_repl_event(
     event: InputEvent,
     context: &mut InputContext<'_>,
 ) -> Result<Option<ReplOutcome>> {
-    match handle_repl_event(event, context) {
+    let result = handle_repl_event(event, context);
+    // Discord notices that arrived while the prompt was up.
+    discord::shell::write_pending_notices(context.renderer, context.writer)?;
+    // Relay consent questions and new drafts, between commands.
+    discord_relay::shell::prompt_pending(context.writer)?;
+    match result {
         Ok(outcome) => Ok(outcome),
         Err(error) => {
             writeln!(
@@ -1636,6 +2338,44 @@ fn handle_peer_reserved(command: &str, context: &mut InputContext<'_>) -> Result
     }
 }
 
+/// `command` is `name` alone or `name` followed by arguments.
+fn is_command(command: &str, name: &str) -> bool {
+    command
+        .strip_prefix(name)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+}
+
+/// Reserved commands that need nothing from the REPL beyond the input
+/// context, each owned by its own module. `/vim` and `/style` are per-user
+/// preferences kept in `~/.crumb/settings.json`.
+fn is_standalone_command(command: &str) -> bool {
+    command == "/terminal-setup"
+        || is_command(command, "/vim")
+        || is_command(command, "/style")
+        || copy_command::parse(command).is_some()
+        || export_command::parse(command).is_some()
+        || pr_comments::matches(command)
+        || add_dir::is_command(command)
+}
+
+fn run_standalone_command(command: &str, context: &mut InputContext<'_>) -> Result<()> {
+    if command == "/terminal-setup" {
+        terminal_setup::run(context.writer)
+    } else if is_command(command, "/vim") {
+        vim_mode::run_command(command, context.writer)
+    } else if is_command(command, "/style") {
+        output_styles::run_command(command, context.cwd, context.writer)
+    } else if export_command::parse(command).is_some() {
+        export_command::run(command, context)
+    } else if pr_comments::matches(command) {
+        pr_comments::run(command, context)
+    } else if add_dir::is_command(command) {
+        add_dir::run_command(command, context.cwd, context.writer)
+    } else {
+        copy_command::run(command, context)
+    }
+}
+
 fn handle_repl_event(
     event: InputEvent,
     context: &mut InputContext<'_>,
@@ -1658,47 +2398,34 @@ fn handle_repl_event(
         {
             init_command::run(&command, context).map(|()| None)
         }
-        InputEvent::BuiltIn(BuiltInCommand::Reserved(command)) if command == "/terminal-setup" => {
-            terminal_setup::run(context.writer)?;
-            Ok(None)
+        InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
+            if is_standalone_command(&command) =>
+        {
+            run_standalone_command(&command, context).map(|()| None)
         }
         InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
-            if command == "/vim" || command.starts_with("/vim ") =>
+            if running_panel::opens(&command, context.interactive) =>
         {
-            vim_mode::run_command(&command, context.writer)?;
-            Ok(None)
+            running_panel::run_command(context).map(|()| None)
         }
         InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
-            if command == "/agents" || command.starts_with("/agents ") =>
+            if panel_command(&command).is_some() =>
         {
-            if command == "/agents" && context.interactive {
-                show_agent_map_panel(context)?;
-            } else {
-                let text = agents_command_text(&command, context);
-                writeln!(context.writer, "{text}")?;
-            }
-            Ok(None)
+            run_panel_command(&command, context).map(|()| None)
         }
         InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
-            if command == "/compact" || command.starts_with("/compact ") =>
+            if clear_command::is_clear(&command) =>
         {
-            compaction::run_command(&command, context)?;
-            Ok(None)
+            clear_command::run(&command, context).map(|()| None)
         }
         InputEvent::BuiltIn(BuiltInCommand::Reserved(command)) if command == "/rewind" => {
             rewind::handle_rewind_command(context)?;
             Ok(None)
         }
         InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
-            if command == "/mcp" || command.starts_with("/mcp ") =>
+            if memory_review::handles(&command) =>
         {
-            mcp_panel::handle_command(&command, context)?;
-            Ok(None)
-        }
-        InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
-            if command == "/sessions" || command == "/sessions all" =>
-        {
-            handle_sessions_command(&command, context)?;
+            memory_review::handle_command(&command, context)?;
             Ok(None)
         }
         InputEvent::BuiltIn(BuiltInCommand::Auth(action)) => {
@@ -1727,6 +2454,58 @@ fn handle_repl_event(
         }
         InputEvent::NativeInput(command) if command.trim().is_empty() => Ok(None),
         InputEvent::NativeInput(command) => handle_native_input(&command, context),
+    }
+}
+
+/// Slash commands that open a panel or run a small command of their own.
+#[derive(Clone, Copy)]
+enum PanelCommand {
+    Discord,
+    Agents,
+    Cache,
+    Compact,
+    Mcp,
+    Sessions,
+}
+
+fn panel_command(command: &str) -> Option<PanelCommand> {
+    let named = |name: &str| {
+        command == name
+            || command
+                .strip_prefix(name)
+                .is_some_and(|rest| rest.starts_with(' '))
+    };
+    if named("/discord") {
+        Some(PanelCommand::Discord)
+    } else if named("/agents") {
+        Some(PanelCommand::Agents)
+    } else if cache_command::parse(command).is_some() {
+        Some(PanelCommand::Cache)
+    } else if named("/compact") {
+        Some(PanelCommand::Compact)
+    } else if named("/mcp") {
+        Some(PanelCommand::Mcp)
+    } else if command == "/sessions" || command == "/sessions all" {
+        Some(PanelCommand::Sessions)
+    } else {
+        None
+    }
+}
+
+/// Runs a command [`panel_command`] recognised; does nothing for others.
+fn run_panel_command(command: &str, context: &mut InputContext<'_>) -> Result<()> {
+    match panel_command(command) {
+        Some(PanelCommand::Discord) => discord::shell::handle_command(command, context.writer),
+        Some(PanelCommand::Agents) => {
+            let text = agents_command_text(command, context);
+            writeln!(context.writer, "{text}")?;
+            Ok(())
+        }
+        Some(PanelCommand::Cache) => cache_command::run(command, context),
+        Some(PanelCommand::Compact) => compaction::run_command(command, context),
+        Some(PanelCommand::Mcp) => mcp_panel::handle_command(command, context),
+        Some(PanelCommand::Sessions) => handle_sessions_command(command, context),
+        None => Ok(()),
     }
 }
 
@@ -1772,118 +2551,6 @@ fn agents_command_text(command: &str, context: &InputContext<'_>) -> String {
         runtime.token_usage().0,
     ));
     agent_map_text(&map, command, context.renderer)
-}
-
-/// The agent map as a panel: helpers and jobs as rows; Enter or a click
-/// opens one entry's details, and Esc closes.
-fn show_agent_map_panel(context: &mut InputContext<'_>) -> Result<()> {
-    let hint = custom_agents::hint(context.cwd);
-    let Some(runtime) = context.agent_runtime.as_ref() else {
-        writeln!(context.writer, "◆ No agents have run in this session yet.")?;
-        if let Some(hint) = hint {
-            writeln!(context.writer, "{hint}")?;
-        }
-        return Ok(());
-    };
-    let config = read_agent_config(context.cwd).unwrap_or_default();
-    let map = runtime.agent_map(agent_map_main_label(
-        context.cwd,
-        &config,
-        runtime.token_usage().0,
-    ));
-    if !run_agent_map_dialog(&map, context.renderer, context.fullscreen)? {
-        writeln!(
-            context.writer,
-            "◆ Agent map · {} · no helpers or background jobs yet",
-            map.view().main
-        )?;
-        if let Some(hint) = hint {
-            writeln!(context.writer, "{hint}")?;
-        }
-    }
-    if context.fullscreen {
-        // The panel drew over the bottom of the screen.
-        let state = context
-            .transcript
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        render_transcript_view(&state, context.renderer, context.header_rows)?;
-    }
-    Ok(())
-}
-
-/// The agent map as a modal dialog: helpers and background jobs to pick
-/// from, Enter for one's details, Esc to close. Each opening shows a fresh
-/// snapshot. Returns `false` when there is nothing to show.
-fn run_agent_map_dialog(
-    map: &agent_runtime::AgentMapSource,
-    renderer: Renderer,
-    fullscreen: bool,
-) -> Result<bool> {
-    loop {
-        let view = map.view();
-        let mut entries = Vec::new();
-        let mut rows = Vec::new();
-        for (index, helper) in view.helpers.iter().enumerate() {
-            let state = match helper.state {
-                crumb_ui::AgentMapState::Working => "working",
-                crumb_ui::AgentMapState::Done => "done",
-                crumb_ui::AgentMapState::Failed => "failed",
-            };
-            rows.push(choice_dialog::DialogRow {
-                label: format!("{} · {state}", helper.name),
-                detail: format!(
-                    "{} · {} · {} tokens · {}",
-                    helper.task,
-                    elapsed_label(helper.elapsed),
-                    compact_token_count(helper.tokens),
-                    helper.activity
-                ),
-                checked: None,
-            });
-            entries.push((index + 1).to_string());
-        }
-        for job in &view.jobs {
-            rows.push(choice_dialog::DialogRow {
-                label: format!("job {} · {}", job.id, job.status),
-                detail: format!("{} · {}", job.label, elapsed_label(job.elapsed)),
-                checked: None,
-            });
-            entries.push(format!("job {}", job.id));
-        }
-        if rows.is_empty() {
-            return Ok(false);
-        }
-        let notes = vec![view.main.clone()];
-        let dialog = choice_dialog::ChoiceDialog {
-            title: "Agent map",
-            notes: &notes,
-            hint: "↑/↓ choose · Enter or click for details · Esc close",
-            actions: &[],
-        };
-        let outcome = choice_dialog::run_choice_dialog(renderer, &dialog, &mut rows, fullscreen)?;
-        let choice_dialog::DialogOutcome::Chosen(index) = outcome else {
-            return Ok(true);
-        };
-        let detail = map.detail(&entries[index]);
-        let lines = detail
-            .lines()
-            .take(16)
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        let mut back = vec![choice_dialog::DialogRow {
-            label: "Back to the agent map".to_owned(),
-            detail: String::new(),
-            checked: None,
-        }];
-        let detail_dialog = choice_dialog::ChoiceDialog {
-            title: &rows[index].label,
-            notes: &lines,
-            hint: "Enter or Esc to go back",
-            actions: &[],
-        };
-        choice_dialog::run_choice_dialog(renderer, &detail_dialog, &mut back, fullscreen)?;
-    }
 }
 
 /// `41s` or `3m 50s`.
@@ -2098,6 +2765,8 @@ const TOGGLE_LATEST_TOOL_OUTPUT: &str = "crumb:toggle-latest-tool-output";
 const REDRAW_TRANSCRIPT: &str = "crumb:transcript-redraw";
 /// Host command for F9, which switches text selection on and off.
 const TOGGLE_SELECTION: &str = "crumb:toggle-selection";
+/// Host command for Ctrl+F, which searches the fullscreen transcript.
+const SEARCH_TRANSCRIPT: &str = "crumb:search-transcript";
 
 /// Selection mode: mouse capture is off, so the terminal itself selects and
 /// copies text. The wheel and clicks reach Crumb again when it is switched off.
@@ -2140,6 +2809,8 @@ enum TranscriptAction {
     Redraw,
     /// F9: let the terminal select text, or give the mouse back to Crumb.
     ToggleSelection,
+    /// Ctrl+F: search the fullscreen transcript.
+    Search,
 }
 
 #[derive(Default)]
@@ -2205,6 +2876,7 @@ impl FullscreenTranscript {
             TranscriptAction::ToggleLatestToolOutput => self.toggle_latest_tool_output(),
             TranscriptAction::Redraw => self.redraw(),
             TranscriptAction::ToggleSelection => self.toggle_selection(),
+            TranscriptAction::Search => self.run_search(),
         }
     }
 
@@ -2317,6 +2989,13 @@ impl FullscreenTranscript {
         render_transcript_view(&state, self.renderer, self.header_rows)
     }
 
+    fn run_search(&mut self) -> io::Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        run_transcript_search_loop(&self.state, self.renderer, self.header_rows)
+    }
+
     fn toggle_selection(&mut self) -> io::Result<()> {
         if !self.enabled {
             return Ok(());
@@ -2336,6 +3015,7 @@ impl FullscreenTranscript {
         runtime: Option<&AgentRuntime>,
     ) -> Result<()> {
         status_line::refresh_soon(runtime.and_then(AgentRuntime::active_session_id));
+        cache_timer::set_deadline(runtime.and_then(AgentRuntime::cache_warm_until));
         refresh_context_footer(
             self.renderer,
             platform,
@@ -2360,6 +3040,24 @@ struct TranscriptState {
     footer_items: Vec<(FooterItem, String)>,
     /// Trailing lines that belong to the response block still streaming.
     live_lines: usize,
+    search: TranscriptSearchState,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct TranscriptMatch {
+    line_index: usize,
+    start: usize,
+    end: usize,
+}
+
+#[derive(Default)]
+struct TranscriptSearchState {
+    active: bool,
+    navigating: bool,
+    query: String,
+    matches: Vec<TranscriptMatch>,
+    current: usize,
+    previous_scroll_offset: usize,
 }
 
 struct TranscriptLine {
@@ -2404,7 +3102,18 @@ impl TranscriptState {
             if rows.len() >= height {
                 break;
             }
-            for row in crumb_ui::wrap_styled_line(&self.lines[index].text, width)
+            let rendered_line = if self.search.active && !self.search.query.is_empty() {
+                let active_range = self
+                    .search
+                    .matches
+                    .get(self.search.current)
+                    .filter(|matched| matched.line_index == index)
+                    .map(|matched| (matched.start, matched.end));
+                highlight_line_matches(&self.lines[index].text, &self.search.query, active_range)
+            } else {
+                self.lines[index].text.clone()
+            };
+            for row in crumb_ui::wrap_styled_line(&rendered_line, width)
                 .into_iter()
                 .rev()
             {
@@ -2605,6 +3314,110 @@ impl TranscriptState {
         }
         self.scroll_offset = self.scroll_offset.min(self.lines.len().saturating_sub(1));
         true
+    }
+
+    fn begin_search(&mut self) {
+        if !self.search.active {
+            self.search.previous_scroll_offset = self.scroll_offset;
+        }
+        self.search.active = true;
+        self.search.navigating = false;
+        self.search.query.clear();
+        self.search.matches.clear();
+        self.search.current = 0;
+    }
+
+    fn close_search(&mut self) {
+        self.search.active = false;
+        self.search.navigating = false;
+        self.search.query.clear();
+        self.search.matches.clear();
+        self.search.current = 0;
+        self.scroll_offset = self
+            .search
+            .previous_scroll_offset
+            .min(self.lines.len().saturating_sub(1));
+    }
+
+    fn set_search_query(&mut self, query: String, height: usize, width: usize) {
+        self.search.query = query;
+        self.search.matches.clear();
+        self.search.current = 0;
+        if self.search.query.is_empty() {
+            return;
+        }
+        self.expand_matching_tool_outputs(&self.search.query.clone());
+        for (line_index, line) in self.lines.iter().enumerate() {
+            let plain = strip_ansi_sequences(&line.text);
+            for (start, end) in find_case_insensitive_ranges(&plain, &self.search.query) {
+                self.search.matches.push(TranscriptMatch {
+                    line_index,
+                    start,
+                    end,
+                });
+            }
+        }
+        if !self.search.matches.is_empty() {
+            self.scroll_to_match(0, height, width);
+        }
+    }
+
+    fn expand_matching_tool_outputs(&mut self, query: &str) {
+        let mut index = 0;
+        while index < self.lines.len() {
+            if let Some(ToolOutputLine::Header(id)) = self.lines[index].tool_output
+                && let Some(block) = self.tool_outputs.get(&id)
+                && !block.expanded
+                && block.body.iter().any(|line| {
+                    !find_case_insensitive_ranges(&strip_ansi_sequences(line), query).is_empty()
+                })
+            {
+                self.toggle_tool_output_line(index);
+            }
+            index += 1;
+        }
+    }
+
+    fn next_search_match(&mut self, height: usize, width: usize) {
+        if self.search.matches.is_empty() {
+            return;
+        }
+        let next = (self.search.current + 1) % self.search.matches.len();
+        self.scroll_to_match(next, height, width);
+    }
+
+    fn prev_search_match(&mut self, height: usize, width: usize) {
+        if self.search.matches.is_empty() {
+            return;
+        }
+        let prev = if self.search.current == 0 {
+            self.search.matches.len() - 1
+        } else {
+            self.search.current - 1
+        };
+        self.scroll_to_match(prev, height, width);
+    }
+
+    fn scroll_to_match(&mut self, match_index: usize, height: usize, width: usize) {
+        let Some(matched) = self.search.matches.get(match_index) else {
+            return;
+        };
+        self.search.current = match_index;
+        let line_index = matched.line_index;
+        let match_rows = crumb_ui::wrap_styled_line(&self.lines[line_index].text, width).len();
+        let below_budget = height.saturating_sub(match_rows) / 2;
+        let mut rows_below = 0_usize;
+        let mut end = line_index + 1;
+        for (index, line) in self.lines.iter().enumerate().skip(line_index + 1) {
+            let wrapped = crumb_ui::wrap_styled_line(&line.text, width).len();
+            if rows_below.saturating_add(wrapped) > below_budget {
+                break;
+            }
+            rows_below = rows_below.saturating_add(wrapped);
+            end = index + 1;
+        }
+        let max_offset = self.max_scroll_offset(height, width);
+        self.scroll_offset = self.lines.len().saturating_sub(end).min(max_offset);
     }
 
     fn scroll(&mut self, direction: TranscriptScroll, header_rows: u16) {
@@ -2840,7 +3653,12 @@ fn read_repl_submission(
     set_composer_folder(cwd);
     editor.composer_input_rows.store(1, Ordering::Relaxed);
     let repaint = editor.editor.repaint_signal();
+    let discord_repaint = repaint.clone();
     next_reply_model::attach_repaint(Box::new(move || repaint.request_repaint()));
+    discord::shell::attach_repaint(Box::new(move || discord_repaint.request_repaint()));
+    // Starts the Discord job, when enabled, once the first prompt is drawn;
+    // it returns at once and never touches the network on this thread.
+    discord::shell::autostart_once();
     if let Some(text) = rewind::take_composer_prefill() {
         editor
             .editor
@@ -2893,6 +3711,9 @@ fn read_repl_submission(
         Signal::HostCommand(command) if command == TOGGLE_SELECTION => {
             ReplSubmission::Transcript(TranscriptAction::ToggleSelection)
         }
+        Signal::HostCommand(command) if command == SEARCH_TRANSCRIPT => {
+            ReplSubmission::Transcript(TranscriptAction::Search)
+        }
         Signal::HostCommand(command) if command == permission_mode::CYCLE_HOST_COMMAND => {
             permission_mode::cycle();
             ReplSubmission::Retry
@@ -2919,6 +3740,9 @@ fn finish_managed_repl(
         .map(str::to_owned);
     let session_tokens = runtime.map_or(0, |runtime| runtime.token_usage().1);
     drop(screen);
+    if let Some(runtime) = runtime {
+        runtime.distill_memory_on_exit(&mut io::stdout());
+    }
     writeln!(
         io::stdout(),
         "\n{}\n",
@@ -2957,7 +3781,8 @@ fn render_startup(
     let config = read_agent_config(&cwd).unwrap_or_default();
     let instance = instance_store(&cwd).load().ok();
     let text_route = selected_text_route(&config);
-    let pack = text_route.map(|_| active_pack_label(&config));
+    let model_label = text_route.map(|route| footer_model_label(&config, route));
+    let pack = model_label.as_deref();
     let startup = StartupContext {
         version: env!("CARGO_PKG_VERSION"),
         platform,
@@ -3066,6 +3891,7 @@ fn initialize_transcript(
     let state = Arc::new(Mutex::new(state));
     if fullscreen {
         attach_status_line_redraw(renderer, &state, header_rows);
+        cache_timer::start_ticker(renderer, &state, header_rows);
     }
     Ok((header_rows, state))
 }
@@ -3099,7 +3925,8 @@ fn context_footer_items(
     let config = read_agent_config(cwd).unwrap_or_default();
     let instance = instance_store(cwd).load().ok();
     let text_route = selected_text_route(&config);
-    let pack = text_route.map(|_| active_pack_label(&config));
+    let model_label = text_route.map(|route| footer_model_label(&config, route));
+    let pack = model_label.as_deref();
     let startup = StartupContext {
         version: env!("CARGO_PKG_VERSION"),
         platform,
@@ -3123,7 +3950,8 @@ fn context_footer_items(
     };
     let width = size().map_or(100, |(columns, _)| columns);
     let git = GitSegment::discover(cwd);
-    let items = footer_items(&startup, git.as_ref(), width);
+    let mut items = footer_items(&startup, git.as_ref(), width);
+    cache_timer::decorate(&mut items, std::time::Instant::now());
     status_line::footer_items(
         items,
         config.status_line.command.as_deref(),
@@ -3365,8 +4193,12 @@ fn configured_optimization_pipeline(config: &AgentConfig) -> OptimizationPipelin
     let mut optimizers = config
         .optimizers
         .iter()
-        .filter_map(|configured| RtkOptimizer::from_config(configured, timeout))
-        .map(|optimizer| Box::new(optimizer) as Box<dyn TokenOptimizer>)
+        .filter_map(|configured| {
+            let optimizer = RtkOptimizer::from_config(configured, timeout)?;
+            let watched =
+                unsandboxed_scripts::WatchedOptimizer::new(Box::new(optimizer), configured);
+            Some(Box::new(watched) as Box<dyn TokenOptimizer>)
+        })
         .collect::<Vec<_>>();
     if should_auto_enable_rtk(config)
         && let Ok(optimizer) = RtkOptimizer::new(PathBuf::from("rtk"), Vec::new(), timeout)
@@ -3878,15 +4710,24 @@ fn load_effective_agent_config(cwd: &Path, writer: &mut dyn Write) -> Result<Age
     }
 }
 
+/// Reads the project's agent config through the turn guard, so settings
+/// changed during an agent turn are not applied until the user confirms.
 fn read_agent_config(cwd: &Path) -> Result<AgentConfig> {
-    let (path, config_root) = agent_config_location(cwd);
-    let mut config = if path.exists() {
-        LiveConfig::new(path).load()?
-    } else {
-        builtin_agent_config()
+    read_agent_config_with(cwd, &config_guard::read)
+}
+
+/// Reads a file's bytes; `None` when it does not exist.
+type ConfigReader<'a> = &'a dyn Fn(&Path) -> io::Result<Option<Vec<u8>>>;
+
+fn read_agent_config_with(cwd: &Path, read: ConfigReader<'_>) -> Result<AgentConfig> {
+    let (path, config_root, bytes) = locate_agent_config(cwd, read)?;
+    let mut config = match bytes {
+        Some(bytes) => parse_agent_config(&path, &bytes)?,
+        None => builtin_agent_config(),
     };
     bundled_skills::apply_defaults(&mut config);
     apply_builtin_model_packs(&mut config);
+    chat_elixpo::apply_provider(&mut config);
     if let Some(HarnessConfig::Process {
         command, cordis, ..
     }) = &mut config.harness
@@ -3905,6 +4746,38 @@ fn read_agent_config(cwd: &Path) -> Result<AgentConfig> {
             skill.path = config_root.join(skill.path.as_path());
         }
     }
+    for directory in &mut config.additional_directories {
+        if directory.is_relative() && !directory.starts_with("~") {
+            *directory = config_root.join(directory.as_path());
+        }
+    }
+    Ok(config)
+}
+
+/// Like [`agent_config_location`], also returning the file's bytes.
+fn locate_agent_config(
+    cwd: &Path,
+    read: ConfigReader<'_>,
+) -> Result<(PathBuf, PathBuf, Option<Vec<u8>>)> {
+    for directory in cwd.ancestors() {
+        let candidate = directory.join(".crumb").join("agent.json");
+        let bytes = read(&candidate)
+            .with_context(|| format!("failed to read agent config at {}", candidate.display()))?;
+        if bytes.is_some() {
+            return Ok((candidate, directory.to_path_buf(), bytes));
+        }
+    }
+    Ok((
+        cwd.join(".crumb").join("agent.json"),
+        cwd.to_path_buf(),
+        None,
+    ))
+}
+
+fn parse_agent_config(path: &Path, bytes: &[u8]) -> Result<AgentConfig> {
+    let config: AgentConfig = serde_json::from_slice(bytes)
+        .with_context(|| format!("failed to parse agent config at {}", path.display()))?;
+    config.validate()?;
     Ok(config)
 }
 
@@ -3937,11 +4810,7 @@ fn instance_workspace(cwd: &Path) -> Result<PathBuf> {
 }
 
 fn local_a2a_bus_root() -> Result<PathBuf> {
-    Ok(BaseDirs::new()
-        .context("home directory is unavailable")?
-        .home_dir()
-        .join(".crumb")
-        .join("a2a"))
+    hosted::user_crumb_path("a2a")
 }
 
 fn initialize_optional_peer_runtime(
@@ -4059,7 +4928,7 @@ fn handle_agent_boundary(
     }
     initialize_optional_peer_runtime(runtime, workspace, writer)?;
 
-    execute_agent_sequence(
+    let result = execute_agent_sequence(
         decision.payload.clone(),
         config,
         workspace,
@@ -4067,7 +4936,11 @@ fn handle_agent_boundary(
         renderer,
         writer,
         terminal,
-    )
+    );
+    if let Some(notice) = config_guard::take_notice() {
+        writeln!(writer, "⚠ {notice}")?;
+    }
+    result
 }
 
 fn render_agent_result(
@@ -4236,6 +5109,7 @@ fn execute_agent_sequence(
 ) -> Result<()> {
     let (activity_capacity, steering_messages, steering_bytes) = agent_sequence_limits(config)?;
     let mut steering = SteeringQueue::new(steering_messages, steering_bytes)?;
+    let _queue_stack = QueueStackGuard;
     let mut request = initial_request;
     let mut active_runtime = runtime.take().context("agent runtime is unavailable")?;
     let mut live_context_tokens = active_runtime.token_usage().0;
@@ -4294,7 +5168,7 @@ fn execute_agent_sequence(
         };
         active_runtime = returned_runtime;
         live_context_tokens = active_runtime.token_usage().0;
-        notify::turn_finished(turn_started, result.is_ok());
+        notify::turn_finished(turn_started, result.is_ok(), config, workspace);
         let quiet = terminal.interactive && steering.is_empty();
         suggest_next_reply(&result, interruption, quiet, &persisted_request, config);
         match finish_agent_turn(
@@ -4309,6 +5183,7 @@ fn execute_agent_sequence(
                 writer,
                 terminal,
                 compaction_notice: active_runtime.take_compaction_notice(),
+                memory_notice: active_runtime.take_memory_notice(),
             },
         )? {
             AgentSequenceStep::Continue(next_request) => {
@@ -4359,6 +5234,8 @@ struct AgentTurnUi<'a> {
     terminal: &'a AgentTerminal,
     /// Shown after the answer when the turn compacted the conversation.
     compaction_notice: Option<compaction::CompactionNotice>,
+    /// Shown after the answer when the turn proposed memory.
+    memory_notice: Option<String>,
 }
 
 impl AgentTurnUi<'_> {
@@ -4432,6 +5309,9 @@ fn write_compaction_notice(ui: &mut AgentTurnUi<'_>) -> Result<()> {
         let text = notice.text();
         let message = text.trim_start_matches("◇ ");
         record_turn_notice(message, ui.renderer, ui.writer, ui.terminal)?;
+    }
+    if let Some(notice) = ui.memory_notice.take() {
+        record_turn_notice(&notice, ui.renderer, ui.writer, ui.terminal)?;
     }
     Ok(())
 }
@@ -4556,7 +5436,7 @@ impl Drop for ActiveAgentsGuard {
 
 fn record_agent_activity(event: &HarnessActivity) {
     match event {
-        HarnessActivity::Progress { label } => {
+        HarnessActivity::Progress { label, .. } => {
             if let Some((active, _)) = crumb_harness::parse_team_progress(label) {
                 ACTIVE_AGENTS.store(1 + active, Ordering::Relaxed);
             }
@@ -4580,6 +5460,7 @@ fn observe_agent_turn(
     let terminal = context.terminal;
     let _agents = ActiveAgentsGuard::start();
     refresh_active_footer(renderer, terminal.fullscreen)?;
+    sync_queue_stack(steering, renderer, terminal)?;
     let mut activity = Some(start_activity(
         renderer,
         initial_activity,
@@ -5029,7 +5910,7 @@ fn render_observed_activity(
             )?;
         }
     } else if terminal.fullscreen
-        && let HarnessActivity::ToolFinished { name, success } = event
+        && let HarnessActivity::ToolFinished { name, success, .. } = event
     {
         render_fullscreen_finished_tool(
             (name, *success),
@@ -5341,8 +6222,8 @@ fn render_usage_activity(
 /// Most diff rows kept in an edit's transcript block.
 const MAX_TRANSCRIPT_DIFF_ROWS: usize = 400;
 
-/// The diff of a finished `write_file` or `edit_file` call, from the review
-/// checkpoint its output names, as a transcript block body.
+/// The diff of a finished `write_file`, `edit_file` or `notebook_edit` call,
+/// from the review checkpoint its output names, as a transcript block body.
 fn edit_diff_body(
     renderer: Renderer,
     workspace: &Path,
@@ -5383,6 +6264,26 @@ fn handle_active_terminal_event(
     terminal: &AgentTerminal,
 ) -> Result<bool> {
     if let Some(action) = active_transcript_action(event) {
+        if matches!(action, TranscriptAction::Search) && terminal.fullscreen {
+            let activity_label = activity.as_ref().map(|active| active.label().to_owned());
+            if let Some(active) = activity.take() {
+                active.finish();
+            }
+            run_transcript_search_loop(&terminal.transcript, input.renderer, terminal.header_rows)?;
+            let state = terminal
+                .transcript
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.scroll_offset == 0
+                && let Some(label) = activity_label
+            {
+                position_after_transcript(&state, terminal.header_rows)?;
+                *activity = Some(start_activity(input.renderer, &label, true));
+            }
+            drop(state);
+            refresh_active_footer(input.renderer, true)?;
+            return Ok(false);
+        }
         if terminal.fullscreen {
             apply_active_transcript_action(action, input, activity, terminal)?;
         }
@@ -5396,7 +6297,7 @@ fn handle_active_terminal_event(
                 indicator.finish();
             }
             Ok(
-                input.handle_key(key.code, key.modifiers, task, steering, writer)?
+                input.handle_key_and_sync(key.code, key.modifiers, task, steering, writer)?
                     == SteeringInputAction::Background,
             )
         }
@@ -5473,6 +6374,13 @@ fn active_transcript_action(event: &TerminalEvent) -> Option<TranscriptAction> {
         {
             Some(TranscriptAction::ToggleSelection)
         }
+        TerminalEvent::Key(key)
+            if key.kind == KeyEventKind::Press
+                && matches!(key.code, TerminalKeyCode::Char('f' | 'F'))
+                && key.modifiers.contains(TerminalModifiers::CONTROL) =>
+        {
+            Some(TranscriptAction::Search)
+        }
         _ => None,
     }
 }
@@ -5516,6 +6424,7 @@ fn apply_active_transcript_action(
             toggle_selection_mode()?;
             false
         }
+        TranscriptAction::Search => false,
     };
     if changed {
         render_transcript_view(&state, input.renderer, terminal.header_rows)?;
@@ -5819,10 +6728,12 @@ fn approval_prompt_for_request(
 ) -> String {
     let request = pending.request();
     if request.risk.always_asks() {
-        let preview = (request.tool == crumb_tools::GITHUB_WRITE)
-            .then(|| crumb_tools::github_write_preview(pending.arguments()))
-            .flatten()
-            .unwrap_or_else(|| "The request is invalid and will fail without posting.".to_owned());
+        let preview = match request.tool.as_str() {
+            crumb_tools::GITHUB_WRITE => crumb_tools::github_write_preview(pending.arguments()),
+            crumb_tools::DISCORD_POST => crumb_tools::discord_post_preview(pending.arguments()),
+            _ => None,
+        }
+        .unwrap_or_else(|| "The request is invalid and will fail without posting.".to_owned());
         return renderer.outward_approval_prompt(
             &request.tool,
             &request.arguments_digest,
@@ -5855,8 +6766,9 @@ fn approval_prompt_for_request(
     )
 }
 
-/// The path and diff of a `write_file` or `edit_file` call, computed by the
-/// runtime from its arguments and the file on disk, never from model text.
+/// The path and diff of a `write_file`, `edit_file` or `notebook_edit` call,
+/// computed by the runtime from its arguments and the file on disk, never
+/// from model text.
 /// The diff is left out when the file is binary, too large or sensitive.
 fn edit_approval_preview(
     renderer: Renderer,
@@ -5869,7 +6781,11 @@ fn edit_approval_preview(
     }
     let preview = acp::diff::preview(workspace, tool, arguments)?;
     let path = single_line(&preview.relative.display().to_string(), 256);
-    let Some((old_text, new_text)) = preview.texts else {
+    // A notebook shows as cells, so the diff reads as source, not JSON.
+    let texts = preview
+        .texts
+        .map(|texts| acp::diff::readable(&preview.relative, texts));
+    let Some((old_text, new_text)) = texts else {
         return Some((
             format!("write {path} · no preview: binary, too large or sensitive"),
             None,
@@ -6109,6 +7025,9 @@ struct SteeringInput {
     /// not stopped after [`CANCEL_GRACE`], returns to the prompt.
     cancel_requested: Option<std::time::Instant>,
     abandon: bool,
+    /// The queued message loaded into the line by `/queued edit N`;
+    /// submitting the line replaces it in place.
+    editing: Option<usize>,
 }
 
 /// How long a cancelled turn may take to stop before the prompt comes back
@@ -6126,7 +7045,120 @@ impl SteeringInput {
             interruption: TurnInterruption::None,
             cancel_requested: None,
             abandon: false,
+            editing: None,
         }
+    }
+
+    /// Puts queued message `index` into the line; submitting it replaces
+    /// the message in place.
+    fn load_for_edit(&mut self, index: usize, text: &str, writer: &mut dyn Write) -> Result<()> {
+        self.line.clear();
+        if self.line.insert_paste(text) {
+            self.editing = Some(index);
+            let position = index + 1;
+            self.note(
+                writer,
+                format_args!(
+                    "Editing queued message {position} · Enter saves it in place, Esc keeps it as it was"
+                ),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Up on an empty line, with follow-ups queued, loads the last one for
+    /// editing. Returns `false` when the key is not that.
+    fn edit_last_queued(
+        &mut self,
+        code: TerminalKeyCode,
+        modifiers: TerminalModifiers,
+        steering: &SteeringQueue,
+        writer: &mut dyn Write,
+    ) -> Result<bool> {
+        if code != TerminalKeyCode::Up
+            || !modifiers.is_empty()
+            || !self.line.is_empty()
+            || self.editing.is_some()
+        {
+            return Ok(false);
+        }
+        let Some(index) = steering.len().checked_sub(1) else {
+            return Ok(false);
+        };
+        let text = steering.get(index).unwrap_or_default().to_owned();
+        self.load_for_edit(index, &text, writer)?;
+        self.redraw(writer)?;
+        Ok(true)
+    }
+
+    /// Handles a key during a turn, then shows any change to the queue
+    /// above the composer.
+    fn handle_key_and_sync(
+        &mut self,
+        code: TerminalKeyCode,
+        modifiers: TerminalModifiers,
+        task: &agent_runtime::AgentTurnTask,
+        steering: &mut SteeringQueue,
+        writer: &mut dyn Write,
+    ) -> Result<SteeringInputAction> {
+        let action = if self.edit_last_queued(code, modifiers, steering, writer)? {
+            SteeringInputAction::Continue
+        } else {
+            self.handle_key(code, modifiers, task, steering, writer)?
+        };
+        sync_queue_stack(steering, self.renderer, &self.terminal)?;
+        Ok(action)
+    }
+
+    /// Handles `/queue`, `/queued …` and the submission of a queued message
+    /// loaded for editing. Returns `false` for any other input.
+    fn handle_queue_input(
+        &mut self,
+        input: &str,
+        steering: &mut SteeringQueue,
+        writer: &mut dyn Write,
+    ) -> Result<bool> {
+        if let Some(index) = self.editing.take() {
+            if input.is_empty() {
+                self.clear_line(writer)?;
+                let position = index + 1;
+                self.note(
+                    writer,
+                    format_args!("Queued message {position} left as it was"),
+                )?;
+                return Ok(true);
+            }
+            if !input.starts_with('/') {
+                self.clear_line(writer)?;
+                let position = index + 1;
+                match steering.replace_at(index, input) {
+                    Ok(()) => {
+                        self.note(writer, format_args!("Queued message {position} updated"))?;
+                    }
+                    Err(error) => self.note(writer, format_args!("Edit rejected · {error}"))?,
+                }
+                writer.flush()?;
+                return Ok(true);
+            }
+        }
+        let Some(command) = queue_command::parse(input) else {
+            return Ok(false);
+        };
+        self.clear_line(writer)?;
+        match command.and_then(|command| queue_command::apply(&command, steering)) {
+            Ok(queue_command::QueueOutcome::Notices(lines)) => {
+                for line in lines {
+                    self.note(writer, format_args!("{line}"))?;
+                }
+            }
+            Ok(queue_command::QueueOutcome::Load(index, text)) => {
+                self.load_for_edit(index, &text, writer)?;
+            }
+            Err(error) => self.note(writer, format_args!("{error}"))?,
+        }
+        writer.flush()?;
+        self.redraw(writer)?;
+        Ok(true)
     }
 
     /// Adds a status line to the turn: to the transcript in full screen, so
@@ -6161,6 +7193,19 @@ impl SteeringInput {
         Ok(SteeringInputAction::Continue)
     }
 
+    /// Refuses `/clear` typed while a turn runs or is paused, so it is not
+    /// sent to the model as a follow-up. Returns whether it did.
+    fn refuse_clear(&mut self, input: &str, writer: &mut dyn Write) -> Result<bool> {
+        let Some(reply) = clear_command::busy_reply(input) else {
+            return Ok(false);
+        };
+        self.line.clear();
+        self.clear_line(writer)?;
+        self.note(writer, format_args!("{reply}"))?;
+        writer.flush()?;
+        Ok(true)
+    }
+
     /// A cancelled turn that is still running after [`CANCEL_GRACE`].
     fn cancel_overdue(&self) -> bool {
         self.cancel_requested
@@ -6193,6 +7238,7 @@ impl SteeringInput {
             }
             TerminalKeyCode::Esc => {
                 self.line.clear();
+                self.editing = None;
                 self.clear_line(writer)?;
             }
             _ => {
@@ -6204,6 +7250,28 @@ impl SteeringInput {
         Ok(SteeringInputAction::Continue)
     }
 
+    /// The running view during a turn. Leaving it for a pending approval
+    /// just closes it: the turn's approval prompt shows next.
+    fn show_running_panel(
+        &self,
+        task: &agent_runtime::AgentTurnTask,
+        writer: &mut dyn Write,
+    ) -> Result<()> {
+        let workspace = current_process_dir().unwrap_or_default();
+        let board = running::terminal_board(Some(task.agent_map()), &workspace);
+        let note = task.agent_map().view().main;
+        match running_panel::run(&board, &note, self.renderer, self.fullscreen)? {
+            running_panel::PanelExit::Empty => {
+                self.note(writer, format_args!("Nothing is running yet"))?;
+            }
+            running_panel::PanelExit::Approval => {
+                self.note(writer, format_args!("Showing the pending approval"))?;
+            }
+            running_panel::PanelExit::Closed => {}
+        }
+        Ok(())
+    }
+
     fn submit(
         &mut self,
         requested_action: SteeringAction,
@@ -6212,22 +7280,27 @@ impl SteeringInput {
         writer: &mut dyn Write,
     ) -> Result<SteeringInputAction> {
         let input = self.line.take().trim().to_owned();
+        if self.handle_queue_input(&input, steering, writer)? {
+            return Ok(SteeringInputAction::Continue);
+        }
         if input.is_empty() {
             self.line.clear();
             self.clear_line(writer)?;
             return Ok(SteeringInputAction::Continue);
         }
+        if self.refuse_clear(&input, writer)? {
+            return Ok(SteeringInputAction::Continue);
+        }
         if input == "/cancel" {
             return self.request_cancel(task, steering, writer);
         }
-        if input == "/agents" || input.starts_with("/agents ") {
+        if input == "/agents" || input.starts_with("/agents ") || running_panel::opens(&input, true)
+        {
             self.line.clear();
             self.clear_line(writer)?;
-            // The map opens as a modal; `/agents N` still prints one entry.
-            if input == "/agents" {
-                if !run_agent_map_dialog(task.agent_map(), self.renderer, self.fullscreen)? {
-                    self.note(writer, format_args!("No helpers or background jobs yet"))?;
-                }
+            // The running view opens as a modal; `/agents N` still prints one entry.
+            if running_panel::opens(&input, true) {
+                self.show_running_panel(task, writer)?;
             } else {
                 self.note(
                     writer,
@@ -6456,7 +7529,9 @@ fn wait_for_paused_turn(
         if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
             continue;
         }
-        if let Some(action) = input.handle_paused_key(key.code, key.modifiers, steering, writer)? {
+        let action = input.handle_paused_key(key.code, key.modifiers, steering, writer)?;
+        sync_queue_stack(steering, renderer, terminal)?;
+        if let Some(action) = action {
             break action;
         }
     };
@@ -6532,6 +7607,9 @@ impl SteeringInput {
             self.clear_line(writer)?;
             return Ok(Some(PausedTurnAction::Cancel));
         }
+        if self.edit_last_queued(code, modifiers, steering, writer)? {
+            return Ok(None);
+        }
         let newline = modifiers.intersects(TerminalModifiers::SHIFT | TerminalModifiers::ALT);
         match code {
             TerminalKeyCode::Enter if !newline => {
@@ -6544,6 +7622,7 @@ impl SteeringInput {
             }
             TerminalKeyCode::Esc => {
                 self.line.clear();
+                self.editing = None;
                 self.clear_line(writer)?;
                 Ok(None)
             }
@@ -6563,8 +7642,14 @@ impl SteeringInput {
         writer: &mut dyn Write,
     ) -> Result<Option<PausedTurnAction>> {
         let input = self.line.take().trim().to_owned();
+        if self.handle_queue_input(&input, steering, writer)? {
+            return Ok(None);
+        }
         if input.is_empty() {
             self.clear_line(writer)?;
+            return Ok(None);
+        }
+        if self.refuse_clear(&input, writer)? {
             return Ok(None);
         }
         let submission = parse_paused_submission(&input, requested_action);
@@ -6636,7 +7721,7 @@ fn harness_activity_label(activity: &HarnessActivity) -> String {
         HarnessActivity::ToolStarted { name, .. } if name == "spawn_agents" => {
             "coordinating parallel agent team".to_owned()
         }
-        HarnessActivity::ToolStarted { name, detail } => {
+        HarnessActivity::ToolStarted { name, detail, .. } => {
             visible_tool_activity(name, detail.as_deref())
         }
         HarnessActivity::ApprovalRequired { name } if name == "spawn_agents" => {
@@ -6647,7 +7732,7 @@ fn harness_activity_label(activity: &HarnessActivity) -> String {
             || format!("tool output · {name}"),
             |bytes| format!("tool output · {name} · {bytes} bytes"),
         ),
-        HarnessActivity::ToolFinished { name, success } => format!(
+        HarnessActivity::ToolFinished { name, success, .. } => format!(
             "tool {} · {name}",
             if *success { "completed" } else { "failed" }
         ),
@@ -6659,7 +7744,7 @@ fn harness_activity_label(activity: &HarnessActivity) -> String {
         HarnessActivity::Completed { reason } => format!("completed · {reason}"),
         HarnessActivity::Failed { reason } => format!("failed · {reason}"),
         HarnessActivity::Cancelled => "cancelled".to_owned(),
-        HarnessActivity::Progress { label } => label.clone(),
+        HarnessActivity::Progress { label, .. } => label.clone(),
     }
 }
 
@@ -6676,7 +7761,7 @@ fn render_harness_activity(
         return Ok(());
     }
     match activity {
-        HarnessActivity::ToolStarted { name, detail } => render_tool_started(
+        HarnessActivity::ToolStarted { name, detail, .. } => render_tool_started(
             name,
             detail.as_deref(),
             indicator,
@@ -6696,6 +7781,7 @@ fn render_harness_activity(
             name,
             bytes,
             content,
+            ..
         } => render_tool_output_activity(
             (name, *bytes, content.as_deref()),
             indicator,
@@ -6703,7 +7789,7 @@ fn render_harness_activity(
             writer,
             fullscreen,
         )?,
-        HarnessActivity::ToolFinished { name, success } => {
+        HarnessActivity::ToolFinished { name, success, .. } => {
             render_finished_tool(
                 name, *success, indicator, state, renderer, writer, fullscreen,
             )?;
@@ -6740,7 +7826,7 @@ fn render_harness_activity(
                 replace_activity(indicator, renderer, "Thinking", fullscreen);
             }
         }
-        HarnessActivity::Progress { label } => {
+        HarnessActivity::Progress { label, .. } => {
             replace_activity(indicator, renderer, label, fullscreen);
         }
         HarnessActivity::Status { state } => {
@@ -6937,6 +8023,7 @@ fn visible_tool_activity(name: &str, detail: Option<&str>) -> String {
             format!("Running outside the sandbox · $ {command}")
         }
         ("write_file", Some(path)) => format!("Editing file · {path}"),
+        ("notebook_edit", Some(path)) => format!("Editing notebook · {path}"),
         ("web_search", Some(query)) => format!("Searching web · {query}"),
         ("jev_decide", _) => "Asking Jev to weigh the options".to_owned(),
         ("web_fetch", Some(url)) => format!("Fetching page · {url}"),
@@ -6948,6 +8035,7 @@ fn visible_tool_activity(name: &str, detail: Option<&str>) -> String {
         ("send_peer_message", None) => "Sending to peer".to_owned(),
         ("share_peer_file", Some(peer)) => format!("Sharing file with peer · {peer}"),
         ("share_peer_file", None) => "Sharing file with peer".to_owned(),
+        ("load_skill", Some(name)) => format!("Loading skill · {name}"),
         (_, Some(detail)) => format!("{} · {detail}", tool_activity_label(name)),
         (_, None) => tool_activity_label(name),
     }
@@ -6976,14 +8064,26 @@ fn finished_tool_activity(
         ("github", false) => "GitHub read failed",
         ("github_write", true) => "Posted to GitHub",
         ("github_write", false) => "GitHub post failed",
+        ("discord_read_channel" | "discord_thread", true) => "Read Discord",
+        ("discord_read_channel" | "discord_thread", false) => "Discord read failed",
+        ("discord_search", true) => "Searched Discord",
+        ("discord_search", false) => "Discord search failed",
+        ("discord_list_channels", true) => "Listed Discord channels",
+        ("discord_list_channels", false) => "Discord listing failed",
+        ("discord_post", true) => "Posted to Discord",
+        ("discord_post", false) => "Discord post failed",
         ("write_file", true) => "Edited file",
         ("write_file", false) => "Edit failed",
+        ("notebook_edit", true) => "Edited notebook",
+        ("notebook_edit", false) => "Notebook edit failed",
         ("list_peer_agents", true) => "Listed peer agents",
         ("list_peer_agents", false) => "Peer discovery failed",
         ("send_peer_message", true) => "Sent to peer",
         ("send_peer_message", false) => "Peer message failed",
         ("share_peer_file", true) => "Shared file with peer",
         ("share_peer_file", false) => "Peer file share failed",
+        ("load_skill", true) => "Loaded skill",
+        ("load_skill", false) => "Skill load failed",
         (_, true) => "Tool completed",
         (_, false) => "Tool failed",
     };
@@ -7226,7 +8326,7 @@ fn handle_builtin(
         BuiltInCommand::PollinationsConnectors(enabled) => {
             configure_pollinations_connectors(cwd, enabled, writer)?;
         }
-        BuiltInCommand::Context => show_context(agent_runtime.as_ref(), writer)?,
+        BuiltInCommand::Context => show_context(agent_runtime.as_ref(), cwd, writer)?,
         BuiltInCommand::Exit => {
             shutdown_session(session.take())?;
             return Ok(Some(ReplOutcome::Exit));
@@ -7251,6 +8351,8 @@ fn handle_builtin(
         BuiltInCommand::Reserved(command) => {
             if command == "/skill" || command.starts_with("/skill ") {
                 handle_skill_command(&command, cwd, writer)?;
+            } else if command == "/research" || command.starts_with("/research ") {
+                research::handle_slash(&command, cwd, writer)?;
             } else {
                 show_reserved(&command, cwd, agent_runtime, writer)?;
             }
@@ -7279,6 +8381,96 @@ fn handle_builtin(
     Ok(None)
 }
 
+/// The `/help` groups, by command root. Every root in
+/// `crumb_repl::SLASH_COMMANDS` must appear in one of them; a test checks.
+const HELP_GROUPS: &[(&str, &[&str])] = &[
+    (
+        "SHELL",
+        &[
+            "/help",
+            "/history",
+            "/platform",
+            "/version",
+            "/shell",
+            "/vim",
+            "/terminal-setup",
+            "/exit",
+        ],
+    ),
+    (
+        "AGENT",
+        &[
+            "/init",
+            "/mode",
+            "/model",
+            "/pack",
+            "/effort",
+            "/agents",
+            "/instance",
+            "/peers",
+            "/peer",
+            "/session",
+            "/sessions",
+            "/rewind",
+            "/compact",
+            "/review",
+            "/jobs",
+            "/research",
+            "/background",
+            "/pause",
+            "/resume",
+            "/cancel",
+            "/cost",
+            "/copy",
+            "/export",
+            "/clear",
+            "/style",
+            "/pr-comments",
+            "/add-dir",
+            "/queued",
+            "/cache",
+            "/running",
+        ],
+    ),
+    (
+        "CONTEXT & CAPABILITIES",
+        &[
+            "/context",
+            "/attach",
+            "/detach",
+            "/skill",
+            "/skills",
+            "/plugins",
+            "/marketplace",
+            "/tools",
+            "/permissions",
+            "/memory",
+            "/graph",
+            "/profile",
+        ],
+    ),
+    (
+        "ACCOUNT & SYSTEM",
+        &[
+            "/auth",
+            "/connectors",
+            "/mcp",
+            "/discord",
+            "/config",
+            "/doctor",
+        ],
+    ),
+];
+
+/// Whether a help-group root lists `usage`: the root itself, or the root
+/// followed by arguments (so `/session` covers `/session list` but not
+/// `/sessions`).
+fn help_root_covers(root: &str, usage: &str) -> bool {
+    usage
+        .strip_prefix(root)
+        .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with(' '))
+}
+
 fn show_slash_help(writer: &mut dyn Write) -> Result<()> {
     writeln!(writer, "Crumb command palette")?;
     writeln!(
@@ -7296,73 +8488,15 @@ fn show_slash_help(writer: &mut dyn Write) -> Result<()> {
     )?;
     writeln!(
         writer,
-        "  F9 select and copy text · Esc or Ctrl+C stops a running request"
+        "  Shift+Tab permission mode · Esc Esc rewind · F9 select and copy text"
     )?;
-    for (title, roots) in [
-        (
-            "SHELL",
-            &[
-                "/help",
-                "/history",
-                "/platform",
-                "/version",
-                "/shell",
-                "/exit",
-            ][..],
-        ),
-        (
-            "AGENT",
-            &[
-                "/init",
-                "/mode",
-                "/model",
-                "/pack",
-                "/effort",
-                "/instance",
-                "/peers",
-                "/peer",
-                "/session",
-                "/rewind",
-                "/compact",
-                "/review",
-                "/jobs",
-                "/background",
-                "/pause",
-                "/resume",
-                "/cancel",
-                "/cost",
-            ][..],
-        ),
-        (
-            "CONTEXT & CAPABILITIES",
-            &[
-                "/context",
-                "/attach",
-                "/detach",
-                "/skill",
-                "/skills",
-                "/plugins",
-                "/marketplace",
-                "/tools",
-                "/permissions",
-                "/memory",
-                "/graph",
-                "/profile",
-            ][..],
-        ),
-        (
-            "ACCOUNT & SYSTEM",
-            &["/auth", "/connectors", "/mcp", "/config", "/doctor"][..],
-        ),
-    ] {
+    writeln!(writer, "  Esc or Ctrl+C stops a running request")?;
+    for (title, roots) in HELP_GROUPS {
         writeln!(writer, "\n  {title}")?;
         for command in crumb_repl::SLASH_COMMANDS.iter().filter(|command| {
-            roots.iter().any(|root| {
-                command
-                    .usage
-                    .strip_prefix(root)
-                    .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with(' '))
-            })
+            roots
+                .iter()
+                .any(|root| help_root_covers(root, command.usage))
         }) {
             writeln!(writer, "    {:<22} {}", command.usage, command.description)?;
         }
@@ -7392,7 +8526,22 @@ fn show_reference_help(writer: &mut dyn Write) -> Result<()> {
     Ok(())
 }
 
-fn show_context(runtime: Option<&AgentRuntime>, writer: &mut dyn Write) -> Result<()> {
+fn show_context(runtime: Option<&AgentRuntime>, cwd: &Path, writer: &mut dyn Write) -> Result<()> {
+    let config = read_agent_config(cwd).unwrap_or_default();
+    let footer = FooterUsage::of(runtime);
+    let usage = context_breakdown::Usage {
+        last: runtime.and_then(AgentRuntime::last_request),
+        meter: footer.context_tokens,
+        budget: context_token_budget(&config, selected_text_route(&config)),
+        cached_percent: footer.cached_percent,
+    };
+    // Narrower than the terminal: the full-screen transcript has side gutters.
+    let width = usize::from(size().map_or(80, |(columns, _)| columns))
+        .saturating_sub(usize::from(FULLSCREEN_SIDE_GUTTER) * 2);
+    for line in context_breakdown::render(&usage, width) {
+        writeln!(writer, "{line}")?;
+    }
+    writeln!(writer)?;
     show_reference_help(writer)?;
     let attachments = runtime
         .map(AgentRuntime::attached_context)
@@ -7411,34 +8560,48 @@ fn show_context(runtime: Option<&AgentRuntime>, writer: &mut dyn Write) -> Resul
 
 fn show_skills(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
     let config = read_agent_config(cwd)?;
-    writeln!(writer, "◆ Agent skills")?;
-    for skill in &config.skills {
+    let found = skill_discovery::discover(&config, cwd, skill_discovery::home_dir().as_deref());
+    skill_discovery::write_listing(&found, config.skill_discovery.auto_discover, writer)?;
+    for skill in config.skills.iter().filter(|skill| !skill.enabled) {
         writeln!(
             writer,
-            "  {}  {}",
-            if skill.enabled {
-                "● loaded  "
-            } else {
-                "○ unloaded"
-            },
-            skill.id
+            "  ○ unloaded  {} · `/skills load {}` turns it on",
+            skill.id, skill.id
         )?;
-    }
-    for skill in bundled_skills::ALL
-        .iter()
-        .filter(|bundled| !config.skills.iter().any(|skill| skill.id == bundled.id))
-    {
-        writeln!(writer, "  ◌ bundled  {} · {}", skill.id, skill.description)?;
     }
     writeln!(
         writer,
-        "  `/skill search|inspect|install|enable|disable|run|remove|doctor`"
+        "  `/skills show <name>` prints a skill · `/skill search|inspect|install|enable|disable|run|remove|doctor`"
     )?;
     writeln!(
         writer,
         "  Legacy local registration remains under `/skills`."
     )?;
     Ok(())
+}
+
+/// `/skills <action>`: show a skill, or the legacy local registration.
+fn handle_skills_command(command: &str, cwd: &Path, writer: &mut dyn Write) -> Result<()> {
+    let action = command.split_whitespace().nth(1).unwrap_or_default();
+    match action {
+        "show" => {
+            let name = command
+                .split_whitespace()
+                .nth(2)
+                .context("usage: /skills show <name>")?;
+            let config = read_agent_config(cwd)?;
+            let home = skill_discovery::home_dir();
+            let found = skill_discovery::discover(&config, cwd, home.as_deref());
+            skill_discovery::write_skill(&found, name, writer)
+        }
+        "load" => set_skill_enabled(command, cwd, true, writer),
+        "unload" => set_skill_enabled(command, cwd, false, writer),
+        "add" => register_local_skill(command, cwd, writer),
+        "remove" => unregister_local_skill(command, cwd, writer),
+        _ => Err(anyhow!(
+            "usage: /skills [show <name> | add <id> <path> | load <id> | unload <id> | remove <id>]"
+        )),
+    }
 }
 
 fn handle_skill_command(command: &str, cwd: &Path, writer: &mut dyn Write) -> Result<()> {
@@ -7619,10 +8782,7 @@ fn verify_discovery_index_payload(
 }
 
 fn discovery_cache_root() -> Result<PathBuf> {
-    Ok(BaseDirs::new()
-        .context("home directory is unavailable")?
-        .home_dir()
-        .join(".crumb/marketplace/discovery"))
+    hosted::user_crumb_path("marketplace/discovery")
 }
 
 fn cache_discovery_index(index_bytes: &[u8], bundle: &[u8]) -> Result<()> {
@@ -8004,6 +9164,7 @@ fn show_reserved(
             writeln!(writer, "  {}", effort_display_name(effort))?;
         }
         "/config" => show_config_summary(cwd, writer)?,
+        "/config reload" => reload_protected_config(writer)?,
         "? config" => show_session_config(cwd, runtime.as_ref(), writer)?,
         command if command.starts_with("/mode use ") => {
             set_agent_mode(command, cwd, writer)?;
@@ -8033,18 +9194,7 @@ fn show_reserved(
         command if command == "/permissions" || command.starts_with("/permissions ") => {
             configure_permissions(command, cwd, writer)?;
         }
-        command if command == "/skills load" || command.starts_with("/skills load ") => {
-            set_skill_enabled(command, cwd, true, writer)?;
-        }
-        command if command == "/skills unload" || command.starts_with("/skills unload ") => {
-            set_skill_enabled(command, cwd, false, writer)?;
-        }
-        command if command == "/skills add" || command.starts_with("/skills add ") => {
-            register_local_skill(command, cwd, writer)?;
-        }
-        command if command == "/skills remove" || command.starts_with("/skills remove ") => {
-            unregister_local_skill(command, cwd, writer)?;
-        }
+        command if command.starts_with("/skills ") => handle_skills_command(command, cwd, writer)?,
         command if command == "/config provider" || command.starts_with("/config provider ") => {
             configure_provider(command, cwd, writer)?;
         }
@@ -8082,6 +9232,7 @@ fn show_reserved(
         "/peer inbox" => show_peer_inbox(cwd, runtime, writer)?,
         "/peer" | "/peer file" => show_peer_help(writer)?,
         "/cost" => show_provider_usage(cwd, runtime.as_ref(), writer)?,
+        command if queue_command::parse(command).is_some() => queue_command::show_idle(writer)?,
         _ => {
             writeln!(writer, "◇ {command}")?;
             writeln!(writer, "  Reserved by Crumb; not available in this build.")?;
@@ -8528,7 +9679,7 @@ fn render_peer_turn_activity(
         HarnessActivity::ToolStarted { name, .. } => {
             (format!("{remote} · {name}"), PeerActivityState::Exchanging)
         }
-        HarnessActivity::ToolFinished { name, success } => {
+        HarnessActivity::ToolFinished { name, success, .. } => {
             let result = if success { "completed" } else { "failed" };
             (
                 format!("{remote} · {name} {result}"),
@@ -8904,6 +10055,18 @@ fn show_provider_usage(
         compact_token_count(cached),
         compact_token_count(uncached)
     )?;
+    let pricing = config
+        .providers
+        .get(provider)
+        .map(|provider| &provider.pricing);
+    writeln!(
+        writer,
+        "{}",
+        usage_cost::line(
+            pricing.and_then(|pricing| usage_cost::split(pricing, input, cached, output)),
+            provider
+        )
+    )?;
     writeln!(
         writer,
         "  estimated {} session tokens (used only when provider usage is absent)",
@@ -8936,6 +10099,7 @@ fn set_native_harness(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
 
 fn show_agent_tools(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
     let config = read_agent_config(cwd)?;
+    let discord = discord_api().is_configured();
     writeln!(writer, "◆ Agent tools")?;
     for (name, risk, available) in [
         ("current_time", "local time", true),
@@ -8945,6 +10109,7 @@ fn show_agent_tools(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
         ("search_code", "workspace read", true),
         ("update_tasks", "task list", true),
         ("write_file", "workspace write", true),
+        ("notebook_edit", "workspace write", true),
         ("run_disposable", "one-shot process", true),
         ("run_shell", "workspace process", true),
         ("start_background", "background process", true),
@@ -8954,6 +10119,11 @@ fn show_agent_tools(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
         ("github_issue", "network", true),
         ("github", "network", true),
         ("github_write", "posts as you · always asks", true),
+        ("discord_read_channel", "network", discord),
+        ("discord_thread", "network", discord),
+        ("discord_search", "network", discord),
+        ("discord_list_channels", "network", discord),
+        ("discord_post", "posts as your bot · always asks", discord),
         (
             "web_search",
             "network",
@@ -8968,7 +10138,16 @@ fn show_agent_tools(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
             configured_pollinations_runtime_key(&config).is_some(),
         ),
         ("ask_user", "asks you", true),
+        (
+            skill_discovery::LOAD_SKILL,
+            "reads a skill",
+            config.skill_discovery.auto_discover,
+        ),
     ] {
+        // Discord tools appear once the user's bot is set up.
+        if !available && name.starts_with("discord_") {
+            continue;
+        }
         let explicitly_granted = matches!(
             name,
             "current_time"
@@ -8979,18 +10158,20 @@ fn show_agent_tools(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
                 | "update_tasks"
                 | "check_background"
                 | "ask_user"
+                | "load_skill"
         ) || config.permissions.allow_network_tools.contains(name)
             || config.permissions.allow_workspace_tools.contains(name)
             || config.permissions.allow_execution_tools.contains(name);
-        let (marker, policy) = if name == crumb_tools::GITHUB_WRITE {
-            ("○", "")
-        } else if explicitly_granted || config.permissions.mode == ApprovalMode::FullAccess {
-            ("●", "")
-        } else if config.permissions.mode == ApprovalMode::SensitiveOnly {
-            ("◐", " · asks if sensitive")
-        } else {
-            ("○", "")
-        };
+        let (marker, policy) =
+            if name == crumb_tools::GITHUB_WRITE || name == crumb_tools::DISCORD_POST {
+                ("○", "")
+            } else if explicitly_granted || config.permissions.mode == ApprovalMode::FullAccess {
+                ("●", "")
+            } else if config.permissions.mode == ApprovalMode::SensitiveOnly {
+                ("◐", " · asks if sensitive")
+            } else {
+                ("○", "")
+            };
         writeln!(
             writer,
             "  {marker} {name:<18} {risk}{policy}{}",
@@ -9017,9 +10198,13 @@ fn configure_permissions(command: &str, cwd: &Path, writer: &mut dyn Write) -> R
         grant_all_permissions(cwd, writer)?;
         return Ok(());
     }
+    if let Some(("network", network)) = arguments.split_first().map(|(first, rest)| (*first, rest))
+    {
+        return network_permissions::configure(network, cwd, writer);
+    }
     let [action, tool] = arguments.as_slice() else {
         bail!(
-            "usage: /permissions [always-ask|sensitive|full-access|allow-network|deny-network|allow-workspace|deny-workspace|allow-execution|deny-execution <tool>]"
+            "usage: /permissions [always-ask|sensitive|full-access|allow-network|deny-network|allow-workspace|deny-workspace|allow-execution|deny-execution <tool>|network …]"
         );
     };
     let (scope, allow) = match *action {
@@ -9170,6 +10355,20 @@ fn show_permissions(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
         joined_or_none(&config.permissions.allow_mcp_tools)
     )?;
     writeln!(writer, "  sandbox    {}", sandbox_status(&config))?;
+    let dropped = crumb_tools::dropped_writable_paths(cwd);
+    if !dropped.is_empty() {
+        let dropped = dropped
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        writeln!(
+            writer,
+            "             kept read-only because they overlap a folder on PATH: {dropped}"
+        )?;
+    }
+    writeln!(writer, "  dirs       {}", add_dir::permissions_row(&config))?;
+    network_permissions::write_status(&config, writer)?;
     writeln!(
         writer,
         "  secrets    token variables (*_TOKEN, *_API_KEY, …) are never passed to agent commands"
@@ -9461,22 +10660,7 @@ fn set_model_pack(command: &str, cwd: &Path, writer: &mut dyn Write) -> Result<(
         .map(str::trim)
         .filter(|id| !id.is_empty())
         .context("usage: /pack use <id>")?;
-    let selected = update_agent_config(cwd, |config| {
-        let pack = config
-            .model_packs
-            .get(id)
-            .cloned()
-            .with_context(|| format!("model pack `{id}` is not configured"))?;
-        promote_model_route(&mut config.models, Modality::Text, pack.coder.clone());
-        promote_model_route(&mut config.models, Modality::Text, pack.router.clone());
-        promote_model_route(
-            &mut config.models,
-            Modality::Image,
-            pack.image_generation.clone(),
-        );
-        config.active_model_pack = Some(id.to_owned());
-        Ok(())
-    })?;
+    let selected = update_agent_config(cwd, |config| apply_model_pack(config, id))?;
     let pack = selected
         .model_packs
         .get(id)
@@ -9487,6 +10671,25 @@ fn set_model_pack(command: &str, cwd: &Path, writer: &mut dyn Write) -> Result<(
         writer,
         "  Router, coder, vision, and image roles switch automatically."
     )?;
+    Ok(())
+}
+
+/// Switches to model pack `id`, as `/pack use` does. The pack must be
+/// configured.
+fn apply_model_pack(config: &mut AgentConfig, id: &str) -> Result<()> {
+    let pack = config
+        .model_packs
+        .get(id)
+        .cloned()
+        .with_context(|| format!("model pack `{id}` is not configured"))?;
+    promote_model_route(&mut config.models, Modality::Text, pack.coder.clone());
+    promote_model_route(&mut config.models, Modality::Text, pack.router.clone());
+    promote_model_route(
+        &mut config.models,
+        Modality::Image,
+        pack.image_generation.clone(),
+    );
+    config.active_model_pack = Some(id.to_owned());
     Ok(())
 }
 
@@ -9521,16 +10724,22 @@ fn set_reasoning_effort(command: &str, cwd: &Path, writer: &mut dyn Write) -> Re
     let selected = effort_wire_name(value)?;
     let display = selected.as_deref().map_or("default", effort_display_name);
     update_agent_config(cwd, |config| {
-        if !config.models.contains_key(&Modality::Text) {
-            bail!("select a text model before setting reasoning effort");
-        }
-        config.reasoning_effort.clone_from(&selected);
-        for route in config.models.values_mut().flatten() {
-            route.reasoning_effort = None;
-        }
-        Ok(())
+        apply_reasoning_effort(config, selected.as_deref())
     })?;
     writeln!(writer, "◆ Reasoning effort · {display}")?;
+    Ok(())
+}
+
+/// Sets the reasoning effort for every route, or the provider default for
+/// `None`, as `/effort use` does.
+fn apply_reasoning_effort(config: &mut AgentConfig, selected: Option<&str>) -> Result<()> {
+    if !config.models.contains_key(&Modality::Text) {
+        bail!("select a text model before setting reasoning effort");
+    }
+    config.reasoning_effort = selected.map(str::to_owned);
+    for route in config.models.values_mut().flatten() {
+        route.reasoning_effort = None;
+    }
     Ok(())
 }
 
@@ -10496,28 +11705,59 @@ fn builtin_agent_config() -> AgentConfig {
 
 /// The project's agent config, or the built-in default when there is none.
 fn load_raw_agent_config(cwd: &Path) -> Result<AgentConfig> {
-    let config = raw_agent_config(cwd);
-    if config.path().exists() {
-        config.load()
-    } else {
-        Ok(builtin_agent_config())
+    let live = raw_agent_config(cwd);
+    let path = live.path();
+    match config_guard::read(path)
+        .with_context(|| format!("failed to read agent config at {}", path.display()))?
+    {
+        Some(bytes) => parse_agent_config(path, &bytes),
+        None => Ok(builtin_agent_config()),
     }
 }
 
+/// Changes the project's agent config. Refuses while a change made during
+/// an agent turn waits for the user, so Crumb never saves on top of it.
 fn update_agent_config<F>(cwd: &Path, mutate: F) -> Result<AgentConfig>
 where
     F: FnOnce(&mut AgentConfig) -> Result<()>,
 {
     let live = raw_agent_config(cwd);
-    let seed = (!live.path().exists()).then(builtin_agent_config);
-    live.update(|config| {
-        if let Some(seed) = seed {
-            *config = seed;
-        }
-        bundled_skills::apply_defaults(config);
-        apply_builtin_model_packs(config);
-        mutate(config)
-    })
+    let path = live.path().to_path_buf();
+    config_guard::update_agent_config(
+        &live,
+        |bytes| match bytes {
+            Some(bytes) => parse_agent_config(&path, bytes),
+            None => Ok(builtin_agent_config()),
+        },
+        |config| {
+            bundled_skills::apply_defaults(config);
+            apply_builtin_model_packs(config);
+            // `chat/` is offered while editing, so `/model use chat/<id>`
+            // works, but it is never written to the file.
+            let chat = chat_elixpo::apply_provider(config);
+            mutate(config)?;
+            chat_elixpo::strip_provider(config, chat);
+            Ok(())
+        },
+    )
+}
+
+/// The project's graph settings, read through the turn guard because they
+/// name a command Crumb runs.
+fn load_graph_settings(workspace: &Path) -> Result<crumb_graph::GraphSettings> {
+    let path = workspace.join(".crumb").join("graph.json");
+    let Some(bytes) =
+        config_guard::read(&path).context("project graph settings could not be read")?
+    else {
+        return Ok(crumb_graph::GraphSettings::default());
+    };
+    if bytes.len() > 16 * 1024 {
+        bail!("project graph settings exceed the byte limit");
+    }
+    let settings: crumb_graph::GraphSettings =
+        serde_json::from_slice(&bytes).context("project graph settings are malformed")?;
+    settings.validate()?;
+    Ok(settings)
 }
 
 fn apply_builtin_model_packs(config: &mut AgentConfig) {
@@ -10679,6 +11919,9 @@ fn show_job_list(store: &JobStore, writer: &mut dyn Write) -> Result<()> {
     writeln!(writer, "◆ Local agent jobs")?;
     if jobs.is_empty() {
         writeln!(writer, "  No jobs configured")?;
+    }
+    if let Some(line) = discord::shell::jobs_line() {
+        writeln!(writer, "  {line}")?;
     }
     for job in jobs.into_iter().take(20) {
         writeln!(
@@ -11007,6 +12250,10 @@ fn show_sessions(
                 if archived { "archived" } else { "restored" }
             )?;
         }
+        ["vscode"] | ["vscode", _] => {
+            let active = runtime.as_ref().and_then(AgentRuntime::active_session_id);
+            session_teleport::open_in_vscode(cwd, arguments.get(1).copied().or(active), writer)?;
+        }
         ["export", id] => {
             let export = export_session(&root, id)?;
             serde_json::to_writer_pretty(&mut *writer, &export)?;
@@ -11021,7 +12268,7 @@ fn show_sessions(
         }
         _ => writeln!(
             writer,
-            "usage: /session [list | inspect <id> | resume <id> | search <query> | rename <id> <label> | archive <id> | restore <id> | export <id> | delete <id>]"
+            "usage: /session [list | inspect <id> | resume <id> | search <query> | rename <id> <label> | archive <id> | restore <id> | export <id> | vscode [id] | delete <id>]"
         )?,
     }
     Ok(())
@@ -11146,13 +12393,24 @@ fn show_models(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
                     .as_deref()
                     .or(config.reasoning_effort.as_deref())
                     .map_or(String::new(), |effort| format!(" · effort {effort}"));
+                let local = config
+                    .providers
+                    .get(&route.provider)
+                    .is_some_and(|provider| {
+                        local_models::is_local_provider(&route.provider, provider)
+                    });
                 writeln!(
                     writer,
-                    "  {marker} {:<13} {}/{}{}",
+                    "  {marker} {:<13} {}/{}{}{}",
                     modality_name(*modality),
                     route.provider,
                     route.model,
-                    effort
+                    effort,
+                    if local {
+                        format!(" · {}", local_models::LOCAL_LABEL)
+                    } else {
+                        String::new()
+                    }
                 )?;
             }
         }
@@ -11162,14 +12420,42 @@ fn show_models(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
     for (provider_id, provider) in &config.providers {
         writeln!(
             writer,
-            "  {provider_id:<18} {} models{}",
+            "  {provider_id:<18} {} models{}{}",
             provider.models.len(),
-            if provider.models.is_empty() {
+            if local_models::is_local_provider(provider_id, provider) {
+                format!(" · local · {}", local_models::LOCAL_LABEL)
+            } else {
+                String::new()
+            },
+            if provider_id == chat_elixpo::PROVIDER_ID && !provider.models.is_empty() {
+                " · chat.elixpo plan, remote (connected) · refresh with `crumb chat models`"
+                    .to_owned()
+            } else if provider.models.is_empty() {
                 format!(" · run `/config provider discover {provider_id}`")
             } else {
                 String::new()
             }
         )?;
+    }
+    // Asked for, so a short local probe is fine here; never at startup.
+    local_models::write_local_servers(&config, writer)?;
+    Ok(())
+}
+
+/// Applies project settings that changed during an agent turn, after the
+/// user has reviewed them.
+fn reload_protected_config(writer: &mut dyn Write) -> Result<()> {
+    let applied = config_guard::accept()?;
+    if applied.is_empty() {
+        writeln!(writer, "◇ No project settings are waiting to be applied")?;
+        return Ok(());
+    }
+    writeln!(
+        writer,
+        "◆ Applied project settings and scripts changed during an agent turn"
+    )?;
+    for path in applied {
+        writeln!(writer, "  {}", path.display())?;
     }
     Ok(())
 }
@@ -11205,6 +12491,13 @@ fn show_config_summary(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
         writer,
         "  Reloaded before every agent turn · secrets excluded"
     )?;
+    for waiting in config_guard::pending() {
+        writeln!(
+            writer,
+            "  ⚠ {} changed during an agent turn · /config reload applies it",
+            waiting.display()
+        )?;
+    }
     Ok(())
 }
 
@@ -11361,7 +12654,7 @@ fn configure_plugin(command: &str, cwd: &Path, writer: &mut dyn Write) -> Result
 const MAX_PROFILE_IMPORT_BYTES: u64 = 64 * 1024;
 
 fn show_profile(command: &str, cwd: &Path, writer: &mut dyn Write) -> Result<()> {
-    let store = ProfileStore::discover()?;
+    let store = hosted::profile_store()?;
     let (_, project_root) = agent_config_location(cwd);
     let selection = ProfileSelectionStore::for_project(&project_root);
     show_profile_with_stores(command, cwd, &store, &selection, writer)
@@ -11649,20 +12942,39 @@ fn enforce_graphify_pin(workspace: &Path, config: &mut AgentConfig) {
     else {
         return;
     };
-    let Ok(settings) = GraphSettingsStore::for_workspace(workspace).load_or_default() else {
+    let Ok(settings) = load_graph_settings(workspace) else {
         server.enabled = false;
         return;
     };
     let compatible = settings.enabled
-        && GraphifyAdapter::new(settings).is_ok_and(|adapter| adapter.status().compatible);
+        && graphify_adapter(&settings, workspace).is_ok_and(|adapter| adapter.status().compatible);
     if !compatible {
         server.enabled = false;
     }
 }
 
+/// The Graphify adapter for `settings`, refused while a file its command
+/// runs changed during an agent turn and waits for the user.
+fn graphify_adapter(
+    settings: &crumb_graph::GraphSettings,
+    workspace: &Path,
+) -> Result<GraphifyAdapter> {
+    let changed = unsandboxed_scripts::changed_files(
+        unsandboxed_scripts::Launch::Program {
+            program: &settings.command,
+            arguments: &[],
+        },
+        workspace,
+    );
+    if !changed.is_empty() {
+        bail!(unsandboxed_scripts::refusal("the graph command", &changed));
+    }
+    GraphifyAdapter::new(settings.clone())
+}
+
 fn show_graph(command: &str, cwd: &Path, writer: &mut dyn Write) -> Result<()> {
     let store = GraphSettingsStore::for_workspace(cwd);
-    let mut settings = store.load_or_default()?;
+    let mut settings = load_graph_settings(cwd)?;
     match command {
         "/graph" | "/graph status" => show_graph_status(cwd, &settings, writer),
         "/graph build" | "/graph refresh" => build_graph(cwd, &settings, writer),
@@ -11736,7 +13048,7 @@ fn build_graph(
     settings: &crumb_graph::GraphSettings,
     writer: &mut dyn Write,
 ) -> Result<()> {
-    let adapter = GraphifyAdapter::new(settings.clone())?;
+    let adapter = graphify_adapter(settings, cwd)?;
     writeln!(writer, "◆ Building local project graph · Graphify")?;
     let graph_path = adapter.build(cwd, Duration::from_secs(600), || false)?;
     let status = ProjectGraph::load(cwd, &graph_path, GraphLimits::default())?.status();
@@ -11758,7 +13070,7 @@ fn enable_graph(
     settings: &mut crumb_graph::GraphSettings,
     writer: &mut dyn Write,
 ) -> Result<()> {
-    let adapter = GraphifyAdapter::new(settings.clone())?;
+    let adapter = graphify_adapter(settings, cwd)?;
     let status = adapter.status();
     if !status.available {
         bail!(
@@ -11796,7 +13108,7 @@ fn show_graph_status(
     settings: &crumb_graph::GraphSettings,
     writer: &mut dyn Write,
 ) -> Result<()> {
-    let adapter = GraphifyAdapter::new(settings.clone())?;
+    let adapter = graphify_adapter(settings, cwd)?;
     let adapter_status = adapter.status();
     writeln!(writer, "◆ Local project graph")?;
     writeln!(
@@ -12053,401 +13365,15 @@ const fn confidence_name(confidence: EdgeConfidence) -> &'static str {
     }
 }
 
+/// `/memory …` outside the review panel. Every form works on the unified
+/// store; the old `MEMORY.md` files are only read, by the one-time
+/// migration that runs before the first memory command.
 fn show_memory(command: &str, cwd: &Path, writer: &mut dyn Write) -> Result<()> {
-    let (_, project_root) = agent_config_location(cwd);
-    let memory = MemorySet::discover(&project_root)?;
-    match command {
-        "/memory" | "/memory status" => show_memory_status(&memory, writer),
-        "/memory show" => {
-            show_memory_store(&memory.project, writer)?;
-            show_memory_store(&memory.user, writer)
-        }
-        command if command.starts_with("/memory show ") => {
-            let store = select_memory_store(&memory, command.trim_start_matches("/memory show "))?;
-            show_memory_store(store, writer)
-        }
-        command if command.starts_with("/memory inspect ") => {
-            inspect_memory(&memory, command, writer)
-        }
-        command if command.starts_with("/memory search ") => {
-            search_memory(&memory, command, writer)
-        }
-        "/memory conflicts" => show_memory_conflicts(&memory, writer),
-        command if command.starts_with("/memory resolve keep ") => {
-            resolve_memory_keep(&memory, command, writer)
-        }
-        command if command.starts_with("/memory resolve merge ") => {
-            resolve_memory_merge(&memory, command, writer)
-        }
-        "/memory repair" | "/memory repair check" => check_memory_repair(&memory, writer),
-        command if command.starts_with("/memory remember ") => {
-            let (store, entry) = parse_memory_entry(&memory, command, "/memory remember ")?;
-            let added = store.remember_approved(entry)?;
-            writeln!(
-                writer,
-                "◆ {} memory · {}",
-                memory_scope_name(store.scope()),
-                if added {
-                    "remembered"
-                } else {
-                    "already present"
-                }
-            )?;
-            writeln!(
-                writer,
-                "  Stored only after this explicit command · secrets rejected"
-            )?;
-            Ok(())
-        }
-        command if command.starts_with("/memory forget ") => {
-            forget_memory(&memory, command, writer)
-        }
-        command if command.starts_with("/memory tag ") => {
-            update_memory_tag(&memory, command, false, writer)
-        }
-        command if command.starts_with("/memory untag ") => {
-            update_memory_tag(&memory, command, true, writer)
-        }
-        command if command.starts_with("/memory replace ") => {
-            replace_memory(&memory, command, writer)
-        }
-        command if command.starts_with("/memory compact ") => {
-            let scope = command.trim_start_matches("/memory compact ").trim();
-            let store = select_memory_store(&memory, scope)?;
-            let removed = store.compact_approved()?;
-            writeln!(
-                writer,
-                "◆ {} memory · compacted · {removed} duplicate entries removed",
-                memory_scope_name(store.scope())
-            )?;
-            Ok(())
-        }
-        _ => Err(anyhow!(
-            "usage: /memory [status | show [project|user] | inspect <scope> <id> | search <query> | conflicts | resolve keep <topic> <id> | resolve merge <topic> <scope> <text> | repair | remember <scope> <text> | tag|untag <scope> <id> <tag> | replace <scope> <id> <text> | forget <scope> <id|index> | compact <scope>]"
-        )),
+    let place = memory_migration::MemoryPlace::discover(cwd)?;
+    if let Some(notice) = memory_migration::migrate_for_command(&place) {
+        writeln!(writer, "◇ {notice}")?;
     }
-}
-
-fn inspect_memory(memory: &MemorySet, command: &str, writer: &mut dyn Write) -> Result<()> {
-    let (scope, id) = parse_memory_arguments(command, "/memory inspect ")?;
-    let record = select_memory_store(memory, scope)?
-        .record(id)?
-        .with_context(|| format!("memory record `{id}` was not found"))?;
-    show_memory_record(&record, writer)
-}
-
-fn search_memory(memory: &MemorySet, command: &str, writer: &mut dyn Write) -> Result<()> {
-    let query = command.trim_start_matches("/memory search ").trim();
-    let matches = memory.search(query, 20)?;
-    writeln!(writer, "◆ Memory search · {query}")?;
-    if matches.is_empty() {
-        writeln!(writer, "  No matching approved memory")?;
-    }
-    for candidate in matches {
-        writeln!(
-            writer,
-            "  {} [{}] · {} hit(s) · {}",
-            candidate.record.id,
-            memory_scope_name(candidate.record.scope),
-            candidate.lexical_hits,
-            candidate.record.content
-        )?;
-    }
-    Ok(())
-}
-
-fn forget_memory(memory: &MemorySet, command: &str, writer: &mut dyn Write) -> Result<()> {
-    let (scope, target) = parse_memory_arguments(command, "/memory forget ")?;
-    let store = select_memory_store(memory, scope)?;
-    if target.starts_with("mem_") {
-        store.forget_approved_id(target)?;
-    } else {
-        let index = target
-            .parse::<usize>()
-            .context("memory target must be a stable ID or positive display index")?;
-        store.forget_approved(index)?;
-    }
-    writeln!(
-        writer,
-        "◆ {} memory · forgot {target}",
-        memory_scope_name(store.scope()),
-    )?;
-    Ok(())
-}
-
-fn update_memory_tag(
-    memory: &MemorySet,
-    command: &str,
-    remove: bool,
-    writer: &mut dyn Write,
-) -> Result<()> {
-    let prefix = if remove {
-        "/memory untag "
-    } else {
-        "/memory tag "
-    };
-    let (store, id, tag) = parse_memory_record_value(memory, command, prefix)?;
-    let changed = if remove {
-        store.untag_approved(id, tag)?
-    } else {
-        store.tag_approved(id, tag)?
-    };
-    let status = match (remove, changed) {
-        (true, true) => "removed",
-        (true, false) => "was not present",
-        (false, true) => "added",
-        (false, false) => "already present",
-    };
-    writeln!(
-        writer,
-        "◆ {} memory · tag `{tag}` {status}",
-        memory_scope_name(store.scope())
-    )?;
-    Ok(())
-}
-
-fn replace_memory(memory: &MemorySet, command: &str, writer: &mut dyn Write) -> Result<()> {
-    let (store, id, entry) = parse_memory_record_value(memory, command, "/memory replace ")?;
-    let replacement = store.replace_approved(id, entry)?;
-    writeln!(
-        writer,
-        "◆ {} memory · {} replaces {id}",
-        memory_scope_name(store.scope()),
-        replacement.id
-    )?;
-    Ok(())
-}
-
-fn resolve_memory_keep(memory: &MemorySet, command: &str, writer: &mut dyn Write) -> Result<()> {
-    let arguments = command.trim_start_matches("/memory resolve keep ").trim();
-    let (topic, id) = split_memory_value(arguments, "conflict topic and stable ID")?;
-    let resolution = memory.resolve_keep(topic, id)?;
-    writeln!(
-        writer,
-        "◆ Memory conflict `{}` · kept {} · retired {} source(s)",
-        resolution.topic,
-        resolution.resolution_id,
-        resolution.retired_ids.len()
-    )?;
-    Ok(())
-}
-
-fn resolve_memory_merge(memory: &MemorySet, command: &str, writer: &mut dyn Write) -> Result<()> {
-    let arguments = command.trim_start_matches("/memory resolve merge ").trim();
-    let (topic, remaining) = split_memory_value(arguments, "conflict topic, scope, and text")?;
-    let (scope, content) = split_memory_value(remaining, "scope and merged text")?;
-    let scope = select_memory_store(memory, scope)?.scope();
-    let resolution = memory.resolve_merge(topic, scope, content)?;
-    writeln!(
-        writer,
-        "◆ Memory conflict `{}` · merged as {} · retired {} source(s)",
-        resolution.topic,
-        resolution.resolution_id,
-        resolution.retired_ids.len()
-    )?;
-    Ok(())
-}
-
-fn check_memory_repair(memory: &MemorySet, writer: &mut dyn Write) -> Result<()> {
-    let status = memory.repair_check()?;
-    writeln!(writer, "◆ Memory repair check · valid")?;
-    writeln!(
-        writer,
-        "  project  {} records · legacy backup {}",
-        status.project_records,
-        if status.project_legacy_backup {
-            "available"
-        } else {
-            "none"
-        }
-    )?;
-    writeln!(
-        writer,
-        "  user     {} records · legacy backup {}",
-        status.user_records,
-        if status.user_legacy_backup {
-            "available"
-        } else {
-            "none"
-        }
-    )?;
-    Ok(())
-}
-
-fn split_memory_value<'a>(value: &'a str, expected: &str) -> Result<(&'a str, &'a str)> {
-    let boundary = value
-        .find(char::is_whitespace)
-        .with_context(|| format!("memory command requires {expected}"))?;
-    let (first, remaining) = value.split_at(boundary);
-    let remaining = remaining.trim();
-    if first.is_empty() || remaining.is_empty() {
-        bail!("memory command requires {expected}");
-    }
-    Ok((first, remaining))
-}
-
-fn show_memory_status(memory: &MemorySet, writer: &mut dyn Write) -> Result<()> {
-    writeln!(writer, "◆ Approved memory")?;
-    for store in [&memory.project, &memory.user] {
-        let status = store.status()?;
-        writeln!(
-            writer,
-            "  {:<8} {:>3} entries · {:>5} bytes · {}",
-            memory_scope_name(store.scope()),
-            status.entries,
-            status.bytes,
-            store.path().display()
-        )?;
-    }
-    writeln!(
-        writer,
-        "  Models can read approved entries but cannot persist them."
-    )?;
-    Ok(())
-}
-
-fn show_memory_store(store: &MemoryStore, writer: &mut dyn Write) -> Result<()> {
-    writeln!(writer, "◆ {} memory", memory_scope_name(store.scope()))?;
-    let records = store.records()?;
-    if records.is_empty() {
-        writeln!(writer, "  No approved entries")?;
-    }
-    for (index, record) in records.iter().enumerate() {
-        let state = record
-            .supersedes
-            .as_deref()
-            .map_or(String::new(), |id| format!(" · replaces {id}"));
-        writeln!(
-            writer,
-            "  {}. {} · {}{state}",
-            index + 1,
-            record.id,
-            record.content
-        )?;
-        if !record.tags.is_empty() {
-            writeln!(writer, "     tags: {}", record.tags.join(", "))?;
-        }
-    }
-    Ok(())
-}
-
-fn show_memory_record(record: &MemoryRecord, writer: &mut dyn Write) -> Result<()> {
-    let provenance = match &record.provenance {
-        MemoryProvenance::Manual => "manual".to_owned(),
-        MemoryProvenance::LegacyMigration { source, index } => {
-            format!("legacy migration · {source} entry {index}")
-        }
-    };
-    writeln!(writer, "◆ Memory record · {}", record.id)?;
-    writeln!(writer, "  scope       {}", memory_scope_name(record.scope))?;
-    writeln!(writer, "  source      {provenance}")?;
-    writeln!(writer, "  created     {} ms", record.created_at_unix_ms)?;
-    writeln!(writer, "  updated     {} ms", record.updated_at_unix_ms)?;
-    writeln!(
-        writer,
-        "  tags        {}",
-        if record.tags.is_empty() {
-            "none".to_owned()
-        } else {
-            record.tags.join(", ")
-        }
-    )?;
-    writeln!(
-        writer,
-        "  supersedes  {}",
-        record.supersedes.as_deref().unwrap_or("none")
-    )?;
-    match &record.retirement {
-        Some(MemoryRetirement::ConflictResolution {
-            topic,
-            resolution_id,
-            at_unix_ms,
-        }) => writeln!(
-            writer,
-            "  retired     conflict `{topic}` → {resolution_id} at {at_unix_ms} ms"
-        )?,
-        None => writeln!(writer, "  retired     no")?,
-    }
-    writeln!(writer, "  content     {}", record.content)?;
-    Ok(())
-}
-
-fn show_memory_conflicts(memory: &MemorySet, writer: &mut dyn Write) -> Result<()> {
-    let conflicts = memory.conflicts()?;
-    writeln!(writer, "◆ Memory conflicts")?;
-    if conflicts.is_empty() {
-        writeln!(writer, "  No unresolved conflicts")?;
-    }
-    for conflict in conflicts {
-        writeln!(
-            writer,
-            "  {} · {}",
-            conflict.topic,
-            conflict.record_ids.join(", ")
-        )?;
-    }
-    writeln!(
-        writer,
-        "  Inspect IDs, then use replace, tag, untag, or forget explicitly."
-    )?;
-    Ok(())
-}
-
-fn parse_memory_entry<'a>(
-    memory: &'a MemorySet,
-    command: &'a str,
-    prefix: &str,
-) -> Result<(&'a MemoryStore, &'a str)> {
-    let (scope, entry) = parse_memory_arguments(command, prefix)?;
-    Ok((select_memory_store(memory, scope)?, entry))
-}
-
-fn parse_memory_record_value<'a>(
-    memory: &'a MemorySet,
-    command: &'a str,
-    prefix: &str,
-) -> Result<(&'a MemoryStore, &'a str, &'a str)> {
-    let (scope, remaining) = parse_memory_arguments(command, prefix)?;
-    let boundary = remaining
-        .find(char::is_whitespace)
-        .context("memory command requires a stable ID and value")?;
-    let (id, value) = remaining.split_at(boundary);
-    let value = value.trim();
-    if !id.starts_with("mem_") || value.is_empty() {
-        bail!("memory command requires a stable ID and value");
-    }
-    Ok((select_memory_store(memory, scope)?, id, value))
-}
-
-fn parse_memory_arguments<'a>(command: &'a str, prefix: &str) -> Result<(&'a str, &'a str)> {
-    let arguments = command
-        .strip_prefix(prefix)
-        .context("invalid memory command")?
-        .trim();
-    let boundary = arguments
-        .find(char::is_whitespace)
-        .context("memory command requires a scope and value")?;
-    let (scope, value) = arguments.split_at(boundary);
-    let value = value.trim();
-    if value.is_empty() {
-        bail!("memory command value cannot be empty");
-    }
-    Ok((scope, value))
-}
-
-fn select_memory_store<'a>(memory: &'a MemorySet, scope: &str) -> Result<&'a MemoryStore> {
-    match scope.trim() {
-        "project" => Ok(&memory.project),
-        "user" => Ok(&memory.user),
-        _ => Err(anyhow!("memory scope must be `project` or `user`")),
-    }
-}
-
-const fn memory_scope_name(scope: MemoryScope) -> &'static str {
-    match scope {
-        MemoryScope::Project => "project",
-        MemoryScope::User => "user",
-    }
+    memory_commands::run(command, &place, writer)
 }
 
 fn show_marketplace(command: &str, cwd: &Path, writer: &mut dyn Write) -> Result<()> {
@@ -12601,10 +13527,7 @@ fn show_marketplace_catalog(command: &str, cwd: &Path, writer: &mut dyn Write) -
 }
 
 fn remote_marketplace_cache() -> Result<RemoteCatalogCache> {
-    let root = BaseDirs::new()
-        .context("home directory is unavailable")?
-        .home_dir()
-        .join(".crumb/marketplace/catalogs");
+    let root = hosted::user_crumb_path("marketplace/catalogs")?;
     Ok(RemoteCatalogCache::new(root))
 }
 
@@ -13022,10 +13945,7 @@ fn marketplace_install_store(
 ) -> Result<InstallationStore> {
     let root = match scope {
         InstallScope::Project => project_root.join(".crumb/marketplace"),
-        InstallScope::User => BaseDirs::new()
-            .context("home directory is unavailable")?
-            .home_dir()
-            .join(".crumb/marketplace"),
+        InstallScope::User => hosted::user_crumb_path("marketplace")?,
     };
     Ok(InstallationStore::new(root))
 }
@@ -13776,6 +14696,10 @@ fn pollinations_environment_key() -> Option<String> {
 /// `/auth login` connection. The default agent config names no credential, so
 /// this is the lookup every built-in pack uses.
 fn pollinations_runtime_key() -> Option<String> {
+    // Hosted mode without a trusted workspace uses only the launcher's key.
+    if hosted::providers_locked() {
+        return None;
+    }
     pollinations_environment_key()
         .or_else(harness_runtime_key)
         .or_else(|| {
@@ -14508,6 +15432,7 @@ fn crumb_keybindings() -> reedline::Keybindings {
             TOGGLE_LATEST_TOOL_OUTPUT,
         ),
         (KeyModifiers::NONE, KeyCode::F(9), TOGGLE_SELECTION),
+        (KeyModifiers::CONTROL, KeyCode::Char('f'), SEARCH_TRANSCRIPT),
     ] {
         keybindings.add_binding(
             modifiers,
@@ -15444,7 +16369,7 @@ impl Prompt for CrumbPrompt {
         let input_rows = self.composer_input_rows.load(Ordering::Relaxed);
         let mut prompt = aligned_composer_prompt(
             &self.rendered,
-            &vim_mode::decorate_status(&self.right),
+            &discord::shell::decorate_status(&vim_mode::decorate_status(&self.right)),
             columns,
             rows,
             input_rows,
@@ -15476,7 +16401,10 @@ impl Prompt for CrumbPrompt {
         if self.anchor_to_composer {
             Cow::Borrowed("")
         } else {
-            vim_mode::decorate_status(&self.right)
+            Cow::Owned(
+                discord::shell::decorate_status(&vim_mode::decorate_status(&self.right))
+                    .into_owned(),
+            )
         }
     }
 
@@ -15575,6 +16503,21 @@ fn active_pack_label(config: &AgentConfig) -> &str {
         .map_or("Custom", |pack| pack.label.as_str())
 }
 
+/// The model shown in the footer: the pack's name, or for a model on this
+/// machine its id and the local label. Connected providers are never shown
+/// as local.
+fn footer_model_label(config: &AgentConfig, route: &ModelRoute) -> String {
+    let local = config
+        .providers
+        .get(&route.provider)
+        .is_some_and(|provider| local_models::is_local_provider(&route.provider, provider));
+    if local {
+        format!("{} · {}", route.model, local_models::LOCAL_LABEL)
+    } else {
+        active_pack_label(config).to_owned()
+    }
+}
+
 pub(crate) fn selected_text_route(config: &AgentConfig) -> Option<&ModelRoute> {
     config
         .active_model_pack
@@ -15601,7 +16544,7 @@ fn selected_profile_id(cwd: &Path) -> Option<String> {
         .load()
         .ok()?
         .profile_id?;
-    ProfileStore::discover().ok()?.load(&selection).ok()?;
+    hosted::profile_store().ok()?.load(&selection).ok()?;
     Some(selection)
 }
 
@@ -15647,6 +16590,85 @@ const fn composer_context_row(composer_row: u16) -> u16 {
     composer_row.saturating_add(FULLSCREEN_COMPOSER_ROWS.saturating_sub(2))
 }
 
+/// The most rows the queued follow-ups take above the composer.
+const QUEUE_STACK_MAX_ROWS: usize = 3;
+
+/// One-line previews of the follow-ups queued behind the running turn, shown
+/// above the composer in full screen. Empty outside a turn.
+static QUEUE_STACK: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn queue_stack() -> std::sync::MutexGuard<'static, Vec<String>> {
+    QUEUE_STACK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn queue_stack_rows() -> u16 {
+    u16::try_from(queue_stack().len().min(QUEUE_STACK_MAX_ROWS)).unwrap_or(0)
+}
+
+/// The rows of the queue stack: every follow-up when they fit, otherwise
+/// the first ones and how many more wait.
+fn queue_stack_lines(renderer: Renderer) -> Vec<String> {
+    let stack = queue_stack();
+    let width = size().map_or(80, |(columns, _)| columns);
+    let shown = if stack.len() > QUEUE_STACK_MAX_ROWS {
+        QUEUE_STACK_MAX_ROWS - 1
+    } else {
+        stack.len()
+    };
+    let mut lines = stack
+        .iter()
+        .take(shown)
+        .enumerate()
+        .map(|(index, preview)| {
+            renderer.queued_follow_up_row(&format!("{} ▸ {preview}", index + 1), width)
+        })
+        .collect::<Vec<_>>();
+    if stack.len() > shown {
+        let more = format!("+{} more · /queued lists them all", stack.len() - shown);
+        lines.push(renderer.queued_follow_up_row(&more, width));
+    }
+    lines
+}
+
+/// Shows the queue above the composer in full screen, redrawing only when
+/// it changed.
+fn sync_queue_stack(
+    steering: &SteeringQueue,
+    renderer: Renderer,
+    terminal: &AgentTerminal,
+) -> io::Result<()> {
+    if !terminal.fullscreen {
+        return Ok(());
+    }
+    let previews = steering
+        .iter()
+        .map(queue_command::preview)
+        .collect::<Vec<_>>();
+    {
+        let mut stack = queue_stack();
+        if *stack == previews {
+            return Ok(());
+        }
+        *stack = previews;
+    }
+    let state = terminal
+        .transcript
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    render_transcript_view(&state, renderer, terminal.header_rows)
+}
+
+/// Empties the queue stack when a turn sequence ends, however it ends.
+struct QueueStackGuard;
+
+impl Drop for QueueStackGuard {
+    fn drop(&mut self) {
+        queue_stack().clear();
+    }
+}
+
 fn fullscreen_rows(header_rows: u16) -> io::Result<(u16, u16, u16, u16)> {
     let (_, rows) = size()?;
     Ok(fullscreen_rows_for_height(header_rows, rows))
@@ -15654,7 +16676,10 @@ fn fullscreen_rows(header_rows: u16) -> io::Result<(u16, u16, u16, u16)> {
 
 fn fullscreen_rows_for_height(header_rows: u16, rows: u16) -> (u16, u16, u16, u16) {
     let composer_row = rows.saturating_sub(FULLSCREEN_COMPOSER_ROWS);
-    let transcript_bottom = composer_row.saturating_sub(1);
+    // Queued follow-ups take rows just above the composer.
+    let transcript_bottom = composer_row
+        .saturating_sub(1)
+        .saturating_sub(queue_stack_rows());
     let transcript_top = header_rows.min(transcript_bottom);
     (
         transcript_top,
@@ -15861,6 +16886,10 @@ fn render_transcript_view(
         crossterm::execute!(frame, MoveTo(0, row))?;
         write!(frame, "{text}")?;
     }
+    for (row, text) in (bottom.saturating_add(1)..).zip(queue_stack_lines(renderer)) {
+        crossterm::execute!(frame, MoveTo(0, row), Clear(ClearType::CurrentLine))?;
+        write!(frame, "{text}")?;
+    }
     write!(frame, "\x1b[?7h")?;
     render_transcript_footer_with_writer(&mut frame, state, renderer, header_rows)?;
     write!(frame, "\x1b8\x1b[?2026l")?;
@@ -15899,6 +16928,245 @@ fn render_transcript_footer(
     writer.flush()
 }
 
+fn strip_ansi_sequences(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            if matches!(chars.peek(), Some('[')) {
+                chars.next();
+                for next in chars.by_ref() {
+                    if ('@'..='~').contains(&next) {
+                        break;
+                    }
+                }
+            } else if matches!(chars.peek(), Some(']')) {
+                chars.next();
+                for next in chars.by_ref() {
+                    if next == '\x07' {
+                        break;
+                    }
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn find_case_insensitive_ranges(plain: &str, query: &str) -> Vec<(usize, usize)> {
+    let query_lower = query.to_lowercase();
+    if query_lower.is_empty() {
+        return Vec::new();
+    }
+    let mut folded = String::with_capacity(plain.len());
+    // Map each byte in `folded` back to its owning char's `(start, end)` in `plain`.
+    let mut byte_spans = Vec::with_capacity(plain.len());
+    for (orig_start, ch) in plain.char_indices() {
+        let orig_end = orig_start + ch.len_utf8();
+        for lower in ch.to_lowercase() {
+            let mut buf = [0_u8; 4];
+            let encoded = lower.encode_utf8(&mut buf);
+            folded.push_str(encoded);
+            byte_spans.resize(byte_spans.len() + encoded.len(), (orig_start, orig_end));
+        }
+    }
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut offset = 0;
+    while let Some(pos) = folded[offset..].find(&query_lower) {
+        let match_start = offset + pos;
+        let match_end = match_start + query_lower.len();
+        let start = byte_spans[match_start].0;
+        let end = byte_spans[match_end - 1].1;
+        if ranges.last().is_none_or(|prev| start >= prev.1) {
+            ranges.push((start, end));
+        }
+        offset = match_end;
+    }
+    ranges
+}
+
+fn consume_escape_sequence(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> (String, bool) {
+    let mut seq = String::from('\x1b');
+    let mut is_sgr = false;
+    match chars.peek().copied() {
+        Some('[') => {
+            if let Some(bracket) = chars.next() {
+                seq.push(bracket);
+            }
+            for next in chars.by_ref() {
+                seq.push(next);
+                if ('@'..='~').contains(&next) {
+                    is_sgr = next == 'm';
+                    break;
+                }
+            }
+        }
+        Some(']') => {
+            if let Some(bracket) = chars.next() {
+                seq.push(bracket);
+            }
+            for next in chars.by_ref() {
+                seq.push(next);
+                if next == '\x07' {
+                    break;
+                }
+            }
+        }
+        _ => {}
+    }
+    (seq, is_sgr)
+}
+
+fn highlight_line_matches(
+    styled: &str,
+    query: &str,
+    active_range: Option<(usize, usize)>,
+) -> String {
+    let plain = strip_ansi_sequences(styled);
+    let ranges = find_case_insensitive_ranges(&plain, query);
+    if ranges.is_empty() {
+        return styled.to_owned();
+    }
+    let mut out = String::with_capacity(styled.len() + ranges.len() * 12);
+    let mut plain_idx = 0_usize;
+    let mut range_idx = 0_usize;
+    let mut in_highlight = false;
+    let mut highlight_code = "\x1b[7m";
+    let mut active_sgr: Vec<String> = Vec::new();
+    let mut chars = styled.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            let (seq, is_sgr) = consume_escape_sequence(&mut chars);
+            if is_sgr {
+                if seq == "\x1b[0m" || seq == "\x1b[m" {
+                    active_sgr.clear();
+                } else {
+                    active_sgr.push(seq.clone());
+                }
+            }
+            out.push_str(&seq);
+            if in_highlight && is_sgr {
+                out.push_str(highlight_code);
+            }
+            continue;
+        }
+        if !in_highlight
+            && range_idx < ranges.len()
+            && plain_idx >= ranges[range_idx].0
+            && plain_idx < ranges[range_idx].1
+        {
+            highlight_code = if active_range == Some(ranges[range_idx]) {
+                "\x1b[43;30m"
+            } else {
+                "\x1b[7m"
+            };
+            out.push_str(highlight_code);
+            in_highlight = true;
+        }
+        out.push(ch);
+        plain_idx += ch.len_utf8();
+        if in_highlight && range_idx < ranges.len() && plain_idx >= ranges[range_idx].1 {
+            out.push_str("\x1b[0m");
+            for sgr in &active_sgr {
+                out.push_str(sgr);
+            }
+            in_highlight = false;
+            range_idx += 1;
+        }
+    }
+    if in_highlight {
+        out.push_str("\x1b[0m");
+        for sgr in &active_sgr {
+            out.push_str(sgr);
+        }
+    }
+    out
+}
+
+fn run_transcript_search_loop(
+    transcript: &Arc<Mutex<TranscriptState>>,
+    renderer: Renderer,
+    header_rows: u16,
+) -> io::Result<()> {
+    let _raw = RawModeGuard::enable()?;
+    {
+        let mut state = transcript
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.begin_search();
+        render_transcript_view(&state, renderer, header_rows)?;
+    }
+    loop {
+        let key = match read_terminal_event()? {
+            TerminalEvent::Key(key) => key,
+            TerminalEvent::Resize(_, _) => {
+                let state = transcript
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                render_transcript_view(&state, renderer, header_rows)?;
+                continue;
+            }
+            _ => continue,
+        };
+        if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+            continue;
+        }
+        let (top, bottom, _, _) = fullscreen_rows(header_rows)?;
+        let height = bottom.saturating_sub(top) as usize + 1;
+        let width = transcript_width();
+        let mut state = transcript
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match key.code {
+            TerminalKeyCode::Esc | TerminalKeyCode::Char('c' | 'C')
+                if key.code == TerminalKeyCode::Esc
+                    || key.modifiers.contains(TerminalModifiers::CONTROL) =>
+            {
+                state.close_search();
+                render_transcript_view(&state, renderer, header_rows)?;
+                break;
+            }
+            TerminalKeyCode::Enter => {
+                if state.search.navigating {
+                    state.next_search_match(height, width);
+                } else {
+                    state.search.navigating = true;
+                }
+            }
+            TerminalKeyCode::Char('n') if state.search.navigating => {
+                state.next_search_match(height, width);
+            }
+            TerminalKeyCode::Char('N') if state.search.navigating => {
+                state.prev_search_match(height, width);
+            }
+            TerminalKeyCode::Char('/') if state.search.navigating => {
+                state.search.navigating = false;
+            }
+            TerminalKeyCode::Backspace => {
+                state.search.navigating = false;
+                let mut query = state.search.query.clone();
+                query.pop();
+                state.set_search_query(query, height, width);
+            }
+            TerminalKeyCode::Char(ch)
+                if !key
+                    .modifiers
+                    .intersects(TerminalModifiers::CONTROL | TerminalModifiers::ALT) =>
+            {
+                state.search.navigating = false;
+                let mut query = state.search.query.clone();
+                query.push(ch);
+                state.set_search_query(query, height, width);
+            }
+            _ => {}
+        }
+        render_transcript_view(&state, renderer, header_rows)?;
+    }
+    Ok(())
+}
+
 fn render_transcript_footer_with_writer(
     writer: &mut impl Write,
     state: &TranscriptState,
@@ -15907,6 +17175,32 @@ fn render_transcript_footer_with_writer(
 ) -> io::Result<()> {
     let (columns, rows) = size()?;
     let (_, _, composer_row, _) = fullscreen_rows_for_height(header_rows, rows);
+    if state.search.active {
+        let status = if state.search.query.is_empty() {
+            "Search: _  · type to find · Esc close".to_owned()
+        } else if state.search.matches.is_empty() {
+            format!("Search: {}_  · no matches · Esc close", state.search.query)
+        } else if state.search.navigating {
+            format!(
+                "Search: {}  · match {} of {} · Enter/n next · N prev · / edit · Esc close",
+                state.search.query,
+                state.search.current + 1,
+                state.search.matches.len()
+            )
+        } else {
+            format!(
+                "Search: {}_  · match {} of {} · Enter navigate · Esc close",
+                state.search.query,
+                state.search.current + 1,
+                state.search.matches.len()
+            )
+        };
+        return write!(
+            writer,
+            "{}",
+            fixed_footer_frame(rows, &renderer.composer_status(&status))
+        );
+    }
     write!(
         writer,
         "{}",
@@ -16207,6 +17501,31 @@ impl Drop for RawModeGuard {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn help_groups_cover_every_slash_command() {
+        let uncovered = crumb_repl::SLASH_COMMANDS
+            .iter()
+            .filter(|command| {
+                !super::HELP_GROUPS
+                    .iter()
+                    .flat_map(|(_, roots)| roots.iter())
+                    .any(|root| super::help_root_covers(root, command.usage))
+            })
+            .map(|command| command.usage)
+            .collect::<Vec<_>>();
+        assert!(
+            uncovered.is_empty(),
+            "add these to a /help group in HELP_GROUPS: {uncovered:?}"
+        );
+    }
+
+    #[test]
+    fn help_roots_do_not_cover_longer_names() {
+        assert!(super::help_root_covers("/session", "/session list"));
+        assert!(super::help_root_covers("/session", "/session"));
+        assert!(!super::help_root_covers("/session", "/sessions"));
+    }
+
     use std::ffi::OsString;
     use std::io::{Cursor, Write};
     use std::path::PathBuf;
@@ -16224,7 +17543,6 @@ mod tests {
     };
     use crumb_harness_dsh::HarnessActivity;
     use crumb_marketplace::UpdateStatus;
-    use crumb_memory::{MemoryScope, MemorySet, MemoryStore};
     use crumb_profile::{ProfileSelectionStore, ProfileStore};
 
     use super::ExecCommand;
@@ -16234,7 +17552,7 @@ mod tests {
         DiscoverySource, ExecOutput, ExecRequest, ExitGesture, FooterItem, MarketplaceContent,
         PausedSubmission, PendingComposerArtifacts, Renderer, SessionCommandContext,
         SteeringAction, TerminalModeTracker, TranscriptAction, TranscriptCapture, TranscriptLine,
-        TranscriptScroll, TranscriptState, UiSettings, active_scroll_direction,
+        TranscriptMatch, TranscriptScroll, TranscriptState, UiSettings, active_scroll_direction,
         active_transcript_action, agent_config_label, agent_config_location,
         aligned_composer_prompt, apply_builtin_model_packs, apply_exec_overrides, approval_answer,
         artifact_modal_action, builtin_agent_config, bundled_catalog, compact_folder,
@@ -16252,15 +17570,15 @@ mod tests {
         openrouter_preset, parse_acp_command, parse_cli_skill_run, parse_credential_reference,
         parse_exec_request, parse_interactive_skill_run, parse_paused_submission,
         parse_provider_header, parse_resume_session_argument, read_agent_config,
-        read_bounded_response, register_local_skill, render_skill_discovery_search,
-        resolve_memory_keep, sandbox_status, sanitize_completion_menu_body,
-        sanitize_transcript_output, select_discovery_skill, select_text_model, selecting_text,
-        set_skill_enabled, shell_blast_radius, shell_tool_config, should_auto_enable_rtk,
-        show_graph, show_instance, show_marketplace, show_memory, show_profile_with_stores,
-        status_tone_for_output, stream_event, suggestion_width, transcript_activity_row,
-        unregister_local_skill, validate_marketplace_path, validate_marketplace_response,
-        visible_tool_activity, workspace_read_host, write_block_with_line_break,
-        write_bounded_response_delta_for_width, write_stream_event,
+        read_bounded_response, register_local_skill, render_skill_discovery_search, sandbox_status,
+        sanitize_completion_menu_body, sanitize_transcript_output, select_discovery_skill,
+        select_text_model, selecting_text, set_skill_enabled, shell_blast_radius,
+        shell_tool_config, should_auto_enable_rtk, show_graph, show_instance, show_marketplace,
+        show_profile_with_stores, status_tone_for_output, stream_event, strip_ansi_sequences,
+        suggestion_width, transcript_activity_row, unregister_local_skill,
+        validate_marketplace_path, validate_marketplace_response, visible_tool_activity,
+        workspace_read_host, write_block_with_line_break, write_bounded_response_delta_for_width,
+        write_stream_event,
     };
     use super::{
         POLLINATIONS_CONNECTORS_ID, POLLINATIONS_CONNECTORS_SETUP, POLLINATIONS_CONNECTORS_URL,
@@ -16323,11 +17641,24 @@ mod tests {
             "crumb exec",
             "crumb skill",
             "crumb auth",
+            "crumb chat login",
             "crumb acp",
             "crumb mcp serve",
+            "crumb memory serve",
+            "crumb memory export",
+            "crumb memory migrate",
+            "crumb memory import",
+            "crumb provider add",
+            "crumb connectors detect",
             "crumb review export",
+            "crumb session export",
+            "crumb session import",
+            "crumb session open --vscode",
+            "--teleport",
             "crumb completions",
             "crumb jobs",
+            "crumb research",
+            "crumb discord",
             "--version",
             "--resume",
         ] {
@@ -16364,6 +17695,8 @@ mod tests {
         );
         assert_eq!(error(&["review"]), "usage: crumb review export <id|all>");
         assert_eq!(error(&["mcp"]), super::mcp_command::USAGE);
+        assert_eq!(error(&["memory"]), super::memory_command::USAGE);
+        assert_eq!(error(&["discord"]), super::discord::command::USAGE);
         assert_eq!(
             error(&["--resume", "a", "b"]),
             "usage: crumb --resume <session-id>"
@@ -16404,6 +17737,7 @@ mod tests {
             name: "run_command".to_owned(),
             bytes: Some(42),
             content: Some("TOKEN=secret".to_owned()),
+            id: None,
         });
         assert_eq!(
             output,
@@ -16451,6 +17785,8 @@ mod tests {
                 resume: None,
                 model: None,
                 approvals: None,
+                max_steps: None,
+                hosting: crate::exec_hosted::ExecHosting::default(),
                 request: text.to_owned(),
             }))
         };
@@ -16479,6 +17815,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn exec_arguments_support_plain_json_and_flag_like_requests() {
         fn parse(arguments: &[&str]) -> anyhow::Result<Option<ExecRequest>> {
             Ok(match parse_command(arguments)? {
@@ -16493,6 +17830,8 @@ mod tests {
                 resume: resume.map(str::to_owned),
                 model: model.map(|(provider, name)| (provider.to_owned(), name.to_owned())),
                 approvals: None,
+                max_steps: None,
+                hosting: crate::exec_hosted::ExecHosting::default(),
                 request: text.to_owned(),
             })
         };
@@ -16548,6 +17887,13 @@ mod tests {
         assert_eq!(full.approvals, Some(ApprovalMode::FullAccess));
         assert!(parse(&["exec", "--approvals", "yolo", "task"]).is_err());
 
+        let bounded = parse(&["exec", "--max-steps", "12", "task"])
+            .unwrap()
+            .expect("exec action");
+        assert_eq!(bounded.max_steps, Some(12));
+        assert!(parse(&["exec", "--max-steps", "0", "task"]).is_err());
+        assert!(parse(&["exec", "--max-steps=many", "task"]).is_err());
+
         // `--option=value` sets the option instead of starting the request.
         let inline = parse(&[
             "exec",
@@ -16587,6 +17933,8 @@ mod tests {
             resume: None,
             model: model.map(|(provider, name)| (provider.to_owned(), name.to_owned())),
             approvals,
+            max_steps: None,
+            hosting: crate::exec_hosted::ExecHosting::default(),
             request: "task".to_owned(),
         };
         let env = |name: &str| match name {
@@ -16886,6 +18234,34 @@ mod tests {
 
         assert!(!gesture.register_interrupt_at(started));
         assert!(gesture.register_interrupt_at(started + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn clear_is_refused_while_a_turn_is_paused_and_never_reaches_the_model() {
+        let terminal = super::AgentTerminal {
+            interactive: false,
+            fullscreen: false,
+            transcript: Arc::new(Mutex::new(TranscriptState::default())),
+            header_rows: 0,
+            cwd: PathBuf::from("."),
+            platform: crumb_platform::Platform::current(),
+            last_exit_code: None,
+        };
+        let renderer = Renderer::new(UiSettings::from_environment(false));
+        let mut input = super::SteeringInput::new(renderer, 1_024, &terminal);
+        let mut steering = crumb_agent::SteeringQueue::new(4, 1_024).expect("steering queue");
+        let mut output = Vec::new();
+        assert!(input.line.insert_paste("/clear"));
+
+        let action = input
+            .submit_while_paused(SteeringAction::Steer, &mut steering, &mut output)
+            .expect("submission handled");
+
+        assert!(action.is_none(), "the paused turn keeps waiting");
+        assert!(steering.is_empty(), "/clear is not queued for the model");
+        assert!(input.line.is_empty());
+        let output = String::from_utf8_lossy(&output);
+        assert!(output.contains("Esc"), "{output}");
     }
 
     #[test]
@@ -17478,6 +18854,7 @@ mod tests {
             ("edit_file", RiskClass::WriteWorkspace),
             ("github_issue", RiskClass::NetworkAccess),
             ("list_directory", RiskClass::ReadOnly),
+            ("notebook_edit", RiskClass::WriteWorkspace),
             ("read_file", RiskClass::ReadOnly),
             ("run_disposable", RiskClass::ProcessExecution),
             ("run_shell", RiskClass::ProcessExecution),
@@ -18070,6 +19447,48 @@ mod tests {
     }
 
     #[test]
+    fn hooks_changed_during_a_turn_are_not_loaded_before_the_user_applies_them() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let root = workspace.path();
+        let path = root.join(".crumb/agent.json");
+        std::fs::create_dir_all(root.join(".crumb")).expect("config directory");
+        let hooks = |command: &str| {
+            serde_json::json!({ "hooks": { "pre_tool": [{ "command": command }] } }).to_string()
+        };
+        std::fs::write(&path, hooks("echo before")).expect("config");
+        let mut guard = super::config_guard::ConfigGuard::new();
+        let read = |guard: &super::config_guard::ConfigGuard| {
+            super::read_agent_config_with(root, &|path| guard.read(path))
+                .expect("config loads")
+                .hooks
+                .pre_tool
+                .into_iter()
+                .map(|hook| hook.command)
+                .collect::<Vec<_>>()
+        };
+
+        guard.begin_turn(root);
+        std::fs::write(&path, hooks("echo during")).expect("config changes");
+        assert_eq!(read(&guard), ["echo before"]);
+        guard.end_turn(root);
+        assert_eq!(read(&guard), ["echo before"]);
+
+        // Without a terminal, the change is never applied.
+        assert!(guard.accept().is_err());
+        assert_eq!(read(&guard), ["echo before"]);
+
+        // At a terminal, it is applied once the user asks for it.
+        std::fs::write(&path, hooks("echo before")).expect("config restored");
+        let mut guard = super::config_guard::ConfigGuard::at_terminal();
+        guard.begin_turn(root);
+        std::fs::write(&path, hooks("echo during")).expect("config changes");
+        guard.end_turn(root);
+        assert_eq!(read(&guard), ["echo before"]);
+        guard.accept().expect("user applies the change");
+        assert_eq!(read(&guard), ["echo during"]);
+    }
+
+    #[test]
     fn nested_workspaces_find_the_nearest_agent_config() {
         let suffix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -18113,7 +19532,7 @@ mod tests {
         let inspection = String::from_utf8_lossy(&output);
         assert!(inspection.contains("publisher Crumb · trust bundled"));
         assert!(inspection.contains("state available"));
-        assert!(inspection.contains("compatibility Crumb >= 0.1.0 and < 2.0.0"));
+        assert!(inspection.contains("compatibility Crumb >= 0.1.0 and < 3.0.0"));
         output.clear();
 
         show_marketplace(
@@ -18358,110 +19777,6 @@ mod tests {
         assert!(output.contains("Profile renamed · reviewer → maintainer"));
         assert_eq!(profiles.list().expect("profile list"), Vec::<String>::new());
         std::fs::remove_dir_all(root).expect("temporary profiles can be removed");
-    }
-
-    #[test]
-    fn project_memory_requires_an_explicit_command_and_is_visible() {
-        let suffix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("system clock is valid")
-            .as_nanos();
-        let workspace = std::env::temp_dir().join(format!("crumb-memory-cli-{suffix}"));
-        std::fs::create_dir_all(&workspace).expect("workspace can be created");
-        let mut output = Vec::new();
-
-        show_memory(
-            "/memory remember project Run the workspace merge gate",
-            &workspace,
-            &mut output,
-        )
-        .expect("explicit memory command should persist");
-        show_memory("/memory show project", &workspace, &mut output)
-            .expect("project memory should render");
-
-        let output = String::from_utf8(output).expect("memory output is UTF-8");
-        assert!(output.contains("Run the workspace merge gate"));
-        assert!(workspace.join(".crumb/MEMORY.md").is_file());
-        std::fs::remove_dir_all(workspace).expect("temporary workspace can be removed");
-    }
-
-    #[test]
-    fn memory_commands_inspect_tag_and_replace_by_stable_id() {
-        let suffix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("system clock is valid")
-            .as_nanos();
-        let workspace = std::env::temp_dir().join(format!("crumb-memory-manage-{suffix}"));
-        std::fs::create_dir_all(&workspace).expect("workspace can be created");
-        let mut output = Vec::new();
-        show_memory(
-            "/memory remember project Use tabs for indentation",
-            &workspace,
-            &mut output,
-        )
-        .expect("memory is stored");
-        let store = MemoryStore::new(workspace.join(".crumb/MEMORY.md"), MemoryScope::Project);
-        let id = store.records().expect("records")[0].id.clone();
-
-        for command in [
-            format!("/memory tag project {id} conflict:indentation"),
-            format!("/memory inspect project {id}"),
-            format!("/memory replace project {id} Use four spaces for indentation"),
-        ] {
-            show_memory(&command, &workspace, &mut output).expect("memory command succeeds");
-        }
-
-        let output = String::from_utf8(output).expect("memory output is UTF-8");
-        assert!(output.contains(&id));
-        assert!(output.contains("conflict:indentation"));
-        let records = store.records().expect("replacement records");
-        assert_eq!(records.len(), 2);
-        assert!(
-            records
-                .iter()
-                .any(|record| record.content == "Use four spaces for indentation")
-        );
-        std::fs::remove_dir_all(workspace).expect("temporary workspace can be removed");
-    }
-
-    #[test]
-    fn memory_keep_command_resolves_an_explicit_conflict() {
-        let suffix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("system clock is valid")
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!("crumb-memory-resolve-{suffix}"));
-        let memory = MemorySet {
-            user: MemoryStore::new(root.join("user.json"), MemoryScope::User),
-            project: MemoryStore::new(root.join("project.json"), MemoryScope::Project),
-        };
-        memory
-            .project
-            .remember_approved("Use tabs for indentation")
-            .expect("first memory");
-        memory
-            .project
-            .remember_approved("Use spaces for indentation")
-            .expect("second memory");
-        let records = memory.project.records().expect("records");
-        for record in &records {
-            memory
-                .project
-                .tag_approved(&record.id, "conflict:indentation")
-                .expect("conflict tag");
-        }
-        let kept_id = &records[1].id;
-        let mut output = Vec::new();
-        resolve_memory_keep(
-            &memory,
-            &format!("/memory resolve keep indentation {kept_id}"),
-            &mut output,
-        )
-        .expect("keep command");
-
-        assert_eq!(memory.conflicts().expect("resolved conflicts").len(), 0);
-        assert!(String::from_utf8(output).expect("UTF-8").contains(kept_id));
-        std::fs::remove_dir_all(root).expect("temporary memory can be removed");
     }
 
     #[test]
@@ -18969,5 +20284,92 @@ mod tests {
             enabled: false,
         });
         assert!(!should_auto_enable_rtk(&config));
+    }
+
+    #[test]
+    fn transcript_search_finds_case_insensitive_matches_expands_tools_and_restores_scroll() {
+        let mut state = TranscriptState::default();
+        state.append("First \x1b[31mError\x1b[0m line");
+        state.append("Middle line with nothing");
+        state.append_tool_output(
+            "▸ Ran tool (collapsed)".to_owned(),
+            "▾ Ran tool (expanded)".to_owned(),
+            vec!["  output: another ERROR here".to_owned()],
+        );
+        state.append("Last line");
+        state.scroll_offset = 1;
+
+        state.begin_search();
+        assert_eq!(state.search.previous_scroll_offset, 1);
+
+        state.set_search_query("error".to_owned(), 2, 40);
+        assert_eq!(
+            state.search.matches,
+            vec![
+                TranscriptMatch {
+                    line_index: 0,
+                    start: 6,
+                    end: 11,
+                },
+                TranscriptMatch {
+                    line_index: 3,
+                    start: 18,
+                    end: 23,
+                },
+            ]
+        );
+        assert_eq!(state.search.current, 0);
+        // Collapsed tool output was expanded to reveal its match.
+        assert!(state.lines.iter().any(|l| l.text.contains("another ERROR")));
+
+        state.next_search_match(2, 40);
+        assert_eq!(state.search.current, 1);
+        state.next_search_match(2, 40);
+        assert_eq!(state.search.current, 0);
+        state.prev_search_match(2, 40);
+        assert_eq!(state.search.current, 1);
+
+        let rows = state.visible_rows(10, 80);
+        assert!(rows.iter().any(|(_, r)| r.contains("\x1b[43;30m")));
+        assert_eq!(strip_ansi_sequences("\x1b[31mError\x1b[0m"), "Error");
+
+        state.close_search();
+        assert!(!state.search.active);
+        assert_eq!(state.scroll_offset, 1);
+    }
+
+    #[test]
+    fn transcript_search_handles_unicode_styles_and_wrapped_scroll() {
+        // Lowercasing `İ` (2 bytes -> 3 bytes) and U+212A (3 bytes -> 1 byte) shifts byte lengths.
+        assert_eq!(
+            super::find_case_insensitive_ranges("İ error", "error"),
+            vec![(3, 8)]
+        );
+        assert_eq!(
+            super::find_case_insensitive_ranges("\u{212a}elvin", "kelvin"),
+            vec![(0, 8)]
+        );
+        let styled = "\x1b[31mFirst Error here\x1b[0m";
+        assert_eq!(
+            super::highlight_line_matches(styled, "error", Some((6, 11))),
+            "\x1b[31mFirst \x1b[43;30mError\x1b[0m\x1b[31m here\x1b[0m"
+        );
+        assert_eq!(
+            super::highlight_line_matches("İ error", "error", Some((3, 8))),
+            "İ \x1b[43;30merror\x1b[0m"
+        );
+
+        // Long wrapped lines below the match must not push the match off the viewport.
+        let mut state = TranscriptState::default();
+        for i in 0..6 {
+            state.append(&format!("before {i}"));
+        }
+        state.append("needle");
+        state.append(&"x".repeat(80));
+        state.begin_search();
+        state.set_search_query("needle".to_owned(), 6, 10);
+        assert_eq!(state.scroll_offset, 1);
+        let rows = state.visible_rows(6, 10);
+        assert!(rows.iter().any(|(index, _)| *index == 6));
     }
 }

@@ -151,7 +151,7 @@ fn shown_error(message: &str) -> String {
     }
 }
 
-fn signed_in(server: &McpServer, store: &dyn OAuthTokenStore) -> Option<bool> {
+pub(crate) fn signed_in(server: &McpServer, store: &dyn OAuthTokenStore) -> Option<bool> {
     if server.oauth.is_none() {
         return Some(true);
     }
