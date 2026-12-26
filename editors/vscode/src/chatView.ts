@@ -570,6 +570,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       return connection;
     } catch (error) {
       connection.dispose();
+      if (connection.notFound) {
+        void offerInstall();
+      }
       throw error;
     }
   }
@@ -717,6 +720,17 @@ function toolOutput(content: ToolCallContent[]): string {
 }
 
 /** The `crumb` executable from the setting, else from PATH. */
+async function offerInstall(): Promise<void> {
+  const install = "Install Instructions";
+  const settings = "Set Path";
+  const choice = await vscode.window.showErrorMessage("Crumb was not found on this machine.", install, settings);
+  if (choice === install) {
+    await vscode.env.openExternal(vscode.Uri.parse("https://crumb.elixpo.com/docs/getting-started"));
+  } else if (choice === settings) {
+    await vscode.commands.executeCommand("workbench.action.openSettings", "crumb.path");
+  }
+}
+
 export function crumbCommand(): string {
   const configured = vscode.workspace.getConfiguration("crumb").get<string>("path", "").trim();
   if (!configured) {

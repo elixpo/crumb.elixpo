@@ -182,8 +182,9 @@ export class AgentConnection {
     this.child.stdout.on("data", (chunk: string) => this.readStdout(chunk));
     this.child.stderr.on("data", (chunk: string) => this.readStderr(chunk));
     this.child.on("error", (error: NodeJS.ErrnoException) => {
+      this.notFound = error.code === "ENOENT";
       this.close(
-        error.code === "ENOENT"
+        this.notFound
           ? `Crumb was not found at "${command}". Install Crumb, or set crumb.path to the crumb executable.`
           : `Crumb could not start: ${error.message}`,
       );
@@ -198,6 +199,9 @@ export class AgentConnection {
   get isClosed(): boolean {
     return this.closed;
   }
+
+  /** Whether the crumb executable could not be found. */
+  notFound = false;
 
   async initialize(version: string): Promise<InitializeResult> {
     const result = (await this.request("initialize", {
