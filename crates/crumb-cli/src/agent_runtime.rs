@@ -2477,10 +2477,7 @@ impl AgentRuntime {
         // Settings the agent changes during this turn are held back until
         // the user applies them; see `config_guard`.
         let _settings_guard = crate::config_guard::TurnScope::begin(&workspace, config);
-        let mut selected = config.clone();
-        if let Some(models) = self.session_models(&workspace) {
-            models.apply(&mut selected)?;
-        }
+        let selected = self.with_session_models(config, &workspace)?;
         let application = self
             .turn_profile(&selected, &workspace)
             .context("selected persona profile could not be applied")?;
@@ -2491,16 +2488,7 @@ impl AgentRuntime {
         connect_native_mcp_servers(&mut tools, &workspace, config, &mut on_activity)?;
         let approvals = self.approvals_for_turn(config, interaction.interactive, &workspace);
         self.ensure_session(&workspace, config.mode)?;
-        // A persona's model is not pinned, so leaving the persona drops it.
-        let models = self.session_models(&workspace).cloned().or_else(|| {
-            application
-                .profile
-                .is_none()
-                .then(|| SessionModels::of(&selected))
-        });
-        if let Some(models) = models {
-            self.set_session_models(&workspace, models)?;
-        }
+        self.pin_session_models(&workspace, application.profile.is_some(), &selected)?;
         let background = self.background_jobs(&workspace, config)?;
         crumb_tools::register_background_tools(&mut tools, background.clone())?;
         let route = select_request_route(config, request)
@@ -2566,29 +2554,12 @@ impl AgentRuntime {
         LastRequest::note_memory(&mut self.last_request, memory_bytes);
         self.retain_loaded_skill_receipts();
         self.record_recalled_memory(memory.turn.as_deref());
-        if let (Ok(run), Some(session)) = (result.as_ref(), self.session.as_ref())
-            && run.input_tokens.saturating_add(run.output_tokens) > 0
-        {
-            // Accounting must not fail a finished turn.
-            let _ = crumb_agent::usage::record_usage(
-                &session_root(&workspace),
-                session.id().as_str(),
-                (&route.provider, &route.model),
-                (run.input_tokens, run.cached_input_tokens, run.output_tokens),
-            );
-        }
         let status = turn_status(&result, cancellation);
-        let compacted = self.record_token_estimate(
-            &prepared_request,
-            result.as_ref().ok(),
-            context_token_budget(config, route),
-            matches!(
-                config.harness.as_ref(),
-                Some(HarnessConfig::Native | HarnessConfig::Process { .. })
-            ),
-        ) && native;
-        self.note_cache_write(native, (config, route), result.as_ref().ok());
-        self.auto_compact(compacted, (config, route, &workspace), &mut on_activity);
+        self.account_turn(
+            (&prepared_request, result.as_ref().ok()),
+            (config, route, &workspace, native),
+            &mut on_activity,
+        );
         if !native {
             self.session
                 .as_mut()
@@ -2596,6 +2567,63 @@ impl AgentRuntime {
                 .record_turn_end(status, 0, 0)?;
         }
         result
+    }
+
+    /// This session's model selection applied over `config`.
+    fn with_session_models(&self, config: &AgentConfig, workspace: &Path) -> Result<AgentConfig> {
+        let mut selected = config.clone();
+        if let Some(models) = self.session_models(workspace) {
+            models.apply(&mut selected)?;
+        }
+        Ok(selected)
+    }
+
+    // A persona's model is not pinned, so leaving the persona drops it.
+    fn pin_session_models(
+        &mut self,
+        workspace: &Path,
+        profiled: bool,
+        selected: &AgentConfig,
+    ) -> Result<()> {
+        let models = self
+            .session_models(workspace)
+            .cloned()
+            .or_else(|| (!profiled).then(|| SessionModels::of(selected)));
+        if let Some(models) = models {
+            self.set_session_models(workspace, models)?;
+        }
+        Ok(())
+    }
+
+    /// Records what a finished turn used and compacts a nearly full context.
+    fn account_turn(
+        &mut self,
+        (request, run): (&str, Option<&RunResult>),
+        (config, route, workspace, native): (&AgentConfig, &crumb_agent::ModelRoute, &Path, bool),
+        on_activity: &mut impl FnMut(HarnessActivity) -> Result<()>,
+    ) {
+        if let (Some(run), Some(session)) = (run, self.session.as_ref())
+            && run.input_tokens.saturating_add(run.output_tokens) > 0
+        {
+            // Accounting must not fail a finished turn.
+            let _ = crumb_agent::usage::record_usage(
+                &session_root(workspace),
+                session.id().as_str(),
+                (&route.provider, &route.model),
+                (run.input_tokens, run.cached_input_tokens, run.output_tokens),
+            );
+        }
+        let compacted = self.record_token_estimate(
+            request,
+            run,
+            context_token_budget(config, route),
+            matches!(
+                config.harness.as_ref(),
+                Some(HarnessConfig::Native | HarnessConfig::Process { .. })
+            ),
+        ) && native;
+        self.note_cache_write(native, (config, route), run);
+        self.auto_compact(compacted, (config, route, workspace), on_activity);
     }
 
     /// Adds approved memory to the turn and records which entries it used.
