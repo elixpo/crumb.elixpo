@@ -108,7 +108,8 @@ jobs:
             binary: crumb
             archive: tar.gz
             deb_arch: ''
-          - runner: macos-15
+          # Cross-compiled on Intel: Apple Silicon runners are often unavailable.
+          - runner: macos-15-intel
             target: aarch64-apple-darwin
             label: macos-aarch64
             binary: crumb
