@@ -2,8 +2,16 @@
 
 use std::error::Error;
 use std::fmt;
+#[cfg(feature = "native-keyring")]
+use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(any(feature = "native-keyring", test))]
+use std::sync::mpsc::{self, RecvTimeoutError};
+#[cfg(any(feature = "native-keyring", test))]
+use std::thread;
+#[cfg(any(feature = "native-keyring", test))]
+use std::time::Duration;
 
 #[cfg(feature = "native-keyring")]
 use keyring::{Entry, Error as KeyringError};
@@ -19,6 +27,50 @@ pub type AuthResult<T> = Result<T, AuthError>;
 
 /// Set once by [`disable_native_store`]; never cleared in a process.
 static NATIVE_STORE_DISABLED: AtomicBool = AtomicBool::new(false);
+
+/// Long enough to type a password into an unlock prompt.
+#[cfg(feature = "native-keyring")]
+const KEYRING_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Set after a keyring call times out, so later calls do not wait again.
+#[cfg(feature = "native-keyring")]
+static NATIVE_STORE_STALLED: AtomicBool = AtomicBool::new(false);
+
+/// Runs a blocking keyring call on its own thread and gives up after `limit`.
+/// The thread cannot be stopped, so it is left behind.
+#[cfg(any(feature = "native-keyring", test))]
+fn bounded<T: Send + 'static>(
+    stalled: &AtomicBool,
+    limit: Duration,
+    operation: impl FnOnce() -> AuthResult<T> + Send + 'static,
+) -> AuthResult<T> {
+    const STALLED: AuthError = AuthError::new(
+        AuthErrorKind::StoreLocked,
+        "the system keyring did not answer; unlock it and restart Crumb, or use an environment credential",
+    );
+    const FAILED: AuthError = AuthError::new(
+        AuthErrorKind::StoreFailure,
+        "secure credential store operation failed",
+    );
+    if stalled.load(Ordering::SeqCst) {
+        return Err(STALLED);
+    }
+    let (sender, receiver) = mpsc::sync_channel(1);
+    thread::Builder::new()
+        .name("crumb-keyring".to_owned())
+        .spawn(move || {
+            let _ = sender.send(operation());
+        })
+        .map_err(|_| FAILED)?;
+    match receiver.recv_timeout(limit) {
+        Ok(result) => result,
+        Err(RecvTimeoutError::Timeout) => {
+            stalled.store(true, Ordering::SeqCst);
+            Err(STALLED)
+        }
+        Err(RecvTimeoutError::Disconnected) => Err(FAILED),
+    }
+}
 
 /// Turns the operating system credential store off for the rest of this
 /// process. Every [`OsCredentialStore`] then fails as unavailable without
@@ -133,7 +185,7 @@ pub trait CredentialStore: Send + Sync {
 /// Platform credential store selected by the keyring backend.
 pub struct OsCredentialStore {
     #[cfg(feature = "native-keyring")]
-    entry: Entry,
+    entry: Arc<Entry>,
 }
 
 impl OsCredentialStore {
@@ -172,7 +224,12 @@ impl OsCredentialStore {
         }
         #[cfg(feature = "native-keyring")]
         {
-            let entry = Entry::new(service, account).map_err(|error| map_keyring_error(&error))?;
+            let (service, account) = (service.to_owned(), account.to_owned());
+            let entry = bounded(&NATIVE_STORE_STALLED, KEYRING_TIMEOUT, move || {
+                Entry::new(&service, &account)
+                    .map(Arc::new)
+                    .map_err(|error| map_keyring_error(&error))
+            })?;
             Ok(Self { entry })
         }
         #[cfg(not(feature = "native-keyring"))]
@@ -190,9 +247,13 @@ impl CredentialStore for OsCredentialStore {
     fn set(&self, secret: &SecretString) -> AuthResult<()> {
         #[cfg(feature = "native-keyring")]
         {
-            self.entry
-                .set_password(secret.expose())
-                .map_err(|error| map_keyring_error(&error))
+            let entry = Arc::clone(&self.entry);
+            let secret = SecretString::new(secret.expose());
+            bounded(&NATIVE_STORE_STALLED, KEYRING_TIMEOUT, move || {
+                entry
+                    .set_password(secret.expose())
+                    .map_err(|error| map_keyring_error(&error))
+            })
         }
         #[cfg(not(feature = "native-keyring"))]
         {
@@ -204,11 +265,16 @@ impl CredentialStore for OsCredentialStore {
     fn get(&self) -> AuthResult<Option<SecretString>> {
         #[cfg(feature = "native-keyring")]
         {
-            match self.entry.get_password() {
-                Ok(secret) => Ok(Some(SecretString::new(secret))),
-                Err(KeyringError::NoEntry) => Ok(None),
-                Err(error) => Err(map_keyring_error(&error)),
-            }
+            let entry = Arc::clone(&self.entry);
+            bounded(
+                &NATIVE_STORE_STALLED,
+                KEYRING_TIMEOUT,
+                move || match entry.get_password() {
+                    Ok(secret) => Ok(Some(SecretString::new(secret))),
+                    Err(KeyringError::NoEntry) => Ok(None),
+                    Err(error) => Err(map_keyring_error(&error)),
+                },
+            )
         }
         #[cfg(not(feature = "native-keyring"))]
         {
@@ -219,11 +285,16 @@ impl CredentialStore for OsCredentialStore {
     fn delete(&self) -> AuthResult<bool> {
         #[cfg(feature = "native-keyring")]
         {
-            match self.entry.delete_credential() {
-                Ok(()) => Ok(true),
-                Err(KeyringError::NoEntry) => Ok(false),
-                Err(error) => Err(map_keyring_error(&error)),
-            }
+            let entry = Arc::clone(&self.entry);
+            bounded(
+                &NATIVE_STORE_STALLED,
+                KEYRING_TIMEOUT,
+                move || match entry.delete_credential() {
+                    Ok(()) => Ok(true),
+                    Err(KeyringError::NoEntry) => Ok(false),
+                    Err(error) => Err(map_keyring_error(&error)),
+                },
+            )
         }
         #[cfg(not(feature = "native-keyring"))]
         {
@@ -349,10 +420,43 @@ fn native_keyring_unavailable() -> AuthError {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicBool;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
     use super::{
         AuthErrorKind, CredentialSource, CredentialStore, MemoryCredentialStore, SecretString,
-        credential_status, login,
+        bounded, credential_status, login,
     };
+
+    #[test]
+    fn a_hanging_store_times_out_with_a_clear_error_and_is_not_asked_again() {
+        let stalled = AtomicBool::new(false);
+        let started = Instant::now();
+
+        let first = bounded(&stalled, Duration::from_millis(100), || {
+            thread::sleep(Duration::from_mins(5));
+            Ok(())
+        })
+        .expect_err("a hanging store must time out");
+        let second = bounded(&stalled, Duration::from_mins(5), || Ok(()))
+            .expect_err("a stalled store is not asked again");
+
+        assert!(started.elapsed() < Duration::from_mins(1));
+        assert_eq!(first.kind, AuthErrorKind::StoreLocked);
+        assert_eq!(second, first);
+        assert!(first.to_string().contains("keyring did not answer"));
+        assert!(first.to_string().contains("environment credential"));
+    }
+
+    #[test]
+    fn a_store_that_answers_in_time_returns_its_value() {
+        let stalled = AtomicBool::new(false);
+
+        let value = bounded(&stalled, Duration::from_mins(1), || Ok(7)).expect("an answer");
+
+        assert_eq!(value, 7);
+    }
 
     #[test]
     fn a_disabled_native_store_fails_closed_without_touching_the_keyring() {
