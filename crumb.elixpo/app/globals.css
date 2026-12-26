@@ -536,7 +536,7 @@ body::before {
 .step-dot.done { background: var(--ok); box-shadow: 0 0 0 3px var(--ok-soft); }
 .setup-footnote { color: var(--muted); font-size: var(--text-sm) !important; }
 .setup-footnote a { color: var(--accent-ink); font-weight: 600; }
-.install-panel { display: grid; gap: 12px; }
+.install-panel, .install-panel-body { display: grid; gap: 12px; }
 .install-panel-head { display: flex; align-items: center; gap: 14px; }
 .install-panel-head .segmented { flex: 1; max-width: 340px; margin-left: auto; }
 .install-panel-head h2 { font-size: 1.125rem; white-space: nowrap; }
