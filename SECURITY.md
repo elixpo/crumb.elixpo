@@ -37,12 +37,12 @@ What does not:
   `run_disposable` scripts do not run in the sandbox. See
   [spawned processes](docs/reference/spawned-processes.md).
 - The interactive shell and the VS Code extension ask you to trust a folder.
-  `crumb exec` and `crumb acp` do not use a project's programs, permissions,
-  added directories, providers or models until the folder is trusted with
+  `crumb exec`, `crumb acp` and `crumb skill run` do not use a project's
+  programs, permissions, added directories, providers or models, and
+  `crumb jobs` does not run a folder's jobs, until the folder is trusted with
   `crumb trust`. See [folder trust](docs/reference/cli.md#folder-trust).
-- Other commands that run an agent, such as `crumb jobs` and
-  `crumb skill run`, use the project's settings without asking. Run them only
-  in folders you trust.
+- `crumb research` and `crumb discord` use the project's settings without
+  asking. Run them only in folders you trust.
 
 For untrusted code, run Crumb in a container or a virtual machine.
 

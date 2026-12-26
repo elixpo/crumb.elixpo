@@ -348,8 +348,8 @@ Usage:
                                 Use your chat.elixpo plan in Crumb
   crumb acp                     Run as an Agent Client Protocol agent (for editors)
   crumb trust [--list | --remove] [<folder>]
-                                Let exec and acp use a folder's project
-                                settings, including the programs they start
+                                Let exec, acp, jobs and skill run use a
+                                folder's settings and the programs they start
   crumb mcp serve               Run Crumb as an MCP server (stdio)
   crumb mcp list|add|login|logout|remove
                                 Manage remote MCP servers and their sign-ins
@@ -494,11 +494,17 @@ fn run_jobs_command(arguments: &[std::ffi::OsString]) -> Result<bool> {
         && action == "run"
     {
         let id = id.to_str().context("job identifier must be UTF-8")?;
-        run_job_worker(&current_process_dir()?, id, &mut io::stdout().lock())?;
+        let cwd = current_process_dir()?;
+        // A job file carries its own config, so the folder must be trusted.
+        workspace_trust::require(&cwd)?;
+        workspace_trust::require(&JobStore::new(cwd.clone()).load(id)?.workspace)?;
+        run_job_worker(&cwd, id, &mut io::stdout().lock())?;
         return Ok(true);
     }
     if matches!(arguments, [group, action] if group == "jobs" && action == "tick") {
-        launch_due_jobs(&current_process_dir()?, &mut io::stdout().lock())?;
+        let cwd = current_process_dir()?;
+        workspace_trust::require(&cwd)?;
+        launch_due_jobs(&cwd, &mut io::stdout().lock())?;
         return Ok(true);
     }
     if matches!(arguments, [group, action] if group == "jobs" && action == "list") {
@@ -654,6 +660,7 @@ fn run_skill_cli_command(arguments: &[OsString]) -> Result<bool> {
         .collect::<Result<Vec<_>>>()?;
     if arguments.first().is_some_and(|action| *action == "run") {
         let (selector, request) = parse_cli_skill_run(&arguments)?;
+        workspace_trust::enforce(hosted::WorkspaceTrust::None);
         run_skill_job(
             &current_process_dir()?,
             selector,
@@ -1865,6 +1872,8 @@ fn launch_job_worker(cwd: &Path, id: &str) -> Result<()> {
     let mut child = Command::new(executable)
         .args(["jobs", "run", id])
         .current_dir(cwd)
+        // Both callers, /jobs and a checked `jobs tick`, already trust it.
+        .env(workspace_trust::TRUSTED_ENV, cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

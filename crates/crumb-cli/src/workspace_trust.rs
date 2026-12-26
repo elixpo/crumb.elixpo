@@ -1,4 +1,4 @@
-//! Folder trust for `crumb exec` and `crumb acp`.
+//! Folder trust for `crumb exec`, `acp`, `jobs` and `skill run`.
 //!
 //! These run without asking about the folder, so a cloned repository's
 //! `.crumb/agent.json` could start programs or choose where credentials are
@@ -19,16 +19,29 @@ use crate::hosted::{self, WorkspaceTrust};
 pub(crate) const USAGE: &str = "usage: crumb trust [--list | --remove] [<folder>]";
 
 /// A launcher sets this to the one folder its user has already trusted.
-const TRUSTED_ENV: &str = "CRUMB_TRUSTED_WORKSPACE";
+pub(crate) const TRUSTED_ENV: &str = "CRUMB_TRUSTED_WORKSPACE";
 const STORE_FILE: &str = "trusted-folders.json";
 
-/// Set only by `exec` and `acp`; other commands read the config unfiltered.
+/// Set by the unattended commands; the interactive terminal asks for itself.
 static ENFORCED: OnceLock<WorkspaceTrust> = OnceLock::new();
 
 /// Turns folder trust on for the rest of this process. `granted` is what the
 /// command line already allows.
 pub(crate) fn enforce(granted: WorkspaceTrust) {
     let _ = ENFORCED.set(granted);
+}
+
+/// Refuses to run what only the folder defines, such as its saved jobs.
+pub(crate) fn require(folder: &Path) -> Result<()> {
+    let folder = canonical(folder);
+    let own = hosted::user_home().is_some_and(|home| canonical(&home) == folder);
+    if own || is_trusted(&folder, true, &trusted_folders()) {
+        return Ok(());
+    }
+    bail!(
+        "`{0}` is not trusted, so its jobs will not run. Run `crumb trust {0}` first.",
+        folder.display()
+    )
 }
 
 /// Removes from `config` what an untrusted folder may not decide. `root` is
@@ -220,7 +233,7 @@ fn run(command: &Command, cwd: &Path, store: &Path, writer: &mut dyn Write) -> R
             save(store, &folders)?;
             writeln!(
                 writer,
-                "Trusted `{}`. crumb exec and crumb acp now use its project settings, including the programs they start.",
+                "Trusted `{}`. Crumb now uses its project settings and jobs without asking, including the programs they start.",
                 folder.display()
             )?;
         }
