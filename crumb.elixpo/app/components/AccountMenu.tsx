@@ -31,16 +31,29 @@ function Avatar({ url, name, size }: { url: string; name: string; size: number }
 export function AccountMenu({ name, email, avatarUrl, accountsOrigin }: { name: string; email: string; avatarUrl: string; accountsOrigin: string }) {
   const [open, setOpen] = useState(false)
   const root = useRef<HTMLDivElement>(null)
+  const trigger = useRef<HTMLButtonElement>(null)
   useEffect(() => {
+    if (!open) return
     function close(event: MouseEvent) { if (!root.current?.contains(event.target as Node)) setOpen(false) }
-    function escape(event: KeyboardEvent) { if (event.key === 'Escape') setOpen(false) }
-    document.addEventListener('mousedown', close); document.addEventListener('keydown', escape)
-    return () => { document.removeEventListener('mousedown', close); document.removeEventListener('keydown', escape) }
-  }, [])
+    function focusOut(event: FocusEvent) { if (!root.current?.contains(event.target as Node)) setOpen(false) }
+    function escape(event: KeyboardEvent) {
+      if (event.key !== 'Escape') return
+      setOpen(false)
+      trigger.current?.focus()
+    }
+    document.addEventListener('mousedown', close)
+    document.addEventListener('focusin', focusOut)
+    document.addEventListener('keydown', escape)
+    return () => {
+      document.removeEventListener('mousedown', close)
+      document.removeEventListener('focusin', focusOut)
+      document.removeEventListener('keydown', escape)
+    }
+  }, [open])
 
   return <div className="account-menu" ref={root}>
-    <button className="account-trigger" type="button" onClick={() => setOpen(value => !value)} aria-expanded={open} aria-haspopup="menu" aria-label={`Account menu for ${name}`}><Avatar url={avatarUrl} name={name} size={34} /></button>
-    {open && <div className="account-popover" role="menu">
+    <button ref={trigger} className="account-trigger" type="button" onClick={() => setOpen(value => !value)} aria-expanded={open} aria-label={`Account menu for ${name}`}><Avatar url={avatarUrl} name={name} size={34} /></button>
+    {open && <div className="account-popover">
       <a className="account-card" href={`${accountsOrigin}/dashboard/profile`} title="Open your profile"><Avatar url={avatarUrl} name={name} size={44} /><div><strong>{name}</strong><span>{email}</span></div><em className="account-card-arrow" aria-hidden="true">↗</em></a>
       <div className="menu-section"><p>Crumb platform</p><Link href="/connect" onClick={() => setOpen(false)}><Icon name="plug" /><span><b>Connect</b><small>Models, agents and apps</small></span><em>→</em></Link><Link href="/connect/discord" onClick={() => setOpen(false)}><Icon name="chat" /><span><b>Discord</b><small>Linked account and bot</small></span><em>→</em></Link><Link href="/profile/sessions" onClick={() => setOpen(false)}><Icon name="shield" /><span><b>Website sessions</b><small>Browsers signed in to Crumb</small></span><em>→</em></Link><Link href="/docs/authentication" onClick={() => setOpen(false)}><Icon name="terminal" /><span><b>CLI authentication</b><small>Devices and secure sign-in</small></span><em>→</em></Link></div>
       <div className="menu-section"><p>Elixpo account</p><a href={`${accountsOrigin}/dashboard/profile`}><Icon name="user" /><span><b>Profile</b><small>Identity and preferences</small></span><em>↗</em></a><a href={`${accountsOrigin}/dashboard/security`}><Icon name="shield" /><span><b>Security</b><small>Sessions, passkeys, and MFA</small></span><em>↗</em></a><a href={`${accountsOrigin}/dashboard/services`}><Icon name="services" /><span><b>Connected services</b><small>Review account access</small></span><em>↗</em></a></div>
