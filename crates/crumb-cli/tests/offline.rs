@@ -114,7 +114,7 @@ fn a_failed_ai_turn_reports_why_and_the_shell_still_works() {
     let output = repl(&base_url, &format!(": say hello\n{SHELL_COMMAND}"));
 
     let (_, after_error) = output
-        .split_once("Model provider is unavailable")
+        .split_once("Offline isn't running at")
         .unwrap_or_else(|| panic!("no clear error: {output}"));
     assert!(after_error.contains("shell-42"), "{output}");
 }

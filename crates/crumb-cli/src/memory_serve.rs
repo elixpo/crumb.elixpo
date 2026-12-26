@@ -164,7 +164,7 @@ pub(crate) fn run(command: &MemoryServeCommand, cwd: &Path) -> Result<()> {
     let dispatcher = memory_dispatcher(server)?;
     serve_stdio(
         &dispatcher,
-        &mut io::stdin().lock(),
+        io::BufReader::new(io::stdin()),
         &mut io::stdout().lock(),
         &CancellationToken::default(),
     )

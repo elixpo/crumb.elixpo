@@ -19658,7 +19658,7 @@ mod tests {
 
         config
             .models
-            .insert(crumb_agent::Modality::Vision, route("pollinations"));
+            .insert(crumb_agent::Modality::Image, route("pollinations"));
         config
             .models
             .insert(crumb_agent::Modality::WebSearch, route("other"));

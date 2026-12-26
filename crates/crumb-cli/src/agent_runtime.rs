@@ -2254,7 +2254,7 @@ impl AgentRuntime {
     ///
     /// Returns an error for a zero channel capacity or worker spawn failure.
     pub fn spawn_turn_with(
-        mut self,
+        self,
         request: String,
         config: AgentConfig,
         workspace: PathBuf,
