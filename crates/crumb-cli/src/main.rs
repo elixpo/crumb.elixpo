@@ -139,6 +139,7 @@ mod memory_proposals;
 mod memory_recall;
 mod memory_review;
 mod memory_serve;
+mod model_policy;
 mod network_permissions;
 mod next_reply;
 mod next_reply_model;
@@ -12301,10 +12302,11 @@ fn load_graph_settings(workspace: &Path) -> Result<crumb_graph::GraphSettings> {
 }
 
 fn apply_builtin_model_packs(config: &mut AgentConfig) {
+    let policy = &*model_policy::MODEL_POLICY;
     let has_model = |model: &str| {
         config
             .providers
-            .get("pollinations")
+            .get(&policy.provider)
             .is_some_and(|provider| {
                 provider
                     .models
@@ -12314,66 +12316,50 @@ fn apply_builtin_model_packs(config: &mut AgentConfig) {
     };
     // Every model here is free for Pollinations users without paid credit, so
     // a new account can use each pack before topping up.
-    if ![
-        "openai/gpt-6-luna",
-        "openai/gpt-6.1-terra",
-        "openai/gpt-6.2-sol",
-        "openai/gpt-6.3-astra",
-        "flux",
-        "klein",
-    ]
-    .into_iter()
-    .all(has_model)
+    if !policy
+        .packs
+        .iter()
+        .flat_map(|pack| {
+            [
+                &pack.router,
+                &pack.coder,
+                &pack.vision,
+                &pack.image_generation,
+            ]
+        })
+        .all(|model| has_model(model))
     {
         return;
     }
     let route = |model: &str| ModelRoute {
-        provider: "pollinations".to_owned(),
+        provider: policy.provider.clone(),
         model: model.to_owned(),
         reasoning_effort: None,
     };
-    for (id, label, router, coder, vision, image) in [
-        (
-            "quick",
-            "Quick Crumb",
-            "openai/gpt-6-luna",
-            "openai/gpt-6.1-terra",
-            "openai/gpt-6-luna",
-            "flux",
-        ),
-        (
-            "balanced",
-            "Balanced Crumb",
-            "openai/gpt-6-luna",
-            "openai/gpt-6.2-sol",
-            "openai/gpt-6.2-sol",
-            "klein",
-        ),
-        (
-            "deep",
-            "Deep Crumb",
-            "openai/gpt-6.2-sol",
-            "openai/gpt-6.3-astra",
-            "openai/gpt-6.2-sol",
-            "klein",
-        ),
-    ] {
+    let transcription = policy
+        .routes
+        .transcription
+        .first()
+        .filter(|model| has_model(model))
+        .map(|model| route(model));
+    let text_to_speech = has_model(&policy.text_to_speech).then(|| route(&policy.text_to_speech));
+    for pack in &policy.packs {
         config
             .model_packs
-            .entry(id.to_owned())
+            .entry(pack.id.clone())
             .or_insert_with(|| ModelPack {
-                label: label.to_owned(),
-                router: route(router),
-                vision: route(vision),
-                image_generation: route(image),
-                coder: route(coder),
+                label: pack.label.clone(),
+                router: route(&pack.router),
+                vision: route(&pack.vision),
+                image_generation: route(&pack.image_generation),
+                coder: route(&pack.coder),
                 voice: None,
-                transcription: has_model("whisper").then(|| route("whisper")),
-                text_to_speech: has_model("openai/tts-1").then(|| route("openai/tts-1")),
+                transcription: transcription.clone(),
+                text_to_speech: text_to_speech.clone(),
             });
     }
     if config.active_model_pack.is_none() {
-        config.active_model_pack = Some("balanced".to_owned());
+        config.active_model_pack = Some(policy.default_pack.clone());
     }
 }
 

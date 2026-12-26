@@ -6,6 +6,10 @@ Crumb version it needs.
 
 ## Unreleased
 
+## 2.8.0 - 2026-12-26
+
+- Version aligned with Crumb 2.8.0; no extension changes.
+
 ## 2.7.0 - 2026-12-26
 
 - In a multi-root workspace you choose the folder Crumb works in; **Crumb:

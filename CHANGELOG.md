@@ -5,6 +5,17 @@ release, behavior and interfaces may change without compatibility guarantees.
 
 ## Unreleased
 
+## 2.8.0 - 2026-12-26
+
+- The built-in model packs and media routes are published in
+  `crates/crumb-cli/assets/model-policy.json`, which other apps can fetch by
+  release tag; a weekly check fails when a first choice leaves the
+  Pollinations catalogue (#581).
+- The eval suite grew from 32 to 47 scenarios (#300).
+- The installers mention `crumb connectors detect` (#665).
+- The editor guide lists plans, custom slash commands and modes, which
+  `crumb acp` already sends (#653).
+
 ## 2.7.0 - 2026-12-26
 
 - `crumb exec --attach <file>` and ACP image and audio blocks send files to
