@@ -183,6 +183,25 @@ pub struct EmbeddingResponse {
     pub usage: TokenUsage,
 }
 
+/// One recording to turn into text.
+#[derive(Clone, Eq, PartialEq)]
+pub struct TranscriptionRequest {
+    pub model: String,
+    /// The recording as a complete WAV file.
+    pub wav: Vec<u8>,
+}
+
+/// Leaves the recording out, so speech never reach logs.
+impl fmt::Debug for TranscriptionRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("TranscriptionRequest")
+            .field("model", &self.model)
+            .field("wav_bytes", &self.wav.len())
+            .finish()
+    }
+}
+
 /// Stable category for failures produced by any provider adapter.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ProviderErrorKind {
@@ -241,6 +260,16 @@ pub trait LlmProvider: Send + Sync {
 
     /// Creates embeddings for one or more inputs.
     fn embeddings(&self, request: EmbeddingRequest) -> ProviderFuture<'_, EmbeddingResponse>;
+
+    /// Turns recorded speech into text.
+    /// Providers without speech-to-text keep this default, which fails without a request.
+    fn transcribe(&self, _request: TranscriptionRequest) -> ProviderFuture<'_, String> {
+        Box::pin(std::future::ready(Err(ProviderError::new(
+            ProviderErrorKind::InvalidRequest,
+            format!("{} does not offer speech-to-text", self.name()),
+            false,
+        ))))
+    }
 }
 
 /// Deterministic provider used by downstream unit and integration tests.
@@ -353,7 +382,7 @@ mod tests {
     use super::{
         ChatEvent, ChatMessage, ChatRequest, ChatRole, EmbeddingRequest, EmbeddingResponse,
         FinishReason, LlmProvider, MockProvider, ModelCapability, ModelInfo, ProviderError,
-        ProviderErrorKind, TokenUsage, ToolChoice,
+        ProviderErrorKind, TokenUsage, ToolChoice, TranscriptionRequest,
     };
 
     fn resolve<T>(future: impl Future<Output = T>) -> T {
@@ -383,6 +412,22 @@ mod tests {
                 output_tokens: 0,
             },
         }
+    }
+
+    #[test]
+    fn transcription_is_optional_and_debug_output_leaves_the_audio_out() {
+        let provider = MockProvider::new(Vec::new(), Vec::new(), embeddings());
+        let request = TranscriptionRequest {
+            model: "whisper".to_owned(),
+            wav: vec![7; 3],
+        };
+        assert_eq!(
+            format!("{request:?}"),
+            "TranscriptionRequest { model: \"whisper\", wav_bytes: 3 }"
+        );
+        let error = resolve(provider.transcribe(request)).expect_err("unsupported by default");
+        assert_eq!(error.kind, ProviderErrorKind::InvalidRequest);
+        assert!(!error.retryable);
     }
 
     #[test]
