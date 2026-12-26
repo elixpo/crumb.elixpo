@@ -64,6 +64,12 @@ two is an error.
 | `CRUMB_CORDIS_CONFIG` | Path to the harness composition file. A relative path is resolved against the workspace. A path passed in code takes priority over this variable. | A file path. | `config/harness/crumb.cordis.yml` | `crates/crumb-cli/src/agent_runtime.rs` (`resolve_composition`) |
 | `CRUMB_STATE_DIR` | Turns hosted mode on, like `--state-dir`. The flag wins over the variable. | A folder. Empty counts as unset. | Unset. | `crates/crumb-cli/src/hosted.rs` (`requested_state_dir`) |
 
+### Folder trust
+
+| Variable | What it does | Accepted values | Default | Read in |
+| --- | --- | --- | --- | --- |
+| `CRUMB_TRUSTED_WORKSPACE` | Trusts one folder for this process without `crumb trust`, for an editor, CI job or other launcher that has already asked. Set it only for a folder whose `.crumb` settings you trust. See [Folder trust](cli.md#folder-trust). | A folder path. | Unset. | `crates/crumb-cli/src/workspace_trust.rs` (`TRUSTED_ENV`) |
+
 ### Memory
 
 | Variable | What it does | Accepted values | Default | Read in |
