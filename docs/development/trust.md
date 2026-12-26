@@ -38,9 +38,19 @@ is not recognised.
 |---|---|
 | A resolved command is routed to the shell, not to a model | `resolved_commands_always_remain_native` (`crumb-agent/src/routing.rs`) |
 
-Gap: no test starts Crumb with no key or an unreachable provider and checks
-that shell commands still run.
+| A failed AI turn says why and the next shell command runs | `a_failed_ai_turn_reports_why_and_the_shell_still_works` (`crumb-cli/tests/offline.rs`) |
+| A keyring that never answers is given up on, with a clear error, and not asked again | `a_hanging_store_times_out_with_a_clear_error_and_is_not_asked_again` (`crumb-auth/src/lib.rs`) |
+| A provider that never answers times out | `a_server_that_never_answers_times_out` (`crumb-pollinations/src/http_tests.rs`) |
+| A provider that refuses the connection is reported as unavailable | `a_closed_port_is_reported_as_unavailable` (`crumb-pollinations/src/http_tests.rs`) |
+
+Gaps: the whole-program tests run on Linux and macOS only, on piped input, and
+no test drives a real locked keyring.
 
 ## Startup does not wait on the network
 
-Gap: no test. This is not verified.
+| Proven | Test |
+|---|---|
+| Starting and running a shell command do not contact the configured provider | `startup_and_shell_commands_never_contact_a_provider_that_does_not_answer` (`crumb-cli/tests/offline.rs`) |
+
+Gap: this covers a new session with piped input, not Windows, `/resume` or the
+interactive terminal.

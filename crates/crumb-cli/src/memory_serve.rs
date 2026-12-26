@@ -147,6 +147,8 @@ fn is_valid_client_name(name: &str) -> bool {
 ///
 /// Returns an error when the project folder or the store cannot be resolved,
 /// or on an MCP I/O failure.
+// `StdinLock` is not `Send`, and the server reads on its own thread.
+#[allow(clippy::bufreader_stdin)]
 pub(crate) fn run(command: &MemoryServeCommand, cwd: &Path) -> Result<()> {
     let folder = match &command.project {
         Some(path) => cwd.join(path),
@@ -164,7 +166,7 @@ pub(crate) fn run(command: &MemoryServeCommand, cwd: &Path) -> Result<()> {
     let dispatcher = memory_dispatcher(server)?;
     serve_stdio(
         &dispatcher,
-        &mut io::stdin().lock(),
+        io::BufReader::new(io::stdin()),
         &mut io::stdout().lock(),
         &CancellationToken::default(),
     )

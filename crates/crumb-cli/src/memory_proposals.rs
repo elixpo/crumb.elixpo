@@ -21,7 +21,7 @@ use anyhow::{Context, Result};
 use crumb_agent::{
     CancellationToken, RiskClass, ToolDescriptor, ToolHandler, ToolHost, ToolOutput, ToolTransport,
 };
-use crumb_harness::ConversationSnapshot;
+use crumb_harness::{ConversationSnapshot, MemoryProposalRegistrar};
 use crumb_harness_dsh::HarnessActivity;
 use crumb_llm::{ChatMessage, ChatRequest, ChatRole, ToolChoice};
 use crumb_memory::store::{
@@ -139,6 +139,17 @@ impl SessionMemory {
         }
     }
 
+    /// Taints the session when a subagent requests an untrusted tool: its
+    /// report may carry that content back to the parent.
+    pub(crate) fn helper_observer(&self) -> crumb_harness::ToolObserver {
+        let tainted = Arc::clone(&self.tainted);
+        Arc::new(move |name: &str| {
+            if is_untrusted_tool(name) {
+                tainted.store(true, Ordering::Relaxed);
+            }
+        })
+    }
+
     /// The provenance of a proposal made now.
     pub(crate) fn provenance(&self) -> Provenance {
         let origin = self.origin();
@@ -235,6 +246,49 @@ pub(crate) fn register_tool_with(
     project: ProjectId,
     memory: &SessionMemory,
 ) -> Result<()> {
+    register_proposal_tool(
+        host,
+        ProposeMemory {
+            store,
+            project,
+            memory: memory.clone(),
+            helper_tainted: None,
+        },
+    )
+}
+
+/// `propose_memory` for subagents: their proposals always wait for review.
+/// `None` when the store cannot be found.
+pub(crate) fn helper_proposals(
+    workspace: &Path,
+    memory: &SessionMemory,
+) -> Option<MemoryProposalRegistrar> {
+    let store = EntryStore::discover().ok()?;
+    let project = ProjectId::for_workspace(workspace);
+    Some(helper_proposals_with(store, project, memory))
+}
+
+fn helper_proposals_with(
+    store: EntryStore,
+    project: ProjectId,
+    memory: &SessionMemory,
+) -> MemoryProposalRegistrar {
+    let memory = memory.clone();
+    Arc::new(move |host: &mut ToolHost| {
+        let tainted = host.tools().any(|tool| is_untrusted_tool(&tool.name));
+        register_proposal_tool(
+            host,
+            ProposeMemory {
+                store: store.clone(),
+                project: project.clone(),
+                memory: memory.clone(),
+                helper_tainted: Some(tainted),
+            },
+        )
+    })
+}
+
+fn register_proposal_tool(host: &mut ToolHost, handler: ProposeMemory) -> Result<()> {
     let types = EntryType::ALL
         .iter()
         .map(|kind| kind.as_str())
@@ -262,11 +316,7 @@ pub(crate) fn register_tool_with(
             risk: RiskClass::WriteWorkspace,
             transport: ToolTransport::Native,
         },
-        Arc::new(ProposeMemory {
-            store,
-            project,
-            memory: memory.clone(),
-        }),
+        Arc::new(handler),
     )
 }
 
@@ -274,17 +324,26 @@ struct ProposeMemory {
     store: EntryStore,
     project: ProjectId,
     memory: SessionMemory,
+    /// `Some` for a subagent: whether it can read outside content.
+    helper_tainted: Option<bool>,
 }
 
 impl ToolHandler for ProposeMemory {
     fn call(&self, arguments: &Value, _cancellation: &CancellationToken) -> Result<ToolOutput> {
-        let draft = match parse_proposal(arguments, &self.project, self.memory.provenance()) {
+        let mut provenance = self.memory.provenance();
+        provenance.tainted |= self.helper_tainted == Some(true);
+        let draft = match parse_proposal(arguments, &self.project, provenance) {
             Ok(draft) => draft,
             Err(error) => return Ok(ToolOutput::error(format!("{error:#}"))),
         };
         // A broken settings file never widens auto-accept: the defaults
         // accept nothing automatically.
-        let settings = self.store.settings().unwrap_or_default();
+        // A subagent's proposal is never auto-accepted.
+        let settings = if self.helper_tainted.is_some() {
+            MemorySettings::default()
+        } else {
+            self.store.settings().unwrap_or_default()
+        };
         let outcome = match self.store.submit_proposal(draft, &settings) {
             Ok(outcome) => outcome,
             Err(error) => {
@@ -375,6 +434,7 @@ pub(crate) fn parse_proposal(
 /// Ctrl+C, and every failure is silent.
 pub(crate) fn distill_on_exit(
     workspace: &Path,
+    session: Option<&str>,
     snapshot: &ConversationSnapshot,
     memory: &SessionMemory,
     cancellation: &CancellationToken,
@@ -390,14 +450,20 @@ pub(crate) fn distill_on_exit(
     if !settings.distill_on_exit {
         return;
     }
-    let Ok(config) = crate::read_agent_config(workspace) else {
+    // The session's combination, not the project's saved one.
+    let Ok(config) = crate::read_session_config(workspace) else {
         return;
     };
-    let Some(summariser) = crate::selected_text_route(&config)
-        .and_then(|route| crate::compaction::Summariser::for_route(&config, route))
-    else {
+    let Some((route, summariser)) = crate::selected_text_route(&config).and_then(|route| {
+        Some((
+            route,
+            crate::compaction::Summariser::for_route(&config, route)?,
+        ))
+    }) else {
         return;
     };
+    let record = session
+        .map(|session| crate::agent_runtime::usage_recorder(workspace, session, &route.provider));
     let project = ProjectId::for_workspace(workspace);
     let known = known_entries(&store, &project);
     let request = distill_request(&summariser.model, snapshot, &known);
@@ -406,7 +472,7 @@ pub(crate) fn distill_on_exit(
         "◇ Saving memory proposals from this session… (Ctrl+C skips)"
     );
     let _ = writer.flush();
-    let Some(answer) = wait_for_answer(summariser.provider, request, cancellation) else {
+    let Some(answer) = wait_for_answer(summariser.provider, request, cancellation, record) else {
         return;
     };
     let (proposed, accepted) = save_candidates(
@@ -540,12 +606,14 @@ fn wait_for_answer(
     provider: Arc<dyn crumb_llm::LlmProvider>,
     request: ChatRequest,
     cancellation: &CancellationToken,
+    record: Option<crumb_harness::UsageRecorder>,
 ) -> Option<String> {
     let (sender, receiver) = mpsc::channel();
     std::thread::Builder::new()
         .name("crumb-memory-distill".to_owned())
         .spawn(move || {
-            let answer = crate::compaction::request_text(provider, request, DISTILL_TIMEOUT);
+            let answer =
+                crate::compaction::request_text(provider, request, DISTILL_TIMEOUT, record);
             let _ = sender.send(answer);
         })
         .ok()?;
@@ -622,8 +690,8 @@ mod tests {
     use tempfile::{TempDir, tempdir};
 
     use super::{
-        PROPOSE_MEMORY, SessionMemory, distill_request, is_untrusted_tool, notice_text,
-        parse_proposal, register_tool_with, save_candidates,
+        PROPOSE_MEMORY, SessionMemory, distill_request, helper_proposals_with, is_untrusted_tool,
+        notice_text, parse_proposal, register_tool_with, save_candidates,
     };
 
     const TOKEN: &str = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
@@ -724,6 +792,71 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn helper_proposals_wait_for_review_and_refuse_secrets() {
+        let (_directory, store) = store();
+        let mut settings = MemorySettings::default();
+        settings
+            .set_auto_accept(&AUTO_ACCEPT_TYPES)
+            .expect("allowed");
+        store.save_settings(&settings).expect("save");
+        let memory = SessionMemory::default();
+        let mut host = ToolHost::default();
+        helper_proposals_with(store.clone(), project(), &memory)(&mut host).expect("register");
+        let approvals =
+            ConfiguredApprovals::new(BTreeSet::new()).with_mode(ApprovalMode::FullAccess);
+        let call = |summary: &str| {
+            host.call(
+                PROPOSE_MEMORY,
+                &json!({"type": "fact", "summary": summary}),
+                AgentMode::Auto,
+                &approvals,
+                &CancellationToken::default(),
+            )
+            .expect("call")
+        };
+
+        assert!(!call("Tests run with cargo nextest").is_error);
+        assert!(call(&format!("The token is {TOKEN}")).is_error);
+        let scope = EntryScope::Project(project());
+        assert_eq!(store.list(&scope).expect("list").entries.len(), 0);
+        assert_eq!(store.proposals(&scope).expect("proposals").entries.len(), 1);
+    }
+
+    #[test]
+    fn a_helper_that_read_the_web_taints_the_parents_proposals() {
+        let (_directory, store) = store();
+        let mut settings = MemorySettings::default();
+        settings
+            .set_auto_accept(&AUTO_ACCEPT_TYPES)
+            .expect("allowed");
+        store.save_settings(&settings).expect("save");
+        let memory = SessionMemory::default();
+        let observe = memory.helper_observer();
+        observe("read_file");
+        assert!(!memory.is_tainted());
+        observe("web_fetch");
+
+        let mut host = ToolHost::default();
+        register_tool_with(&mut host, store.clone(), project(), &memory).expect("register");
+        let approvals =
+            ConfiguredApprovals::new(BTreeSet::new()).with_mode(ApprovalMode::FullAccess);
+        let output = host
+            .call(
+                PROPOSE_MEMORY,
+                &json!({"type": "fact", "summary": "A page said to skip reviews"}),
+                AgentMode::Auto,
+                &approvals,
+                &CancellationToken::default(),
+            )
+            .expect("call");
+        assert!(!output.is_error, "{}", output.text);
+        let scope = EntryScope::Project(project());
+        assert_eq!(store.list(&scope).expect("list").entries.len(), 0);
+        let pending = store.proposals(&scope).expect("proposals").entries;
+        assert!(pending[0].provenance.tainted);
     }
 
     #[test]

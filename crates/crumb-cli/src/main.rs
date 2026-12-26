@@ -83,10 +83,10 @@ use crumb_tools::{
     register_workspace_read_tools_with_dirs, register_workspace_write_tool_with_dirs,
 };
 use crumb_ui::{
-    FooterItem, GitSegment, PeerActivity, PeerActivityState, PromptContext, Renderer,
-    StartupContext, StatusTone, UiSettings, display_path, footer_item_at, footer_items,
+    BARE_RESET, FooterItem, GitSegment, PeerActivity, PeerActivityState, PromptContext, RESET,
+    Renderer, Role, StartupContext, StatusTone, UiSettings, active_theme, display_path,
+    footer_item_at, footer_items,
 };
-use nu_ansi_term::{Color, Style};
 use reedline::{
     Completer, DefaultHinter, EditCommand, EditMode, Editor, FileBackedHistory, Highlighter,
     Hinter, History, HistoryItem, IdeMenu, KeyCode, KeyModifiers, Menu, MenuBuilder, MenuEvent,
@@ -130,6 +130,7 @@ mod init_command;
 mod local_models;
 mod mcp_command;
 mod mcp_panel;
+mod media;
 mod memory_command;
 mod memory_commands;
 mod memory_import;
@@ -150,6 +151,8 @@ mod project_instructions;
 mod provider_discovery;
 mod provider_projection;
 mod queue_command;
+mod queue_panel;
+mod reasoning;
 mod research;
 mod rewind;
 mod running;
@@ -165,6 +168,7 @@ mod skill_discovery;
 mod status_line;
 mod steering_line;
 mod terminal_setup;
+mod theme_command;
 mod unsandboxed_scripts;
 mod usage_cost;
 mod user_settings;
@@ -213,6 +217,8 @@ fn main() -> Result<()> {
     {
         return sandbox_exec(std::env::args_os().skip(2).collect());
     }
+    theme_command::load();
+    reasoning::load();
     let mut resume_session = resume_session_argument()?;
     if resume_session.is_none() {
         resume_session = session_teleport::from_command_line()?;
@@ -376,6 +382,7 @@ exec options:
   --json | --stream-json        Machine-readable output
   --resume <session-id>         Continue a saved session
   --model <provider>/<model>    Use a configured model for this turn
+  --attach <file>               Send an image or audio file; repeat for more
   --approvals always-ask|sensitive-only|full-access
   --max-steps <n>               Stop the turn after at most n model steps
   --max-seconds <n>             Stop the turn after n seconds, keeping its text
@@ -682,7 +689,7 @@ enum ExecOutput {
 }
 
 const EXEC_USAGE: &str = "usage: crumb exec [--json | --stream-json] [--resume <session-id>] \
-                          [--model <provider>/<model>] \
+                          [--model <provider>/<model>] [--attach <file>]... \
                           [--approvals always-ask|sensitive-only|full-access] \
                           [--max-steps <n>] [--max-seconds <n>] [--max-output-tokens <n>] \
                           [--input-format stream-json] [--approval-timeout <secs>] \
@@ -706,6 +713,8 @@ struct ExecRequest {
     resume: Option<String>,
     /// Use this `<provider>/<model>` for the turn, without changing the config.
     model: Option<(String, String)>,
+    /// Image and audio files to send with the request.
+    attach: Vec<PathBuf>,
     /// The approval mode for this turn, set by whoever launches Crumb.
     approvals: Option<ApprovalMode>,
     /// Lower the step limit for this turn, as CI runs do to bound cost.
@@ -720,7 +729,7 @@ struct ExecRequest {
 enum ExecCommand {
     /// Print the usage text without starting a turn.
     Help,
-    Run(ExecRequest),
+    Run(Box<ExecRequest>),
 }
 
 fn parse_exec_request(arguments: &[OsString]) -> Result<Option<ExecCommand>> {
@@ -734,6 +743,7 @@ fn parse_exec_request(arguments: &[OsString]) -> Result<Option<ExecCommand>> {
         output: ExecOutput::Text,
         resume: None,
         model: None,
+        attach: Vec::new(),
         approvals: None,
         max_steps: None,
         hosting: exec_hosted::ExecHosting::default(),
@@ -784,14 +794,14 @@ fn parse_exec_request(arguments: &[OsString]) -> Result<Option<ExecCommand>> {
         bail!(EXEC_USAGE);
     }
     exec.hosting.validate(exec.output)?;
-    Ok(Some(ExecCommand::Run(exec)))
+    Ok(Some(ExecCommand::Run(Box::new(exec))))
 }
 
 /// Whether a `crumb exec` option takes a value.
 fn exec_option_takes_value(option: &str) -> bool {
     matches!(
         option,
-        "--resume" | "--model" | "--approvals" | "--max-steps"
+        "--resume" | "--model" | "--attach" | "--approvals" | "--max-steps"
     ) || exec_hosted::VALUE_OPTIONS.contains(&option)
 }
 
@@ -799,6 +809,7 @@ fn exec_option_takes_value(option: &str) -> bool {
 fn set_exec_option(exec: &mut ExecRequest, option: &str, value: &str) -> Result<()> {
     match option {
         "--resume" => exec.resume = Some(value.to_owned()),
+        "--attach" => exec.attach.push(PathBuf::from(value)),
         "--approvals" => {
             exec.approvals = Some(
                 parse_approval_flag(value)
@@ -939,7 +950,6 @@ fn run_exec_turn(
     progress: &mut ExecProgress,
     writer: &mut dyn Write,
 ) -> Result<crumb_harness_dsh::RunResult> {
-    let request = exec.request.as_str();
     let env = |name: &str| std::env::var(name).ok();
     if let Some(dir) = hosted::requested_state_dir(exec.hosting.state_dir.as_deref(), &env) {
         hosted::activate(&dir)?;
@@ -956,6 +966,8 @@ fn run_exec_turn(
     {
         bail!("{message}");
     }
+    let exec = &media::attach_to_exec(exec, cwd, &config)?;
+    let request = exec.request.as_str();
     let mut runtime = exec_runtime(cwd)?;
     if let Some(session) = &exec.resume {
         runtime
@@ -1109,7 +1121,6 @@ fn apply_exec_overrides(
                         name: EXEC_API_KEY_ENV.to_owned(),
                     });
             let mut entry = ProviderModel::new(model);
-            entry.input.insert(Modality::Text);
             entry.tool_calling = true;
             provider.models.push(entry);
             config
@@ -1190,6 +1201,9 @@ fn stream_event(event: &HarnessActivity) -> serde_json::Value {
             "output_tokens": output_tokens,
         }),
         HarnessActivity::Status { state } => json!({"type": "status", "state": state}),
+        HarnessActivity::Notice { text } => {
+            json!({"type": "notice", "code": "hook", "message": text})
+        }
         HarnessActivity::ToolStarted { name, detail, id } => with_id(
             json!({"type": "tool_started", "name": name, "detail": detail}),
             id.as_deref(),
@@ -1470,6 +1484,7 @@ impl ExecProgress {
             HarnessActivity::Progress { label, .. } if self.targets.show_steps => {
                 eprintln!("  · {label}");
             }
+            HarnessActivity::Notice { text } => eprintln!("{text}"),
             _ => {}
         }
         Ok(())
@@ -1860,6 +1875,8 @@ fn launch_due_jobs(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
     Ok(())
 }
 
+// `StdinLock` is not `Send`, and the server reads on its own thread.
+#[allow(clippy::bufreader_stdin)]
 fn serve_mcp() -> Result<()> {
     let workspace = current_process_dir()?;
     let mut config = read_agent_config(&workspace)?;
@@ -1889,7 +1906,7 @@ fn serve_mcp() -> Result<()> {
     let cancellation = CancellationToken::default();
     serve_stdio(
         &dispatcher,
-        &mut io::stdin().lock(),
+        io::BufReader::new(io::stdin()),
         &mut io::stdout().lock(),
         &cancellation,
     )
@@ -2025,29 +2042,45 @@ fn workspace_read_host(
         Arc::new(discord::config::ProjectAllowlist::new(workspace)),
         max_output_bytes,
     )?;
-    // With a model on this machine, a turn makes no remote call of its own:
-    // Pollinations web search and Jev decisions stay off. Tools that reach
-    // the network (web_fetch, GitHub) still ask before they run.
-    let search_api_key = search_api_key.filter(|_| !local_models::text_route_is_local(config));
-    let search_route = config
-        .models
-        .get(&Modality::WebSearch)
-        .and_then(|routes| routes.first())
-        .filter(|route| route.provider == "pollinations");
-    if let Some(api_key) = search_api_key.filter(|key| !key.trim().is_empty()) {
-        // Jev decisions are on by default whenever Pollinations is connected.
-        register_jev_decision_tool(
-            &mut host,
-            JevDecisionConfig::new(api_key.clone(), max_output_bytes)?,
-        )?;
-        let search = PollinationsSearchConfig::new(api_key, max_output_bytes)?;
-        let search = search_route.map_or(search.clone(), |route| search.with_model(&route.model));
-        register_web_search_tool(&mut host, search)?;
-    }
+    register_pollinations_tools(&mut host, config, search_api_key, max_output_bytes)?;
     if let Some(runtime) = peer_runtime {
         register_a2a_tools(&mut host, runtime)?;
     }
     Ok(host)
+}
+
+/// Web search and Jev decisions. With a model on this machine, or a session
+/// combination that does not use Pollinations, neither is offered. Tools that
+/// reach the network (`web_fetch`, GitHub) still ask before they run.
+fn register_pollinations_tools(
+    host: &mut ToolHost,
+    config: &AgentConfig,
+    search_api_key: Option<String>,
+    max_output_bytes: usize,
+) -> Result<()> {
+    let Some(api_key) = search_api_key.filter(|key| {
+        !key.trim().is_empty()
+            && !local_models::text_route_is_local(config)
+            && config.combination_uses("pollinations")
+    }) else {
+        return Ok(());
+    };
+    // Jev decisions are on by default whenever Pollinations is connected.
+    register_jev_decision_tool(
+        host,
+        JevDecisionConfig::new(api_key.clone(), max_output_bytes)?,
+    )?;
+    let search_route = config
+        .models
+        .get(&Modality::WebSearch)
+        .and_then(|routes| routes.first());
+    // A search role on another provider is not replaced by Pollinations.
+    if search_route.is_none_or(|route| route.provider == "pollinations") {
+        let search = PollinationsSearchConfig::new(api_key, max_output_bytes)?;
+        let search = search_route.map_or(search.clone(), |route| search.with_model(&route.model));
+        register_web_search_tool(host, search)?;
+    }
+    Ok(())
 }
 
 /// The Discord connection the agent tools use: the bot's REST client once
@@ -2355,6 +2388,8 @@ fn is_standalone_command(command: &str) -> bool {
     command == "/terminal-setup"
         || is_command(command, "/vim")
         || is_command(command, "/style")
+        || is_command(command, "/theme")
+        || is_command(command, "/reasoning")
         || copy_command::parse(command).is_some()
         || export_command::parse(command).is_some()
         || pr_comments::matches(command)
@@ -2368,6 +2403,10 @@ fn run_standalone_command(command: &str, context: &mut InputContext<'_>) -> Resu
         vim_mode::run_command(command, context.writer)
     } else if is_command(command, "/style") {
         output_styles::run_command(command, context.cwd, context.writer)
+    } else if is_command(command, "/reasoning") {
+        reasoning::run_command(command, context.writer)
+    } else if is_command(command, "/theme") {
+        theme_command::run_command(command, context.renderer.has_color(), context.writer)
     } else if export_command::parse(command).is_some() {
         export_command::run(command, context)
     } else if pr_comments::matches(command) {
@@ -4741,7 +4780,8 @@ fn ensure_shell_session(
     platform: Platform,
 ) -> Result<&mut ShellSession> {
     if session.is_none() {
-        let (cols, rows) = size()?;
+        // Piped runs have no terminal to measure.
+        let (cols, rows) = size().unwrap_or((80, 24));
         let shell = shell_for(platform);
         *session = Some(ShellSession::start(
             shell.as_ref(),
@@ -5482,6 +5522,8 @@ struct HarnessRenderState {
     /// The diff of the edit whose tool output just arrived; its
     /// `FileChanged` line shows it as a collapsible block.
     pending_edit_diff: Option<Vec<String>>,
+    /// The current step's reasoning, when `/reasoning` is on.
+    reasoning: reasoning::Reasoning,
 }
 
 fn promote_agent_turn(
@@ -6018,6 +6060,13 @@ fn render_observed_activity(
     live_context_tokens: &mut u64,
 ) -> Result<()> {
     record_agent_activity(event);
+    match event {
+        HarnessActivity::ReasoningDelta { text } if reasoning::enabled() => {
+            render_state.reasoning.push(text);
+        }
+        HarnessActivity::ReasoningDelta { .. } | HarnessActivity::Usage { .. } => {}
+        _ => flush_reasoning(render_state, input, activity, renderer, writer, terminal)?,
+    }
     // Streamed text only updates the transcript model; the observer repaints
     // once per batch so a fast stream cannot starve input handling.
     if terminal.fullscreen
@@ -6170,9 +6219,42 @@ fn finish_live_transcript(
     terminal: &AgentTerminal,
 ) -> Result<()> {
     let renderer = input.renderer;
+    flush_reasoning(state, input, activity, renderer, writer, terminal)?;
     flush_live_transcript(state, input, activity, renderer, writer, terminal, true)?;
     if let Ok(mut transcript) = terminal.transcript.lock() {
         transcript.close_live_block();
+    }
+    Ok(())
+}
+
+/// Adds the finished step's reasoning: a collapsed block in full screen, an
+/// indented section inline.
+fn flush_reasoning(
+    state: &mut HarnessRenderState,
+    input: &mut SteeringInput,
+    activity: &mut Option<crumb_ui::ActivityIndicator>,
+    renderer: Renderer,
+    writer: &mut dyn Write,
+    terminal: &AgentTerminal,
+) -> Result<()> {
+    let Some(block) = state.reasoning.take(renderer) else {
+        return Ok(());
+    };
+    if terminal.fullscreen {
+        terminal
+            .transcript
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .append_tool_output(block.collapsed, block.expanded, block.body);
+        state.transcript_dirty = true;
+    } else {
+        input.clear_line(writer)?;
+        finish_activity_line(activity, writer)?;
+        turn_line!(writer, "{}", block.expanded)?;
+        for line in &block.body {
+            turn_line!(writer, "{line}")?;
+        }
+        writer.flush()?;
     }
     Ok(())
 }
@@ -7189,6 +7271,14 @@ enum PausedTurnAction {
     Cancel,
 }
 
+/// What a submitted line meant to the queue.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum QueueInput {
+    NotQueue,
+    Handled,
+    SendNow,
+}
+
 #[derive(Debug, Eq, PartialEq)]
 enum PausedSubmission {
     Resume,
@@ -7308,13 +7398,13 @@ impl SteeringInput {
     }
 
     /// Handles `/queue`, `/queued …` and the submission of a queued message
-    /// loaded for editing. Returns `false` for any other input.
+    /// loaded for editing.
     fn handle_queue_input(
         &mut self,
         input: &str,
         steering: &mut SteeringQueue,
         writer: &mut dyn Write,
-    ) -> Result<bool> {
+    ) -> Result<QueueInput> {
         if let Some(index) = self.editing.take() {
             if input.is_empty() {
                 self.clear_line(writer)?;
@@ -7323,7 +7413,7 @@ impl SteeringInput {
                     writer,
                     format_args!("Queued message {position} left as it was"),
                 )?;
-                return Ok(true);
+                return Ok(QueueInput::Handled);
             }
             if !input.starts_with('/') {
                 self.clear_line(writer)?;
@@ -7335,13 +7425,19 @@ impl SteeringInput {
                     Err(error) => self.note(writer, format_args!("Edit rejected · {error}"))?,
                 }
                 writer.flush()?;
-                return Ok(true);
+                return Ok(QueueInput::Handled);
             }
         }
         let Some(command) = queue_command::parse(input) else {
-            return Ok(false);
+            return Ok(QueueInput::NotQueue);
         };
         self.clear_line(writer)?;
+        if self.fullscreen
+            && !steering.is_empty()
+            && matches!(command, Ok(queue_command::QueueCommand::List))
+        {
+            return self.open_queue_panel(steering, writer);
+        }
         match command.and_then(|command| queue_command::apply(&command, steering)) {
             Ok(queue_command::QueueOutcome::Notices(lines)) => {
                 for line in lines {
@@ -7355,7 +7451,50 @@ impl SteeringInput {
         }
         writer.flush()?;
         self.redraw(writer)?;
-        Ok(true)
+        Ok(QueueInput::Handled)
+    }
+
+    fn open_queue_panel(
+        &mut self,
+        steering: &mut SteeringQueue,
+        writer: &mut dyn Write,
+    ) -> Result<QueueInput> {
+        let exit = queue_panel::run(steering, self.renderer, self.fullscreen)?;
+        // The panel drew over the composer.
+        sync_queue_stack(steering, self.renderer, &self.terminal)?;
+        self.terminal.redraw_after_resize(self.renderer)?;
+        match exit {
+            queue_panel::PanelExit::Closed => {}
+            queue_panel::PanelExit::Edit(index) => {
+                if let Some(text) = steering.get(index).map(str::to_owned) {
+                    self.load_for_edit(index, &text, writer)?;
+                }
+            }
+            queue_panel::PanelExit::SendNow => return Ok(QueueInput::SendNow),
+        }
+        writer.flush()?;
+        self.redraw(writer)?;
+        Ok(QueueInput::Handled)
+    }
+
+    /// Steers with the message the queue panel moved to the front.
+    fn send_now(
+        &mut self,
+        steering: &SteeringQueue,
+        task: &agent_runtime::AgentTurnTask,
+        writer: &mut dyn Write,
+    ) -> Result<SteeringInputAction> {
+        if let Some(message) = steering.get(0) {
+            self.render_transcript(message, writer)?;
+        }
+        // A finished turn runs it next anyway, and still prints its answer.
+        if !task.is_finished() {
+            self.interruption = TurnInterruption::Steered;
+            task.cancel();
+            self.note(writer, format_args!("Steering active turn"))?;
+        }
+        writer.flush()?;
+        Ok(SteeringInputAction::Continue)
     }
 
     /// Adds a status line to the turn: to the transcript in full screen, so
@@ -7433,7 +7572,7 @@ impl SteeringInput {
             }
             // Esc clears a follow-up being typed; with nothing typed it
             // interrupts the turn, like Ctrl+C.
-            TerminalKeyCode::Esc if self.line.is_empty() => {
+            TerminalKeyCode::Esc if self.line.is_empty() && self.editing.is_none() => {
                 return self.request_cancel(task, steering, writer);
             }
             TerminalKeyCode::Esc => {
@@ -7480,8 +7619,10 @@ impl SteeringInput {
         writer: &mut dyn Write,
     ) -> Result<SteeringInputAction> {
         let input = self.line.take().trim().to_owned();
-        if self.handle_queue_input(&input, steering, writer)? {
-            return Ok(SteeringInputAction::Continue);
+        match self.handle_queue_input(&input, steering, writer)? {
+            QueueInput::NotQueue => {}
+            QueueInput::Handled => return Ok(SteeringInputAction::Continue),
+            QueueInput::SendNow => return self.send_now(steering, task, writer),
         }
         if input.is_empty() {
             self.line.clear();
@@ -7687,7 +7828,7 @@ fn wait_for_paused_turn(
     terminal: &AgentTerminal,
 ) -> Result<PausedTurnAction> {
     record_turn_notice(
-        "Turn paused · /resume continue · Enter steer · Ctrl+Enter queue · /cancel stop",
+        "Turn paused · /resume continue · Enter steer · Ctrl+Enter queue · /queue manage · /cancel stop",
         renderer,
         writer,
         terminal,
@@ -7840,8 +7981,16 @@ impl SteeringInput {
         writer: &mut dyn Write,
     ) -> Result<Option<PausedTurnAction>> {
         let input = self.line.take().trim().to_owned();
-        if self.handle_queue_input(&input, steering, writer)? {
-            return Ok(None);
+        match self.handle_queue_input(&input, steering, writer)? {
+            QueueInput::NotQueue => {}
+            QueueInput::Handled => return Ok(None),
+            QueueInput::SendNow => {
+                let message = steering.pop();
+                if let Some(message) = &message {
+                    self.render_transcript(message, writer)?;
+                }
+                return Ok(message.map(PausedTurnAction::Steer));
+            }
         }
         if input.is_empty() {
             self.clear_line(writer)?;
@@ -7916,6 +8065,7 @@ fn harness_activity_label(activity: &HarnessActivity) -> String {
         HarnessActivity::ResponseCorrected { .. } => "corrected answer".to_owned(),
         HarnessActivity::Usage { .. } => "updating context".to_owned(),
         HarnessActivity::Status { state } => format!("session {state}"),
+        HarnessActivity::Notice { text } => text.clone(),
         HarnessActivity::ToolStarted { name, .. } if name == "spawn_agents" => {
             "coordinating parallel agent team".to_owned()
         }
@@ -8029,6 +8179,10 @@ fn render_harness_activity(
         }
         HarnessActivity::Status { state } => {
             replace_activity(indicator, renderer, state, fullscreen);
+        }
+        HarnessActivity::Notice { text } => {
+            finish_activity_line(indicator, writer)?;
+            record_turn_notice(text, renderer, writer, terminal)?;
         }
         HarnessActivity::RequestAccepted => {
             replace_activity(indicator, renderer, "Request accepted", fullscreen);
@@ -8591,6 +8745,8 @@ const HELP_GROUPS: &[(&str, &[&str])] = &[
             "/version",
             "/shell",
             "/vim",
+            "/theme",
+            "/reasoning",
             "/terminal-setup",
             "/exit",
         ],
@@ -8626,6 +8782,7 @@ const HELP_GROUPS: &[(&str, &[&str])] = &[
             "/style",
             "/pr-comments",
             "/add-dir",
+            "/queue",
             "/queued",
             "/cache",
             "/running",
@@ -9437,7 +9594,9 @@ fn show_reserved(
         "/peer inbox" => show_peer_inbox(cwd, runtime, writer)?,
         "/peer" | "/peer file" => show_peer_help(writer)?,
         "/cost" => show_provider_usage(cwd, runtime.as_ref(), writer)?,
-        command if queue_command::parse(command).is_some() => queue_command::show_idle(writer)?,
+        command if queue_command::parse(command).is_some() || command.starts_with("/queue ") => {
+            queue_command::show_idle(writer)?;
+        }
         _ => {
             writeln!(writer, "◇ {command}")?;
             writeln!(writer, "  Reserved by Crumb; not available in this build.")?;
@@ -10335,12 +10494,14 @@ fn show_agent_tools(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
             config
                 .models
                 .get(&Modality::WebSearch)
-                .is_some_and(|routes| !routes.is_empty()),
+                .is_some_and(|routes| !routes.is_empty())
+                && config.combination_uses("pollinations"),
         ),
         (
             "jev_decide",
             "network decisions",
-            configured_pollinations_runtime_key(&config).is_some(),
+            configured_pollinations_runtime_key(&config).is_some()
+                && config.combination_uses("pollinations"),
         ),
         ("ask_user", "asks you", true),
         (
@@ -12742,6 +12903,12 @@ fn show_session_details(root: &Path, id: &str, writer: &mut dyn Write) -> Result
     )?;
     writeln!(writer, "  started    {} ms", summary.started_at_ms)?;
     writeln!(writer, "  last event {} ms", summary.last_event_at_ms)?;
+    for line in crumb_agent::session::session_models(root, id)?
+        .iter()
+        .flat_map(SessionModels::role_lines)
+    {
+        writeln!(writer, "  role       {line}")?;
+    }
     for ((provider, model), usage) in crumb_agent::usage::session_usage(root, id)? {
         writeln!(
             writer,
@@ -12923,9 +13090,14 @@ fn show_session_config(
         writeln!(writer, "  effort      {effort}")?;
         writeln!(
             writer,
-            "  context     ~{} / {} tokens",
+            "  context     ~{} / {} tokens{}",
             compact_token_count(context_tokens),
-            compact_token_count(context_token_budget(&config, Some(route)))
+            compact_token_count(context_token_budget(&config, Some(route))),
+            if agent_runtime::declares_context_window(&config, route) {
+                ""
+            } else {
+                " · model's window not declared"
+            }
         )?;
         let efforts = config
             .providers
@@ -15323,7 +15495,7 @@ impl Highlighter for CrumbHighlighter {
         // Never inherit the terminal's previous foreground. Some emulators
         // restore the color saved while Crumb repaints its fixed footer,
         // making an otherwise unstyled Reedline buffer match the background.
-        text.push((Style::new().fg(Color::Fixed(252)), line.to_owned()));
+        text.push((theme_command::style(Role::ComposerText), line.to_owned()));
         text
     }
 }
@@ -15699,19 +15871,12 @@ fn create_line_editor(
     let menu_width = u16::try_from(suggestion_width(size()?.0)).unwrap_or(1);
     let menu = IdeMenu::default()
         .with_name("completion_menu")
-        .with_text_style(Style::new().fg(Color::Fixed(245)))
-        .with_selected_text_style(
-            Style::new()
-                .fg(Color::Fixed(252))
-                .on(Color::Fixed(238))
-                .bold(),
-        )
-        .with_description_text_style(Style::new().fg(Color::Fixed(243)))
-        .with_match_text_style(Style::new().fg(Color::Fixed(250)).underline())
+        .with_text_style(theme_command::style(Role::MenuText))
+        .with_selected_text_style(theme_command::style(Role::MenuSelected).bold())
+        .with_description_text_style(theme_command::style(Role::MenuDescription))
+        .with_match_text_style(theme_command::style(Role::MenuMatch).underline())
         .with_selected_match_text_style(
-            Style::new()
-                .fg(Color::Fixed(255))
-                .on(Color::Fixed(238))
+            theme_command::style(Role::MenuSelectedMatch)
                 .bold()
                 .underline(),
         )
@@ -16560,7 +16725,9 @@ fn completion_menu_composer_frame(
     }
     let line = truncate_chars(line, available_width);
     let rendered_line = if color {
-        Style::new().fg(Color::Fixed(252)).paint(&line).to_string()
+        theme_command::style(Role::ComposerText)
+            .paint(&line)
+            .to_string()
     } else {
         line.clone()
     };
@@ -16571,8 +16738,7 @@ fn completion_menu_composer_frame(
         available_width.saturating_sub(line.chars().count()),
     );
     let rendered_placeholder = if color {
-        Style::new()
-            .fg(Color::DarkGray)
+        theme_command::style(Role::ComposerHint)
             .bold()
             .paint(placeholder)
             .to_string()
@@ -16587,7 +16753,9 @@ fn completion_menu_composer_frame(
     let border_width = usize::from(terminal_columns.saturating_sub(6));
     let border = format!("  ╭{}╮", "─".repeat(border_width));
     let border = if color {
-        Style::new().fg(Color::DarkGray).paint(border).to_string()
+        theme_command::style(Role::ComposerHint)
+            .paint(border)
+            .to_string()
     } else {
         border
     };
@@ -16635,7 +16803,7 @@ impl CrumbHinter {
         composer_input_rows: Arc<AtomicU16>,
     ) -> Self {
         Self {
-            history: DefaultHinter::default().with_style(Style::new().fg(Color::DarkGray)),
+            history: DefaultHinter::default().with_style(theme_command::style(Role::ComposerHint)),
             placeholder_visible: false,
             prediction: None,
             paste_artifacts,
@@ -16700,7 +16868,9 @@ impl Hinter for CrumbHinter {
             self.placeholder_visible = true;
             self.prediction = Some(prediction);
             return if use_ansi_coloring {
-                Style::new().fg(Color::DarkGray).paint(shown).to_string()
+                theme_command::style(Role::ComposerHint)
+                    .paint(shown)
+                    .to_string()
             } else {
                 shown
             };
@@ -16710,8 +16880,7 @@ impl Hinter for CrumbHinter {
         {
             self.placeholder_visible = true;
             let hint = if use_ansi_coloring {
-                Style::new()
-                    .fg(Color::DarkGray)
+                theme_command::style(Role::ComposerHint)
                     .bold()
                     .paint(&placeholder)
                     .to_string()
@@ -17030,7 +17199,7 @@ fn queue_stack_lines(renderer: Renderer) -> Vec<String> {
         })
         .collect::<Vec<_>>();
     if stack.len() > shown {
-        let more = format!("+{} more · /queued lists them all", stack.len() - shown);
+        let more = format!("+{} more · /queue lists them all", stack.len() - shown);
         lines.push(renderer.queued_follow_up_row(&more, width));
     }
     lines
@@ -17167,7 +17336,7 @@ fn aligned_composer_prompt(
     }
     let column = terminal_columns.saturating_sub(right_width).max(1);
     let right = if color {
-        Style::new().fg(Color::Magenta).paint(right).to_string()
+        theme_command::style(Role::Accent).paint(right).to_string()
     } else {
         right.to_owned()
     };
@@ -17530,14 +17699,19 @@ fn highlight_line_matches(
     let mut plain_idx = 0_usize;
     let mut range_idx = 0_usize;
     let mut in_highlight = false;
-    let mut highlight_code = "\x1b[7m";
+    let theme = active_theme();
+    let (current_code, match_code) = (
+        theme.start(Role::SearchCurrent),
+        theme.start(Role::SearchMatch),
+    );
+    let mut highlight_code = current_code.as_str();
     let mut active_sgr: Vec<String> = Vec::new();
     let mut chars = styled.chars().peekable();
     while let Some(ch) = chars.next() {
         if ch == '\x1b' {
             let (seq, is_sgr) = consume_escape_sequence(&mut chars);
             if is_sgr {
-                if seq == "\x1b[0m" || seq == "\x1b[m" {
+                if seq == RESET || seq == BARE_RESET {
                     active_sgr.clear();
                 } else {
                     active_sgr.push(seq.clone());
@@ -17555,9 +17729,9 @@ fn highlight_line_matches(
             && plain_idx < ranges[range_idx].1
         {
             highlight_code = if active_range == Some(ranges[range_idx]) {
-                "\x1b[43;30m"
+                &current_code
             } else {
-                "\x1b[7m"
+                &match_code
             };
             out.push_str(highlight_code);
             in_highlight = true;
@@ -17565,7 +17739,7 @@ fn highlight_line_matches(
         out.push(ch);
         plain_idx += ch.len_utf8();
         if in_highlight && range_idx < ranges.len() && plain_idx >= ranges[range_idx].1 {
-            out.push_str("\x1b[0m");
+            out.push_str(RESET);
             for sgr in &active_sgr {
                 out.push_str(sgr);
             }
@@ -17574,7 +17748,7 @@ fn highlight_line_matches(
         }
     }
     if in_highlight {
-        out.push_str("\x1b[0m");
+        out.push_str(RESET);
         for sgr in &active_sgr {
             out.push_str(sgr);
         }
@@ -18278,15 +18452,16 @@ mod tests {
     #[test]
     fn exec_arguments_print_usage_for_help_before_the_request() {
         let request = |text: &str| {
-            Some(ExecCommand::Run(ExecRequest {
+            Some(ExecCommand::Run(Box::new(ExecRequest {
                 output: ExecOutput::Text,
                 resume: None,
                 model: None,
+                attach: Vec::new(),
                 approvals: None,
                 max_steps: None,
                 hosting: crate::exec_hosted::ExecHosting::default(),
                 request: text.to_owned(),
-            }))
+            })))
         };
         for help in ["--help", "-h"] {
             assert_eq!(
@@ -18317,7 +18492,7 @@ mod tests {
     fn exec_arguments_support_plain_json_and_flag_like_requests() {
         fn parse(arguments: &[&str]) -> anyhow::Result<Option<ExecRequest>> {
             Ok(match parse_command(arguments)? {
-                Some(ExecCommand::Run(request)) => Some(request),
+                Some(ExecCommand::Run(request)) => Some(*request),
                 Some(ExecCommand::Help) => panic!("{arguments:?} unexpectedly asked for help"),
                 None => None,
             })
@@ -18327,6 +18502,7 @@ mod tests {
                 output,
                 resume: resume.map(str::to_owned),
                 model: model.map(|(provider, name)| (provider.to_owned(), name.to_owned())),
+                attach: Vec::new(),
                 approvals: None,
                 max_steps: None,
                 hosting: crate::exec_hosted::ExecHosting::default(),
@@ -18430,6 +18606,7 @@ mod tests {
             output: ExecOutput::Json,
             resume: None,
             model: model.map(|(provider, name)| (provider.to_owned(), name.to_owned())),
+            attach: Vec::new(),
             approvals,
             max_steps: None,
             hosting: crate::exec_hosted::ExecHosting::default(),
@@ -18728,6 +18905,13 @@ mod tests {
             super::context_token_budget(&config, Some(selected)),
             256_000
         );
+        assert!(super::agent_runtime::declares_context_window(
+            &config, selected
+        ));
+        assert!(!super::agent_runtime::declares_context_window(
+            &config,
+            &route("openai/unlisted")
+        ));
 
         config.active_model_pack = Some("deep".to_owned());
         let selected = super::selected_text_route(&config).expect("deep route");
@@ -19443,6 +19627,46 @@ mod tests {
         .expect("workspace tools are registered");
 
         assert!(host.tools().any(|tool| tool.name == "web_search"));
+    }
+
+    #[test]
+    fn a_combination_without_pollinations_registers_no_pollinations_tools() {
+        let workspace = std::env::current_dir().expect("current directory is available");
+        let route = |provider: &str| {
+            vec![crumb_agent::ModelRoute {
+                provider: provider.to_owned(),
+                model: "fixture".to_owned(),
+                reasoning_effort: None,
+            }]
+        };
+        let names = |config: &AgentConfig| {
+            workspace_read_host(&workspace, config, Some("fixture-key".to_owned()), None)
+                .expect("workspace tools are registered")
+                .tools()
+                .map(|tool| tool.name.clone())
+                .collect::<Vec<_>>()
+        };
+        let mut config = AgentConfig::default();
+        config
+            .models
+            .insert(crumb_agent::Modality::Text, route("other"));
+        let outside = names(&config);
+        assert!(
+            !outside
+                .iter()
+                .any(|name| name == "web_search" || name == "jev_decide"),
+            "{outside:?}"
+        );
+
+        config
+            .models
+            .insert(crumb_agent::Modality::Image, route("pollinations"));
+        config
+            .models
+            .insert(crumb_agent::Modality::WebSearch, route("other"));
+        let mixed = names(&config);
+        assert!(mixed.iter().any(|name| name == "jev_decide"), "{mixed:?}");
+        assert!(!mixed.iter().any(|name| name == "web_search"), "{mixed:?}");
     }
 
     #[test]

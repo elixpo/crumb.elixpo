@@ -8,6 +8,7 @@
 import * as fs from "fs";
 import * as path from "path";
 import * as vscode from "vscode";
+import { fileFolders } from "./folder";
 
 /** The same rule as Crumb's `SessionId`: 1-64 ASCII letters, digits, `-` or `_`. */
 export const SESSION_ID = /^[A-Za-z0-9_-]{1,64}$/;
@@ -118,8 +119,10 @@ export class SessionUriHandler implements vscode.UriHandler {
       void vscode.window.showErrorMessage(link);
       return;
     }
-    const fallback = vscode.workspace.workspaceFolders?.find((folder) => folder.uri.scheme === "file");
-    const cwd = link.cwd ?? fallback?.uri.fsPath;
+    // A link without a folder means whichever open folder holds the session.
+    const folders = fileFolders();
+    const holder = folders.find((folder) => hasSession(folder.uri.fsPath, link.id)) ?? folders[0];
+    const cwd = link.cwd ?? holder?.uri.fsPath;
     if (!cwd) {
       void vscode.window.showErrorMessage("Open the session's folder first, then follow the link again.");
       return;

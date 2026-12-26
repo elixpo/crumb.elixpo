@@ -42,21 +42,53 @@ impl SessionModels {
         }
     }
 
-    fn selected(&self) -> impl Iterator<Item = &ModelRoute> {
-        let pack = self.pack.iter().flat_map(|pack| {
+    /// One `role: provider/model` line per role, first choice only, then the
+    /// active pack's roles.
+    #[must_use]
+    pub fn role_lines(&self) -> Vec<String> {
+        let name = |modality: &Modality| {
+            serde_json::to_value(modality)
+                .ok()
+                .and_then(|value| value.as_str().map(str::to_owned))
+                .unwrap_or_default()
+        };
+        let mut lines = self
+            .routes
+            .iter()
+            .filter_map(|(modality, routes)| {
+                let route = routes.first()?;
+                Some(format!(
+                    "{}: {}/{}",
+                    name(modality),
+                    route.provider,
+                    route.model
+                ))
+            })
+            .collect::<Vec<_>>();
+        if let Some(pack) = &self.pack {
             let roles = &pack.roles;
-            [
-                Some(&roles.router),
-                Some(&roles.coder),
-                Some(&roles.vision),
-                Some(&roles.image_generation),
-                roles.voice.as_ref(),
-                roles.transcription.as_ref(),
-                roles.text_to_speech.as_ref(),
-            ]
-            .into_iter()
-            .flatten()
-        });
+            for (role, route) in [
+                ("router", Some(&roles.router)),
+                ("coder", Some(&roles.coder)),
+                ("vision", Some(&roles.vision)),
+                ("image_generation", Some(&roles.image_generation)),
+                ("voice", roles.voice.as_ref()),
+                ("transcription", roles.transcription.as_ref()),
+                ("text_to_speech", roles.text_to_speech.as_ref()),
+            ] {
+                if let Some(route) = route {
+                    lines.push(format!(
+                        "{role} (pack {}): {}/{}",
+                        pack.id, route.provider, route.model
+                    ));
+                }
+            }
+        }
+        lines
+    }
+
+    fn selected(&self) -> impl Iterator<Item = &ModelRoute> {
+        let pack = self.pack.iter().flat_map(|pack| pack_routes(&pack.roles));
         self.routes.values().flatten().chain(pack)
     }
 
@@ -97,6 +129,39 @@ impl SessionModels {
         updated.validate()?;
         *config = updated;
         Ok(())
+    }
+}
+
+fn pack_routes(roles: &ModelPack) -> impl Iterator<Item = &ModelRoute> {
+    [
+        Some(&roles.router),
+        Some(&roles.coder),
+        Some(&roles.vision),
+        Some(&roles.image_generation),
+        roles.voice.as_ref(),
+        roles.transcription.as_ref(),
+        roles.text_to_speech.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+}
+
+impl AgentConfig {
+    /// Whether a first-choice route or active pack role uses `provider`; true
+    /// when nothing is selected. Fallback routes do not count.
+    #[must_use]
+    pub fn combination_uses(&self, provider: &str) -> bool {
+        let pack = self
+            .active_model_pack
+            .as_ref()
+            .and_then(|id| self.model_packs.get(id));
+        let mut routes = self
+            .models
+            .values()
+            .filter_map(|routes| routes.first())
+            .chain(pack.into_iter().flat_map(pack_routes))
+            .peekable();
+        routes.peek().is_none() || routes.any(|route| route.provider == provider)
     }
 }
 
@@ -175,7 +240,17 @@ mod tests {
 
         assert_eq!(
             session_models(&root, id.as_str()).expect("read"),
-            Some(selection)
+            Some(selection.clone())
         );
+        let export = crate::session::export_session(&root, id.as_str()).expect("export");
+        assert_eq!(export.models, Some(selection));
+    }
+
+    #[test]
+    fn a_combination_uses_only_its_selected_providers() {
+        let selected = config("first", "a");
+        assert!(selected.combination_uses("first"));
+        assert!(!selected.combination_uses("pollinations"));
+        assert!(AgentConfig::default().combination_uses("pollinations"));
     }
 }

@@ -16,6 +16,7 @@ import {
 } from "./acpClient";
 import { ApprovalFromWebview, ApprovalToWebview, Approvals, CHAT_GROUP } from "./approvals";
 import { ContextChip, ContextItem, ContextStore, contextBlocks, pickContext } from "./context";
+import { FolderChoice, folderOf } from "./folder";
 import { linkTarget, openLink } from "./links";
 import { PickerView, SessionPickers } from "./pickers";
 import { CommandLists, PlanEntry, SlashCommand, planEntries, slashCommands } from "./plan";
@@ -111,6 +112,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   /** Selections and files attached to the next prompt. */
   readonly attachments = new ContextStore();
   private readonly pickers = new SessionPickers();
+  private readonly folders: FolderChoice;
   private readonly commandLists = new CommandLists();
   /** `agentCapabilities._meta` of the running crumb. */
   private agentMeta: Record<string, unknown> = {};
@@ -128,6 +130,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     private readonly context: vscode.ExtensionContext,
     private readonly log: vscode.OutputChannel,
   ) {
+    this.folders = new FolderChoice(context.workspaceState);
     this.attachments.onDidChange(() => this.post({ type: "context", items: this.attachments.chips() }));
   }
 
@@ -140,9 +143,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   /**
    * Starts a session of its own on the chat's `crumb acp`, for a turn the
    * chat does not show. Crumb runs one turn at a time per process, so this
-   * fails while the chat is answering, and the chat waits for `end`.
+   * fails while the chat is answering, and the chat waits for `end`. It runs
+   * in the workspace folder that holds `file`, when one does.
    */
-  async beginSideSession(handlers: SideHandlers): Promise<SideSession> {
+  async beginSideSession(handlers: SideHandlers, file?: vscode.Uri): Promise<SideSession> {
     if (this.busy) {
       throw new Error("Crumb is answering in the chat. Wait for it or stop it, then ask again.");
     }
@@ -156,7 +160,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       if (this.agentMeta[ASK_EVERY_TIME] !== true) {
         throw new Error("Update Crumb to use inline ask: this version cannot keep edits to the selected file.");
       }
-      const { sessionId } = await connection.newSession(workspaceFolder(), { [ASK_EVERY_TIME]: true });
+      const cwd = (file && folderOf(file)) ?? this.folders.current();
+      const { sessionId } = await connection.newSession(cwd, { [ASK_EVERY_TIME]: true });
       this.side.set(sessionId, handlers);
       let ended = false;
       return {
@@ -226,7 +231,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       void vscode.window.showInformationMessage("Crumb is running a turn. Stop it or wait for it to end first.");
       return;
     }
-    const cwd = workspaceFolder();
+    const cwd = await this.folders.choose();
     let picked: SessionInfo | undefined;
     try {
       picked = await pickSession(await this.agent(), cwd, this.sessionId);
@@ -306,7 +311,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       void vscode.window.showInformationMessage("Crumb is running a turn. Stop it or wait for it to end first.");
       return;
     }
-    const cwd = this.sessionCwd ?? workspaceFolder();
+    const cwd = this.sessionCwd ?? this.folders.current();
     this.sessionId = undefined;
     this.sessionCwd = undefined;
     this.approvals.reset();
@@ -332,6 +337,18 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     this.approvals.cancelAll(CHAT_GROUP);
     if (this.busy && this.sessionId && this.connection && !this.connection.isClosed) {
       this.connection.cancel(this.sessionId);
+    }
+  }
+
+  /** Crumb: Select Workspace Folder. A session in another folder is closed. */
+  async selectFolder(): Promise<void> {
+    if (this.busy) {
+      void vscode.window.showInformationMessage("Crumb is running a turn. Stop it or wait for it to end first.");
+      return;
+    }
+    const picked = await this.folders.pick();
+    if (picked && this.sessionId && picked !== this.sessionCwd && !this.busy) {
+      this.newSession();
     }
   }
 
@@ -441,7 +458,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       case "openFile": {
         const target = linkTarget(message);
         if (target) {
-          openLink(target, workspaceFolder()).catch((error: unknown) => this.log.appendLine(describe(error)));
+          openLink(target, this.sessionCwd ?? this.folders.current()).catch((error: unknown) => this.log.appendLine(describe(error)));
         }
         break;
       }
@@ -498,9 +515,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     let sent = false;
     try {
       const blocks = [...(text ? [{ type: "text" as const, text }] : []), ...(await contextBlocks(items))];
+      const chosen = this.sessionId ? undefined : await this.folders.choose();
       const agent = await this.agent();
       if (!this.sessionId) {
-        const cwd = workspaceFolder();
+        const cwd = chosen ?? this.folders.current();
         const created = await agent.newSession(cwd);
         this.sessionId = created.sessionId;
         this.sessionCwd = cwd;
@@ -541,7 +559,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   private async start(): Promise<AgentConnection> {
     const command = crumbCommand();
     this.log.appendLine(`Starting ${command} acp`);
-    const connection: AgentConnection = new AgentConnection(command, workspaceFolder(), {
+    const connection: AgentConnection = new AgentConnection(command, this.folders.current(), {
       update: (sessionId, update) => {
         const side = this.side.get(sessionId);
         if (side) {
@@ -659,6 +677,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   private html(webview: vscode.Webview, media: vscode.Uri): string {
     const nonce = makeNonce();
     const script = webview.asWebviewUri(vscode.Uri.joinPath(media, "chat.js"));
+    const markdown = webview.asWebviewUri(vscode.Uri.joinPath(media, "markdown.js"));
     const links = webview.asWebviewUri(vscode.Uri.joinPath(media, "links.js"));
     const pickers = webview.asWebviewUri(vscode.Uri.joinPath(media, "pickers.js"));
     const style = webview.asWebviewUri(vscode.Uri.joinPath(media, "chat.css"));
@@ -695,6 +714,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
 </div>
 </form>
 <script nonce="${nonce}" src="${links}"></script>
+<script nonce="${nonce}" src="${markdown}"></script>
 <script nonce="${nonce}" src="${pickers}"></script>
 <script nonce="${nonce}" src="${script}"></script>
 <script nonce="${nonce}" src="${approvalScript}"></script>
@@ -737,11 +757,6 @@ export function crumbCommand(): string {
     return "crumb";
   }
   return configured.replace(/^~(?=$|[\\/])/, os.homedir());
-}
-
-function workspaceFolder(): string {
-  const folder = vscode.workspace.workspaceFolders?.find((candidate) => candidate.uri.scheme === "file");
-  return folder?.uri.fsPath ?? os.homedir();
 }
 
 export function describe(error: unknown): string {

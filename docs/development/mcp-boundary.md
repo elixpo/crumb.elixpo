@@ -202,3 +202,8 @@ A delegated task can run for many minutes, and clients drop a server that stays
 silent too long. When a `tools/call` request carries `_meta.progressToken`, the
 server runs the call on a worker thread and sends `notifications/progress`
 every 15 seconds until the response is ready.
+
+The server reads stdin while a call runs, so `notifications/cancelled` stops
+that call, which returns `tool call cancelled`. Requests still run one at a time
+and are answered in the order they arrived. Up to 64 are read ahead; beyond
+that, reading pauses until one finishes.

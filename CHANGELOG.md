@@ -5,7 +5,25 @@ release, behavior and interfaces may change without compatibility guarantees.
 
 ## Unreleased
 
+## 2.7.0 - 2026-12-26
+
+- `crumb exec --attach <file>` and ACP image and audio blocks send files to
+  models that take them (#579).
+- `crumb mcp serve` acts on `notifications/cancelled` while a call is running
+  (#567).
+- A locked or unresponsive system keyring no longer hangs Crumb: it gives up
+  after 30 seconds and says to unlock it or use an environment credential.
+- Shell commands run when input is piped and there is no terminal to measure.
+- VS Code: in a multi-root workspace you choose the folder Crumb works in.
+- `/reasoning on` keeps each step's model reasoning as a collapsed block in the
+  transcript; off by default and never saved (#485).
+- `/theme` switches between the default, dim, high-contrast and colour-blind
+  palettes; `CRUMB_THEME` overrides the saved choice (#482).
 - Ctrl+B moves your running turn to the background.
+- `/queue` opens a panel to edit, delete, reorder, clear or send queued
+  follow-ups; `/queue edit N` and `/queue drop N` work inline (#518).
+- New `session_start` and `user_prompt_submit` hooks; the latter can block a
+  prompt (#484).
 - The VS Code extension is published as `elixpo.crumb-agent`.
 - The installer's launch hint works when a path contains spaces.
 - Updated Rust dependencies, including `rustls`, `tokio` and `rustix`, and the
@@ -13,6 +31,16 @@ release, behavior and interfaces may change without compatibility guarantees.
 - Evals: eight more outcome-graded scenarios, `--list`, new files are detected
   after they are staged or committed, and the secret scenario fails on a copy
   into any file.
+- Session exports and session details include each role's provider and model.
+- Web search and Jev decisions are offered only when the session's models use
+  Pollinations, and the memory summary on exit uses the session's model.
+- Session token totals include subagents, compaction summaries and the memory
+  summary on exit; their turn counts include only your turns.
+- Session details say when a model's context window is not declared.
+- Subagents can propose memory entries, which always wait for your review.
+- Web or MCP content read by a subagent, carried in pull request comments, or
+  sent by another agent now keeps later memory proposals from being
+  auto-accepted.
 
 ## 2.6.0 - 2026-12-26
 

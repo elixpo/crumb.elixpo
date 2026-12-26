@@ -16,9 +16,10 @@ use crate::session::SessionId;
 const FILE: &str = "usage.jsonl";
 const MAX_RECORDS: usize = 100_000;
 
-/// Tokens a provider reported for one or more turns.
+/// Tokens a provider reported for a session's requests.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct UsageTotals {
+    /// User turns only; the token counts include side requests too.
     pub turns: u64,
     pub input_tokens: u64,
     pub cached_input_tokens: u64,
@@ -32,6 +33,9 @@ struct UsageRecord {
     input_tokens: u64,
     cached_input_tokens: u64,
     output_tokens: u64,
+    /// A helper, compaction or memory request rather than a user turn.
+    #[serde(default)]
+    side: bool,
 }
 
 fn usage_path(root: &Path, id: &str) -> Result<PathBuf> {
@@ -54,15 +58,48 @@ pub fn record_usage(
     (provider, model): (&str, &str),
     (input_tokens, cached_input_tokens, output_tokens): (u64, u64, u64),
 ) -> Result<()> {
+    append_record(
+        root,
+        id,
+        &UsageRecord {
+            provider: provider.to_owned(),
+            model: model.to_owned(),
+            input_tokens,
+            cached_input_tokens,
+            output_tokens,
+            side: false,
+        },
+    )
+}
+
+/// Adds the tokens of a request made beside a turn, which is not counted as one.
+///
+/// # Errors
+///
+/// Returns an error when the session is missing or the record cannot be saved.
+pub fn record_side_usage(
+    root: &Path,
+    id: &str,
+    (provider, model): (&str, &str),
+    (input_tokens, cached_input_tokens, output_tokens): (u64, u64, u64),
+) -> Result<()> {
+    append_record(
+        root,
+        id,
+        &UsageRecord {
+            provider: provider.to_owned(),
+            model: model.to_owned(),
+            input_tokens,
+            cached_input_tokens,
+            output_tokens,
+            side: true,
+        },
+    )
+}
+
+fn append_record(root: &Path, id: &str, record: &UsageRecord) -> Result<()> {
     let path = usage_path(root, id)?;
-    let mut line = serde_json::to_vec(&UsageRecord {
-        provider: provider.to_owned(),
-        model: model.to_owned(),
-        input_tokens,
-        cached_input_tokens,
-        output_tokens,
-    })
-    .context("failed to serialize token usage")?;
+    let mut line = serde_json::to_vec(record).context("failed to serialize token usage")?;
     line.push(b'\n');
     OpenOptions::new()
         .create(true)
@@ -89,7 +126,7 @@ pub fn session_usage(root: &Path, id: &str) -> Result<BTreeMap<(String, String),
             continue;
         };
         let total = totals.entry((record.provider, record.model)).or_default();
-        total.turns = total.turns.saturating_add(1);
+        total.turns = total.turns.saturating_add(u64::from(!record.side));
         total.input_tokens = total.input_tokens.saturating_add(record.input_tokens);
         total.cached_input_tokens = total
             .cached_input_tokens
@@ -101,7 +138,22 @@ pub fn session_usage(root: &Path, id: &str) -> Result<BTreeMap<(String, String),
 
 #[cfg(test)]
 mod tests {
-    use super::{record_usage, session_usage};
+    use super::{record_side_usage, record_usage, session_usage};
+
+    #[test]
+    fn side_requests_add_tokens_but_not_turns() {
+        let root = tempfile::tempdir().expect("temp dir");
+        std::fs::create_dir(root.path().join("one")).expect("session folder");
+        record_usage(root.path(), "one", ("p", "a"), (10, 4, 2)).expect("record");
+        record_side_usage(root.path(), "one", ("p", "a"), (5, 1, 1)).expect("record");
+        record_side_usage(root.path(), "one", ("p", "helper"), (3, 0, 1)).expect("record");
+
+        let usage = session_usage(root.path(), "one").expect("usage");
+        let a = usage[&("p".to_owned(), "a".to_owned())];
+        assert_eq!((a.turns, a.input_tokens, a.output_tokens), (1, 15, 3));
+        let helper = usage[&("p".to_owned(), "helper".to_owned())];
+        assert_eq!((helper.turns, helper.input_tokens), (0, 3));
+    }
 
     #[test]
     fn usage_adds_up_per_model_and_skips_damaged_lines() {

@@ -131,6 +131,10 @@ pub enum HarnessActivity {
         /// The tool call this progress belongs to, if any.
         id: Option<String>,
     },
+    /// Text for the user that the model never sees.
+    Notice {
+        text: String,
+    },
 }
 
 /// A page a tool used, as its title and address.

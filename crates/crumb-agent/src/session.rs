@@ -195,6 +195,9 @@ pub struct SessionSummary {
 pub struct SessionExport {
     pub summary: SessionSummary,
     pub events: Vec<SessionEvent>,
+    /// The per-role provider and model names the session uses, when saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub models: Option<SessionModels>,
 }
 
 /// A user-selected context reference persisted with one agent session.
@@ -387,7 +390,11 @@ pub fn export_session(root: &Path, id: &str) -> Result<SessionExport> {
     let metadata = read_metadata(root, &summary.id)?;
     summary.label = metadata.label;
     summary.archived = metadata.archived;
-    Ok(SessionExport { summary, events })
+    Ok(SessionExport {
+        summary,
+        events,
+        models: metadata.models,
+    })
 }
 
 /// Moves a session to the root's recoverable `.trash` directory.

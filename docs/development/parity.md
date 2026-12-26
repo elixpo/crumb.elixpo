@@ -37,8 +37,8 @@ PR.
 | Notebook editing | ✅ | ✅ | ✅ (runtime) | `notebook_edit` |
 | Plan mode | ✅ | ✅ | ✅ | Shift+Tab cycles modes |
 | Reasoning effort | ✅ | ✅ | ✅ | `/effort` |
-| Show model reasoning | ✅ | ❌ | ✅ | terminal: #485 |
-| Steer or queue follow-ups during a turn | 🟡 | ➕ | ❌ | `/queued` can list, edit, drop and reorder (#518) |
+| Show model reasoning | ✅ | ✅ | ✅ | `/reasoning on` |
+| Steer or queue follow-ups during a turn | 🟡 | ➕ | ❌ | `/queue` panel: edit, drop, reorder, send now (#518) |
 | Tool-output token filtering | ❌ | ➕ | ➕ | RTK optimiser, `load_tools` deferral |
 | Decision support | ❌ | ➕ | ❌ | JEV (`jev_decide`) |
 | Talk to other agents (A2A peers) | ❌ | ➕ | ❌ | `/peers`, `/peer`, `send_peer_message` |
@@ -74,7 +74,7 @@ PR.
 | Search the transcript | ✅ | ✅ | n/a | Ctrl+F |
 | Search input history | ✅ | ✅ | n/a | Ctrl+R, `/history search` |
 | Syntax highlighting in answers | ✅ | ✅ | n/a | |
-| Themes | ✅ | ❌ | n/a | #482 |
+| Themes | ✅ | ✅ | n/a | `/theme` |
 | Copy an answer or code block | 🟡 | ✅ | n/a | `/copy` |
 | Custom status line | ✅ | ✅ | n/a | `status_line.command` |
 | Terminal setup helper | ✅ | ✅ | n/a | `/terminal-setup` |

@@ -22,7 +22,7 @@ use crumb_agent::{
 };
 use crumb_harness::{
     ContextBudget, Conversation, EventSink, HarnessEvent, HarnessLimits, HarnessTurn,
-    NativeHarness, ParallelAgentConfig, ParallelAgentLimits, SelectedSkill,
+    NativeHarness, ParallelAgentConfig, ParallelAgentLimits, SelectedSkill, UsageRecorder,
     register_parallel_agent_tool_with_context,
 };
 use crumb_harness_cli::{CodingCliLaunch, run_text as run_coding_cli_text};
@@ -380,7 +380,18 @@ fn native_harness_limits(config: &AgentConfig) -> Result<HarnessLimits> {
 /// Retention for the route's declared window, capped by `max_context_tokens`.
 /// An undeclared window keeps the small default.
 fn native_context_budget(config: &AgentConfig, route: &crumb_agent::ModelRoute) -> ContextBudget {
-    let declared = config
+    if declares_context_window(config, route) {
+        ContextBudget::for_window(context_token_budget(config, route))
+    } else {
+        ContextBudget::default()
+    }
+}
+
+pub(crate) fn declares_context_window(
+    config: &AgentConfig,
+    route: &crumb_agent::ModelRoute,
+) -> bool {
+    config
         .providers
         .get(&route.provider)
         .is_some_and(|provider| {
@@ -389,12 +400,7 @@ fn native_context_budget(config: &AgentConfig, route: &crumb_agent::ModelRoute) 
                     .models
                     .iter()
                     .any(|model| model.id == route.model && model.context_window.is_some())
-        });
-    if declared {
-        ContextBudget::for_window(context_token_budget(config, route))
-    } else {
-        ContextBudget::default()
-    }
+        })
 }
 
 fn parallel_harness_limits(parent: HarnessLimits, limits: &AgentLimits) -> HarnessLimits {
@@ -718,6 +724,8 @@ pub struct AgentRuntime {
     background: Option<(SessionId, crumb_tools::BackgroundJobs)>,
     /// Interrupted request, open tasks, and jobs for the first turn after a resume.
     resume_brief: Option<String>,
+    /// The session whose `session_start` hooks have run.
+    hooked_session: Option<String>,
     /// Untrusted outside material, such as PR review threads, for the next request.
     pending_brief: Option<String>,
     /// Helper agents of this runtime, for the agent map.
@@ -1238,6 +1246,7 @@ impl AgentRuntime {
             peer: None,
             background: None,
             resume_brief: None,
+            hooked_session: None,
             pending_brief: None,
             team: crumb_harness::TeamRegistry::default(),
             jobs_slot: std::sync::Arc::default(),
@@ -1783,6 +1792,7 @@ impl AgentRuntime {
         self.supervisor = None;
         self.supervisor_limits = None;
         self.park_active_session_state();
+        self.hooked_session = None;
         self.environment_revision = self.environment_revision.saturating_add(1);
         self.adopt_session_models(&target_key.workspace, models);
         self.session = Some(AgentSession::resume(
@@ -2114,6 +2124,8 @@ impl AgentRuntime {
     /// Queues `brief` in front of the next agent request, replacing any brief
     /// not yet sent. The caller marks outside text in it as untrusted.
     pub fn queue_pending_brief(&mut self, brief: String) {
+        // Briefs carry outside text, such as pull request comments.
+        self.memory.mark_tainted();
         self.pending_brief = Some(brief);
     }
 
@@ -2242,7 +2254,7 @@ impl AgentRuntime {
     ///
     /// Returns an error for a zero channel capacity or worker spawn failure.
     pub fn spawn_turn_with(
-        mut self,
+        self,
         request: String,
         config: AgentConfig,
         workspace: PathBuf,
@@ -2252,7 +2264,6 @@ impl AgentRuntime {
         if activity_capacity == 0 {
             bail!("agent activity channel capacity must be positive");
         }
-        let request = self.attach_review_notes(request);
         let tasks_file = self.session.as_ref().map(|session| {
             session_root(session.workspace())
                 .join(session.id().as_str())
@@ -2500,6 +2511,36 @@ impl AgentRuntime {
         combined
     }
 
+    /// Runs the `session_start` hooks once per session, then the
+    /// `user_prompt_submit` hooks, which may block the prompt.
+    fn run_prompt_hooks(
+        &mut self,
+        config: &AgentConfig,
+        workspace: &Path,
+        prompt: &str,
+        cancellation: &CancellationToken,
+        on_activity: &mut impl FnMut(HarnessActivity) -> Result<()>,
+    ) -> Result<()> {
+        let Some(hooks) = crate::hooks::for_config(config, workspace) else {
+            return Ok(());
+        };
+        self.ensure_session(workspace, config.mode)?;
+        let session = self
+            .active_session_id()
+            .context("agent session is unavailable")?
+            .to_owned();
+        if self.hooked_session.as_ref() != Some(&session) {
+            self.hooked_session = Some(session.clone());
+            for text in hooks.session_started(&session, cancellation) {
+                on_activity(HarnessActivity::Notice { text })?;
+            }
+        }
+        if let Some(reason) = hooks.prompt_submitted(&session, prompt, cancellation) {
+            bail!("prompt blocked by a user_prompt_submit hook: {reason}");
+        }
+        Ok(())
+    }
+
     fn run_with_events_using(
         &mut self,
         request: &str,
@@ -2507,7 +2548,7 @@ impl AgentRuntime {
         workspace: &Path,
         interaction: TurnInteraction,
         cancellation: &CancellationToken,
-        on_activity: impl FnMut(HarnessActivity) -> Result<()>,
+        mut on_activity: impl FnMut(HarnessActivity) -> Result<()>,
     ) -> Result<RunResult> {
         let workspace = std::fs::canonicalize(workspace)
             .with_context(|| format!("failed to resolve workspace `{}`", workspace.display()))?;
@@ -2520,6 +2561,10 @@ impl AgentRuntime {
             .context("selected persona profile could not be applied")?;
         let config = &application.config;
         config.validate()?;
+        self.run_prompt_hooks(config, &workspace, request, cancellation, &mut on_activity)?;
+        // Attached after the hooks, so a blocked prompt keeps the notes.
+        let request = self.attach_review_notes(request.to_owned());
+        let request = request.as_str();
         let mut tools = self.turn_tool_host(&workspace, config, interaction.questions)?;
         let mut on_activity = self.memory.observe(on_activity);
         connect_native_mcp_servers(&mut tools, &workspace, config, &mut on_activity)?;
@@ -2764,7 +2809,7 @@ impl AgentRuntime {
             label: "Summarising earlier turns".to_owned(),
             id: None,
         });
-        let summariser = Summariser::for_route(config, route);
+        let summariser = self.summariser(config, route, workspace);
         self.compaction_notice = self.compact_conversation(
             summariser.as_ref(),
             (AUTO_KEEP_TURNS, None, true),
@@ -2784,7 +2829,7 @@ impl AgentRuntime {
     ) -> Option<CompactionNotice> {
         let workspace = std::fs::canonicalize(workspace).ok()?;
         let route = crate::selected_text_route(config);
-        let summariser = route.and_then(|route| Summariser::for_route(config, route));
+        let summariser = route.and_then(|route| self.summariser(config, route, &workspace));
         let notice = self.compact_conversation(
             summariser.as_ref(),
             (COMMAND_KEEP_TURNS, focus, false),
@@ -2841,6 +2886,11 @@ impl AgentRuntime {
         self.memory.take_notice()
     }
 
+    /// Marks the session as having seen outside content.
+    pub(crate) fn taint_memory(&self) {
+        self.memory.mark_tainted();
+    }
+
     /// Sets the surface memory proposals are recorded from, such as VS Code.
     pub(crate) fn set_memory_surface(&self, surface: crumb_memory::store::Surface) {
         self.memory.set_surface(surface);
@@ -2861,11 +2911,26 @@ impl AgentRuntime {
         };
         crate::memory_proposals::distill_on_exit(
             session.workspace(),
+            Some(session.id().as_str()),
             &conversation.snapshot(),
             &self.memory,
             &cancellation,
             writer,
         );
+    }
+
+    /// A summariser whose tokens count towards the active session.
+    fn summariser(
+        &self,
+        config: &AgentConfig,
+        route: &crumb_agent::ModelRoute,
+        workspace: &Path,
+    ) -> Option<Summariser> {
+        let mut summariser = Summariser::for_route(config, route)?;
+        summariser.record = self
+            .active_session_id()
+            .map(|session| usage_recorder(workspace, session, &route.provider));
+        Some(summariser)
     }
 
     fn compact_conversation(
@@ -2983,6 +3048,10 @@ impl AgentRuntime {
         if self.unattended.is_some() && !matches!(turn.config.harness, Some(HarnessConfig::Native))
         {
             bail!("restricted background turns need the native harness");
+        }
+        // An external agent's tools cannot be classified by name.
+        if !matches!(turn.config.harness, Some(HarnessConfig::Native)) {
+            self.memory.mark_tainted();
         }
         match turn
             .config
@@ -3152,6 +3221,13 @@ impl AgentRuntime {
             &mut tools,
             Arc::clone(&provider),
             ParallelAgentConfig {
+                // Unattended filters run after helpers copy the parent's tools.
+                memory_proposals: self
+                    .unattended
+                    .is_none()
+                    .then(|| crate::memory_proposals::helper_proposals(&workspace, &self.memory))
+                    .flatten(),
+                on_tool: Some(self.memory.helper_observer()),
                 journal_root: session_root(&workspace).join("agents"),
                 workspace: workspace.clone(),
                 model: route.model.clone(),
@@ -3164,6 +3240,11 @@ impl AgentRuntime {
                 write_tools_for: Some(helper_tool_factory(config, helper_recall)),
                 custom_agents: crate::custom_agents::load(&workspace),
                 hooks: crate::hooks::tool_hooks(config, &workspace),
+                record_usage: Some(usage_recorder(
+                    &workspace,
+                    session.id().as_str(),
+                    &route.provider,
+                )),
             },
             helper_context.into_iter().collect(),
         )?;
@@ -3194,6 +3275,11 @@ impl AgentRuntime {
             trusted_context: trusted_context.to_vec(),
             max_output_tokens,
         };
+        for image in &turn.images {
+            if let Some((.., kind)) = crate::media::sniff(&image.data) {
+                crate::media::check_model(config, route, kind)?;
+            }
+        }
         let mut events = NativeEventBridge::new(on_activity);
         let runtime = native_turn_runtime()?;
         // Saved state lets an interrupted session resume where it stopped.
@@ -3688,16 +3774,20 @@ fn request_has_image_reference(request: &str) -> bool {
     request.split_whitespace().any(|token| {
         token
             .strip_prefix("@file:")
-            .map(|path| path.trim_matches(['\'', '"', ',', ';']))
-            .and_then(|path| Path::new(path).extension())
-            .and_then(std::ffi::OsStr::to_str)
-            .is_some_and(|extension| {
-                matches!(
-                    extension.to_ascii_lowercase().as_str(),
-                    "png" | "jpg" | "jpeg" | "webp" | "gif"
-                )
-            })
+            .is_some_and(|path| has_image_extension(path.trim_matches(['\'', '"', ',', ';'])))
     })
+}
+
+fn has_image_extension(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|extension| {
+            matches!(
+                extension.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "webp" | "gif"
+            )
+        })
 }
 
 const MAX_REQUEST_IMAGES: usize = 5;
@@ -3718,9 +3808,10 @@ fn load_request_images(
             continue;
         };
         let path = path.trim_matches(['\'', '"', ',', ';']);
-        let Some((media_type, _)) = image_media_type(Path::new(path)) else {
+        // Images by name, and audio that was attached; other files stay text.
+        if !has_image_extension(path) && !path.starts_with(crate::media::AUDIO_DIR) {
             continue;
-        };
+        }
         let candidate = if Path::new(path).is_absolute() {
             PathBuf::from(path)
         } else {
@@ -3744,22 +3835,14 @@ fn load_request_images(
         if total > limit {
             bail!("image attachments exceed the configured {limit}-byte request limit");
         }
+        let (media_type, ..) = crate::media::sniff(&data)
+            .with_context(|| format!("`{path}` is not a supported image or audio file"))?;
         images.push(ImageInput {
             media_type: media_type.to_owned(),
             data,
         });
     }
     Ok(images)
-}
-
-fn image_media_type(path: &Path) -> Option<(&'static str, &'static str)> {
-    match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
-        "png" => Some(("image/png", "png")),
-        "jpg" | "jpeg" => Some(("image/jpeg", "jpeg")),
-        "webp" => Some(("image/webp", "webp")),
-        "gif" => Some(("image/gif", "gif")),
-        _ => None,
-    }
 }
 
 fn runtime_session_context(
@@ -4386,6 +4469,27 @@ pub(crate) fn session_root(workspace: &Path) -> PathBuf {
     workspace.join(".crumb").join("sessions").join("crumb")
 }
 
+/// Records the tokens of requests made beside the main turn in `session`.
+pub(crate) fn usage_recorder(workspace: &Path, session: &str, provider: &str) -> UsageRecorder {
+    let root = session_root(workspace);
+    let (session, provider) = (session.to_owned(), provider.to_owned());
+    Arc::new(move |model: &str, usage: crumb_llm::TokenUsage| {
+        if usage.input_tokens.saturating_add(usage.output_tokens) > 0 {
+            // Accounting must not fail the request it describes.
+            let _ = crumb_agent::usage::record_side_usage(
+                &root,
+                &session,
+                (&provider, model),
+                (
+                    usage.input_tokens,
+                    usage.cached_input_tokens,
+                    usage.output_tokens,
+                ),
+            );
+        }
+    })
+}
+
 impl Drop for AgentRuntime {
     fn drop(&mut self) {
         if let Some(supervisor) = self.supervisor.as_mut() {
@@ -4734,6 +4838,27 @@ mod tests {
         load_enabled_skill_context, load_request_images, peer_task_state_label,
         request_needs_coder, select_request_route, short_peer_digest, validate_skill_path,
     };
+
+    #[test]
+    fn side_requests_are_not_counted_as_turns() {
+        let workspace = tempfile::tempdir().expect("temp dir");
+        let root = super::session_root(workspace.path());
+        std::fs::create_dir_all(root.join("one")).expect("session folder");
+        super::usage_recorder(workspace.path(), "one", "p")(
+            "m",
+            TokenUsage {
+                input_tokens: 5,
+                cached_input_tokens: 0,
+                output_tokens: 1,
+            },
+        );
+        let usage = crumb_agent::usage::session_usage(&root, "one").expect("usage");
+        let total = usage[&("p".to_owned(), "m".to_owned())];
+        assert_eq!(
+            (total.turns, total.input_tokens, total.output_tokens),
+            (0, 5, 1)
+        );
+    }
 
     #[test]
     fn peer_task_states_use_canonical_labels() {
@@ -5101,6 +5226,7 @@ mod tests {
             peer: None,
             background: None,
             resume_brief: None,
+            hooked_session: None,
             pending_brief: None,
             team: crumb_harness::TeamRegistry::default(),
             jobs_slot: std::sync::Arc::default(),
@@ -5219,14 +5345,15 @@ mod tests {
     #[test]
     fn image_attachments_are_loaded_as_bounded_binary_inputs() {
         let workspace = tempfile::tempdir().expect("workspace");
-        std::fs::write(workspace.path().join("screen.png"), [0, 1, 2]).expect("image fixture");
+        std::fs::write(workspace.path().join("screen.png"), b"\x89PNG\r\n\x1a\n")
+            .expect("image fixture");
 
         let images = load_request_images(workspace.path(), "inspect @file:screen.png", Some(16))
             .expect("image loads");
 
         assert_eq!(images.len(), 1);
         assert_eq!(images[0].media_type, "image/png");
-        assert_eq!(images[0].data, [0, 1, 2]);
+        assert_eq!(images[0].data, b"\x89PNG\r\n\x1a\n");
     }
 
     #[test]
@@ -5235,7 +5362,8 @@ mod tests {
         let mut request = String::from("inspect");
         for index in 0..=MAX_REQUEST_IMAGES {
             let filename = format!("screen-{index}.png");
-            std::fs::write(workspace.path().join(&filename), [0]).expect("image fixture");
+            std::fs::write(workspace.path().join(&filename), b"\x89PNG\r\n\x1a\n")
+                .expect("image fixture");
             request.push(' ');
             request.push_str("@file:");
             request.push_str(&filename);
@@ -5250,7 +5378,8 @@ mod tests {
     #[test]
     fn repeated_image_reference_only_counts_once() {
         let workspace = tempfile::tempdir().expect("workspace");
-        std::fs::write(workspace.path().join("screen.png"), [0, 1, 2]).expect("image fixture");
+        std::fs::write(workspace.path().join("screen.png"), b"\x89PNG\r\n\x1a\n")
+            .expect("image fixture");
         let request = "inspect @file:screen.png @file:screen.png";
 
         let images = load_request_images(workspace.path(), request, None).expect("image loads");

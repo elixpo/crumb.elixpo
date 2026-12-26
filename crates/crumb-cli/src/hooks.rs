@@ -1,18 +1,20 @@
-//! Runs user-configured hook commands around agent tool calls, compaction,
-//! notifications and helper agents.
+//! Runs user-configured hook commands around prompts, agent tool calls,
+//! compaction, notifications and helper agents.
 //!
 //! Each hook gets a JSON event on stdin and the `CRUMB_HOOK_EVENT` and
 //! `CRUMB_WORKSPACE` environment variables. Exit status 2 means "block" for
-//! `pre_tool`, "tell the model" for `post_tool` and "cancel" for a manual
-//! `pre_compact`; stderr carries the text. Any other outcome, including a
-//! timeout or a hook that cannot start, lets the call proceed: hooks can only
-//! restrict or annotate, never approve. `on_stop`, `notification` and
-//! `sub_agent_stop` hooks only observe.
+//! `pre_tool` and `user_prompt_submit`, "tell the model" for `post_tool` and
+//! "cancel" for a manual `pre_compact`; stderr carries the text. Any other
+//! outcome, including a timeout or a hook that cannot start, lets the call
+//! proceed: hooks can only restrict or annotate, never approve. `on_stop`,
+//! `notification` and `sub_agent_stop` hooks only observe. So does
+//! `session_start`, whose stdout is shown to the user.
 //!
 //! Hooks run outside the sandbox. When a script a hook runs changed during an
 //! agent turn (see `unsandboxed_scripts`), Crumb does not run the hook until
-//! the user confirms the change: a `pre_tool` hook then blocks the call, and
-//! other hooks are skipped. The user is told when the turn ends.
+//! the user confirms the change: a `pre_tool` or `user_prompt_submit` hook
+//! then blocks, and other hooks are skipped. The user is told when the turn
+//! ends.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -88,7 +90,7 @@ impl CommandHooks {
     ) -> Vec<String> {
         let mut signals = Vec::new();
         for hook in hooks.iter().filter(|hook| applies(hook, tool)) {
-            match run_hook(hook, event, &self.workspace, payload, cancellation) {
+            match run_hook(hook, event, &self.workspace, payload, cancellation, false) {
                 HookOutcome::Signal(text) => {
                     signals.push(text);
                     if blocking {
@@ -101,7 +103,7 @@ impl CommandHooks {
                     signals.push(text);
                     break;
                 }
-                HookOutcome::Refused(_) | HookOutcome::Pass => {}
+                HookOutcome::Refused(_) | HookOutcome::Pass | HookOutcome::Said(_) => {}
             }
         }
         signals
@@ -151,6 +153,71 @@ impl CommandHooks {
         })
     }
 
+    fn session_payload(&self, session_id: &str) -> Value {
+        json!({
+            "event": "session_start",
+            "session_id": session_id,
+            "workspace": self.workspace,
+        })
+    }
+
+    fn prompt_payload(&self, session_id: &str, prompt: &str) -> Value {
+        json!({
+            "event": "user_prompt_submit",
+            "prompt": prompt,
+            "session_id": session_id,
+            "workspace": self.workspace,
+        })
+    }
+
+    /// Runs the `session_start` hooks. Returns what those that exited with
+    /// status 0 printed, to show to the user.
+    pub(crate) fn session_started(
+        &self,
+        session_id: &str,
+        cancellation: &CancellationToken,
+    ) -> Vec<String> {
+        let payload = self.session_payload(session_id);
+        self.settings
+            .session_start
+            .iter()
+            .filter_map(|hook| {
+                match run_hook(
+                    hook,
+                    "session_start",
+                    &self.workspace,
+                    &payload,
+                    cancellation,
+                    true,
+                ) {
+                    HookOutcome::Said(text) => Some(text),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
+    /// Runs the `user_prompt_submit` hooks. Returns why the prompt is
+    /// blocked, if one of them blocks it.
+    pub(crate) fn prompt_submitted(
+        &self,
+        session_id: &str,
+        prompt: &str,
+        cancellation: &CancellationToken,
+    ) -> Option<String> {
+        let payload = self.prompt_payload(session_id, prompt);
+        self.signals(
+            &self.settings.user_prompt_submit,
+            "user_prompt_submit",
+            None,
+            &payload,
+            cancellation,
+            true,
+        )
+        .into_iter()
+        .next()
+    }
+
     /// Runs the `pre_compact` hooks. Returns the first objection to a manual
     /// compaction; automatic compaction is never blocked, so its hooks only
     /// observe.
@@ -193,6 +260,7 @@ impl CommandHooks {
                         &workspace,
                         &payload,
                         &CancellationToken::default(),
+                        false,
                     );
                 }
             })
@@ -282,6 +350,8 @@ fn applies(hook: &HookCommand, tool: Option<&str>) -> bool {
 enum HookOutcome {
     Pass,
     Signal(String),
+    /// Exited with status 0 after printing this; only when stdout is read.
+    Said(String),
     /// Not run: a script it runs changed during an agent turn.
     Refused(String),
 }
@@ -292,6 +362,7 @@ fn run_hook(
     workspace: &PathBuf,
     payload: &Value,
     cancellation: &CancellationToken,
+    read_stdout: bool,
 ) -> HookOutcome {
     let changed = changed_files(Launch::Shell(&hook.command), workspace);
     if !changed.is_empty() {
@@ -302,12 +373,17 @@ fn run_hook(
         .env("CRUMB_HOOK_EVENT", event)
         .env("CRUMB_WORKSPACE", workspace)
         .stdin(Stdio::piped())
-        .stdout(Stdio::null())
+        .stdout(if read_stdout {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stderr(Stdio::piped())
         .spawn()
     else {
         return HookOutcome::Pass;
     };
+    let stdout = child.stdout.take().map(read_capped);
     if let Some(mut stdin) = child.stdin.take() {
         // A hook that ignores stdin may close it early; that is fine.
         let _ = stdin.write_all(payload.to_string().as_bytes());
@@ -332,6 +408,24 @@ fn run_hook(
         }
         std::thread::sleep(Duration::from_millis(20));
     };
+    if status.success()
+        && let Some(stdout) = stdout
+    {
+        // A background child can keep the pipe open; do not wait for it.
+        let bytes = stdout
+            .recv_timeout(timeout.saturating_sub(started.elapsed()))
+            .unwrap_or_default();
+        let text: String = String::from_utf8_lossy(&bytes)
+            .chars()
+            .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+            .collect();
+        let text = text.trim();
+        return if text.is_empty() {
+            HookOutcome::Pass
+        } else {
+            HookOutcome::Said(cap(text))
+        };
+    }
     if status.code() != Some(HOOK_SIGNAL_STATUS) {
         return HookOutcome::Pass;
     }
@@ -344,6 +438,20 @@ fn run_hook(
     } else {
         cap(&text)
     })
+}
+
+/// Reads `pipe` on a thread, keeping little more than [`MAX_HOOK_TEXT`] and
+/// draining the rest so the hook never stalls on a full pipe.
+fn read_capped(mut pipe: std::process::ChildStdout) -> std::sync::mpsc::Receiver<Vec<u8>> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let limit = MAX_HOOK_TEXT as u64 + 4;
+        let _ = pipe.by_ref().take(limit).read_to_end(&mut bytes);
+        let _ = std::io::copy(&mut pipe, &mut std::io::sink());
+        let _ = sender.send(bytes);
+    });
+    receiver
 }
 
 fn cap(text: &str) -> String {
@@ -374,6 +482,21 @@ mod payload_tests {
             .collect();
         keys.sort_unstable();
         keys
+    }
+
+    #[test]
+    fn session_and_prompt_payloads_carry_only_their_fields() {
+        let session = hooks().session_payload("session-1");
+        assert_eq!(keys(&session), ["event", "session_id", "workspace"]);
+        assert_eq!(session["event"], "session_start");
+
+        let prompt = hooks().prompt_payload("session-1", "fix the parser");
+        assert_eq!(
+            keys(&prompt),
+            ["event", "prompt", "session_id", "workspace"]
+        );
+        assert_eq!(prompt["event"], "user_prompt_submit");
+        assert_eq!(prompt["prompt"], "fix the parser");
     }
 
     #[test]
@@ -619,6 +742,52 @@ mod tests {
         .expect("json");
         assert_eq!(event["event"], "on_stop");
         assert_eq!(event["status"], "complete");
+    }
+
+    #[test]
+    fn session_start_shows_only_successful_output() {
+        let (root, hooks) = hooks(HookSettings {
+            session_start: vec![
+                hook("cat > start.json; echo 'branch: main'", &[]),
+                hook("echo ignored; exit 2", &[]),
+                hook("echo ignored; exit 1", &[]),
+                HookCommand {
+                    timeout_secs: 1,
+                    ..hook("sleep 5; echo late", &[])
+                },
+            ],
+            ..HookSettings::default()
+        });
+
+        let shown = hooks.session_started("session-1", &CancellationToken::default());
+
+        assert_eq!(shown, ["branch: main"]);
+        let event = saved_event(&root, "start.json");
+        assert_eq!(event["session_id"], "session-1");
+    }
+
+    #[test]
+    fn user_prompt_submit_blocks_only_on_exit_two() {
+        let (_root, hooks) = hooks(HookSettings {
+            user_prompt_submit: vec![
+                hook("exit 1", &[]),
+                hook(
+                    "grep -q password && { echo 'no passwords' >&2; exit 2; }; exit 0",
+                    &[],
+                ),
+            ],
+            ..HookSettings::default()
+        });
+        let token = CancellationToken::default();
+
+        assert_eq!(
+            hooks.prompt_submitted("session-1", "my password is x", &token),
+            Some("no passwords".to_owned())
+        );
+        assert_eq!(
+            hooks.prompt_submitted("session-1", "fix the parser", &token),
+            None
+        );
     }
 
     fn saved_event(root: &tempfile::TempDir, name: &str) -> Value {

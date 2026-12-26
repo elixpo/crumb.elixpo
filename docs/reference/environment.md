@@ -22,6 +22,7 @@ processes. You do not set them yourself.
 | `CRUMB_SCREEN_READER` | Screen-reader output: plain text, reduced motion and no startup branding. | Any non-empty value except `0`, `off`, `false` or `no` (case-insensitive, surrounding whitespace ignored). Blank or unset leaves it off. | Off. | `crates/crumb-ui/src/lib.rs` (`UiSettings::from_environment`) |
 | `CRUMB_REDUCED_MOTION` | Reduces animation. | Any non-empty value except `0`, `off`, `false` or `no` (case-insensitive, surrounding whitespace ignored). Blank or unset leaves it off. | Off. | `crates/crumb-ui/src/lib.rs` (`UiSettings::from_environment`) |
 | `CRUMB_BRANDING` | Chooses the startup banner. | `compact` for a one-line banner. `off`, `none` or `disabled` hides it. Any other value gives the full banner. | Full banner. The banner is always hidden outside a terminal and in screen-reader mode. | `crates/crumb-ui/src/lib.rs` (`UiSettings::from_environment`) |
+| `CRUMB_THEME` | Chooses the colour palette, over the one saved by `/theme`. | `default`, `dim`, `high-contrast` or `colour-blind`. Any other value is ignored. | The saved theme, else `default`. | `crates/crumb-cli/src/theme_command.rs` (`load`) |
 | `CRUMB_MOOD` | Chooses the panda shown in the banner. | `awake` or `cool`. | `cool` when an agent is configured, otherwise `awake`. | `crates/crumb-ui/src/lib.rs` (`panda_mood`) |
 
 All on/off `CRUMB_*` flags (`CRUMB_FULLSCREEN`, `CRUMB_NOTIFICATIONS`,

@@ -2,7 +2,7 @@
   "name": "crumb-agent",
   "displayName": "Crumb Agent",
   "description": "Chat with Crumb's coding agent in the VS Code sidebar. Runs the crumb CLI you already have installed, with Crumb's own permissions, tools and sessions.",
-  "version": "2.6.2",
+  "version": "2.7.0",
   "publisher": "elixpo",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -117,6 +117,11 @@
       {
         "command": "crumb.signIn",
         "title": "Sign In",
+        "category": "Crumb"
+      },
+      {
+        "command": "crumb.selectFolder",
+        "title": "Select Workspace Folder",
         "category": "Crumb"
       },
       {
@@ -297,6 +302,10 @@
       ],
       "commandPalette": [
         {
+          "command": "crumb.selectFolder",
+          "when": "workspaceFolderCount > 1"
+        },
+        {
           "command": "crumb.acceptEdit",
           "when": "resourceScheme == crumb-review"
         },
@@ -382,6 +391,11 @@
         }
       ],
       "view/title": [
+        {
+          "command": "crumb.selectFolder",
+          "when": "view == crumb.chat && workspaceFolderCount > 1",
+          "group": "folder"
+        },
         {
           "command": "crumb.newSession",
           "when": "view == crumb.chat",
@@ -547,6 +561,8 @@
     "compile": "tsc -p .",
     "watch": "tsc -watch -p .",
     "check": "tsc -p . --noEmit",
+    "pretest": "npm run compile",
+    "test": "node --test test/*.test.js",
     "package": "vsce package"
   },
   "devDependencies": {

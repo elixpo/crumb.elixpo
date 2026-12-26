@@ -35,7 +35,7 @@ every editor below.
 | Plans | Not yet | Crumb does not send `plan` updates. Coming in the next release (PRs #556 and #570). |
 | Slash commands | Not yet | Crumb does not send `available_commands_update` yet, so editors show no Crumb `/` commands. Coming in the next release (PRs #556 and #570). |
 | Modes and model pickers | Not yet | No session modes or config options; `session/set_mode` is not implemented. Coming in the next release (PRs #556 and #570). |
-| Images and audio in prompts | No | `promptCapabilities.image` and `audio` are `false`. |
+| Images and audio in prompts | Yes, when the model takes them | `image` blocks (PNG, JPEG, GIF, WebP) and `audio` blocks (WAV, MP3), up to 5 of at most 10 MiB, kept under `.crumb/artifacts/`. `promptCapabilities` says what the current model takes. |
 | MCP servers from the editor | No | Ignored with a warning. Put MCP servers in the project's `.crumb/agent.json`. |
 
 Crumb runs its own tools inside its own permissions and sandbox. It does not

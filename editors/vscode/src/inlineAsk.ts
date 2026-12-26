@@ -176,10 +176,13 @@ export class InlineAsk implements vscode.Disposable {
     this.running = run;
     let session: SideSession | undefined;
     try {
-      session = await this.chat.beginSideSession({
-        update: (update) => collect(run, update),
-        requestPermission: (permission) => this.permission(run, permission),
-      });
+      session = await this.chat.beginSideSession(
+        {
+          update: (update) => collect(run, update),
+          requestPermission: (permission) => this.permission(run, permission),
+        },
+        vscode.Uri.parse(request.uri),
+      );
       run.session = session;
       if (run.cancelled) {
         return;

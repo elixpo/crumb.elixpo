@@ -171,6 +171,13 @@ pub(crate) fn render(
     if let Some(model) = last_model(&export.events) {
         let _ = writeln!(markdown, "- Model: {model}");
     }
+    for line in export
+        .models
+        .iter()
+        .flat_map(crumb_agent::session_models::SessionModels::role_lines)
+    {
+        let _ = writeln!(markdown, "- Role {line}");
+    }
     let _ = writeln!(markdown, "- Mode: {}", mode_name(summary.mode));
     let _ = writeln!(markdown, "- Turns: {}", summary.turns);
 
@@ -303,7 +310,30 @@ mod tests {
                 last_status: Some(TurnStatus::Complete),
             },
             events,
+            models: None,
         }
+    }
+
+    #[test]
+    fn the_export_lists_each_role_model() {
+        let mut export = export(vec![model()], 0);
+        export.models = Some(crumb_agent::session_models::SessionModels {
+            routes: [(
+                crumb_agent::Modality::Text,
+                vec![crumb_agent::ModelRoute {
+                    provider: "pollinations".to_owned(),
+                    model: "claude".to_owned(),
+                    reasoning_effort: None,
+                }],
+            )]
+            .into(),
+            ..Default::default()
+        });
+        let markdown = render(&export, None);
+        assert!(
+            markdown.contains("- Role text: pollinations/claude\n"),
+            "{markdown}"
+        );
     }
 
     fn turn_started() -> SessionEvent {

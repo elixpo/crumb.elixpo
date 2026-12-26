@@ -605,7 +605,7 @@ fn approval_detail_never_carries_a_secret() {
 fn parse(arguments: &[&str]) -> anyhow::Result<ExecRequest> {
     let arguments: Vec<OsString> = arguments.iter().map(OsString::from).collect();
     match parse_exec_request(&arguments)? {
-        Some(ExecCommand::Run(exec)) => Ok(exec),
+        Some(ExecCommand::Run(exec)) => Ok(*exec),
         other => Err(anyhow!("not a run: {other:?}")),
     }
 }

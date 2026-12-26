@@ -50,7 +50,7 @@ calls a model, so it needs a provider.
 
 ```bash
 crumb exec [--json | --stream-json] [--resume <session-id>] \
-  [--model <provider>/<model>] \
+  [--model <provider>/<model>] [--attach <file>]... \
   [--approvals always-ask|sensitive-only|full-access] \
   [--max-steps <n>] [--max-seconds <n>] [--max-output-tokens <n>] \
   [--input-format stream-json] [--approval-timeout <secs>] \
@@ -75,6 +75,7 @@ settings.
 
 | Option | Meaning |
 |---|---|
+| `--attach <file>` | Send an image (PNG, JPEG, GIF, WebP) or audio (WAV, MP3) file, typed by its content; repeat for up to 5 files, 10 MiB in total (or the provider's `max_request_image_bytes`). The model must take that input. |
 | `--max-steps <n>` | At most `n` model steps; the last one sums up without tools. |
 | `--max-seconds <n>` | Stop after `n` seconds. |
 | `--max-output-tokens <n>` | Stop after about `n` output tokens. |
