@@ -60,7 +60,7 @@ export default function GitHubActionPage() {
       [<code key="6">allow-edits</code>, 'Let Crumb edit files and open a draft pull request.', <code key="d">false</code>],
       [<code key="7">model</code>, <><code>&lt;provider&gt;/&lt;model&gt;</code> for this run.</>, 'Crumb\'s default'],
       [<code key="8">max-steps</code>, 'Upper limit on model steps. Needs v2.5.0 or newer.', '60'],
-      [<code key="9">crumb-version</code>, <>Release tag to install, or <code>latest</code> for the newest published release. Pin a tag, such as <code>v2.5.0</code>, for reproducible runs.</>, <code key="d">latest</code>],
+      [<code key="9">crumb-version</code>, <>Release tag to install, or <code>latest</code> for the newest published release. Pin a tag, such as <code>v2.6.0</code>, for reproducible runs.</>, <code key="d">latest</code>],
       [<code key="10">dry-run</code>, 'Check the trigger and install Crumb without calling the model or posting.', <code key="d">false</code>],
     ]} />
 
