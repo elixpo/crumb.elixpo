@@ -72,6 +72,16 @@ terminal in that project.
 
 ## Posting from the terminal
 
+Ask in plain words inside `crumb`, started in the project folder; no prefix is
+needed. Crumb shows the server, channel and text, and sends only after you
+approve.
+
+```text
+post a short summary of today's commits in the general channel
+```
+
+To send exact words without a model:
+
 ```sh
 crumb discord post <channel id> "Build is green"
 ```
