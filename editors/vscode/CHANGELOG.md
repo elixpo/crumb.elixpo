@@ -4,6 +4,13 @@ All notable changes to the Crumb extension for VS Code. Its major and minor
 version match the Crumb release it is built for; each entry states the minimum
 Crumb version it needs.
 
+## 2.6.1 - 2026-12-26
+
+- Published as `elixpo.crumb-agent` ("Crumb Agent"), because the name
+  `crumb` is taken on the Marketplace. `vscode://` session links use the new
+  ID, so `crumb session open --vscode` needs a Crumb release newer than
+  2.6.0.
+
 ## 2.6.0 - 2026-12-26
 
 First release. Needs Crumb 2.6.0 or later.
