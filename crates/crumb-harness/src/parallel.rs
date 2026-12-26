@@ -31,8 +31,8 @@ use serde_json::{Value, json};
 use crate::custom_agents::{CustomAgent, CustomAgentSet, narrow_tools};
 use crate::worktree::{HelperWorktree, MergeOutcome};
 use crate::{
-    EventSink, HarnessEvent, HarnessLimits, HarnessTurn, NativeHarness, SubAgentReport,
-    TeamRegistry, ToolHooks,
+    EventSink, HarnessError, HarnessEvent, HarnessLimits, HarnessOutcome, HarnessTurn,
+    NativeHarness, SubAgentReport, TeamRegistry, ToolHooks,
 };
 
 /// Builds the write tool set rooted at a helper's own worktree.
@@ -746,23 +746,12 @@ fn run_worker(worker: WorkerSpec) -> Result<Finding> {
         &mut events,
     ));
     events.record_usage(config.record_usage.as_ref(), &config.model);
-    let (text, failed) = match outcome {
-        Ok(outcome) => {
-            publish_activity(&activity, format!("{logo} {name} · Reported findings"));
-            (
-                bounded_text(outcome.text, config.team_limits.max_result_bytes.get()),
-                false,
-            )
-        }
-        Err(_) if cancellation.is_cancelled() => {
-            publish_activity(&activity, format!("{logo} {name} · Stopped"));
-            ("stopped before it finished".to_owned(), true)
-        }
-        Err(error) => {
-            publish_activity(&activity, format!("{logo} {name} · Failed safely"));
-            (format!("analysis failed: {error}"), true)
-        }
-    };
+    let (text, failed, state) = helper_result(
+        outcome,
+        cancellation.is_cancelled(),
+        config.team_limits.max_result_bytes.get(),
+    );
+    publish_activity(&activity, format!("{logo} {name} · {state}"));
     let report = SubAgentReport {
         name: name.clone(),
         role,
@@ -781,6 +770,23 @@ fn run_worker(worker: WorkerSpec) -> Result<Finding> {
         changed_files: events.changed_files,
         merge: None,
     })
+}
+
+/// A helper's report text, whether it failed, and its final activity.
+fn helper_result(
+    outcome: Result<HarnessOutcome, HarnessError>,
+    cancelled: bool,
+    max_bytes: usize,
+) -> (String, bool, &'static str) {
+    match outcome {
+        Ok(outcome) => (
+            bounded_text(outcome.text, max_bytes),
+            false,
+            "Reported findings",
+        ),
+        Err(_) if cancelled => ("stopped before it finished".to_owned(), true, "Stopped"),
+        Err(error) => (format!("analysis failed: {error}"), true, "Failed safely"),
+    }
 }
 
 /// One line per assignment, shown to every helper.

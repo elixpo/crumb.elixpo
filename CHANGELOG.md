@@ -17,7 +17,7 @@ release, behavior and interfaces may change without compatibility guarantees.
 - Web search and Jev decisions are offered only when the session's models use
   Pollinations, and the memory summary on exit uses the session's model.
 - Session token totals include subagents, compaction summaries and the memory
-  summary on exit.
+  summary on exit; their turn counts include only your turns.
 - Session details say when a model's context window is not declared.
 
 ## 2.6.0 - 2026-12-26

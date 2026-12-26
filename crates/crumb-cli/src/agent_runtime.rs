@@ -4419,7 +4419,7 @@ pub(crate) fn usage_recorder(workspace: &Path, session: &str, provider: &str) ->
     Arc::new(move |model: &str, usage: crumb_llm::TokenUsage| {
         if usage.input_tokens.saturating_add(usage.output_tokens) > 0 {
             // Accounting must not fail the request it describes.
-            let _ = crumb_agent::usage::record_usage(
+            let _ = crumb_agent::usage::record_side_usage(
                 &root,
                 &session,
                 (&provider, model),
@@ -4781,6 +4781,27 @@ mod tests {
         load_enabled_skill_context, load_request_images, peer_task_state_label,
         request_needs_coder, select_request_route, short_peer_digest, validate_skill_path,
     };
+
+    #[test]
+    fn side_requests_are_not_counted_as_turns() {
+        let workspace = tempfile::tempdir().expect("temp dir");
+        let root = super::session_root(workspace.path());
+        std::fs::create_dir_all(root.join("one")).expect("session folder");
+        super::usage_recorder(workspace.path(), "one", "p")(
+            "m",
+            TokenUsage {
+                input_tokens: 5,
+                cached_input_tokens: 0,
+                output_tokens: 1,
+            },
+        );
+        let usage = crumb_agent::usage::session_usage(&root, "one").expect("usage");
+        let total = usage[&("p".to_owned(), "m".to_owned())];
+        assert_eq!(
+            (total.turns, total.input_tokens, total.output_tokens),
+            (0, 5, 1)
+        );
+    }
 
     #[test]
     fn peer_task_states_use_canonical_labels() {
