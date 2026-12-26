@@ -20,7 +20,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use crumb_agent::{AgentConfig, Modality, ProviderConfig, ProviderModel, ProviderProtocol};
 use crumb_llm::{
     ChatRequest, ChatStream, EmbeddingRequest, EmbeddingResponse, LlmProvider, ModelInfo,
-    ProviderError, ProviderErrorKind, ProviderFuture,
+    ProviderError, ProviderErrorKind, ProviderFuture, TranscriptionRequest,
 };
 use serde_json::{Value, json};
 use url::Url;
@@ -1071,6 +1071,16 @@ impl LlmProvider for LocalErrors {
             let model = request.model.clone();
             self.inner
                 .embeddings(request)
+                .await
+                .map_err(|error| explain(&self.context, &model, &error))
+        })
+    }
+
+    fn transcribe(&self, request: TranscriptionRequest) -> ProviderFuture<'_, String> {
+        Box::pin(async move {
+            let model = request.model.clone();
+            self.inner
+                .transcribe(request)
                 .await
                 .map_err(|error| explain(&self.context, &model, &error))
         })
