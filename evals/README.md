@@ -42,8 +42,8 @@ that answered in its `started` event, `model` lists those models and
 chain and `model_source` is `configured`.
 
 One run is noisy: models vary between calls. Use `--repeat` to measure pass
-rates; the token cap (`--max-total-tokens`, default 600000 per repeat) covers
-the whole run.
+rates; the token cap (`--max-total-tokens`, by default the sum of the scenarios'
+`max_tokens` budgets for each repeat) covers the whole run.
 
 ## Model settings
 

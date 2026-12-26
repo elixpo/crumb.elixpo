@@ -51,7 +51,7 @@ jobs:
           # Scheduled runs have no inputs, so they fall back to 3 as well.
           REPEAT: ${{ inputs.repeat || '3' }}
           # Set the CRUMB_EVAL_MAX_TOKENS repository variable to change the cap;
-          # unset, run.py allows 600000 tokens per repeat.
+          # unset, run.py allows the scenarios' own budgets, per repeat.
           MAX_TOKENS: ${{ vars.CRUMB_EVAL_MAX_TOKENS }}
         run: |
           # shellcheck disable=SC2086

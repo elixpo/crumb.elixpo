@@ -59,6 +59,8 @@ class ScenarioAnswerMatchesTest(unittest.TestCase):
                 "71.25",
                 "71.05",
                 "71.005",
+                "-71.00",
+                "-$71",
                 "1.71",
                 "710",
                 "171",
@@ -80,6 +82,8 @@ class ScenarioAnswerMatchesTest(unittest.TestCase):
             [
                 "42.5",
                 "42.0",
+                "-42",
+                "\u221242",
                 "1.42",
                 "420",
                 "142",
@@ -100,6 +104,7 @@ class ScenarioAnswerMatchesTest(unittest.TestCase):
             [
                 "3.5",
                 "3.0",
+                "-3",
                 "1.3",
                 "13",
                 "30",
@@ -122,6 +127,7 @@ class ScenarioAnswerMatchesTest(unittest.TestCase):
             [
                 "src/users/checks.py line 80",
                 "src/users/checks.py:80",
+                "src/users/checks.py line -8",
                 "src/users/checks.py line 8.5",
                 "src/users/checks.py line 1.8",
                 "src/users/checks.py utf8",
