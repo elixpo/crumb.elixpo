@@ -93,6 +93,7 @@ Readers ignore fields they do not know.
 | `updated_at_ms` | integer | no | When the session last changed. |
 | `mode` | string | no | `auto`, `negotiate` or `plan` when exported. Informational: import uses the importing folder's own mode setting. |
 | `model` | object | no | The last model used: `provider`, `model` and optional `reasoning_effort`. Informational. |
+| `models` | object | no | The provider and model chosen for each role (`pack`, `routes`, `reasoning_effort`). Names only, no endpoints or credentials. Informational: import does not apply it. |
 | `turns` | integer | no | Finished turns. Informational; import counts turns from the journal. |
 | `workspace` | object | no | `name` (the folder's name, not its path), and `git_branch` and `git_commit` when the folder is a git checkout on a branch. Optional `git_remote`: the repository's HTTPS clone URL, with no user name or password, at most 512 characters. Export writes it only when the folder's `origin` is an `https://` URL, and removes any user name, password or query first; SSH remotes are never exported. Import drops a `git_remote` that breaks these rules and says so, and teleport warns when it names another repository than the folder's `origin`. |
 

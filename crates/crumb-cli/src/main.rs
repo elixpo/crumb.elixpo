@@ -2025,29 +2025,45 @@ fn workspace_read_host(
         Arc::new(discord::config::ProjectAllowlist::new(workspace)),
         max_output_bytes,
     )?;
-    // With a model on this machine, a turn makes no remote call of its own:
-    // Pollinations web search and Jev decisions stay off. Tools that reach
-    // the network (web_fetch, GitHub) still ask before they run.
-    let search_api_key = search_api_key.filter(|_| !local_models::text_route_is_local(config));
-    let search_route = config
-        .models
-        .get(&Modality::WebSearch)
-        .and_then(|routes| routes.first())
-        .filter(|route| route.provider == "pollinations");
-    if let Some(api_key) = search_api_key.filter(|key| !key.trim().is_empty()) {
-        // Jev decisions are on by default whenever Pollinations is connected.
-        register_jev_decision_tool(
-            &mut host,
-            JevDecisionConfig::new(api_key.clone(), max_output_bytes)?,
-        )?;
-        let search = PollinationsSearchConfig::new(api_key, max_output_bytes)?;
-        let search = search_route.map_or(search.clone(), |route| search.with_model(&route.model));
-        register_web_search_tool(&mut host, search)?;
-    }
+    register_pollinations_tools(&mut host, config, search_api_key, max_output_bytes)?;
     if let Some(runtime) = peer_runtime {
         register_a2a_tools(&mut host, runtime)?;
     }
     Ok(host)
+}
+
+/// Web search and Jev decisions. With a model on this machine, or a session
+/// combination that does not use Pollinations, neither is offered. Tools that
+/// reach the network (`web_fetch`, GitHub) still ask before they run.
+fn register_pollinations_tools(
+    host: &mut ToolHost,
+    config: &AgentConfig,
+    search_api_key: Option<String>,
+    max_output_bytes: usize,
+) -> Result<()> {
+    let Some(api_key) = search_api_key.filter(|key| {
+        !key.trim().is_empty()
+            && !local_models::text_route_is_local(config)
+            && config.combination_uses("pollinations")
+    }) else {
+        return Ok(());
+    };
+    // Jev decisions are on by default whenever Pollinations is connected.
+    register_jev_decision_tool(
+        host,
+        JevDecisionConfig::new(api_key.clone(), max_output_bytes)?,
+    )?;
+    let search_route = config
+        .models
+        .get(&Modality::WebSearch)
+        .and_then(|routes| routes.first());
+    // A search role on another provider is not replaced by Pollinations.
+    if search_route.is_none_or(|route| route.provider == "pollinations") {
+        let search = PollinationsSearchConfig::new(api_key, max_output_bytes)?;
+        let search = search_route.map_or(search.clone(), |route| search.with_model(&route.model));
+        register_web_search_tool(host, search)?;
+    }
+    Ok(())
 }
 
 /// The Discord connection the agent tools use: the bot's REST client once
@@ -10335,12 +10351,14 @@ fn show_agent_tools(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
             config
                 .models
                 .get(&Modality::WebSearch)
-                .is_some_and(|routes| !routes.is_empty()),
+                .is_some_and(|routes| !routes.is_empty())
+                && config.combination_uses("pollinations"),
         ),
         (
             "jev_decide",
             "network decisions",
-            configured_pollinations_runtime_key(&config).is_some(),
+            configured_pollinations_runtime_key(&config).is_some()
+                && config.combination_uses("pollinations"),
         ),
         ("ask_user", "asks you", true),
         (
@@ -12742,6 +12760,12 @@ fn show_session_details(root: &Path, id: &str, writer: &mut dyn Write) -> Result
     )?;
     writeln!(writer, "  started    {} ms", summary.started_at_ms)?;
     writeln!(writer, "  last event {} ms", summary.last_event_at_ms)?;
+    for line in crumb_agent::session::session_models(root, id)?
+        .iter()
+        .flat_map(SessionModels::role_lines)
+    {
+        writeln!(writer, "  role       {line}")?;
+    }
     for ((provider, model), usage) in crumb_agent::usage::session_usage(root, id)? {
         writeln!(
             writer,
@@ -19443,6 +19467,46 @@ mod tests {
         .expect("workspace tools are registered");
 
         assert!(host.tools().any(|tool| tool.name == "web_search"));
+    }
+
+    #[test]
+    fn a_combination_without_pollinations_registers_no_pollinations_tools() {
+        let workspace = std::env::current_dir().expect("current directory is available");
+        let route = |provider: &str| {
+            vec![crumb_agent::ModelRoute {
+                provider: provider.to_owned(),
+                model: "fixture".to_owned(),
+                reasoning_effort: None,
+            }]
+        };
+        let names = |config: &AgentConfig| {
+            workspace_read_host(&workspace, config, Some("fixture-key".to_owned()), None)
+                .expect("workspace tools are registered")
+                .tools()
+                .map(|tool| tool.name.clone())
+                .collect::<Vec<_>>()
+        };
+        let mut config = AgentConfig::default();
+        config
+            .models
+            .insert(crumb_agent::Modality::Text, route("other"));
+        let outside = names(&config);
+        assert!(
+            !outside
+                .iter()
+                .any(|name| name == "web_search" || name == "jev_decide"),
+            "{outside:?}"
+        );
+
+        config
+            .models
+            .insert(crumb_agent::Modality::Vision, route("pollinations"));
+        config
+            .models
+            .insert(crumb_agent::Modality::WebSearch, route("other"));
+        let mixed = names(&config);
+        assert!(mixed.iter().any(|name| name == "jev_decide"), "{mixed:?}");
+        assert!(!mixed.iter().any(|name| name == "web_search"), "{mixed:?}");
     }
 
     #[test]

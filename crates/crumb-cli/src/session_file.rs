@@ -107,6 +107,9 @@ pub(crate) struct SessionInfo {
     pub mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<ModelInfo>,
+    /// Per-role selection. Informational: import does not apply it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub models: Option<crumb_agent::session_models::SessionModels>,
     #[serde(default)]
     pub turns: u32,
     #[serde(default)]
@@ -290,6 +293,7 @@ pub(crate) fn build_export(workspace: &Path, id: &str) -> Result<SessionFile> {
             updated_at_ms: summary.last_event_at_ms,
             mode: Some(mode_name(summary.mode).to_owned()),
             model,
+            models: export.models,
             turns: summary.turns,
             workspace: WorkspaceInfo {
                 name: workspace

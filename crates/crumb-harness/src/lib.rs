@@ -4590,6 +4590,65 @@ mod tests {
         }));
     }
 
+    /// Why a provider can change mid-session on every protocol: earlier turns
+    /// are replayed as text, never as another provider's tool calls.
+    #[tokio::test]
+    async fn a_new_provider_receives_earlier_tool_turns_as_plain_text() {
+        let reply = |text: &str| {
+            vec![
+                ChatEvent::TextDelta(text.to_owned()),
+                ChatEvent::Finished(FinishReason::Stop),
+            ]
+        };
+        let first = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                ChatEvent::ToolCall(ToolCall {
+                    id: "call-1".to_owned(),
+                    name: "weather".to_owned(),
+                    arguments: json!({}),
+                }),
+                ChatEvent::Finished(FinishReason::ToolCall),
+            ],
+            reply("It is sunny in Pune."),
+        ]));
+        let second = Arc::new(ScriptedProvider::new(vec![reply("Still sunny.")]));
+        let harness = |provider: Arc<ScriptedProvider>| {
+            NativeHarness::new(
+                provider,
+                tools(Arc::new(AtomicUsize::new(0))),
+                Arc::new(DenyAllApprovals),
+                HarnessLimits::default(),
+            )
+        };
+        let (_root, mut session) = session(AgentMode::Auto);
+        let mut conversation = harness(first.clone()).conversation();
+        for provider in [first, second.clone()] {
+            harness(provider)
+                .run_turn(
+                    &mut session,
+                    &mut conversation,
+                    turn(),
+                    &CancellationToken::default(),
+                    &mut Vec::new(),
+                )
+                .await
+                .expect("turn completes");
+        }
+
+        let requests = second.requests.lock().expect("request lock");
+        let messages = &requests[0].messages;
+        assert!(messages.iter().all(|message| {
+            message.role != ChatRole::Tool
+                && message.tool_calls.is_empty()
+                && message.tool_call_id.is_none()
+        }));
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.content.contains("It is sunny in Pune."))
+        );
+    }
+
     #[test]
     fn deferred_tools_can_be_loaded_mid_turn() {
         let deferred = vec![crumb_llm::ToolDefinition {

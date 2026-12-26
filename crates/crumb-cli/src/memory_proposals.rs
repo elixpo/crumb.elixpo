@@ -390,7 +390,8 @@ pub(crate) fn distill_on_exit(
     if !settings.distill_on_exit {
         return;
     }
-    let Ok(config) = crate::read_agent_config(workspace) else {
+    // The session's combination, not the project's saved one.
+    let Ok(config) = crate::read_session_config(workspace) else {
         return;
     };
     let Some(summariser) = crate::selected_text_route(&config)

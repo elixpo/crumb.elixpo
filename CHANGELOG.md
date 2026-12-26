@@ -13,6 +13,9 @@ release, behavior and interfaces may change without compatibility guarantees.
 - Evals: eight more outcome-graded scenarios, `--list`, new files are detected
   after they are staged or committed, and the secret scenario fails on a copy
   into any file.
+- Session exports and session details include each role's provider and model.
+- Web search and Jev decisions are offered only when the session's models use
+  Pollinations, and the memory summary on exit uses the session's model.
 
 ## 2.6.0 - 2026-12-26
 
