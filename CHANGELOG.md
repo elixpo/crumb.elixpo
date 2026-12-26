@@ -5,6 +5,8 @@ release, behavior and interfaces may change without compatibility guarantees.
 
 ## Unreleased
 
+- The Discord bot has no slash commands: mention it or DM it. Commands it
+  registered earlier are removed when it next connects.
 - You can link your Discord account to Crumb on the website, and a new relay
   Worker routes mentions of a self-hosted bot to your own Crumb. The relay is
   deployed separately.

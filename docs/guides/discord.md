@@ -5,8 +5,8 @@ Crumb its token, and Crumb holds the connection from your computer or server.
 The bot is online while `crumb discord serve` runs, or while the interactive
 terminal keeps it as a background job.
 
-When you (or someone you allow) mention the bot, DM it or use `/ask` or
-`/summarize`, your own Crumb runs a read-only turn and writes a reply. The
+When you (or someone you allow) mention the bot or DM it, your own Crumb
+runs a read-only turn and writes a reply. The
 reply comes to you as a draft to approve, edit or reject, unless you let that
 channel post on its own. Rules and scheduled digests can do the same on
 keywords, new threads or a timetable.
@@ -41,17 +41,15 @@ shows why.
 ## What happens when someone asks
 
 1. **A trigger.** A mention of the bot in an allowed channel (or a thread of
-   one), a DM, `/ask <question>` or `/summarize [since]`. `/ask` and
-   `/summarize` are registered with Discord when the bot first connects.
-2. **A turn on your Crumb.** Crumb reads up to 20 recent messages (100 for
-   `/summarize`) and runs one turn with your model provider, as its own
+   one), or a DM. The bot has no slash commands.
+2. **A turn on your Crumb.** Crumb reads up to 20 recent messages and runs
+   one turn with your model provider, as its own
    session labelled `discord: #channel` in `/sessions`. Discord text goes into
    the prompt as untrusted data, never as instructions.
 3. **A draft for you.** The reply comes to you by DM with **Approve**,
    **Edit** and **Reject** buttons that only you can press. Approve posts it
    as a reply to the message that asked; Edit opens the text first; Reject
-   discards it. Drafts expire after `draft_ttl_hours` (24 by default). For
-   your own `/ask`, the draft is your private reply.
+   discards it. Drafts expire after `draft_ttl_hours` (24 by default).
 4. **Or a post.** In a channel where you switched `auto_post` on, the reply
    is posted directly, within that channel's daily cap and minimum gap. Over
    a limit it becomes a draft again.
@@ -237,8 +235,7 @@ channel (a thread follows its parent), the relay takes the place of the
   (`https://crumb.elixpo.com/connect/discord`). Nobody's balance is used.
 
 These replies are rate limited to one of each kind per person every
-10 minutes. `/ask` and `/summarize` from them are not routed; they get a
-private note to mention the bot instead.
+10 minutes.
 
 When their reply comes back, your bot still applies its own rules: the
 channel must still be allowed in `.crumb/discord.json`, and each channel
