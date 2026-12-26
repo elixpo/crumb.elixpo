@@ -38,7 +38,7 @@ export default async function DiscordPage({ searchParams }: { searchParams: Prom
   const reference = typeof params.error_ref === 'string' ? params.error_ref.replace(/[^a-z0-9-]/gi, '').slice(0, 16) : ''
 
   return <><SiteHeader /><main className="story-page">
-    <ChapterHero href="/connect/discord" eyebrow="Account" title="Discord" art="people" lead="Link your Discord account to use Crumb through any server's Crumb bot. Your mentions run on your own Crumb, with your own connectors and Pollinations balance, and you approve every reply before it is posted." />
+    <ChapterHero href="/connect/discord" eyebrow="Account" title="Discord" art="people" lead="Account linking is not available yet. When it is, your mentions of any server's Crumb bot will run on your own Crumb, and you will approve every reply before it is posted." />
     <div className="container narrow story-body">
       {notice && <div className={`notice notice-${notice.tone}`} role="status">{notice.text}{reference && <> Reference: <code>{reference}</code></>}</div>}
       <section className="panel" id="discord">

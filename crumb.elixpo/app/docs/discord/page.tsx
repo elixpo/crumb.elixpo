@@ -37,6 +37,9 @@ export default function DiscordDocsPage() {
     </Callout>
 
     <h2 id="how-it-works">Using someone else&apos;s Crumb bot</h2>
+    <Callout type="note" title="Not available yet">
+      <p>Account linking is not switched on. Today a bot answers only as its owner&apos;s Crumb. The rest of this page describes how linking will work.</p>
+    </Callout>
     <p>There is no shared, hosted Crumb bot. Each server owner runs their own. You can link your Discord account so that mentioning their bot runs the turn on your Crumb: the Crumb relay sends the message to your Crumb, you approve the reply, and their bot posts it. The server owner&apos;s channel and posting rules still apply.</p>
     <p>If you haven&apos;t linked Discord, the bot asks you to link your account here first. Nobody else&apos;s Crumb or balance answers for you.</p>
     <Callout type="note" title="Keep Crumb running">

@@ -5,6 +5,8 @@ release, behavior and interfaces may change without compatibility guarantees.
 
 ## Unreleased
 
+## 2.6.0 - 2026-12-26
+
 - Discord: your own DMs are answered directly, and replies no longer mention
   drafts, rules or message ids.
 - `crumb discord post CHANNEL_ID TEXT` sends a message from the terminal to a
@@ -15,9 +17,9 @@ release, behavior and interfaces may change without compatibility guarantees.
   already registered": the bot and the agent share one handler.
 - The Discord bot has no slash commands: mention it or DM it. Commands it
   registered earlier are removed when it next connects.
-- You can link your Discord account to Crumb on the website, and a new relay
-  Worker routes mentions of a self-hosted bot to your own Crumb. The relay is
-  deployed separately.
+- Groundwork for linking a Discord account, so that mentioning someone else's
+  self-hosted bot runs on your own Crumb. It is off by default and not
+  available yet.
 - Sessions now keep the tokens each provider and model reported for the main
   agent's turns, and the session details show the totals.
 - Helper agents now get the same approved memory as the turn that starts them.
