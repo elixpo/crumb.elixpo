@@ -30,7 +30,7 @@ pub use custom_agents::{
     CustomAgent, CustomAgentSet, MAX_CUSTOM_AGENT_NAME_BYTES, narrow_tools, parse_definition,
 };
 pub use parallel::{
-    MemoryProposalRegistrar, ParallelAgentConfig, ParallelAgentLimits, UsageRecorder,
+    MemoryProposalRegistrar, ParallelAgentConfig, ParallelAgentLimits, ToolObserver, UsageRecorder,
     WriteToolFactory, parse_team_progress, register_parallel_agent_tool,
     register_parallel_agent_tool_with_context, team_progress_label,
 };

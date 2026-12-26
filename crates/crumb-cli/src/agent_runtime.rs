@@ -2120,6 +2120,8 @@ impl AgentRuntime {
     /// Queues `brief` in front of the next agent request, replacing any brief
     /// not yet sent. The caller marks outside text in it as untrusted.
     pub fn queue_pending_brief(&mut self, brief: String) {
+        // Briefs carry outside text, such as pull request comments.
+        self.memory.mark_tainted();
         self.pending_brief = Some(brief);
     }
 
@@ -2847,6 +2849,11 @@ impl AgentRuntime {
         self.memory.take_notice()
     }
 
+    /// Marks the session as having seen outside content.
+    pub(crate) fn taint_memory(&self) {
+        self.memory.mark_tainted();
+    }
+
     /// Sets the surface memory proposals are recorded from, such as VS Code.
     pub(crate) fn set_memory_surface(&self, surface: crumb_memory::store::Surface) {
         self.memory.set_surface(surface);
@@ -3004,6 +3011,10 @@ impl AgentRuntime {
         if self.unattended.is_some() && !matches!(turn.config.harness, Some(HarnessConfig::Native))
         {
             bail!("restricted background turns need the native harness");
+        }
+        // An external agent's tools cannot be classified by name.
+        if !matches!(turn.config.harness, Some(HarnessConfig::Native)) {
+            self.memory.mark_tainted();
         }
         match turn
             .config
@@ -3179,6 +3190,7 @@ impl AgentRuntime {
                     .is_none()
                     .then(|| crate::memory_proposals::helper_proposals(&workspace, &self.memory))
                     .flatten(),
+                on_tool: Some(self.memory.helper_observer()),
                 journal_root: session_root(&workspace).join("agents"),
                 workspace: workspace.clone(),
                 model: route.model.clone(),

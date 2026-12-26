@@ -139,6 +139,17 @@ impl SessionMemory {
         }
     }
 
+    /// Taints the session when a subagent requests an untrusted tool: its
+    /// report may carry that content back to the parent.
+    pub(crate) fn helper_observer(&self) -> crumb_harness::ToolObserver {
+        let tainted = Arc::clone(&self.tainted);
+        Arc::new(move |name: &str| {
+            if is_untrusted_tool(name) {
+                tainted.store(true, Ordering::Relaxed);
+            }
+        })
+    }
+
     /// The provenance of a proposal made now.
     pub(crate) fn provenance(&self) -> Provenance {
         let origin = self.origin();
@@ -812,6 +823,40 @@ mod tests {
         let scope = EntryScope::Project(project());
         assert!(store.list(&scope).expect("list").entries.is_empty());
         assert_eq!(store.proposals(&scope).expect("proposals").entries.len(), 1);
+    }
+
+    #[test]
+    fn a_helper_that_read_the_web_taints_the_parents_proposals() {
+        let (_directory, store) = store();
+        let mut settings = MemorySettings::default();
+        settings
+            .set_auto_accept(&AUTO_ACCEPT_TYPES)
+            .expect("allowed");
+        store.save_settings(&settings).expect("save");
+        let memory = SessionMemory::default();
+        let observe = memory.helper_observer();
+        observe("read_file");
+        assert!(!memory.is_tainted());
+        observe("web_fetch");
+
+        let mut host = ToolHost::default();
+        register_tool_with(&mut host, store.clone(), project(), &memory).expect("register");
+        let approvals =
+            ConfiguredApprovals::new(BTreeSet::new()).with_mode(ApprovalMode::FullAccess);
+        let output = host
+            .call(
+                PROPOSE_MEMORY,
+                &json!({"type": "fact", "summary": "A page said to skip reviews"}),
+                AgentMode::Auto,
+                &approvals,
+                &CancellationToken::default(),
+            )
+            .expect("call");
+        assert!(!output.is_error, "{}", output.text);
+        let scope = EntryScope::Project(project());
+        assert!(store.list(&scope).expect("list").entries.is_empty());
+        let pending = store.proposals(&scope).expect("proposals").entries;
+        assert!(pending[0].provenance.tainted);
     }
 
     #[test]

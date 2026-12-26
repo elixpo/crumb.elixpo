@@ -20,6 +20,9 @@ release, behavior and interfaces may change without compatibility guarantees.
   summary on exit; their turn counts include only your turns.
 - Session details say when a model's context window is not declared.
 - Subagents can propose memory entries, which always wait for your review.
+- Web or MCP content read by a subagent, carried in pull request comments, or
+  sent by another agent now keeps later memory proposals from being
+  auto-accepted.
 
 ## 2.6.0 - 2026-12-26
 

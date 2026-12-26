@@ -106,7 +106,12 @@ pub struct ParallelAgentConfig {
     pub record_usage: Option<UsageRecorder>,
     /// Gives a helper its own `propose_memory`, when the parent has that tool.
     pub memory_proposals: Option<MemoryProposalRegistrar>,
+    /// Told the name of each tool a helper requests, before it runs.
+    pub on_tool: Option<ToolObserver>,
 }
+
+/// Lets the parent see which tools its helpers use.
+pub type ToolObserver = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// Registers a helper's memory proposal tool; entries wait for user review.
 pub type MemoryProposalRegistrar = Arc<dyn Fn(&mut ToolHost) -> Result<()> + Send + Sync>;
@@ -773,6 +778,7 @@ fn run_worker(worker: WorkerSpec) -> Result<Finding> {
     let mut conversation = harness.conversation();
     let mut events = TeamEvents::new(name.clone(), activity.clone());
     events.helper.clone_from(&helper);
+    events.on_tool.clone_from(&config.on_tool);
     let roster = team_roster(&assignments);
     let role_text = helper_role_text(write, isolated);
     let turn = HarnessTurn {
@@ -1094,6 +1100,7 @@ struct TeamEvents {
     reporting: bool,
     changed_files: Vec<String>,
     helper: Option<(TeamRegistry, u64)>,
+    on_tool: Option<ToolObserver>,
     /// Input plus output tokens used so far.
     tokens: u64,
     used: TokenUsage,
@@ -1107,6 +1114,7 @@ impl TeamEvents {
             reporting: false,
             changed_files: Vec::new(),
             helper: None,
+            on_tool: None,
             tokens: 0,
             used: TokenUsage::default(),
         }
@@ -1135,6 +1143,9 @@ impl EventSink for TeamEvents {
                     helper.tokens = helper.tokens.saturating_add(tokens);
                 });
             }
+        }
+        if let (HarnessEvent::ToolRequested { name, .. }, Some(on_tool)) = (&event, &self.on_tool) {
+            on_tool(name);
         }
         let label = match event {
             HarnessEvent::TurnStarted => Some("Thinking".to_owned()),
@@ -1385,6 +1396,7 @@ mod tests {
 
     fn write_team(
         approvals: Option<Arc<dyn crumb_agent::ApprovalBroker>>,
+        on_tool: Option<super::ToolObserver>,
     ) -> (TempDir, ToolHost, Arc<std::sync::atomic::AtomicUsize>) {
         let workspace = TempDir::new().expect("workspace");
         let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1421,6 +1433,7 @@ mod tests {
                 hooks: None,
                 record_usage: None,
                 memory_proposals: None,
+                on_tool,
             },
         )
         .expect("parallel tool registers");
@@ -1432,7 +1445,12 @@ mod tests {
         let approved = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let broker: Arc<dyn crumb_agent::ApprovalBroker> =
             Arc::new(CountingApprovals(Arc::clone(&approved)));
-        let (_workspace, host, writes) = write_team(Some(Arc::clone(&broker)));
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        let on_tool: super::ToolObserver = Arc::new(move |name: &str| {
+            log.lock().expect("tool lock").push(name.to_owned());
+        });
+        let (_workspace, host, writes) = write_team(Some(Arc::clone(&broker)), Some(on_tool));
         let parent_approvals =
             ConfiguredApprovals::new(BTreeSet::from(["spawn_agents".to_owned()]));
 
@@ -1455,6 +1473,7 @@ mod tests {
         );
         assert!(output.text.contains("[complete]:"), "{}", output.text);
         assert!(output.text.contains("note written"), "{}", output.text);
+        assert_eq!(*seen.lock().expect("tool lock"), vec!["note_write"; 2]);
     }
 
     /// Writes `note-<worktree name>.txt` in the root it was built for.
@@ -1555,6 +1574,7 @@ mod tests {
                 hooks: None,
                 record_usage: None,
                 memory_proposals: None,
+                on_tool: None,
             },
         )
         .expect("parallel tool registers");
@@ -1602,7 +1622,7 @@ mod tests {
 
     #[test]
     fn read_teams_never_write_and_write_teams_need_an_approval_channel() {
-        let (_workspace, host, writes) = write_team(None);
+        let (_workspace, host, writes) = write_team(None, None);
         let parent_approvals =
             ConfiguredApprovals::new(BTreeSet::from(["spawn_agents".to_owned()]));
         let refused = host
@@ -1809,6 +1829,7 @@ mod tests {
                 hooks: Some(hooks),
                 record_usage: Some(record_usage),
                 memory_proposals: None,
+                on_tool: None,
             },
         )
         .expect("parallel tool registers");
@@ -1926,6 +1947,7 @@ mod tests {
                 hooks: None,
                 record_usage: None,
                 memory_proposals: Some(register),
+                on_tool: None,
             },
         };
         let tools_for = |arguments: serde_json::Value| {
@@ -2026,7 +2048,7 @@ mod tests {
 
     #[test]
     fn agent_types_set_the_model_and_only_narrow_tools() {
-        let (workspace, host, _writes) = write_team(None);
+        let (workspace, host, _writes) = write_team(None, None);
         let mut config = ParallelAgentConfig {
             workspace: workspace.path().to_path_buf(),
             journal_root: workspace.path().join("agents"),
@@ -2042,6 +2064,7 @@ mod tests {
             hooks: None,
             record_usage: None,
             memory_proposals: None,
+            on_tool: None,
         };
         let known = host
             .tools()
@@ -2099,6 +2122,7 @@ mod tests {
                 hooks: None,
                 record_usage: None,
                 memory_proposals: None,
+                on_tool: None,
             },
         )
         .expect("parallel tool registers");
