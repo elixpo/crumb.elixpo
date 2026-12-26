@@ -1223,6 +1223,9 @@ impl ToolCalls {
         match activity {
             HarnessActivity::ResponseDelta { text } => vec![chunk("agent_message_chunk", text)],
             HarnessActivity::ReasoningDelta { text } => vec![chunk("agent_thought_chunk", text)],
+            HarnessActivity::Notice { text } => {
+                vec![chunk("agent_message_chunk", &format!("{text}\n\n"))]
+            }
             HarnessActivity::ResponseCorrected { text } => {
                 vec![chunk(
                     "agent_message_chunk",

@@ -514,8 +514,10 @@ pub struct AgentConfig {
 /// that exits with status 2 blocks the call (stderr is the reason given to
 /// the model); a `post_tool` hook that exits with status 2 adds its stderr
 /// to the result. A `pre_compact` hook that exits with status 2 cancels a
-/// manual `/compact`; automatic compaction always goes ahead. `notification`
-/// and `sub_agent_stop` hooks only observe. Hooks never approve anything.
+/// manual `/compact`; automatic compaction always goes ahead. A
+/// `user_prompt_submit` hook that exits with status 2 blocks the prompt.
+/// `session_start`, `notification` and `sub_agent_stop` hooks only observe.
+/// Hooks never approve anything.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct HookSettings {
@@ -528,6 +530,10 @@ pub struct HookSettings {
     pub notification: Vec<HookCommand>,
     /// When a `spawn_agents` helper finishes.
     pub sub_agent_stop: Vec<HookCommand>,
+    /// Before the first prompt of a new or resumed session.
+    pub session_start: Vec<HookCommand>,
+    /// Before a prompt is sent.
+    pub user_prompt_submit: Vec<HookCommand>,
 }
 
 impl HookSettings {
@@ -539,6 +545,8 @@ impl HookSettings {
             && self.pre_compact.is_empty()
             && self.notification.is_empty()
             && self.sub_agent_stop.is_empty()
+            && self.session_start.is_empty()
+            && self.user_prompt_submit.is_empty()
     }
 }
 

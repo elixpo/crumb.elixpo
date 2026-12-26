@@ -724,6 +724,8 @@ pub struct AgentRuntime {
     background: Option<(SessionId, crumb_tools::BackgroundJobs)>,
     /// Interrupted request, open tasks, and jobs for the first turn after a resume.
     resume_brief: Option<String>,
+    /// The session whose `session_start` hooks have run.
+    hooked_session: Option<String>,
     /// Untrusted outside material, such as PR review threads, for the next request.
     pending_brief: Option<String>,
     /// Helper agents of this runtime, for the agent map.
@@ -1244,6 +1246,7 @@ impl AgentRuntime {
             peer: None,
             background: None,
             resume_brief: None,
+            hooked_session: None,
             pending_brief: None,
             team: crumb_harness::TeamRegistry::default(),
             jobs_slot: std::sync::Arc::default(),
@@ -1789,6 +1792,7 @@ impl AgentRuntime {
         self.supervisor = None;
         self.supervisor_limits = None;
         self.park_active_session_state();
+        self.hooked_session = None;
         self.environment_revision = self.environment_revision.saturating_add(1);
         self.adopt_session_models(&target_key.workspace, models);
         self.session = Some(AgentSession::resume(
@@ -2260,7 +2264,6 @@ impl AgentRuntime {
         if activity_capacity == 0 {
             bail!("agent activity channel capacity must be positive");
         }
-        let request = self.attach_review_notes(request);
         let tasks_file = self.session.as_ref().map(|session| {
             session_root(session.workspace())
                 .join(session.id().as_str())
@@ -2508,6 +2511,36 @@ impl AgentRuntime {
         combined
     }
 
+    /// Runs the `session_start` hooks once per session, then the
+    /// `user_prompt_submit` hooks, which may block the prompt.
+    fn run_prompt_hooks(
+        &mut self,
+        config: &AgentConfig,
+        workspace: &Path,
+        prompt: &str,
+        cancellation: &CancellationToken,
+        on_activity: &mut impl FnMut(HarnessActivity) -> Result<()>,
+    ) -> Result<()> {
+        let Some(hooks) = crate::hooks::for_config(config, workspace) else {
+            return Ok(());
+        };
+        self.ensure_session(workspace, config.mode)?;
+        let session = self
+            .active_session_id()
+            .context("agent session is unavailable")?
+            .to_owned();
+        if self.hooked_session.as_ref() != Some(&session) {
+            self.hooked_session = Some(session.clone());
+            for text in hooks.session_started(&session, cancellation) {
+                on_activity(HarnessActivity::Notice { text })?;
+            }
+        }
+        if let Some(reason) = hooks.prompt_submitted(&session, prompt, cancellation) {
+            bail!("prompt blocked by a user_prompt_submit hook: {reason}");
+        }
+        Ok(())
+    }
+
     fn run_with_events_using(
         &mut self,
         request: &str,
@@ -2515,7 +2548,7 @@ impl AgentRuntime {
         workspace: &Path,
         interaction: TurnInteraction,
         cancellation: &CancellationToken,
-        on_activity: impl FnMut(HarnessActivity) -> Result<()>,
+        mut on_activity: impl FnMut(HarnessActivity) -> Result<()>,
     ) -> Result<RunResult> {
         let workspace = std::fs::canonicalize(workspace)
             .with_context(|| format!("failed to resolve workspace `{}`", workspace.display()))?;
@@ -2528,6 +2561,10 @@ impl AgentRuntime {
             .context("selected persona profile could not be applied")?;
         let config = &application.config;
         config.validate()?;
+        self.run_prompt_hooks(config, &workspace, request, cancellation, &mut on_activity)?;
+        // Attached after the hooks, so a blocked prompt keeps the notes.
+        let request = self.attach_review_notes(request.to_owned());
+        let request = request.as_str();
         let mut tools = self.turn_tool_host(&workspace, config, interaction.questions)?;
         let mut on_activity = self.memory.observe(on_activity);
         connect_native_mcp_servers(&mut tools, &workspace, config, &mut on_activity)?;
@@ -5187,6 +5224,7 @@ mod tests {
             peer: None,
             background: None,
             resume_brief: None,
+            hooked_session: None,
             pending_brief: None,
             team: crumb_harness::TeamRegistry::default(),
             jobs_slot: std::sync::Arc::default(),

@@ -204,6 +204,8 @@ pub(crate) fn drop_workspace_commands(
         ("hooks.pre_tool", hooks.pre_tool),
         ("hooks.post_tool", hooks.post_tool),
         ("hooks.on_stop", hooks.on_stop),
+        ("hooks.session_start", hooks.session_start),
+        ("hooks.user_prompt_submit", hooks.user_prompt_submit),
     ] {
         for hook in list {
             ignore(source, hook.command);

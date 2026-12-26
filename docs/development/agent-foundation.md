@@ -101,7 +101,7 @@ check outside the sandbox. With the sandbox off (full access,
 before.
 ## Hooks
 
-Hooks run user commands around native agent tool calls, configured in
+Hooks run user commands around prompts and native agent tool calls, configured in
 `.crumb/agent.json` (project hooks only run in a folder you trusted):
 
 ```json
@@ -111,7 +111,9 @@ Hooks run user commands around native agent tool calls, configured in
   "on_stop": [{"command": "notify-send 'Crumb is done'"}],
   "pre_compact": [{"command": "./scripts/save-notes.sh"}],
   "notification": [{"command": "./scripts/push-to-phone.sh"}],
-  "sub_agent_stop": [{"command": "./scripts/log-helper.sh"}]
+  "sub_agent_stop": [{"command": "./scripts/log-helper.sh"}],
+  "session_start": [{"command": "git log --oneline -3"}],
+  "user_prompt_submit": [{"command": "./scripts/check-prompt.sh"}]
 }
 ```
 
@@ -121,6 +123,14 @@ JSON event on stdin (`event` and `workspace`, plus the fields below) and
 `post_tool` hook to some tools (empty or `"*"` means all), and `timeout_secs`
 defaults to 30.
 
+- `session_start` runs before the first prompt of a new or resumed session
+  (`session_id`). What it prints with exit status 0 is shown to you and not
+  sent to the model (the first 2 KiB). Other exit statuses are ignored.
+- `user_prompt_submit` runs before a prompt is sent (`prompt`,
+  `session_id`). Exit status 2 blocks the prompt, with stderr as the reason.
+  The prompt is sent as typed, so it can hold anything you pasted into it.
+  For example, `check-prompt.sh` could be
+  `if grep -qi 'do not ship'; then echo 'blocked by policy' >&2; exit 2; fi`.
 - `pre_tool` runs before approval. Exit status 2 blocks the call; stderr is
   the reason reported to the model.
 - `post_tool` runs after a successful call. Exit status 2 appends stderr to
@@ -154,7 +164,8 @@ when each agent turn starts, alongside the settings in `.crumb/`.
 If such a script changes during a turn, Crumb does not run the command that
 uses it until you confirm the change:
 
-- a `pre_tool` hook blocks the tool call and tells the model why;
+- a `pre_tool` hook blocks the tool call and tells the model why, and a
+  `user_prompt_submit` hook blocks the prompt;
 - `post_tool` and `on_stop` hooks, the status line, `checks.command`, MCP
   servers, optimizers, the harness and the graph command are skipped (or
   report an error) instead of running;

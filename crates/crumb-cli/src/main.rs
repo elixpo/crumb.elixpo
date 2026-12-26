@@ -1190,6 +1190,9 @@ fn stream_event(event: &HarnessActivity) -> serde_json::Value {
             "output_tokens": output_tokens,
         }),
         HarnessActivity::Status { state } => json!({"type": "status", "state": state}),
+        HarnessActivity::Notice { text } => {
+            json!({"type": "notice", "code": "hook", "message": text})
+        }
         HarnessActivity::ToolStarted { name, detail, id } => with_id(
             json!({"type": "tool_started", "name": name, "detail": detail}),
             id.as_deref(),
@@ -1470,6 +1473,7 @@ impl ExecProgress {
             HarnessActivity::Progress { label, .. } if self.targets.show_steps => {
                 eprintln!("  · {label}");
             }
+            HarnessActivity::Notice { text } => eprintln!("{text}"),
             _ => {}
         }
         Ok(())
@@ -7932,6 +7936,7 @@ fn harness_activity_label(activity: &HarnessActivity) -> String {
         HarnessActivity::ResponseCorrected { .. } => "corrected answer".to_owned(),
         HarnessActivity::Usage { .. } => "updating context".to_owned(),
         HarnessActivity::Status { state } => format!("session {state}"),
+        HarnessActivity::Notice { text } => text.clone(),
         HarnessActivity::ToolStarted { name, .. } if name == "spawn_agents" => {
             "coordinating parallel agent team".to_owned()
         }
@@ -8045,6 +8050,10 @@ fn render_harness_activity(
         }
         HarnessActivity::Status { state } => {
             replace_activity(indicator, renderer, state, fullscreen);
+        }
+        HarnessActivity::Notice { text } => {
+            finish_activity_line(indicator, writer)?;
+            record_turn_notice(text, renderer, writer, terminal)?;
         }
         HarnessActivity::RequestAccepted => {
             replace_activity(indicator, renderer, "Request accepted", fullscreen);

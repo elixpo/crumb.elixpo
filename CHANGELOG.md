@@ -6,6 +6,8 @@ release, behavior and interfaces may change without compatibility guarantees.
 ## Unreleased
 
 - Ctrl+B moves your running turn to the background.
+- New `session_start` and `user_prompt_submit` hooks; the latter can block a
+  prompt (#484).
 - The VS Code extension is published as `elixpo.crumb-agent`.
 - The installer's launch hint works when a path contains spaces.
 - Updated Rust dependencies, including `rustls`, `tokio` and `rustix`, and the

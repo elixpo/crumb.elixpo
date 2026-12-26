@@ -100,6 +100,8 @@ pub(crate) fn configured_commands<'a>(
         ("hooks.pre_tool", &config.hooks.pre_tool),
         ("hooks.post_tool", &config.hooks.post_tool),
         ("hooks.on_stop", &config.hooks.on_stop),
+        ("hooks.session_start", &config.hooks.session_start),
+        ("hooks.user_prompt_submit", &config.hooks.user_prompt_submit),
     ] {
         commands.extend(hooks.iter().map(|hook| ConfiguredCommand {
             source,
