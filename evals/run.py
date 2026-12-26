@@ -183,9 +183,12 @@ def run_crumb(
         line = line.strip()
         if line.startswith("{"):
             try:
-                return json.loads(line), completed.stderr[-2000:], elapsed, model
+                result = json.loads(line)
             except json.JSONDecodeError:
                 break
+            # The tool calls behind a wrong answer; bounded, and kept only on failure.
+            result["events"] = completed.stdout[-20000:].splitlines()[:-1]
+            return result, completed.stderr[-2000:], elapsed, model
     return None, (completed.stderr or completed.stdout)[-2000:], elapsed, model
 
 
@@ -331,6 +334,7 @@ def main() -> int:
                 "model": model,
                 "answer": (result or {}).get("response", "")[:2000],
                 "log": "" if result else log,
+                "events": (result or {}).get("events", []) if failures else [],
                 "workspace": str(folder) if arguments.keep else None,
             })
             mark = "PASS" if not failures else "FAIL"
