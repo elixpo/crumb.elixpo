@@ -176,7 +176,13 @@ export class AgentConnection {
     cwd: string,
     private readonly handlers: AgentHandlers,
   ) {
-    this.child = spawn(command, ["acp"], { cwd, stdio: "pipe", windowsHide: true });
+    this.child = spawn(command, ["acp"], {
+      cwd,
+      // VS Code runs the extension only in folders the user trusts.
+      env: { ...process.env, CRUMB_TRUSTED_WORKSPACE: cwd },
+      stdio: "pipe",
+      windowsHide: true,
+    });
     this.child.stdout.setEncoding("utf8");
     this.child.stderr.setEncoding("utf8");
     this.child.stdout.on("data", (chunk: string) => this.readStdout(chunk));

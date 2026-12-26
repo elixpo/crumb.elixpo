@@ -174,6 +174,7 @@ mod unsandboxed_scripts;
 mod usage_cost;
 mod user_settings;
 mod vim_mode;
+mod workspace_trust;
 
 #[cfg(test)]
 mod exec_hosted_tests;
@@ -346,6 +347,9 @@ Usage:
   crumb chat login|status|models|sessions|logout
                                 Use your chat.elixpo plan in Crumb
   crumb acp                     Run as an Agent Client Protocol agent (for editors)
+  crumb trust [--list | --remove] [<folder>]
+                                Let exec and acp use a folder's project
+                                settings, including the programs they start
   crumb mcp serve               Run Crumb as an MCP server (stdio)
   crumb mcp list|add|login|logout|remove
                                 Manage remote MCP servers and their sign-ins
@@ -392,8 +396,8 @@ exec options:
   --approval-timeout <secs>     Deny an unanswered approval after secs (default 300)
   --state-dir <dir>             Hosted mode: keep state in the workspace and dir only
   --allow-unconfined            Hosted mode: run commands even without an OS sandbox
-  --trust-workspace-config      Hosted mode: run hooks, MCP servers and other workspace commands
-  --allow-remote-mcp            Hosted mode: keep the workspace's remote MCP servers
+  --trust-workspace-config      Run hooks, MCP servers and other workspace commands
+  --allow-remote-mcp            Keep the workspace's remote MCP servers
 
 Project settings live in .crumb/agent.json; Crumb also follows AGENTS.md.
 Docs and issues: https://github.com/elixpo/crumb.elixpo
@@ -466,6 +470,7 @@ const COMMAND_USAGE: &[(&str, &str)] = &[
     ("research", research::USAGE),
     ("review", "usage: crumb review export <id|all>"),
     ("session", session_file::USAGE),
+    ("trust", workspace_trust::USAGE),
 ];
 
 /// Explains a command line `crumb` could not run: a known command with a
@@ -514,6 +519,7 @@ fn run_server_command(arguments: &[OsString]) -> Result<bool> {
     if let Some(command) = parse_acp_command(arguments)? {
         // Routed Discord mentions (`discord.receive`); returns at once.
         discord_relay::shell::start_user_role("acp", false);
+        workspace_trust::enforce(hosted::WorkspaceTrust::None);
         acp::serve(command.approvals)?;
         return Ok(true);
     }
@@ -539,6 +545,9 @@ fn run_command_line_action() -> Result<bool> {
         return Ok(true);
     }
     if let Some(exec) = parse_exec_request(&arguments)? {
+        if let ExecCommand::Run(request) = &exec {
+            workspace_trust::enforce(request.hosting.workspace_trust);
+        }
         run_exec_command(&exec)?;
         return Ok(true);
     }
@@ -665,6 +674,9 @@ fn run_skill_cli_command(arguments: &[OsString]) -> Result<bool> {
 /// Runs `crumb mcp …` (other than `serve`) and `crumb discord …`; `false`
 /// for anything else.
 fn run_group_command(arguments: &[OsString]) -> Result<bool> {
+    if workspace_trust::run_cli(arguments)? {
+        return Ok(true);
+    }
     if let Some(command) = mcp_command::parse(arguments)? {
         mcp_command::run(command, &current_process_dir()?, &mut io::stdout().lock())?;
         return Ok(true);
@@ -4888,13 +4900,11 @@ type ConfigReader<'a> = &'a dyn Fn(&Path) -> io::Result<Option<Vec<u8>>>;
 
 fn read_agent_config_with(cwd: &Path, read: ConfigReader<'_>) -> Result<AgentConfig> {
     let (path, config_root, bytes) = locate_agent_config(cwd, read)?;
+    let from_project = bytes.is_some();
     let mut config = match bytes {
-        Some(bytes) => parse_agent_config(&path, &bytes)?,
-        None => builtin_agent_config(),
+        Some(bytes) => with_defaults(parse_agent_config(&path, &bytes)?),
+        None => default_config(),
     };
-    bundled_skills::apply_defaults(&mut config);
-    apply_builtin_model_packs(&mut config);
-    chat_elixpo::apply_provider(&mut config);
     if let Some(HarnessConfig::Process {
         command, cordis, ..
     }) = &mut config.harness
@@ -4918,7 +4928,20 @@ fn read_agent_config_with(cwd: &Path, read: ConfigReader<'_>) -> Result<AgentCon
             *directory = config_root.join(directory.as_path());
         }
     }
+    workspace_trust::apply(&mut config, &config_root, from_project);
     Ok(config)
+}
+
+/// The settings a folder without its own config gets.
+fn default_config() -> AgentConfig {
+    with_defaults(builtin_agent_config())
+}
+
+fn with_defaults(mut config: AgentConfig) -> AgentConfig {
+    bundled_skills::apply_defaults(&mut config);
+    apply_builtin_model_packs(&mut config);
+    chat_elixpo::apply_provider(&mut config);
+    config
 }
 
 /// Like [`agent_config_location`], also returning the file's bytes.

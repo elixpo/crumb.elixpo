@@ -221,7 +221,7 @@ def run_crumb(
         completed = subprocess.run(
             [crumb, "exec", "--stream-json", *(["--model", model] if model else []), "--", prompt],
             cwd=folder, capture_output=True, text=True, timeout=timeout,
-            env={**os.environ, "NO_COLOR": "1"},
+            env={**os.environ, "NO_COLOR": "1", "CRUMB_TRUSTED_WORKSPACE": str(folder.resolve())},
         )
     except subprocess.TimeoutExpired:
         return None, f"timed out after {timeout}s", time.monotonic() - started, None

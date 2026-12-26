@@ -6,6 +6,9 @@ Crumb version it needs.
 
 ## Unreleased
 
+- Tells Crumb that the open folder is trusted, so Crumb 2.9 keeps using the
+  project's settings.
+
 ## 2.8.0 - 2026-12-26
 
 - Version aligned with Crumb 2.8.0; no extension changes.

@@ -5,6 +5,17 @@ releases is described in [SUPPORT.md](SUPPORT.md#compatibility).
 
 ## Unreleased
 
+### Changed
+
+- **Breaking:** `crumb exec` and `crumb acp` no longer use a project's hooks,
+  checks, MCP servers, harness, optimizers, permissions, added directories,
+  providers or models until the folder is trusted. Run `crumb trust` once in
+  each project that needs them, or pass `--trust-workspace-config` to
+  `crumb exec`. Scripts and CI can set `CRUMB_TRUSTED_WORKSPACE` to the
+  project folder. In a folder without its own config, the detected post-edit
+  check is also off until the folder is trusted. The interactive terminal is
+  unchanged.
+
 ## 2.8.0 - 2026-12-26
 
 - The built-in model packs and media routes are published in
