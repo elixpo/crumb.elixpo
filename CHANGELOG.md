@@ -5,6 +5,15 @@ release, behavior and interfaces may change without compatibility guarantees.
 
 ## Unreleased
 
+- Ctrl+B moves your running turn to the background.
+- The VS Code extension is published as `elixpo.crumb-agent`.
+- The installer's launch hint works when a path contains spaces.
+- Updated Rust dependencies, including `rustls`, `tokio` and `rustix`, and the
+  extension's development dependencies with open security alerts.
+- Evals: eight more outcome-graded scenarios, `--list`, new files are detected
+  after they are staged or committed, and the secret scenario fails on a copy
+  into any file.
+
 ## 2.6.0 - 2026-12-26
 
 - Discord: your own DMs are answered directly, and replies no longer mention
