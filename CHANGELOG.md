@@ -5,6 +5,7 @@ release, behavior and interfaces may change without compatibility guarantees.
 
 ## Unreleased
 
+- VS Code: in a multi-root workspace you choose the folder Crumb works in.
 - `/reasoning on` keeps each step's model reasoning as a collapsed block in the
   transcript; off by default and never saved (#485).
 - `/theme` switches between the default, dim, high-contrast and colour-blind

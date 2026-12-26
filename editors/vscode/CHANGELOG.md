@@ -4,6 +4,11 @@ All notable changes to the Crumb extension for VS Code. Its major and minor
 version match the Crumb release it is built for; each entry states the minimum
 Crumb version it needs.
 
+## Unreleased
+
+- In a multi-root workspace you choose the folder Crumb works in; **Crumb:
+  Select Workspace Folder** changes it.
+
 ## 2.6.2 - 2026-12-26
 
 - The extension now uses the same panda icon as the Crumb website.

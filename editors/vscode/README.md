@@ -89,6 +89,16 @@ as VSCodium, Cursor and Windsurf.
   file at that line. Relative paths are looked up in the workspace; paths
   that do not exist do nothing. Code blocks are left as they are.
 
+## Multi-root workspaces
+
+With more than one folder open, Crumb asks which folder to work in the first
+time you send a message or resume a session, listing the active editor's
+folder first. The choice is remembered for that workspace; if you dismiss the
+list, the active editor's folder is used (else the first) and Crumb asks again
+next time. **Crumb: Select Workspace Folder** changes it, closing a session
+that belongs to another folder. An inline ask runs in the selected file's
+folder. With one folder nothing is asked.
+
 ## Memory
 
 When your `crumb` supports it, a **Memory** view lists the proposals waiting
@@ -216,6 +226,7 @@ not sent.
 | Crumb: Show Log | Open the extension's output channel. |
 | Crumb: Resume Session | Continue an earlier session of this workspace. |
 | Crumb: Cycle Mode | Switch to the next permission mode (also Shift+Tab). |
+| Crumb: Select Workspace Folder | Choose the folder Crumb works in (multi-root workspaces). |
 | Crumb: Add Selection to Crumb | Attach the selected text to the next message. |
 | Crumb: Add File to Crumb | Attach a file to the next message. |
 | Crumb: Show Tasks | Show the agent's task list. |

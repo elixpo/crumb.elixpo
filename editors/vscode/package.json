@@ -120,6 +120,11 @@
         "category": "Crumb"
       },
       {
+        "command": "crumb.selectFolder",
+        "title": "Select Workspace Folder",
+        "category": "Crumb"
+      },
+      {
         "command": "crumb.showLog",
         "title": "Show Log",
         "category": "Crumb"
@@ -297,6 +302,10 @@
       ],
       "commandPalette": [
         {
+          "command": "crumb.selectFolder",
+          "when": "workspaceFolderCount > 1"
+        },
+        {
           "command": "crumb.acceptEdit",
           "when": "resourceScheme == crumb-review"
         },
@@ -382,6 +391,11 @@
         }
       ],
       "view/title": [
+        {
+          "command": "crumb.selectFolder",
+          "when": "view == crumb.chat && workspaceFolderCount > 1",
+          "group": "folder"
+        },
         {
           "command": "crumb.newSession",
           "when": "view == crumb.chat",
