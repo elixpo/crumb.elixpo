@@ -18,6 +18,7 @@ mod streaming;
 pub use streaming::{LiveUpdate, StreamingResponse};
 
 mod diff;
+mod highlight;
 
 pub use diff::{DiffRow, change_counts, unified_diff};
 
@@ -158,8 +159,13 @@ impl UiSettings {
     /// Resolves UI settings from terminal capability and environment flags.
     #[must_use]
     pub fn from_environment(is_terminal: bool) -> Self {
-        let screen_reader = env_flag("CRUMB_SCREEN_READER");
-        let plain = !is_terminal || screen_reader || env_flag("CRUMB_PLAIN");
+        Self::resolve(is_terminal, &|name| env::var(name).ok())
+    }
+
+    fn resolve(is_terminal: bool, var: &dyn Fn(&str) -> Option<String>) -> Self {
+        let flag = |name: &str| env_flag_enabled(var(name).as_deref(), false);
+        let screen_reader = flag("CRUMB_SCREEN_READER");
+        let plain = !is_terminal || screen_reader || flag("CRUMB_PLAIN");
         let color = is_terminal && !plain && env::var_os("NO_COLOR").is_none();
         let branding = match (
             is_terminal && !screen_reader,
@@ -178,7 +184,7 @@ impl UiSettings {
             } else {
                 OutputMode::Rich
             },
-            motion: if screen_reader || env_flag("CRUMB_REDUCED_MOTION") {
+            motion: if screen_reader || flag("CRUMB_REDUCED_MOTION") {
                 MotionMode::Reduced
             } else {
                 MotionMode::Full
@@ -571,11 +577,11 @@ impl Renderer {
         agents: usize,
     ) -> String {
         let guide = if terminal_width < 52 {
-            "↵ steer · ^↵ queue · Esc stop"
+            "↵ steer · ^B bg · Esc stop"
         } else if terminal_width < 80 {
-            "Enter steer · PgUp/PgDn scroll · Esc stop"
+            "Enter steer · Ctrl+B bg · PgUp/PgDn scroll · Esc stop"
         } else {
-            "Type a follow-up · Enter steer · Ctrl+Enter queue · PgUp/PgDn scroll · /pause · Esc stop"
+            "Type a follow-up · Enter steer · Ctrl+Enter queue · Ctrl+B background · PgUp/PgDn scroll · /pause · Esc stop"
         };
         let available = usize::from(terminal_width.saturating_sub(2));
         if agents == 0 {
@@ -1201,6 +1207,17 @@ impl Renderer {
                 }
             })
             .collect()
+    }
+
+    /// One row of the queued follow-ups shown just above the composer,
+    /// cut to the terminal width.
+    #[must_use]
+    pub fn queued_follow_up_row(&self, text: &str, terminal_width: u16) -> String {
+        let text = fit_terminal_text(text, usize::from(terminal_width.saturating_sub(5)));
+        if self.settings.output == OutputMode::ScreenReader {
+            return format!("Queued: {text}");
+        }
+        format!("  {} {}", self.paint("◇", "36"), self.paint(&text, "2"))
     }
 
     /// Renders a turn notice, such as a queued follow-up or a pause, on the
@@ -1854,7 +1871,7 @@ impl FooterItem {
         match self {
             Self::Context => (
                 "Model context",
-                "How much of the model's context window this conversation uses; the cached share was served from the provider's prompt cache and costs less. Older tool output is shortened automatically as it fills.",
+                "How much of the model's context window this conversation uses; the cached share was served from the provider's prompt cache and costs less, and \"cache 4m\" is how long that cache stays warm for a cheap follow-up (see /cache). Older tool output is shortened automatically as it fills.",
             ),
             Self::Git => (
                 "Git branch",
@@ -2524,6 +2541,7 @@ fn render_terminal_markdown(ui: Renderer, markdown: &str, content_width: usize) 
 struct MarkdownState {
     fence: Option<String>,
     mermaid_source: Vec<String>,
+    highlighter: highlight::Highlighter,
 }
 
 impl MarkdownState {
@@ -2557,6 +2575,7 @@ impl MarkdownState {
                         ui.paint(&label, "35;1")
                     ));
                 }
+                self.highlighter = highlight::Highlighter::new(language);
                 self.fence = Some(language.to_owned());
             }
             return;
@@ -2573,8 +2592,15 @@ impl MarkdownState {
 
         if self.fence.is_some() {
             for chunk in wrap_terminal_line(line, content_width.saturating_sub(2).max(1)) {
+                // Colour only adds SGR codes, so widths stay as wrapped.
+                let chunk = if ui.settings.color {
+                    self.highlighter.chunk(&chunk)
+                } else {
+                    chunk
+                };
                 output_lines.push(format!("{} {chunk}", ui.paint("│", "2")));
             }
+            self.highlighter.end_line();
             return;
         }
 
@@ -2992,8 +3018,20 @@ fn home_variable() -> &'static str {
     if cfg!(windows) { "USERPROFILE" } else { "HOME" }
 }
 
-fn env_flag(name: &str) -> bool {
-    env::var(name).is_ok_and(|value| !matches!(value.as_str(), "" | "0" | "false" | "no"))
+/// Parses an on/off `CRUMB_*` environment variable value, falling back to
+/// `default` when unset or blank.
+///
+/// `"0"`, `"off"`, `"false"`, and `"no"` (case-insensitive, surrounding
+/// whitespace ignored) return `false`; any other non-empty value returns `true`.
+#[must_use]
+pub fn env_flag_enabled(value: Option<&str>, default: bool) -> bool {
+    let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+        return default;
+    };
+    !(value.eq_ignore_ascii_case("0")
+        || value.eq_ignore_ascii_case("off")
+        || value.eq_ignore_ascii_case("false")
+        || value.eq_ignore_ascii_case("no"))
 }
 
 fn git_output(cwd: &Path, args: &[&str]) -> Option<String> {
@@ -3021,9 +3059,122 @@ mod tests {
     use super::{
         BrandingMode, COOKIE_SPINNER, FooterItem, GitSegment, MotionMode, OutputMode, PUNCHLINES,
         PeerActivity, PeerActivityState, PromptContext, Renderer, StartupContext, StatusTone,
-        UiSettings, apply_status_line, footer_item_at, footer_items, sanitize_status_line,
-        strip_sgr,
+        UiSettings, apply_status_line, footer_item_at, footer_items, render_terminal_markdown,
+        sanitize_status_line, strip_sgr,
     };
+
+    #[test]
+    fn off_values_leave_screen_reader_and_plain_modes_off() {
+        for (name, value) in [("CRUMB_SCREEN_READER", "off"), ("CRUMB_PLAIN", "OFF")] {
+            let settings =
+                UiSettings::resolve(true, &|wanted| (wanted == name).then(|| value.to_owned()));
+            assert_eq!(settings.output, OutputMode::Rich, "{name}={value}");
+        }
+    }
+
+    #[test]
+    fn every_crumb_variable_read_by_the_code_is_documented() {
+        fn scan(dir: &Path, names: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).expect("source folder is readable") {
+                let path = entry.expect("source entry is readable").path();
+                if path.is_dir() {
+                    scan(&path, names);
+                } else if path.extension().is_some_and(|extension| extension == "rs") {
+                    let source = std::fs::read_to_string(&path).expect("source is UTF-8");
+                    for marker in ["var(", "var_os(", "env(", "flag(", ": &str ="] {
+                        for tail in source.split(marker).skip(1) {
+                            let Some(tail) = tail.trim_start().strip_prefix("\"CRUMB_") else {
+                                continue;
+                            };
+                            if let Some((name, _)) = tail.split_once('"') {
+                                names.push(format!("CRUMB_{name}"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let docs = std::fs::read_to_string(root.join("docs/reference/environment.md"))
+            .expect("environment reference is readable");
+        let mut names = Vec::new();
+        for entry in std::fs::read_dir(root.join("crates")).expect("crates folder is readable") {
+            let source = entry.expect("crate entry is readable").path().join("src");
+            if source.is_dir() {
+                scan(&source, &mut names);
+            }
+        }
+        assert!(
+            names.iter().any(|name| name == "CRUMB_PLAIN"),
+            "scan found nothing"
+        );
+        names.retain(|name| !name.contains("TEST") && !docs.contains(&format!("`{name}`")));
+        names.sort();
+        names.dedup();
+        assert!(names.is_empty(), "not in environment.md: {names:?}");
+    }
+
+    fn markdown_renderer(color: bool, output: OutputMode) -> Renderer {
+        Renderer::new(UiSettings {
+            color,
+            output,
+            motion: MotionMode::Reduced,
+            branding: BrandingMode::Disabled,
+        })
+    }
+
+    const HIGHLIGHT_SAMPLE: &str = "Run this:\n```rust\nfn main() {\n    let greeting = \"hello, world\"; // a fairly long comment that has to wrap\n}\n```\nDone.";
+
+    #[test]
+    fn code_blocks_are_highlighted_only_with_colour() {
+        let coloured = render_terminal_markdown(
+            markdown_renderer(true, OutputMode::Rich),
+            HIGHLIGHT_SAMPLE,
+            40,
+        );
+        assert!(coloured.contains("\x1b[35mfn\x1b[0m"));
+        assert!(coloured.contains("\x1b[35mlet\x1b[0m"));
+        for output in [
+            OutputMode::Plain,
+            OutputMode::ScreenReader,
+            OutputMode::Rich,
+        ] {
+            let plain =
+                render_terminal_markdown(markdown_renderer(false, output), HIGHLIGHT_SAMPLE, 40);
+            assert!(!plain.contains('\x1b'), "{output:?}");
+        }
+    }
+
+    #[test]
+    fn highlighting_keeps_widths_and_wrapping() {
+        let coloured = render_terminal_markdown(
+            markdown_renderer(true, OutputMode::Rich),
+            HIGHLIGHT_SAMPLE,
+            40,
+        );
+        let plain = render_terminal_markdown(
+            markdown_renderer(false, OutputMode::Rich),
+            HIGHLIGHT_SAMPLE,
+            40,
+        );
+        // `strip_sgr` also drops control characters such as newlines, so
+        // compare row by row.
+        let coloured_rows = coloured.lines().map(strip_sgr).collect::<Vec<_>>();
+        let plain_rows = plain.lines().collect::<Vec<_>>();
+        assert_eq!(coloured_rows, plain_rows);
+    }
+
+    #[test]
+    fn a_half_received_code_block_highlights() {
+        let partial = render_terminal_markdown(
+            markdown_renderer(true, OutputMode::Rich),
+            "```python\ndef f():\n    return \"unfinished",
+            40,
+        );
+        assert!(partial.contains("\x1b[35mdef\x1b[0m"));
+        assert!(partial.contains("\x1b[32munfinished\x1b[0m"));
+    }
 
     #[test]
     fn plain_prompt_is_deterministic() {
@@ -3409,6 +3560,34 @@ mod tests {
     }
 
     #[test]
+    fn queued_follow_up_rows_fit_the_terminal() {
+        let plain = Renderer::new(UiSettings {
+            color: false,
+            output: OutputMode::Plain,
+            motion: MotionMode::Reduced,
+            branding: BrandingMode::Disabled,
+        });
+        assert_eq!(
+            plain.queued_follow_up_row("1 ▸ run the tests", 80),
+            "  ◇ 1 ▸ run the tests"
+        );
+        let narrow = plain.queued_follow_up_row(&"x".repeat(100), 30);
+        assert_eq!(narrow.chars().count(), 29);
+        assert!(narrow.ends_with('…'));
+
+        let reader = Renderer::new(UiSettings {
+            color: false,
+            output: OutputMode::ScreenReader,
+            motion: MotionMode::Reduced,
+            branding: BrandingMode::Disabled,
+        });
+        assert_eq!(
+            reader.queued_follow_up_row("1 ▸ run the tests", 80),
+            "Queued: 1 ▸ run the tests"
+        );
+    }
+
+    #[test]
     fn active_footer_keeps_steering_controls_visible() {
         let renderer = Renderer::new(UiSettings {
             color: false,
@@ -3420,11 +3599,13 @@ mod tests {
         let wide = renderer.composer_active_hotkeys(120);
         assert!(wide.contains("Enter steer"));
         assert!(wide.contains("Ctrl+Enter queue"));
+        assert!(wide.contains("Ctrl+B background"));
         assert!(wide.contains("PgUp/PgDn scroll"));
         assert!(wide.contains("/pause"));
         assert!(wide.contains("Esc stop"));
         let narrow = renderer.composer_active_hotkeys(60);
         assert!(narrow.contains("Enter steer"));
+        assert!(narrow.contains("Ctrl+B bg"));
         assert!(narrow.contains("Esc stop"));
 
         let team = renderer.composer_active_hotkeys_with_agents(120, 4);
@@ -4167,5 +4348,21 @@ mod tests {
             "Agent cancelled: stopped"
         );
         assert_eq!(renderer.branding(), "");
+    }
+
+    #[test]
+    fn env_flag_enabled_parses_off_values_case_insensitively_and_trimmed() {
+        for off in ["off", "OFF", "Off", " false ", "\tFalse\n", "0", "no", "NO"] {
+            assert!(!super::env_flag_enabled(Some(off), true), "value={off:?}");
+            assert!(!super::env_flag_enabled(Some(off), false), "value={off:?}");
+        }
+        for on in ["1", "on", "ON", "true", "yes", "model", " anything "] {
+            assert!(super::env_flag_enabled(Some(on), true), "value={on:?}");
+            assert!(super::env_flag_enabled(Some(on), false), "value={on:?}");
+        }
+        for unset in [None, Some(""), Some("   \t ")] {
+            assert!(super::env_flag_enabled(unset, true), "value={unset:?}");
+            assert!(!super::env_flag_enabled(unset, false), "value={unset:?}");
+        }
     }
 }
