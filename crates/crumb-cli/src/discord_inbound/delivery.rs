@@ -42,7 +42,10 @@ impl InboundService {
         };
         let reply = match runner.run(&request) {
             Ok(reply) => sanitize_reply(&reply, MAX_DRAFT_CHARS),
-            Err(_) => String::new(),
+            Err(error) => {
+                (self.notify)(&format!("Discord: the turn failed: {error:#}"));
+                String::new()
+            }
         };
         if reply.is_empty() {
             self.tell_invoker(job, "Crumb could not answer this time.");
@@ -160,7 +163,11 @@ impl InboundService {
             return;
         }
         // Without a DM the draft still waits in `/discord drafts`.
-        let _ = self.send_review(&draft, config);
+        if let Err(error) = self.send_review(&draft, config) {
+            (self.notify)(&format!(
+                "Discord: could not DM the draft, see /discord drafts: {error:#}"
+            ));
+        }
         self.tell_invoker(
             job,
             "Thanks. The bot owner reviews answers before they are posted.",

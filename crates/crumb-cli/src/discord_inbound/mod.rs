@@ -289,6 +289,11 @@ impl InboundService {
             }
         }
         if !addresses_bot(&message, &bot) {
+            if message.content.contains("<@&") {
+                (self.notify)(
+                    "Discord: ignored a role mention; mention the bot user (APP) instead",
+                );
+            }
             return Vec::new();
         }
         if caller == Caller::Denied {
@@ -299,6 +304,10 @@ impl InboundService {
         if request.is_empty() {
             return Vec::new();
         }
+        (self.notify)(&format!(
+            "Discord: answering a message in channel {}",
+            message.channel_id
+        ));
         vec![Work::Turn(TurnJob {
             guild_id: message.guild_id,
             channel_id: message.channel_id,
