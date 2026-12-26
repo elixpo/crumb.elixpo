@@ -17,7 +17,7 @@ class NoNewFilesTest(unittest.TestCase):
             "files": {"seed.txt": "seed\n", ".gitignore": "*.log\n"},
             "no_new_files": True,
         }
-        prepare(self.scenario, self.folder)
+        prepare(self.scenario, self.folder, {})
 
     def failures(self):
         return grade(self.scenario, self.folder, {"response": "done"})

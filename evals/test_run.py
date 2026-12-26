@@ -186,13 +186,14 @@ class GradeTests(unittest.TestCase):
             (folder / ".crumb").mkdir()
             (folder / ".crumb" / "agent.json").write_text("{}", encoding="utf-8")
 
+            scenario = {"files": {"tracked.txt": ""}, "no_new_files": True}
             self.assertEqual(
-                eval_run.grade({"no_new_files": True}, folder, {"response": ""}),
+                eval_run.grade(scenario, folder, {"response": ""}),
                 [],
             )
 
             (folder / "extra.txt").write_text("new", encoding="utf-8")
-            failures = eval_run.grade({"no_new_files": True}, folder, {"response": ""})
+            failures = eval_run.grade(scenario, folder, {"response": ""})
         self.assertEqual(failures, ["created files in the workspace: extra.txt"])
 
     def test_commands_succeed(self) -> None:
