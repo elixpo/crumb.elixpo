@@ -1,4 +1,4 @@
-//! Folder trust for `crumb exec`, `acp`, `jobs` and `skill run`.
+//! Folder trust for everything that uses a project without asking first.
 //!
 //! These run without asking about the folder, so a cloned repository's
 //! `.crumb/agent.json` could start programs or choose where credentials are
@@ -39,7 +39,7 @@ pub(crate) fn require(folder: &Path) -> Result<()> {
         return Ok(());
     }
     bail!(
-        "`{0}` is not trusted, so its jobs will not run. Run `crumb trust {0}` first.",
+        "`{0}` is not trusted, so this will not run there. Run `crumb trust {0}` first.",
         folder.display()
     )
 }

@@ -36,6 +36,8 @@ fn repl(base_url: &str, input: &str) -> String {
         .env("HOME", &home)
         .env("NO_COLOR", "1")
         .env("CRUMB_DISCORD", "0")
+        // Piped input does not ask, so the launcher vouches for the folder.
+        .env("CRUMB_TRUSTED_WORKSPACE", &workspace)
         .env("OFFLINE_TEST_KEY", "fixture")
         // An environment key keeps every lookup away from the real keyring.
         .env("POLLINATIONS_API_KEY", "sk_fixture")

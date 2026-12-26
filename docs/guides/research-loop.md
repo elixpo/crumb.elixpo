@@ -77,7 +77,8 @@ Put the `metric` regex in single quotes so its backslashes stay as written.
 
 ## Run it
 
-Run these from the repository root:
+Run these from the repository root. `run` needs the folder
+[trusted](../reference/cli.md#folder-trust), so run `crumb trust` once:
 
 ```bash
 crumb research run                         # research.md, in this terminal

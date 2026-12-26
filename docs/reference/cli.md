@@ -112,10 +112,10 @@ crumb trust --list
 crumb trust --remove [<folder>]
 ```
 
-`crumb exec`, `crumb acp` and `crumb skill run` run without asking about the
-folder, so a cloned repository cannot use them to start programs. Until a
-folder is trusted, these settings in its `.crumb/agent.json` are not used, and
-a message on standard error names them:
+`crumb exec`, `acp`, `mcp serve`, `skill run` and input piped into `crumb` do
+not ask about the folder, so a cloned repository cannot use them to start
+programs. Until a folder is trusted, these settings in its `.crumb/agent.json`
+are not used, and a message on standard error names them:
 
 - hooks, the status line command, checks, the external harness, MCP servers
   and optimizers;
@@ -125,9 +125,11 @@ a message on standard error names them:
 In a folder without `.crumb/agent.json`, the detected post-edit check is off
 until the folder is trusted, because it builds the folder's code.
 
-A saved job carries its own settings, so `crumb jobs tick` and `crumb jobs run`
-refuse to run until the folder is trusted. `/jobs` in the interactive terminal
-is not affected.
+A saved job, a research spec and `.crumb/discord.json` decide what runs and who
+can ask for it, so `crumb jobs tick` and `run`, `crumb research run` and
+`crumb discord serve` refuse to run until the folder is trusted. Run
+`crumb trust` once before starting the bot under a service manager. `/jobs` and
+`/research` in the interactive terminal are not affected.
 
 `crumb trust` without a folder trusts the one whose settings apply where you
 run it, and records it in `~/.crumb/trusted-folders.json`. Trusting a parent

@@ -530,6 +530,7 @@ fn run_server_command(arguments: &[OsString]) -> Result<bool> {
         return Ok(true);
     }
     if matches!(arguments, [group, action] if group == "mcp" && action == "serve") {
+        workspace_trust::enforce(hosted::WorkspaceTrust::None);
         serve_mcp()?;
         return Ok(true);
     }
@@ -2216,6 +2217,10 @@ fn run_managed_repl(resume_session: Option<&str>) -> Result<ReplOutcome> {
     let (platform, initial_cwd) = (Platform::current(), current_process_dir()?);
     if interactive && !confirm_folder_trust(renderer, &initial_cwd, fullscreen)? {
         return Ok(ReplOutcome::Exit);
+    }
+    if !interactive {
+        // Piped input gets no trust question.
+        workspace_trust::enforce(hosted::WorkspaceTrust::None);
     }
     config_guard::set_interactive(interactive);
     warn_if_instance_unavailable(&initial_cwd, &mut stdout.lock())?;

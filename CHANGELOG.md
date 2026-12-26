@@ -7,10 +7,11 @@ releases is described in [SUPPORT.md](SUPPORT.md#compatibility).
 
 ### Changed
 
-- **Breaking:** `crumb exec`, `crumb acp` and `crumb skill run` no longer use
-  a project's hooks, checks, MCP servers, harness, optimizers, permissions,
-  added directories, providers or models until the folder is trusted, and
-  `crumb jobs tick` and `crumb jobs run` refuse to run its jobs. Run
+- **Breaking:** `crumb exec`, `acp`, `mcp serve`, `skill run` and piped input
+  no longer use a project's hooks, checks, MCP servers, harness, optimizers,
+  permissions, added directories, providers or models until the folder is
+  trusted. `crumb jobs tick` and `run`, `crumb research run` and
+  `crumb discord serve` refuse to run in an untrusted folder. Run
   `crumb trust` once in each project that needs them, or pass `--trust-workspace-config` to
   `crumb exec`. Scripts and CI can set `CRUMB_TRUSTED_WORKSPACE` to the
   project folder. In a folder without its own config, the detected post-edit
