@@ -116,7 +116,7 @@ When the input box is empty, Crumb shows a likely next reply as grey text: after
 
 Crumb asks before sensitive actions, keeps permissions in your hands, and shows the exact command it wants to run. You can work in planning mode, approve one action at a time, or allow broader access for a trusted workspace.
 
-On Linux, commands Crumb runs for you are also confined by the kernel (Landlock): they can read your system, except credential stores such as `~/.ssh`, `~/.gnupg` and `~/.config/gh`, and can only write inside the project, temporary folders and toolchain caches. Token variables such as `GH_TOKEN` are never passed to agent commands, in any mode. When a command you asked for really needs to write elsewhere, Crumb asks you to approve running just that command outside the sandbox. Your own shell commands are never sandboxed. Full-access mode, or `"permissions": {"sandbox": false}`, turns this off.
+On Linux, commands Crumb runs for you are also confined by the kernel (Landlock): they can read your system, except credential stores such as `~/.ssh`, `~/.gnupg` and `~/.config/gh`, and can only write inside the project, temporary folders and toolchain caches. Toolchain `bin` folders such as `~/.cargo/bin` and anything on your `PATH` stay read-only, so run `cargo install`, `npm install -g` and the like in your own shell. Unpacked dependency sources (`~/.cargo/registry`, `~/.cargo/git`, Go's module cache) are read-only too, because your own builds later run them: when the agent needs a new dependency, run `cargo fetch` or `go mod download` in your own terminal. Token variables such as `GH_TOKEN` are never passed to agent commands, in any mode. When a command you asked for really needs to write elsewhere, Crumb asks you to approve running just that command outside the sandbox. Your own shell commands are never sandboxed. Full-access mode, or `"permissions": {"sandbox": false}`, turns this off.
 
 If an AI service is unavailable, your terminal still works.
 
@@ -143,16 +143,21 @@ Programs that run Crumb as a harness can follow a turn live:
 crumb exec --stream-json -- "fix the failing test in crates/api"
 ```
 
-Each line on stdout is one JSON event: `started`, `text`, `reasoning`,
-`tool_started`, `tool_finished`, `tool_output` (size only, never the
-contents), `file_changed`, `approval_required`, `usage`, `status`,
-`progress`, and finally `result`, which carries `session_id`, `response`,
-`finish_reason`, and `usage`, the same fields `crumb exec --json` prints.
-Errors go to stderr with a non-zero exit status, and killing the process
-cancels the turn.
+Each line on stdout is one JSON event. `started` comes first, with the
+`session_id`, the `model` and `protocol: 1`. Then come `text`, `reasoning`,
+`tool_started`, `progress`, `sources` (the pages a web tool used),
+`tool_finished` (with a short `detail` such as `exit 1`), `tool_output`
+(size only, never the contents), `file_changed`, `artifact` (an HTML or SVG
+file written), `asset` (a media file written), `approval_required`, `usage`
+and `status`. Tool events carry the call's `id`. `result` is always last,
+also after a failure or Ctrl+C: it carries `session_id`, `response`,
+`finish_reason`, `outcome` (`completed`, `cancelled`, `limit` or `failed`)
+and `usage`, the same fields `crumb exec --json` prints. Errors also go to
+stderr with a non-zero exit status. The [headless mode
+docs](https://crumb.elixpo.com/docs/exec#json) list every field.
 
-Continue a session with `--resume <session_id>` (the id from the `result`
-event or `--json` output), and pick a configured model for one turn with
+Continue a session with `--resume <session_id>` (the id from the `started`
+or `result` event, or `--json` output), and pick a configured model for one turn with
 `--model <provider>/<model>`; neither changes `.crumb/agent.json`.
 
 ### In your editor (Agent Client Protocol)
@@ -176,7 +181,16 @@ to `settings.json`:
 
 Crumb's text, reasoning and tool calls (with their output) stream into the
 editor, approvals appear there as permission prompts, and sessions can be
-listed and resumed. Add `--approvals always-ask|sensitive-only|full-access`
+listed, resumed and loaded. Loading a session replays its saved conversation
+(your requests and Crumb's replies, already redacted) into the editor; tool
+calls are not replayed. The same session continues in the terminal with
+`crumb --resume <session-id>`. The editor can switch the session's permission
+mode (default, accept edits, plan: the modes Shift+Tab cycles in the
+terminal), the text model or model pack, and the reasoning effort; model and
+effort belong to that session, as with `/model use` and
+`/effort use`. The agent's task list shows as the editor's plan, and your
+[custom commands](docs/guides/custom-commands.md) are offered as `/` commands.
+Add `--approvals always-ask|sensitive-only|full-access`
 to `args` to override the workspace's approval policy. Crumb speaks ACP v1;
 image and audio prompts, and MCP servers offered by the editor, are not
 supported yet.
@@ -188,6 +202,11 @@ and pass `--model exec/<model-id>`. The key is read from the environment when
 the request is sent and is never written to config, sessions or logs.
 Whoever launches Crumb can set the turn's approval policy with
 `--approvals always-ask|sensitive-only|full-access`; the model cannot change it.
+
+To have Crumb answer issue and pull request comments that mention `@crumb`,
+add the [Crumb GitHub Action](docs/guides/github-action.md)
+(`integrations/github-action`). It runs read-only by default, answers only
+trusted commenters, and opens a draft pull request when edits are allowed.
 
 ## Build from source and warm-up (no keys)
 
@@ -239,11 +258,20 @@ Crumb's code is licensed under the [MIT License](LICENSE). Visual assets under
 The Elixpo and Lumi names and marks are covered by [`TRADEMARKS.md`](TRADEMARKS.md).
 ## Google Summer of Code 2027
 
-Elixpo is applying to be a mentoring organisation for Google Summer of Code 2027. Google has not announced the 2027 programme yet, and Elixpo has not been accepted. Crumb hosts one proposed project idea:
+Elixpo is applying to be a mentoring organisation for Google Summer of Code
+2027 (organisation applications run 18 January – 2 February 2027). Crumb hosts
+one project idea, final since 21 December 2026:
 
-| Idea | Size | Difficulty | Mentors (primary / backup) |
-| --- | --- | --- | --- |
-| [Crumb connector contract and offline conformance kit](https://gsoc.elixpo.com/ideas/crumb-connector-contract/) | 175 h | Hard | [Ayushman Bhattacharya](https://github.com/Circuit-Overtime) / [Vivek Yadav](https://github.com/ez-vivek) |
+| Idea | Size | Difficulty | Mentors (primary / backup) | Idea issue |
+| --- | --- | --- | --- | --- |
+| [Crumb Sandbox: one policy for everything an agent runs](https://gsoc.elixpo.com/ideas/crumb-sandbox/) | 175 h (350 h extended) | Hard | [Ayushman Bhattacharya](https://github.com/Circuit-Overtime) / [Vivek Yadav](https://github.com/ez-vivek) | [#326](https://github.com/elixpo/crumb.elixpo/issues/326) |
+
+Each idea is split into milestone issues labelled
+[`gsoc-2027-locked`](https://github.com/elixpo/crumb.elixpo/issues?q=label%3Agsoc-2027-locked).
+They are reserved for the contributor selected for that idea, so please don't
+open implementation pull requests for them before the programme. Design
+questions and proposal drafts are welcome on the idea issue. To get to know the
+codebase now, take an [open, unassigned `warm-up` issue](https://github.com/elixpo/crumb.elixpo/issues?q=is%3Aissue+is%3Aopen+label%3Awarm-up+no%3Aassignee).
 
 **How to start**
 
@@ -254,7 +282,9 @@ Elixpo is applying to be a mentoring organisation for Google Summer of Code 2027
 
 **Configuration and access:** no keys are needed to apply; see [Configuration and access](#configuration-and-access) above.
 
-Questions go to **gsoc@elixpo.com**. GitHub Discussions for GSoC open once Google announces the 2027 dates.
+Questions about an idea go to its Discussions thread ([Crumb Sandbox](https://github.com/orgs/elixpo/discussions/94));
+programme questions to **gsoc@elixpo.com**. For quick help, join the
+[Elixpo Discord](https://discord.gg/j22vEqEy4b).
 
 _Google Summer of Code is a programme of Google LLC; Elixpo is applying as a mentoring organisation and is not affiliated with or endorsed by Google._
 
