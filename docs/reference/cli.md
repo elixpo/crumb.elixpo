@@ -366,6 +366,7 @@ crumb discord serve [--background]
 crumb discord drafts
 crumb discord draft ID
 crumb discord approve ID
+crumb discord post CHANNEL_ID TEXT
 crumb discord reject ID
 ```
 
@@ -384,7 +385,7 @@ crumb discord reject ID
   digits); `--force` replaces an existing file and keeps it as
   `discord.json.bak`.
 - `serve` runs the bot in the foreground for the current folder's project:
-  mentions, DMs, `/ask`, `/summarize`, draft buttons, rules and digests. It
+  mentions, DMs, draft buttons, rules and digests. It
   logs ids only, never message text. Ctrl+C stops it. It exits non-zero when
   Discord refuses the token or the intents. `serve --background` instead lets
   the interactive terminal run the bot as a background job each time it
@@ -521,7 +522,7 @@ Crumb builds a link and opens it with `code --open-url`, or with the default
 URL opener when `code` is not on your `PATH`, and prints the link either way:
 
 ```text
-vscode://elixpo.crumb/session?id=crumb-9930-1766486400000&cwd=%2Fhome%2Fme%2Fproject
+vscode://elixpo.crumb-agent/session?id=crumb-9930-1766486400000&cwd=%2Fhome%2Fme%2Fproject
 ```
 
 Inside Crumb, `/session vscode` does the same for the current session, and

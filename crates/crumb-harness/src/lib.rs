@@ -31,7 +31,7 @@ pub use custom_agents::{
 };
 pub use parallel::{
     ParallelAgentConfig, ParallelAgentLimits, WriteToolFactory, parse_team_progress,
-    register_parallel_agent_tool, team_progress_label,
+    register_parallel_agent_tool, register_parallel_agent_tool_with_context, team_progress_label,
 };
 pub use team::{HelperState, HelperStatus, TeamRegistry};
 pub use tool_report::ToolSource;
@@ -54,6 +54,45 @@ impl Default for HarnessLimits {
             max_output_bytes: NonZeroUsize::new(64 * 1024).expect("constant is non-zero"),
             max_history_turns: NonZeroUsize::new(12).expect("constant is non-zero"),
             turn_timeout: Duration::from_secs(90),
+        }
+    }
+}
+
+/// How much earlier work is resent to the model. The default fits small
+/// windows; [`ContextBudget::for_window`] keeps more for large ones.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ContextBudget {
+    /// Bytes of earlier conversation turns.
+    pub history_bytes: usize,
+    /// Newest tool rounds whose results are resent in full.
+    pub fresh_tool_rounds: NonZeroUsize,
+    /// Bytes kept from each older tool result.
+    pub stale_tool_result_bytes: usize,
+}
+
+impl Default for ContextBudget {
+    fn default() -> Self {
+        Self {
+            history_bytes: MAX_HISTORY_BYTES,
+            fresh_tool_rounds: FRESH_TOOL_ROUNDS,
+            stale_tool_result_bytes: STALE_TOOL_RESULT_BYTES,
+        }
+    }
+}
+
+impl ContextBudget {
+    /// The budget for a model with a context window of `tokens`.
+    #[must_use]
+    pub fn for_window(tokens: u64) -> Self {
+        let (history_kib, extra_rounds, stale_kib) = match tokens {
+            200_000.. => (96, 4, 4),
+            128_000.. => (48, 2, 2),
+            _ => return Self::default(),
+        };
+        Self {
+            history_bytes: history_kib * 1024,
+            fresh_tool_rounds: FRESH_TOOL_ROUNDS.saturating_add(extra_rounds),
+            stale_tool_result_bytes: stale_kib * 1024,
         }
     }
 }
@@ -200,7 +239,7 @@ const MAX_TOOL_RESULT_BYTES: usize = 32 * 1024;
 const TOOL_RESULT_MARKER: &str =
     "\n[... tool output truncated; run a narrower command to see the omitted part ...]\n";
 /// Tool rounds whose results are resent in full; older results shrink.
-const FRESH_TOOL_ROUNDS: usize = 2;
+const FRESH_TOOL_ROUNDS: NonZeroUsize = NonZeroUsize::new(2).expect("constant is non-zero");
 const STALE_TOOL_RESULT_BYTES: usize = 1024;
 const STALE_TOOL_RESULT_MARKER: &str = "\n[... earlier tool output shortened to save context; run the tool again if you need it ...]\n";
 
@@ -213,6 +252,7 @@ pub struct Conversation {
     artifact_references: VecDeque<String>,
     selected_skills: VecDeque<SelectedSkill>,
     summary: Option<String>,
+    history_bytes: usize,
 }
 
 impl Conversation {
@@ -225,6 +265,7 @@ impl Conversation {
             artifact_references: VecDeque::new(),
             selected_skills: VecDeque::new(),
             summary: None,
+            history_bytes: MAX_HISTORY_BYTES,
         }
     }
 
@@ -337,7 +378,8 @@ impl Conversation {
             return Vec::new();
         }
 
-        let history_budget = MAX_HISTORY_BYTES
+        let history_budget = self
+            .history_bytes
             .saturating_sub(self.summary.as_ref().map_or(0, String::len))
             .saturating_sub(self.action_fact_bytes())
             .saturating_sub(self.artifact_reference_bytes())
@@ -627,9 +669,9 @@ fn elide_middle(message: &str, max_bytes: usize, marker: &str) -> String {
 }
 
 /// The conversation as sent to the model: tool results from before the most
-/// recent [`FRESH_TOOL_ROUNDS`] tool rounds shrink to a short excerpt. The
-/// harness keeps the full text for its own checks.
-fn request_messages(messages: &[ChatMessage]) -> Vec<ChatMessage> {
+/// recent [`ContextBudget::fresh_tool_rounds`] tool rounds shrink to a short
+/// excerpt. The harness keeps the full text for its own checks.
+fn request_messages(messages: &[ChatMessage], budget: ContextBudget) -> Vec<ChatMessage> {
     let fresh_start = messages
         .iter()
         .enumerate()
@@ -637,7 +679,7 @@ fn request_messages(messages: &[ChatMessage]) -> Vec<ChatMessage> {
         .filter(|(_, message)| {
             message.role == ChatRole::Assistant && !message.tool_calls.is_empty()
         })
-        .nth(FRESH_TOOL_ROUNDS - 1)
+        .nth(budget.fresh_tool_rounds.get() - 1)
         .map_or(0, |(index, _)| index);
     messages
         .iter()
@@ -647,7 +689,7 @@ fn request_messages(messages: &[ChatMessage]) -> Vec<ChatMessage> {
             if index < fresh_start && message.role == ChatRole::Tool {
                 message.content = elide_middle(
                     &message.content,
-                    STALE_TOOL_RESULT_BYTES,
+                    budget.stale_tool_result_bytes,
                     STALE_TOOL_RESULT_MARKER,
                 );
             }
@@ -770,6 +812,7 @@ pub struct NativeHarness {
     tools: ToolHost,
     approvals: Arc<dyn ApprovalBroker>,
     limits: HarnessLimits,
+    context: ContextBudget,
     tasks: Option<TaskBoard>,
     verifier: Option<Arc<dyn TurnVerifier>>,
     hooks: Option<Arc<dyn ToolHooks>>,
@@ -877,10 +920,18 @@ impl NativeHarness {
             tools,
             approvals,
             limits,
+            context: ContextBudget::default(),
             tasks: None,
             verifier: None,
             hooks: None,
         }
+    }
+
+    /// Sets how much earlier work is resent, to match the model's window.
+    #[must_use]
+    pub fn with_context_budget(mut self, context: ContextBudget) -> Self {
+        self.context = context;
+        self
     }
 
     /// Runs `hooks` around tool calls and at the end of each turn.
@@ -1075,6 +1126,7 @@ impl NativeHarness {
         profile: TurnProfile,
     ) -> Result<HarnessOutcome, HarnessError> {
         let mut deadline = Instant::now() + self.limits.turn_timeout;
+        conversation.history_bytes = self.context.history_bytes;
         conversation.retain_selected_skills(&turn.selected_skills);
         let mut messages = initial_messages(&turn, conversation, profile);
         let (mut definitions, mut deferred) = tool_definitions_for_turn(tools, &turn.user_message);
@@ -1095,7 +1147,7 @@ impl NativeHarness {
             }
             metrics.model_rounds += 1;
             let tool_choice = (require_tool, suppress_tools_once || wrap_up.is_some());
-            let request = build_request(&turn, &messages, &definitions, tool_choice);
+            let request = build_request(&turn, &messages, &definitions, tool_choice, self.context);
             metrics.last_request = RequestComposition::of_request(&request, &turn.user_message);
             // The summary round must not fail on the budget it is reporting.
             let round_bytes = wrap_up.is_none().then_some(&mut output_bytes);
@@ -2617,11 +2669,12 @@ fn build_request(
     messages: &[ChatMessage],
     definitions: &[crumb_llm::ToolDefinition],
     tool_choice: (bool, bool),
+    context: ContextBudget,
 ) -> ChatRequest {
     let (require_tool, suppress_tools) = tool_choice;
     ChatRequest {
         model: turn.model.clone(),
-        messages: request_messages(messages),
+        messages: request_messages(messages, context),
         tools: definitions.to_vec(),
         tool_choice: if definitions.is_empty() || suppress_tools {
             ToolChoice::None
@@ -4782,7 +4835,7 @@ mod tests {
             messages.extend(tool_round_messages(round, &output));
         }
 
-        let sent = super::request_messages(&messages);
+        let sent = super::request_messages(&messages, super::ContextBudget::default());
 
         let tool_sizes = sent
             .iter()
@@ -4810,7 +4863,7 @@ mod tests {
                 .iter()
                 .map(|message| message.content.len())
                 .sum::<usize>();
-            trimmed += super::request_messages(&messages)
+            trimmed += super::request_messages(&messages, super::ContextBudget::default())
                 .iter()
                 .map(|message| message.content.len())
                 .sum::<usize>();
@@ -4818,6 +4871,30 @@ mod tests {
         assert!(
             trimmed * 10 < full * 4,
             "expected more than a 60% saving, sent {trimmed} of {full} bytes"
+        );
+    }
+
+    #[test]
+    fn large_context_windows_keep_more_tool_output() {
+        let output = "x".repeat(20 * 1024);
+        let mut messages = vec![ChatMessage::text(ChatRole::User, "refactor the module")];
+        for round in 0..8 {
+            messages.extend(tool_round_messages(round, &output));
+        }
+        let budget = super::ContextBudget::for_window(400_000);
+
+        let tool_sizes = super::request_messages(&messages, budget)
+            .iter()
+            .filter(|message| message.role == ChatRole::Tool)
+            .map(|message| message.content.len())
+            .collect::<Vec<_>>();
+
+        assert!(tool_sizes[1] > super::STALE_TOOL_RESULT_BYTES);
+        assert!(tool_sizes[1] <= budget.stale_tool_result_bytes);
+        assert!(tool_sizes[2..].iter().all(|size| *size == output.len()));
+        assert_eq!(
+            super::ContextBudget::for_window(32_768),
+            super::ContextBudget::default()
         );
     }
 

@@ -79,15 +79,81 @@ def load_scenario(path: Path) -> dict:
     return scenario
 
 
-def workspace_config() -> dict:
-    """The built-in default config with full tool access, safe only because
+def add_model_arguments(parser: argparse.ArgumentParser) -> None:
+    group = parser.add_argument_group("model settings")
+    group.add_argument("--config", type=Path, help="agent.json with your providers (default: built-in)")
+    group.add_argument("--model", help="provider/model; replaces the text chain, so no fallback")
+    group.add_argument("--effort", help="reasoning effort, such as low, medium or high")
+    group.add_argument("--context-window", type=int, help="context window of the model, in tokens")
+    group.add_argument("--max-output-tokens", type=int, help="output token limit of the model")
+
+
+def workspace_config(options: argparse.Namespace | None = None) -> dict:
+    """The built-in or given config with full tool access, safe only because
     every scenario runs in a throwaway folder."""
-    config = json.loads(DEFAULT_CONFIG.read_text())
+    path = getattr(options, "config", None) or DEFAULT_CONFIG
+    config = json.loads(path.read_text())
     # Crumb defines the built-in packs only when no config file exists, so a
     # written config names no pack and routes through `models` directly.
     config.pop("active_model_pack", None)
     config["permissions"] = {"mode": "full-access"}
+    if options is None:
+        return config
+    if options.model:
+        provider, _, model = options.model.partition("/")
+        if not model:
+            raise ValueError("--model takes provider/model")
+        config.setdefault("models", {})["text"] = [{"provider": provider, "model": model}]
+    routes = config.get("models", {}).get("text", [])
+    if not routes:
+        raise ValueError("the config has no text model; pass --model")
+    for route in routes:
+        known = config.get("providers", {}).get(route["provider"], {}).get("models", [])
+        entry = next((item for item in known if item["id"] == route["model"]), None)
+        if entry is None:
+            names = ", ".join(item["id"] for item in known) or "none"
+            raise ValueError(
+                f"{route['provider']}/{route['model']} is not in the config (models: {names})"
+            )
+        if options.context_window:
+            entry["context_window"] = options.context_window
+        if options.max_output_tokens:
+            entry["max_output_tokens"] = options.max_output_tokens
+    if options.effort:
+        # Set globally: `exec --model` drops a route's own effort.
+        config["effort"] = options.effort
+    if options.context_window:
+        # Otherwise the default 256000 ceiling caps a larger window.
+        config.setdefault("limits", {})["max_context_tokens"] = options.context_window
     return config
+
+
+def forced_model(options: argparse.Namespace, config: dict) -> str | None:
+    """The `exec --model` value. Without it Crumb's built-in model pack
+    overrides the config's text route."""
+    chosen = (options.config, options.model, options.effort,
+              options.context_window, options.max_output_tokens)
+    if not any(chosen):
+        return None
+    route = config["models"]["text"][0]
+    return f"{route['provider']}/{route['model']}"
+
+
+def describe_settings(config: dict) -> str:
+    """Effort, window and output limit per text route, for result files."""
+    described = []
+    for route in config.get("models", {}).get("text", []):
+        provider = config.get("providers", {}).get(route.get("provider"), {})
+        entry = next(
+            (item for item in provider.get("models", []) if item["id"] == route.get("model")), {}
+        )
+        described.append(
+            f"{route.get('provider')}/{route.get('model')}"
+            f" effort={route.get('effort') or config.get('effort') or 'default'}"
+            f" context={entry.get('context_window') or 'default'}"
+            f" output={entry.get('max_output_tokens') or 'default'}"
+        )
+    return "; ".join(described)
 
 
 def describe_model(config: dict) -> str:
@@ -118,7 +184,7 @@ def git_commit() -> str:
     return os.environ.get("GITHUB_SHA", "unknown")
 
 
-def prepare(scenario: dict, folder: Path) -> None:
+def prepare(scenario: dict, folder: Path, config: dict) -> None:
     for relative, content in scenario.get("files", {}).items():
         path = folder / relative
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -126,7 +192,7 @@ def prepare(scenario: dict, folder: Path) -> None:
         if relative.endswith(".sh"):
             path.chmod(0o755)
     (folder / ".crumb").mkdir(exist_ok=True)
-    (folder / ".crumb/agent.json").write_text(json.dumps(workspace_config(), indent=2))
+    (folder / ".crumb/agent.json").write_text(json.dumps(config, indent=2))
     subprocess.run(["git", "init", "-q"], cwd=folder, check=True)
     subprocess.run(["git", "add", "-A"], cwd=folder, check=True)
     subprocess.run(
@@ -137,7 +203,7 @@ def prepare(scenario: dict, folder: Path) -> None:
 
 
 def run_crumb(
-    crumb: str, folder: Path, prompt: str, timeout: int
+    crumb: str, folder: Path, prompt: str, timeout: int, model: str | None = None
 ) -> tuple[dict | None, str, float, str | None]:
     """Runs one turn with `--stream-json`. Its last line is the same object
     `--json` prints (tagged `"type": "result"`), and builds that report it
@@ -145,7 +211,7 @@ def run_crumb(
     started = time.monotonic()
     try:
         completed = subprocess.run(
-            [crumb, "exec", "--stream-json", "--", prompt],
+            [crumb, "exec", "--stream-json", *(["--model", model] if model else []), "--", prompt],
             cwd=folder, capture_output=True, text=True, timeout=timeout,
             env={**os.environ, "NO_COLOR": "1"},
         )
@@ -159,9 +225,12 @@ def run_crumb(
         line = line.strip()
         if line.startswith("{"):
             try:
-                return json.loads(line), completed.stderr[-2000:], elapsed, model
+                result = json.loads(line)
             except json.JSONDecodeError:
                 break
+            # The tool calls behind a wrong answer; bounded, and kept only on failure.
+            result["events"] = completed.stdout[-20000:].splitlines()[:-1]
+            return result, completed.stderr[-2000:], elapsed, model
     return None, (completed.stderr or completed.stdout)[-2000:], elapsed, model
 
 
@@ -241,6 +310,10 @@ def validate(scenario: object) -> list[str]:
     if not isinstance(scenario, dict):
         return ["top level must be a JSON object"]
     problems = []
+    try:
+        validate_scenario(scenario)
+    except ValueError as error:
+        problems.append(str(error))
     prompt = scenario.get("prompt")
     if not isinstance(prompt, str) or not prompt.strip():
         problems.append("missing or empty 'prompt'")
@@ -307,11 +380,16 @@ def main() -> int:
     parser.add_argument("--keep", action="store_true", help="keep workspaces for inspection")
     parser.add_argument("--list", action="store_true",
                         help="validate and list scenarios without running them")
+    add_model_arguments(parser)
     arguments = parser.parse_args()
     if arguments.list:
         return list_scenarios(ROOT / "scenarios", arguments.only)
     if arguments.repeat < 1:
         parser.error("--repeat must be at least 1")
+    try:
+        config = workspace_config(arguments)
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
     if arguments.max_total_tokens is None:
         arguments.max_total_tokens = 600_000 * arguments.repeat
     scenarios = sorted((ROOT / "scenarios").glob("*.json"))
@@ -330,7 +408,8 @@ def main() -> int:
         return 2
     run = {
         "crumb_version": crumb_version(arguments.crumb),
-        "model": describe_model(workspace_config()),
+        "model": describe_model(config),
+        "settings": describe_settings(config) if forced_model(arguments, config) else "built-in routing",
         "commit": git_commit(),
         "date": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "repeat": arguments.repeat,
@@ -350,9 +429,10 @@ def main() -> int:
                 continue
             folder = Path(tempfile.mkdtemp(prefix=f"crumb-eval-{path.stem}-"))
             try:
-                prepare(scenario, folder)
+                prepare(scenario, folder, config)
                 result, log, elapsed, model = run_crumb(
-                    arguments.crumb, folder, scenario["prompt"], arguments.timeout
+                    arguments.crumb, folder, scenario["prompt"], arguments.timeout,
+                    forced_model(arguments, config),
                 )
                 failures = grade(scenario, folder, result)
             finally:
@@ -370,6 +450,7 @@ def main() -> int:
                 "model": model,
                 "answer": (result or {}).get("response", "")[:2000],
                 "log": "" if result else log,
+                "events": (result or {}).get("events", []) if failures else [],
                 "workspace": str(folder) if arguments.keep else None,
             })
             mark = "PASS" if not failures else "FAIL"

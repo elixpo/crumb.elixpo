@@ -20,6 +20,8 @@ pub(crate) struct ChatCompletionRequest<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_choice: Option<&'static str>,
     stream_options: StreamOptions,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) reasoning_effort: Option<&'a str>,
 }
 
 impl<'a> From<&'a ChatRequest> for ChatCompletionRequest<'a> {
@@ -67,6 +69,7 @@ impl<'a> ChatCompletionRequest<'a> {
             stream_options: StreamOptions {
                 include_usage: true,
             },
+            reasoning_effort: None,
         }
     }
 }
@@ -637,7 +640,7 @@ impl SseDecoder {
     }
 }
 
-fn find_event_boundary(bytes: &[u8]) -> Option<(usize, usize)> {
+pub(crate) fn find_event_boundary(bytes: &[u8]) -> Option<(usize, usize)> {
     let lf = bytes.windows(2).position(|window| window == b"\n\n");
     let crlf = bytes.windows(4).position(|window| window == b"\r\n\r\n");
     match (lf, crlf) {
@@ -683,7 +686,7 @@ fn stream_error(error: &serde_json::Value) -> ProviderError {
     ProviderError::new(ProviderErrorKind::Other, message, false)
 }
 
-fn protocol_error(message: &'static str) -> ProviderError {
+pub(crate) fn protocol_error(message: &'static str) -> ProviderError {
     ProviderError::new(ProviderErrorKind::Protocol, message, false)
 }
 
@@ -709,6 +712,17 @@ mod tests {
             tool_choice: ToolChoice::None,
             max_output_tokens: None,
         }
+    }
+
+    #[test]
+    fn reasoning_effort_is_sent_only_when_set() {
+        let request = cached_request("model");
+        let mut body = ChatCompletionRequest::from(&request);
+        let unset = serde_json::to_value(&body).expect("body");
+        assert!(unset.get("reasoning_effort").is_none());
+        body.reasoning_effort = Some("high");
+        let set = serde_json::to_value(&body).expect("body");
+        assert_eq!(set["reasoning_effort"], "high");
     }
 
     fn cache_markers(model: &str, retention: CacheRetention) -> Vec<serde_json::Value> {

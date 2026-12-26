@@ -1,4 +1,4 @@
-//! `crumb discord login|logout|status|setup|init|serve|drafts|draft|approve|reject`.
+//! `crumb discord login|logout|status|setup|init|serve|post|drafts|draft|approve|reject`.
 
 use std::io::{self, BufRead, IsTerminal, Write};
 
@@ -15,12 +15,13 @@ use super::instance_lock::{self, Claim};
 use super::rest::{Application, Rest, RestError};
 use super::store::{self, Saved};
 use super::{BotToken, DEVELOPER_PORTAL_URL, invite_permission_names, invite_url};
-use crate::discord_inbound::ports::{Clock as _, DraftChannel, SystemClock};
+use crate::discord_inbound::drafts::content_hash;
+use crate::discord_inbound::ports::{Clock as _, DraftChannel, PostAudit, PostRecord, SystemClock};
 use crate::discord_inbound::terminal::{DraftDesk, discord_subcommand};
 use crate::discord_init::{self, InitOptions};
 use crate::discord_rules::persist::{DigestLedger, ledger_path};
 
-pub(crate) const USAGE: &str = "usage: crumb discord login|logout|status|setup|serve [--background]\n       crumb discord init [--force] [--owner ID] [--server ID] [--channel ID]\n       crumb discord drafts | draft ID | approve ID | reject ID";
+pub(crate) const USAGE: &str = "usage: crumb discord login|logout|status|setup|serve [--background]\n       crumb discord init [--force] [--owner ID] [--server ID] [--channel ID]\n       crumb discord post CHANNEL_ID TEXT\n       crumb discord drafts | draft ID | approve ID | reject ID";
 
 /// A parsed `crumb discord` command.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -37,6 +38,11 @@ pub(crate) enum DiscordCommand {
     ServeBackground,
     /// `drafts`, `draft ID`, `approve ID` or `reject ID`.
     Drafts(Vec<String>),
+    /// Send a message the user typed to a listed channel.
+    Post {
+        channel_id: String,
+        text: String,
+    },
 }
 
 /// Parses `init`'s flags: `--force`, and `--owner`, `--server` and
@@ -93,6 +99,10 @@ pub(crate) fn parse(arguments: &[std::ffi::OsString]) -> Result<Option<DiscordCo
         ["drafts"] | ["draft" | "approve" | "reject", _] => {
             DiscordCommand::Drafts(words.iter().map(|word| (*word).to_owned()).collect())
         }
+        ["post", channel_id, text @ ..] if !text.is_empty() => DiscordCommand::Post {
+            channel_id: (*channel_id).to_owned(),
+            text: text.join(" "),
+        },
         _ => bail!("{USAGE}"),
     }))
 }
@@ -129,6 +139,7 @@ pub(crate) fn run(command: DiscordCommand, writer: &mut dyn Write) -> Result<()>
             }
             Ok(())
         }
+        DiscordCommand::Post { channel_id, text } => post(writer, &channel_id, &text),
         DiscordCommand::Serve => serve(writer),
         DiscordCommand::ServeBackground => {
             store::set_autostart(true)?;
@@ -357,7 +368,7 @@ fn serve(writer: &mut dyn Write) -> Result<()> {
     };
     let workspace = std::env::current_dir().context("no current folder")?;
     let (stop_sender, stop) = watch::channel(false);
-    if ctrlc::set_handler(move || {
+    if crate::agent_runtime::on_interrupt(move || {
         let _ = stop_sender.send(true);
     })
     .is_err()
@@ -393,6 +404,41 @@ fn serve(writer: &mut dyn Write) -> Result<()> {
         }
         Err(fatal) => Err(anyhow!(fatal)),
     }
+}
+
+/// Posts `text` to a channel listed in this folder's `discord.json`.
+/// Mentions never ping, and the audit log keeps a hash, not the text.
+fn post(writer: &mut dyn Write, channel_id: &str, text: &str) -> Result<()> {
+    let workspace = std::env::current_dir().context("no current folder")?;
+    let (config, crumb_dir) = DiscordConfig::find(&workspace)?
+        .context("no .crumb/discord.json here; `crumb discord init` writes one")?;
+    let guild_id = config
+        .servers
+        .iter()
+        .find(|(_, server)| server.channels.contains_key(channel_id))
+        .map(|(id, _)| id.clone())
+        .with_context(|| format!("channel {channel_id} is not listed in discord.json"))?;
+    if text.trim().is_empty() || text.chars().count() > 2000 {
+        bail!("a Discord message needs 1 to 2000 characters");
+    }
+    let token = store::load_token()?
+        .ok_or_else(|| anyhow!("no Discord bot token stored; run `crumb discord login`"))?;
+    let body = serde_json::json!({"content": text, "allowed_mentions": {"parse": []}});
+    let sent = RestBridge::new(token)?.post_message(channel_id, &body)?;
+    writeln!(
+        writer,
+        "✓ Posted https://discord.com/channels/{guild_id}/{}/{}",
+        sent.channel_id, sent.message_id
+    )?;
+    AuditLog::new(crumb_dir).record_post(&PostRecord {
+        guild_id: Some(guild_id),
+        channel_id: sent.channel_id,
+        message_id: Some(sent.message_id),
+        rule: "terminal-post",
+        content_sha256: content_hash(text),
+        at_unix: SystemClock.now_unix(),
+    });
+    Ok(())
 }
 
 /// Runs a draft subcommand (`drafts`, `draft ID`, `approve ID`,
@@ -537,6 +583,14 @@ mod tests {
                 "abc123".to_owned()
             ]))
         );
+        assert_eq!(
+            parse(&words("discord post 123 hello there")).unwrap(),
+            Some(DiscordCommand::Post {
+                channel_id: "123".to_owned(),
+                text: "hello there".to_owned()
+            })
+        );
+        assert!(parse(&words("discord post 123")).is_err());
         assert!(parse(&words("discord")).is_err());
         assert!(parse(&words("discord nope")).is_err());
     }

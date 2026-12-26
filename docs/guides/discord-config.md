@@ -68,8 +68,8 @@ comments, so the explanations live here.
   A thread follows its parent channel: its allowlist entry, rules and
   `auto_post` setting.
 - **Only the owner and the server's `allowed_users` trigger anything**:
-  mentions, `/ask`, `/summarize` and rules. Anyone else who mentions the bot,
-  DMs it or uses its commands is told "Only the bot owner can use this bot for
+  mentions, DMs and rules. Anyone else who mentions the bot or
+  DMs it is told "Only the bot owner can use this bot for
   now." (at most once an hour per person).
 - **The file is checked strictly.** An unknown key at any level, an id that
   is not a Discord id (17 to 20 digits), a `REPLACE_WITH_…` placeholder or an
