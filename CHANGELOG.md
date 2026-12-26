@@ -5,6 +5,8 @@ release, behavior and interfaces may change without compatibility guarantees.
 
 ## Unreleased
 
+- `crumb discord serve` no longer stops answering after a message: its
+  notices from background threads were blocked on the output lock.
 - The Discord bot has no slash commands: mention it or DM it. Commands it
   registered earlier are removed when it next connects.
 - You can link your Discord account to Crumb on the website, and a new relay

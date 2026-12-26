@@ -662,7 +662,8 @@ fn run_group_command(arguments: &[OsString]) -> Result<bool> {
         return Ok(true);
     }
     if let Some(command) = discord::command::parse(arguments)? {
-        discord::command::run(command, &mut io::stdout().lock())?;
+        // Unlocked: `serve` prints from several threads, and a held lock deadlocks them.
+        discord::command::run(command, &mut io::stdout())?;
         return Ok(true);
     }
     Ok(false)
