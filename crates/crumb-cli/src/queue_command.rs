@@ -1,8 +1,8 @@
-//! `/queued` (and a bare `/queue`): look at and change the follow-ups
-//! waiting behind a running or paused turn.
+//! `/queue` and `/queued`: look at and change the follow-ups waiting behind
+//! a running or paused turn.
 //!
-//! `/queue <message>` keeps queuing a message, so the commands that manage
-//! the queue live under `/queued` and never take a message apart.
+//! `/queue <message>` keeps queuing a message; only `/queue drop N` and
+//! `/queue edit N` are commands, everything else lives under `/queued`.
 //! Positions are 1-based for people and converted here.
 
 use anyhow::{Result, bail};
@@ -54,11 +54,28 @@ pub(crate) fn parse(input: &str) -> Option<Result<QueueCommand>> {
     if input == "/queue" {
         return Some(Ok(QueueCommand::List));
     }
+    if let Some(rest) = input.strip_prefix("/queue ") {
+        return numbered_form(rest).map(Ok);
+    }
     let rest = input.strip_prefix("/queued")?;
     if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
         return None;
     }
     Some(parse_arguments(rest.trim()))
+}
+
+/// `/queue drop N` or `/queue edit N`; `None` means a message to queue.
+fn numbered_form(rest: &str) -> Option<QueueCommand> {
+    let mut words = rest.split_whitespace();
+    let (Some(verb), Some(number), None) = (words.next(), words.next(), words.next()) else {
+        return None;
+    };
+    let index = position(number).ok()?;
+    match verb {
+        "drop" => Some(QueueCommand::Drop(index)),
+        "edit" => Some(QueueCommand::Edit(index, None)),
+        _ => None,
+    }
 }
 
 fn parse_arguments(arguments: &str) -> Result<QueueCommand> {
@@ -174,7 +191,11 @@ fn list(queue: &SteeringQueue) -> Vec<String> {
 
 /// The message on one line: line breaks shown as `⏎`, cut to fit.
 pub(crate) fn preview(message: &str) -> String {
-    let flat = message.split('\n').collect::<Vec<_>>().join(" ⏎ ");
+    let flat = message
+        .split('\n')
+        .collect::<Vec<_>>()
+        .join(" ⏎ ")
+        .replace(char::is_control, " ");
     if flat.chars().count() <= PREVIEW_CHARS {
         return flat;
     }
@@ -214,6 +235,9 @@ mod tests {
         assert!(parse("fix the build").is_none());
         assert_eq!(parsed("/queue"), QueueCommand::List);
         assert_eq!(parsed(" /queued "), QueueCommand::List);
+        assert_eq!(parsed("/queue drop 2"), QueueCommand::Drop(1));
+        assert_eq!(parsed("/queue edit 1"), QueueCommand::Edit(0, None));
+        assert!(parse("/queue drop 0").is_none());
     }
 
     #[test]

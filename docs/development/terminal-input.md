@@ -40,6 +40,12 @@ pick a helper or background job and press Enter for its details, Esc to close.
   follow-ups sent earlier, and `Shift+Enter`, `Alt+Enter` or `Ctrl+J` for a
   new line (shown as `↵`). Pasted text, new lines included, goes into the
   follow-up instead of sending it.
+- `Ctrl+Enter` queues a follow-up. `Up` on an empty follow-up line edits the
+  last queued one; `Enter` saves it in place and `Esc` leaves it unchanged.
+- `/queue` during a running or paused turn opens the queue panel: `e` edit,
+  `d` or `Delete` remove, `Alt+Up`/`Alt+Down` reorder, `s` send now, `c`
+  clear all, `Esc` close. Inline mode prints a numbered list instead; use
+  `/queue edit N` and `/queue drop N`.
 - Pasting at the prompt inserts the text whole; a large paste becomes an
   attachment.
 - `Esc` twice within half a second on an empty composer opens `/rewind`

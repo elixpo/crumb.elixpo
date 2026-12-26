@@ -150,6 +150,7 @@ mod project_instructions;
 mod provider_discovery;
 mod provider_projection;
 mod queue_command;
+mod queue_panel;
 mod research;
 mod rewind;
 mod running;
@@ -7209,6 +7210,14 @@ enum PausedTurnAction {
     Cancel,
 }
 
+/// What a submitted line meant to the queue.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum QueueInput {
+    NotQueue,
+    Handled,
+    SendNow,
+}
+
 #[derive(Debug, Eq, PartialEq)]
 enum PausedSubmission {
     Resume,
@@ -7328,13 +7337,13 @@ impl SteeringInput {
     }
 
     /// Handles `/queue`, `/queued …` and the submission of a queued message
-    /// loaded for editing. Returns `false` for any other input.
+    /// loaded for editing.
     fn handle_queue_input(
         &mut self,
         input: &str,
         steering: &mut SteeringQueue,
         writer: &mut dyn Write,
-    ) -> Result<bool> {
+    ) -> Result<QueueInput> {
         if let Some(index) = self.editing.take() {
             if input.is_empty() {
                 self.clear_line(writer)?;
@@ -7343,7 +7352,7 @@ impl SteeringInput {
                     writer,
                     format_args!("Queued message {position} left as it was"),
                 )?;
-                return Ok(true);
+                return Ok(QueueInput::Handled);
             }
             if !input.starts_with('/') {
                 self.clear_line(writer)?;
@@ -7355,13 +7364,19 @@ impl SteeringInput {
                     Err(error) => self.note(writer, format_args!("Edit rejected · {error}"))?,
                 }
                 writer.flush()?;
-                return Ok(true);
+                return Ok(QueueInput::Handled);
             }
         }
         let Some(command) = queue_command::parse(input) else {
-            return Ok(false);
+            return Ok(QueueInput::NotQueue);
         };
         self.clear_line(writer)?;
+        if self.fullscreen
+            && !steering.is_empty()
+            && matches!(command, Ok(queue_command::QueueCommand::List))
+        {
+            return self.open_queue_panel(steering, writer);
+        }
         match command.and_then(|command| queue_command::apply(&command, steering)) {
             Ok(queue_command::QueueOutcome::Notices(lines)) => {
                 for line in lines {
@@ -7375,7 +7390,50 @@ impl SteeringInput {
         }
         writer.flush()?;
         self.redraw(writer)?;
-        Ok(true)
+        Ok(QueueInput::Handled)
+    }
+
+    fn open_queue_panel(
+        &mut self,
+        steering: &mut SteeringQueue,
+        writer: &mut dyn Write,
+    ) -> Result<QueueInput> {
+        let exit = queue_panel::run(steering, self.renderer, self.fullscreen)?;
+        // The panel drew over the composer.
+        sync_queue_stack(steering, self.renderer, &self.terminal)?;
+        self.terminal.redraw_after_resize(self.renderer)?;
+        match exit {
+            queue_panel::PanelExit::Closed => {}
+            queue_panel::PanelExit::Edit(index) => {
+                if let Some(text) = steering.get(index).map(str::to_owned) {
+                    self.load_for_edit(index, &text, writer)?;
+                }
+            }
+            queue_panel::PanelExit::SendNow => return Ok(QueueInput::SendNow),
+        }
+        writer.flush()?;
+        self.redraw(writer)?;
+        Ok(QueueInput::Handled)
+    }
+
+    /// Steers with the message the queue panel moved to the front.
+    fn send_now(
+        &mut self,
+        steering: &SteeringQueue,
+        task: &agent_runtime::AgentTurnTask,
+        writer: &mut dyn Write,
+    ) -> Result<SteeringInputAction> {
+        if let Some(message) = steering.get(0) {
+            self.render_transcript(message, writer)?;
+        }
+        // A finished turn runs it next anyway, and still prints its answer.
+        if !task.is_finished() {
+            self.interruption = TurnInterruption::Steered;
+            task.cancel();
+            self.note(writer, format_args!("Steering active turn"))?;
+        }
+        writer.flush()?;
+        Ok(SteeringInputAction::Continue)
     }
 
     /// Adds a status line to the turn: to the transcript in full screen, so
@@ -7453,7 +7511,7 @@ impl SteeringInput {
             }
             // Esc clears a follow-up being typed; with nothing typed it
             // interrupts the turn, like Ctrl+C.
-            TerminalKeyCode::Esc if self.line.is_empty() => {
+            TerminalKeyCode::Esc if self.line.is_empty() && self.editing.is_none() => {
                 return self.request_cancel(task, steering, writer);
             }
             TerminalKeyCode::Esc => {
@@ -7500,8 +7558,10 @@ impl SteeringInput {
         writer: &mut dyn Write,
     ) -> Result<SteeringInputAction> {
         let input = self.line.take().trim().to_owned();
-        if self.handle_queue_input(&input, steering, writer)? {
-            return Ok(SteeringInputAction::Continue);
+        match self.handle_queue_input(&input, steering, writer)? {
+            QueueInput::NotQueue => {}
+            QueueInput::Handled => return Ok(SteeringInputAction::Continue),
+            QueueInput::SendNow => return self.send_now(steering, task, writer),
         }
         if input.is_empty() {
             self.line.clear();
@@ -7707,7 +7767,7 @@ fn wait_for_paused_turn(
     terminal: &AgentTerminal,
 ) -> Result<PausedTurnAction> {
     record_turn_notice(
-        "Turn paused · /resume continue · Enter steer · Ctrl+Enter queue · /cancel stop",
+        "Turn paused · /resume continue · Enter steer · Ctrl+Enter queue · /queue manage · /cancel stop",
         renderer,
         writer,
         terminal,
@@ -7860,8 +7920,16 @@ impl SteeringInput {
         writer: &mut dyn Write,
     ) -> Result<Option<PausedTurnAction>> {
         let input = self.line.take().trim().to_owned();
-        if self.handle_queue_input(&input, steering, writer)? {
-            return Ok(None);
+        match self.handle_queue_input(&input, steering, writer)? {
+            QueueInput::NotQueue => {}
+            QueueInput::Handled => return Ok(None),
+            QueueInput::SendNow => {
+                let message = steering.pop();
+                if let Some(message) = &message {
+                    self.render_transcript(message, writer)?;
+                }
+                return Ok(message.map(PausedTurnAction::Steer));
+            }
         }
         if input.is_empty() {
             self.clear_line(writer)?;
@@ -8651,6 +8719,7 @@ const HELP_GROUPS: &[(&str, &[&str])] = &[
             "/style",
             "/pr-comments",
             "/add-dir",
+            "/queue",
             "/queued",
             "/cache",
             "/running",
@@ -9462,7 +9531,9 @@ fn show_reserved(
         "/peer inbox" => show_peer_inbox(cwd, runtime, writer)?,
         "/peer" | "/peer file" => show_peer_help(writer)?,
         "/cost" => show_provider_usage(cwd, runtime.as_ref(), writer)?,
-        command if queue_command::parse(command).is_some() => queue_command::show_idle(writer)?,
+        command if queue_command::parse(command).is_some() || command.starts_with("/queue ") => {
+            queue_command::show_idle(writer)?;
+        }
         _ => {
             writeln!(writer, "◇ {command}")?;
             writeln!(writer, "  Reserved by Crumb; not available in this build.")?;
@@ -17068,7 +17139,7 @@ fn queue_stack_lines(renderer: Renderer) -> Vec<String> {
         })
         .collect::<Vec<_>>();
     if stack.len() > shown {
-        let more = format!("+{} more · /queued lists them all", stack.len() - shown);
+        let more = format!("+{} more · /queue lists them all", stack.len() - shown);
         lines.push(renderer.queued_follow_up_row(&more, width));
     }
     lines

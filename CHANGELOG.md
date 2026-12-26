@@ -6,6 +6,8 @@ release, behavior and interfaces may change without compatibility guarantees.
 ## Unreleased
 
 - Ctrl+B moves your running turn to the background.
+- `/queue` opens a panel to edit, delete, reorder, clear or send queued
+  follow-ups; `/queue edit N` and `/queue drop N` work inline (#518).
 - New `session_start` and `user_prompt_submit` hooks; the latter can block a
   prompt (#484).
 - The VS Code extension is published as `elixpo.crumb-agent`.
