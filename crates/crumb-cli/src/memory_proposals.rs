@@ -821,7 +821,7 @@ mod tests {
         assert!(!call("Tests run with cargo nextest").is_error);
         assert!(call(&format!("The token is {TOKEN}")).is_error);
         let scope = EntryScope::Project(project());
-        assert!(store.list(&scope).expect("list").entries.is_empty());
+        assert_eq!(store.list(&scope).expect("list").entries.len(), 0);
         assert_eq!(store.proposals(&scope).expect("proposals").entries.len(), 1);
     }
 
@@ -854,7 +854,7 @@ mod tests {
             .expect("call");
         assert!(!output.is_error, "{}", output.text);
         let scope = EntryScope::Project(project());
-        assert!(store.list(&scope).expect("list").entries.is_empty());
+        assert_eq!(store.list(&scope).expect("list").entries.len(), 0);
         let pending = store.proposals(&scope).expect("proposals").entries;
         assert!(pending[0].provenance.tainted);
     }

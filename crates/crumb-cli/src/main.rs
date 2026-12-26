@@ -729,7 +729,7 @@ struct ExecRequest {
 enum ExecCommand {
     /// Print the usage text without starting a turn.
     Help,
-    Run(ExecRequest),
+    Run(Box<ExecRequest>),
 }
 
 fn parse_exec_request(arguments: &[OsString]) -> Result<Option<ExecCommand>> {
@@ -794,7 +794,7 @@ fn parse_exec_request(arguments: &[OsString]) -> Result<Option<ExecCommand>> {
         bail!(EXEC_USAGE);
     }
     exec.hosting.validate(exec.output)?;
-    Ok(Some(ExecCommand::Run(exec)))
+    Ok(Some(ExecCommand::Run(Box::new(exec))))
 }
 
 /// Whether a `crumb exec` option takes a value.
@@ -1875,6 +1875,8 @@ fn launch_due_jobs(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
     Ok(())
 }
 
+// `StdinLock` is not `Send`, and the server reads on its own thread.
+#[allow(clippy::bufreader_stdin)]
 fn serve_mcp() -> Result<()> {
     let workspace = current_process_dir()?;
     let mut config = read_agent_config(&workspace)?;
@@ -18450,7 +18452,7 @@ mod tests {
     #[test]
     fn exec_arguments_print_usage_for_help_before_the_request() {
         let request = |text: &str| {
-            Some(ExecCommand::Run(ExecRequest {
+            Some(ExecCommand::Run(Box::new(ExecRequest {
                 output: ExecOutput::Text,
                 resume: None,
                 model: None,
@@ -18459,7 +18461,7 @@ mod tests {
                 max_steps: None,
                 hosting: crate::exec_hosted::ExecHosting::default(),
                 request: text.to_owned(),
-            }))
+            })))
         };
         for help in ["--help", "-h"] {
             assert_eq!(
@@ -18490,7 +18492,7 @@ mod tests {
     fn exec_arguments_support_plain_json_and_flag_like_requests() {
         fn parse(arguments: &[&str]) -> anyhow::Result<Option<ExecRequest>> {
             Ok(match parse_command(arguments)? {
-                Some(ExecCommand::Run(request)) => Some(request),
+                Some(ExecCommand::Run(request)) => Some(*request),
                 Some(ExecCommand::Help) => panic!("{arguments:?} unexpectedly asked for help"),
                 None => None,
             })
