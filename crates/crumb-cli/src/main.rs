@@ -2137,15 +2137,8 @@ fn sandbox_launcher(config: &AgentConfig) -> Option<PathBuf> {
 /// terminal agents. `CRUMB_INLINE` (any value) or `CRUMB_FULLSCREEN` set to
 /// `0`, `off`, `false` or `no` keeps it inline in the terminal's scrollback.
 fn fullscreen_requested(env: &dyn Fn(&str) -> Option<String>) -> bool {
-    let off = |value: Option<String>| {
-        value.is_some_and(|value| {
-            matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "0" | "off" | "false" | "no"
-            )
-        })
-    };
-    env("CRUMB_INLINE").is_none() && !off(env("CRUMB_FULLSCREEN"))
+    env("CRUMB_INLINE").is_none()
+        && crumb_ui::env_flag_enabled(env("CRUMB_FULLSCREEN").as_deref(), true)
 }
 
 /// The session's renderer, and whether it uses the alternate screen. Screen

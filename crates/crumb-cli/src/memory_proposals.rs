@@ -487,12 +487,7 @@ impl CompactionMemory {
 }
 
 fn distill_disabled_by_env() -> bool {
-    std::env::var("CRUMB_MEMORY_DISTILL").is_ok_and(|value| {
-        matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "0" | "off" | "false" | "no"
-        )
-    })
+    !crumb_ui::env_flag_enabled(std::env::var("CRUMB_MEMORY_DISTILL").ok().as_deref(), true)
 }
 
 /// Active entries and proposals visible to `project`: global and its own.

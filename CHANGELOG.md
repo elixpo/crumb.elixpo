@@ -24,6 +24,9 @@ release, behavior and interfaces may change without compatibility guarantees.
 - Subagents get 24 model rounds, 48 tool calls and 256 KiB of tool output
   instead of 4, 8 and 16 KiB. Set `limits.max_subagent_steps` and
   `limits.max_subagent_tool_calls` to change them.
+- Every on/off `CRUMB_*` variable is read the same way: `0`, `off`, `false`
+  and `no` mean off, in any case. `CRUMB_PLAIN`, `CRUMB_SCREEN_READER` and
+  `CRUMB_REDUCED_MOTION` no longer treat `off` or `OFF` as on (#417).
 
 ## 2.5.0 - 2026-12-25
 

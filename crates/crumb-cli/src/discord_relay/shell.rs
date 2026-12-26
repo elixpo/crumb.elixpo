@@ -159,12 +159,7 @@ pub(crate) fn start_user_role(place: &'static str, interactive: bool) {
 }
 
 fn disabled_by_environment() -> bool {
-    std::env::var("CRUMB_DISCORD").is_ok_and(|value| {
-        matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "0" | "off" | "false" | "no"
-        )
-    })
+    !crumb_ui::env_flag_enabled(std::env::var("CRUMB_DISCORD").ok().as_deref(), true)
 }
 
 fn run_user_role(place: &'static str, interactive: bool) {
