@@ -363,16 +363,10 @@ fn the_owners_dm_is_answered_without_a_draft() {
     harness
         .service
         .complete_turn(&job, &mut FakeRunner::default());
-    assert!(
-        harness
-            .service
-            .store()
-            .pending(START)
-            .expect("pending")
-            .is_empty()
-    );
+    let pending = harness.service.store().pending(START).expect("pending");
+    assert_eq!(pending.len(), 0);
     let calls = harness.channel.calls();
-    assert!(!calls.is_empty());
+    assert_ne!(calls, [] as [Call; 0]);
     assert!(!calls.iter().any(|call| matches!(call, Call::Dm(..))));
 }
 
