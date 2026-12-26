@@ -5,6 +5,9 @@ release, behavior and interfaces may change without compatibility guarantees.
 
 ## Unreleased
 
+- You can link your Discord account to Crumb on the website, and a new relay
+  Worker routes mentions of a self-hosted bot to your own Crumb. The relay is
+  deployed separately.
 - Sessions now keep the tokens each provider and model reported for the main
   agent's turns, and the session details show the totals.
 - Helper agents now get the same approved memory as the turn that starts them.
