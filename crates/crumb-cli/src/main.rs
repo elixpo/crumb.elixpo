@@ -12604,6 +12604,13 @@ fn show_session_details(root: &Path, id: &str, writer: &mut dyn Write) -> Result
     )?;
     writeln!(writer, "  started    {} ms", summary.started_at_ms)?;
     writeln!(writer, "  last event {} ms", summary.last_event_at_ms)?;
+    for ((provider, model), usage) in crumb_agent::usage::session_usage(root, id)? {
+        writeln!(
+            writer,
+            "  tokens     {provider}/{model}: {} in ({} cached), {} out, {} turns",
+            usage.input_tokens, usage.cached_input_tokens, usage.output_tokens, usage.turns
+        )?;
+    }
     Ok(())
 }
 

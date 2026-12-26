@@ -19,6 +19,7 @@ pub mod steering;
 pub mod tasks;
 pub mod tools;
 pub mod unattended;
+pub mod usage;
 
 pub use approvals::{ApprovalInbox, InteractiveApprovalBroker, PendingApproval, approval_channel};
 pub use backend::{BackendDiscovery, CodingBackend};

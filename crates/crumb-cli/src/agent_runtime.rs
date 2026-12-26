@@ -2566,6 +2566,17 @@ impl AgentRuntime {
         LastRequest::note_memory(&mut self.last_request, memory_bytes);
         self.retain_loaded_skill_receipts();
         self.record_recalled_memory(memory.turn.as_deref());
+        if let (Ok(run), Some(session)) = (result.as_ref(), self.session.as_ref())
+            && run.input_tokens.saturating_add(run.output_tokens) > 0
+        {
+            // Accounting must not fail a finished turn.
+            let _ = crumb_agent::usage::record_usage(
+                &session_root(&workspace),
+                session.id().as_str(),
+                (&route.provider, &route.model),
+                (run.input_tokens, run.cached_input_tokens, run.output_tokens),
+            );
+        }
         let status = turn_status(&result, cancellation);
         let compacted = self.record_token_estimate(
             &prepared_request,

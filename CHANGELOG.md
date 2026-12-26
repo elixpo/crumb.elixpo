@@ -5,6 +5,8 @@ release, behavior and interfaces may change without compatibility guarantees.
 
 ## Unreleased
 
+- Sessions now keep the tokens each provider and model reported for the main
+  agent's turns, and the session details show the totals.
 - Helper agents now get the same approved memory as the turn that starts them.
 - Each session keeps its own models. `/model use`, `/pack use`, `/pack set`
   and `/effort use` change only the current session, resuming a session
