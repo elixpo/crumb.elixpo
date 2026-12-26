@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+
 import io
 import json
 import subprocess
@@ -243,6 +245,35 @@ class GradeTests(unittest.TestCase):
             ["used 101 tokens, budget 100", "finished with length"],
         )
 
+class ListTests(unittest.TestCase):
+    def run_list(self, d: str) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = eval_run.list_scenarios(Path(d))
+        return code, out.getvalue(), err.getvalue()
 
-if __name__ == "__main__":
-    unittest.main()
+    def test_valid_scenario_is_listed(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "good.json").write_text(
+                '{"prompt": "do it", "files": {"a.txt": "x"}, "file_contains": {"a.txt": "x"}}',
+                encoding="utf-8",
+            )
+            code, out, _ = self.run_list(d)
+        self.assertEqual((code, "good" in out, "file_contains" in out), (0, True, True))
+
+    def test_malformed_scenarios_fail_with_clear_messages(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            folder = Path(d)
+            (folder / "good.json").write_text(
+                '{"prompt": "do it", "files": {"a.txt": "x"}, "file_contains": {"a.txt": "x"}}',
+                encoding="utf-8",
+            )
+            (folder / "no_prompt.json").write_text('{"files": {"a": "x"}, "files_absent": ["b"]}', encoding="utf-8")
+            (folder / "no_checks.json").write_text('{"prompt": "p", "files": {"a": "x"}}', encoding="utf-8")
+            (folder / "bad_json.json").write_text("{ not json", encoding="utf-8")
+            code, out, err = self.run_list(d)
+        self.assertEqual(code, 1)
+        self.assertIn("no_prompt.json: missing or empty 'prompt'", err)
+        self.assertIn("no_checks.json: needs at least one outcome check", err)
+        self.assertIn("bad_json.json: cannot parse", err)
+        self.assertIn("good", out)
