@@ -151,6 +151,7 @@ mod provider_discovery;
 mod provider_projection;
 mod queue_command;
 mod queue_panel;
+mod reasoning;
 mod research;
 mod rewind;
 mod running;
@@ -216,6 +217,7 @@ fn main() -> Result<()> {
         return sandbox_exec(std::env::args_os().skip(2).collect());
     }
     theme_command::load();
+    reasoning::load();
     let mut resume_session = resume_session_argument()?;
     if resume_session.is_none() {
         resume_session = session_teleport::from_command_line()?;
@@ -2379,6 +2381,7 @@ fn is_standalone_command(command: &str) -> bool {
         || is_command(command, "/vim")
         || is_command(command, "/style")
         || is_command(command, "/theme")
+        || is_command(command, "/reasoning")
         || copy_command::parse(command).is_some()
         || export_command::parse(command).is_some()
         || pr_comments::matches(command)
@@ -2392,6 +2395,8 @@ fn run_standalone_command(command: &str, context: &mut InputContext<'_>) -> Resu
         vim_mode::run_command(command, context.writer)
     } else if is_command(command, "/style") {
         output_styles::run_command(command, context.cwd, context.writer)
+    } else if is_command(command, "/reasoning") {
+        reasoning::run_command(command, context.writer)
     } else if is_command(command, "/theme") {
         theme_command::run_command(command, context.renderer.has_color(), context.writer)
     } else if export_command::parse(command).is_some() {
@@ -5508,6 +5513,8 @@ struct HarnessRenderState {
     /// The diff of the edit whose tool output just arrived; its
     /// `FileChanged` line shows it as a collapsible block.
     pending_edit_diff: Option<Vec<String>>,
+    /// The current step's reasoning, when `/reasoning` is on.
+    reasoning: reasoning::Reasoning,
 }
 
 fn promote_agent_turn(
@@ -6044,6 +6051,13 @@ fn render_observed_activity(
     live_context_tokens: &mut u64,
 ) -> Result<()> {
     record_agent_activity(event);
+    match event {
+        HarnessActivity::ReasoningDelta { text } if reasoning::enabled() => {
+            render_state.reasoning.push(text);
+        }
+        HarnessActivity::ReasoningDelta { .. } | HarnessActivity::Usage { .. } => {}
+        _ => flush_reasoning(render_state, input, activity, renderer, writer, terminal)?,
+    }
     // Streamed text only updates the transcript model; the observer repaints
     // once per batch so a fast stream cannot starve input handling.
     if terminal.fullscreen
@@ -6196,9 +6210,42 @@ fn finish_live_transcript(
     terminal: &AgentTerminal,
 ) -> Result<()> {
     let renderer = input.renderer;
+    flush_reasoning(state, input, activity, renderer, writer, terminal)?;
     flush_live_transcript(state, input, activity, renderer, writer, terminal, true)?;
     if let Ok(mut transcript) = terminal.transcript.lock() {
         transcript.close_live_block();
+    }
+    Ok(())
+}
+
+/// Adds the finished step's reasoning: a collapsed block in full screen, an
+/// indented section inline.
+fn flush_reasoning(
+    state: &mut HarnessRenderState,
+    input: &mut SteeringInput,
+    activity: &mut Option<crumb_ui::ActivityIndicator>,
+    renderer: Renderer,
+    writer: &mut dyn Write,
+    terminal: &AgentTerminal,
+) -> Result<()> {
+    let Some(block) = state.reasoning.take(renderer) else {
+        return Ok(());
+    };
+    if terminal.fullscreen {
+        terminal
+            .transcript
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .append_tool_output(block.collapsed, block.expanded, block.body);
+        state.transcript_dirty = true;
+    } else {
+        input.clear_line(writer)?;
+        finish_activity_line(activity, writer)?;
+        turn_line!(writer, "{}", block.expanded)?;
+        for line in &block.body {
+            turn_line!(writer, "{line}")?;
+        }
+        writer.flush()?;
     }
     Ok(())
 }
@@ -8690,6 +8737,7 @@ const HELP_GROUPS: &[(&str, &[&str])] = &[
             "/shell",
             "/vim",
             "/theme",
+            "/reasoning",
             "/terminal-setup",
             "/exit",
         ],

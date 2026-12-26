@@ -180,6 +180,14 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         description: "make Shift+Enter insert a new line in VS Code's terminal",
     },
     SlashCommand {
+        usage: "/reasoning",
+        description: "show whether model reasoning is kept in the transcript",
+    },
+    SlashCommand {
+        usage: "/reasoning ",
+        description: "on or off: keep each step's reasoning as a collapsed block",
+    },
+    SlashCommand {
         usage: "/theme",
         description: "list colour themes with a preview",
     },

@@ -37,7 +37,7 @@ PR.
 | Notebook editing | ✅ | ✅ | ✅ (runtime) | `notebook_edit` |
 | Plan mode | ✅ | ✅ | ✅ | Shift+Tab cycles modes |
 | Reasoning effort | ✅ | ✅ | ✅ | `/effort` |
-| Show model reasoning | ✅ | ❌ | ✅ | terminal: #485 |
+| Show model reasoning | ✅ | ✅ | ✅ | `/reasoning on` |
 | Steer or queue follow-ups during a turn | 🟡 | ➕ | ❌ | `/queue` panel: edit, drop, reorder, send now (#518) |
 | Tool-output token filtering | ❌ | ➕ | ➕ | RTK optimiser, `load_tools` deferral |
 | Decision support | ❌ | ➕ | ❌ | JEV (`jev_decide`) |

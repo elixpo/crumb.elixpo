@@ -69,6 +69,15 @@ works in insert mode. Normal mode keeps the ones that do not type text, such
 as `Tab`, `Ctrl+G`, `Ctrl+O` and transcript scrolling, and leaves the rest of the keys
 to Vim's own commands.
 
+## Model reasoning
+
+`/reasoning on` keeps each step's reasoning in the transcript, and `/reasoning
+off` (the default) only shows the activity label. In full screen it is a dim
+`▶ Reasoning · N lines` block that expands like tool output, by click or the
+tool-output shortcut; inline and plain output print an indented section. The
+reasoning is sanitized like other output and is never logged, saved or sent
+back to the model. The on/off choice is saved in `~/.crumb/settings.json`.
+
 ## Themes
 
 `/theme` lists the colour palettes with a preview and `/theme <name>` switches

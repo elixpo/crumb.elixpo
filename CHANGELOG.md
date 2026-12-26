@@ -5,6 +5,8 @@ release, behavior and interfaces may change without compatibility guarantees.
 
 ## Unreleased
 
+- `/reasoning on` keeps each step's model reasoning as a collapsed block in the
+  transcript; off by default and never saved (#485).
 - `/theme` switches between the default, dim, high-contrast and colour-blind
   palettes; `CRUMB_THEME` overrides the saved choice (#482).
 - Ctrl+B moves your running turn to the background.
