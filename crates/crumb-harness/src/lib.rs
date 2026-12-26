@@ -31,7 +31,7 @@ pub use custom_agents::{
 };
 pub use parallel::{
     ParallelAgentConfig, ParallelAgentLimits, WriteToolFactory, parse_team_progress,
-    register_parallel_agent_tool, team_progress_label,
+    register_parallel_agent_tool, register_parallel_agent_tool_with_context, team_progress_label,
 };
 pub use team::{HelperState, HelperStatus, TeamRegistry};
 pub use tool_report::ToolSource;

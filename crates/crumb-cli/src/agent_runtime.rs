@@ -23,7 +23,7 @@ use crumb_agent::{
 use crumb_harness::{
     ContextBudget, Conversation, EventSink, HarnessEvent, HarnessLimits, HarnessTurn,
     NativeHarness, ParallelAgentConfig, ParallelAgentLimits, SelectedSkill,
-    register_parallel_agent_tool,
+    register_parallel_agent_tool_with_context,
 };
 use crumb_harness_cli::{CodingCliLaunch, run_text as run_coding_cli_text};
 use crumb_harness_dsh::{
@@ -154,16 +154,24 @@ fn with_turn_checks(
 }
 
 /// Builds a write helper's tools rooted at its own worktree. Helpers get the
-/// workspace tools but no peer (A2A) runtime.
-fn helper_tool_factory(config: &AgentConfig) -> crumb_harness::WriteToolFactory {
+/// workspace tools but no peer (A2A) runtime, and can read the same approved
+/// memory as the parent turn.
+fn helper_tool_factory(
+    config: &AgentConfig,
+    memory: Option<Arc<TurnMemory>>,
+) -> crumb_harness::WriteToolFactory {
     let config = config.clone();
     Arc::new(move |root: &Path| {
-        crate::workspace_read_host(
+        let mut host = crate::workspace_read_host(
             root,
             &config,
             crate::configured_pollinations_runtime_key(&config),
             None,
-        )
+        )?;
+        if let Some(memory) = &memory {
+            crate::memory_recall::register_recall_memory_tool(&mut host, Arc::clone(memory))?;
+        }
+        Ok(host)
     })
 }
 
@@ -671,6 +679,8 @@ pub struct AgentRuntime {
     session: Option<AgentSession>,
     /// The model combination of the session in this workspace.
     session_models: Option<(PathBuf, SessionModels)>,
+    /// The current turn's approved memory, for the helpers it spawns.
+    helper_memory: (Option<String>, Option<Arc<TurnMemory>>),
     supervisor: Option<HarnessSupervisor>,
     supervisor_limits: Option<SupervisorLimits>,
     native_conversation: Option<Conversation>,
@@ -1184,6 +1194,7 @@ impl AgentRuntime {
             active_cancellation,
             session: None,
             session_models: None,
+            helper_memory: (None, None),
             supervisor: None,
             supervisor_limits: None,
             native_conversation: None,
@@ -2513,6 +2524,7 @@ impl AgentRuntime {
             &mut on_activity,
         )?;
         let memory_bytes = memory.context.as_ref().map_or(0, String::len);
+        self.helper_memory = (memory.context.clone(), memory.turn.clone());
         let skill_context =
             self.load_skill_context_for_turn(config, &workspace, request, &mut tools)?;
         let prepared_request = attach_skill_context(&memory.request, &skill_context.instructions);
@@ -3047,6 +3059,7 @@ impl AgentRuntime {
         let provider = native_route_provider(config, route, provider_config)?;
         let max_output_tokens = configured_max_output_tokens(config, route);
         let team_limits = ParallelAgentLimits::default();
+        let (helper_context, helper_recall) = std::mem::take(&mut self.helper_memory);
         let child_output_tokens = max_output_tokens.map(|tokens| {
             tokens.div_ceil(u32::try_from(team_limits.max_agents.get()).unwrap_or(u32::MAX))
         });
@@ -3059,7 +3072,7 @@ impl AgentRuntime {
         crumb_agent::register_update_tasks_tool(&mut tools, tasks.clone())?;
         let harness_limits = native_harness_limits(config)?;
         let project_instructions = crate::project_instructions::load(&workspace);
-        register_parallel_agent_tool(
+        register_parallel_agent_tool_with_context(
             &mut tools,
             Arc::clone(&provider),
             ParallelAgentConfig {
@@ -3072,10 +3085,11 @@ impl AgentRuntime {
                 approvals: Some(Arc::clone(&approvals)),
                 registry: Some(self.team.clone()),
                 project_instructions: project_instructions.clone(),
-                write_tools_for: Some(helper_tool_factory(config)),
+                write_tools_for: Some(helper_tool_factory(config, helper_recall)),
                 custom_agents: crate::custom_agents::load(&workspace),
                 hooks: crate::hooks::tool_hooks(config, &workspace),
             },
+            helper_context.into_iter().collect(),
         )?;
         self.restrict_tools(&mut tools);
         let harness = with_turn_checks(
@@ -4987,6 +5001,7 @@ mod tests {
             active_cancellation: std::sync::Arc::new(std::sync::Mutex::new(None)),
             session: None,
             session_models: None,
+            helper_memory: (None, None),
             supervisor: None,
             supervisor_limits: None,
             native_conversation: None,
