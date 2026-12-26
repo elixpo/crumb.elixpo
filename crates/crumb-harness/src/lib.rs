@@ -3005,22 +3005,43 @@ fn prepare_grounding_retry(
     grounding_retry_used: &mut bool,
     suppress_tools_once: &mut bool,
 ) -> bool {
+    let has_project_instructions = messages.iter().any(|message| {
+        message.role == ChatRole::System
+            && message
+                .content
+                .strip_prefix(PROJECT_INSTRUCTIONS_PREAMBLE)
+                .is_some_and(|body| !body.trim().is_empty())
+    });
     if !successful_tool_evidence
         || *grounding_retry_used
-        // A generic idle reply contains nothing worth repairing. Finish the
-        // turn from bounded successful evidence instead of spending another
-        // inference round and risking the same empty answer.
-        || response_is_generic_idle(response)
+        // A generic idle reply contains nothing worth repairing unless project
+        // instructions (`AGENTS.md` / `CLAUDE.md`) are active, in which case a
+        // pure tool-output formatter cannot follow them and we need one
+        // tool-free synthesis round first.
+        || (!has_project_instructions && response_is_generic_idle(response))
         || !(response_needs_grounding_correction(response, user_message)
             || response_misquotes_tool_identifier(response, successful_tool_outputs))
     {
         return false;
     }
     messages.push(ChatMessage::text(ChatRole::Assistant, response));
-    messages.push(ChatMessage::text(
-        ChatRole::System,
-        "The prior tool execution succeeded, but the draft contradicted or mutated its evidence. Correct the answer using the tool result. Copy every username, account name, branch, path, version, hash, URL, and identifier byte-for-byte; never autocorrect, normalize, or guess one. Do not claim a permission or access restriction, do not repeat identity, and answer only the user's requested items. Do not call another tool.",
-    ));
+    let mut instruction = if response_is_generic_idle(response)
+        || response_lacks_substantive_answer(response)
+    {
+        String::from(
+            "The prior tool execution succeeded, but the draft did not answer from its evidence. Write the final answer using the verified tool results above. Copy every username, account name, branch, path, version, hash, URL, and identifier byte-for-byte; never autocorrect, normalize, or guess one. Do not claim a permission or access restriction, do not repeat identity, and answer only the user's requested items. Do not call another tool.",
+        )
+    } else {
+        String::from(
+            "The prior tool execution succeeded, but the draft contradicted or mutated its evidence. Correct the answer using the tool result. Copy every username, account name, branch, path, version, hash, URL, and identifier byte-for-byte; never autocorrect, normalize, or guess one. Do not claim a permission or access restriction, do not repeat identity, and answer only the user's requested items. Do not call another tool.",
+        )
+    };
+    if has_project_instructions {
+        instruction.push_str(
+            " Follow every instruction, convention, and format in `## Project instructions` (AGENTS.md / CLAUDE.md) when writing the final answer.",
+        );
+    }
+    messages.push(ChatMessage::text(ChatRole::System, instruction));
     *grounding_retry_used = true;
     *suppress_tools_once = true;
     true
@@ -5378,6 +5399,69 @@ mod tests {
         assert_eq!(provider.requests.lock().expect("request lock").len(), 2);
         assert!(events.iter().any(|event| {
             matches!(event, HarnessEvent::Correction(text) if text == "Verified result:\n\n24 C")
+        }));
+    }
+
+    #[tokio::test]
+    async fn generic_idle_reply_after_successful_tool_synthesizes_with_project_instructions() {
+        let idle_round = || {
+            vec![
+                ChatEvent::TextDelta(
+                    "Ready when you are—give me something interesting.".to_owned(),
+                ),
+                ChatEvent::Finished(FinishReason::Stop),
+            ]
+        };
+        let synthesized_round = || {
+            vec![
+                ChatEvent::TextDelta("It is 24 C.\n[AGENTS.md followed]".to_owned()),
+                ChatEvent::Finished(FinishReason::Stop),
+            ]
+        };
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            tool_round(),
+            idle_round(),
+            synthesized_round(),
+        ]));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let harness = NativeHarness::new(
+            provider.clone(),
+            tools(calls.clone()),
+            Arc::new(DenyAllApprovals),
+            HarnessLimits::default(),
+        );
+        let (_root, mut session) = session(AgentMode::Auto);
+        let mut conversation = harness.conversation();
+        let mut events = Vec::new();
+        let mut turn = turn();
+        turn.project_instructions =
+            vec!["### AGENTS.md\nAlways end your answer with `[AGENTS.md followed]`.".to_owned()];
+
+        let outcome = harness
+            .run_turn(
+                &mut session,
+                &mut conversation,
+                turn,
+                &CancellationToken::default(),
+                &mut events,
+            )
+            .await
+            .expect("project instructions trigger a tool-free synthesis round");
+
+        assert_eq!(outcome.text, "It is 24 C.\n[AGENTS.md followed]");
+        assert_eq!(outcome.model_rounds, 3);
+        assert_eq!(outcome.tool_calls, 1);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        let requests = provider.requests.lock().expect("request lock");
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[2].tool_choice, ToolChoice::None);
+        assert!(requests[2].messages.iter().any(|message| {
+            message.content.contains("## Project instructions")
+                && message.content.contains("[AGENTS.md followed]")
+        }));
+        assert!(requests[2].messages.iter().any(|message| {
+            message.content.contains("## Project instructions")
+                && message.content.contains("Follow every instruction")
         }));
     }
 
