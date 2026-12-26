@@ -33,11 +33,11 @@ repository.
    The workflow skips a registry whose secret is missing, so it is safe to
    add them one at a time.
 3. **Tag the first release.** Make sure `editors/vscode/package.json` says
-   `"version": "0.1.0"` and `editors/vscode/CHANGELOG.md` has its entry, then:
+   `"version": "2.6.0"` and `editors/vscode/CHANGELOG.md` has its entry, then:
 
    ```sh
-   git tag -s vscode-v0.1.0 -m "Crumb for VS Code 0.1.0"
-   git push origin vscode-v0.1.0
+   git tag -s vscode-v2.6.0 -m "Crumb for VS Code 2.6.0"
+   git push origin vscode-v2.6.0
    ```
 
 ## What the workflow does
@@ -59,20 +59,17 @@ publishing anything.
 
 ## Minimum Crumb version
 
-The extension runs `crumb acp`. It needs **Crumb 1.4.1 or later**: 1.4.0
-added `crumb acp`, and 1.4.1 added the terminal sign-in that
-**Crumb: Sign In** relies on. The README and each CHANGELOG entry state the
-minimum.
+The extension runs `crumb acp`. It needs **Crumb 2.6.0 or later**, the
+release it was built and tested for. The README and each CHANGELOG entry state
+the minimum.
 
 ## Versioning
 
-- The extension has its own semantic version, independent of the Crumb CLI,
-  because the registries need a new version for every upload and most CLI
-  releases do not touch the extension.
-- Bump the **minor** version when the extension starts to rely on a newer
-  Crumb feature, and raise the minimum Crumb version in the README and the
-  CHANGELOG entry in the same change.
-- Bump the **patch** version for fixes that need no new Crumb.
+- The major and minor version match the Crumb release the extension is built
+  for. Raise the minimum Crumb version in the README and the CHANGELOG entry
+  in the same change.
+- The **patch** number is the extension's own, for fixes between Crumb
+  releases.
 - Release the extension after the Crumb release it depends on is out, so the
   minimum version it names can be installed.
 - The Marketplace rejects a version it has already seen. If a publish fails

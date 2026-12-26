@@ -1,11 +1,12 @@
 # Changelog
 
-All notable changes to the Crumb extension for VS Code. The extension has its
-own version number; each entry states the minimum Crumb version it needs.
+All notable changes to the Crumb extension for VS Code. Its major and minor
+version match the Crumb release it is built for; each entry states the minimum
+Crumb version it needs.
 
-## 0.1.0 - Unreleased
+## 2.6.0 - 2026-12-26
 
-First release. Needs Crumb 1.4.1 or later.
+First release. Needs Crumb 2.6.0 or later.
 
 - Chat with Crumb's agent from a view in the activity bar. The extension
   starts `crumb acp` and talks to it over the Agent Client Protocol.
