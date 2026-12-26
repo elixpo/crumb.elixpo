@@ -5,7 +5,7 @@
 //! user's own action in the editor; no model tool reaches these methods.
 //!
 //! - `_crumb/memory/list {sessionId}` → `{proposals, entries}`;
-//! - `_crumb/memory/accept {sessionId, id, confirmed?}` → `{}`;
+//! - `_crumb/memory/accept {sessionId, id, confirmed?}` → `{id}` of the new entry;
 //! - `_crumb/memory/edit {sessionId, id, summary}` → `{}`, a proposal only;
 //! - `_crumb/memory/reject {sessionId, id}` → `{}`;
 //! - `_crumb/memory/forget {sessionId, id}` → `{}`.
@@ -44,8 +44,8 @@ pub(crate) fn request(
                     "this rule needs a second confirmation".to_owned(),
                 ));
             }
-            store.accept(&id).map_err(failed)?;
-            Ok(json!({}))
+            let entry = store.accept(&id).map_err(failed)?;
+            Ok(json!({"id": entry.id}))
         }
         Some("edit") => {
             let id = text_param(params, "id")?;
@@ -145,10 +145,11 @@ mod tests {
         let call = |method: &str| request(&store, &project("one"), method, &params);
         let listed = call("_crumb/memory/list").expect("list");
         assert_eq!(listed["proposals"][0]["id"], id.as_str());
-        call("_crumb/memory/accept").expect("accept");
+        let accepted = call("_crumb/memory/accept").expect("accept");
         let listed = call("_crumb/memory/list").expect("list");
-        assert_eq!(listed["entries"].as_array().map(Vec::len), Some(1));
-        call("_crumb/memory/forget").expect("forget");
+        assert_eq!(listed["entries"][0]["id"], accepted["id"]);
+        let entry = json!({"id": accepted["id"]});
+        request(&store, &project("one"), "_crumb/memory/forget", &entry).expect("forget");
         let listed = call("_crumb/memory/list").expect("list");
         assert_eq!(listed["entries"].as_array().map(Vec::len), Some(0));
     }
