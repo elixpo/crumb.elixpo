@@ -63,6 +63,21 @@ the Crumb bin directory from the user PATH if it is no longer needed. User data
 under `.crumb` and the OS credential store is deliberately not deleted with the
 binary.
 
+## Upgrade, rollback and configuration
+
+Upgrade with the channel you installed from: run the install script again, or
+use `brew upgrade`, `scoop update`, `winget upgrade` or `apt upgrade`. Crumb
+does not update itself.
+
+Roll back script installs by setting `CRUMB_VERSION` to the earlier tag. An
+older release rejects a `.crumb/agent.json` that has keys added later, so keep a
+copy of the file before upgrading. With a rejected file, the shell warns and
+keeps running ordinary commands.
+
+A newer 2.x release reads the configuration written by an older 2.x release. A
+change that cannot do so waits for a new major version and ships with migration
+steps.
+
 ## Publishing
 
 Publishing is manual. Dispatch `Publish Release` from `main` with `publish`
@@ -98,22 +113,13 @@ matching archive; neither archive is advertised as universal.
 
 A maintainer may publish only after all of the following are true:
 
-- terminal parity tests cover foreground interruption, resize, alternate
-  screens, prompts, pagers, background output, and persistent shell state;
-- Windows Authenticode and Apple Developer ID/notarization credentials are
-  configured in protected environments before a stable platform-native signed
-  release is advertised;
-- clean install, upgrade, rollback, uninstall, PATH, and launcher tests pass on
-  every supported platform;
-- the security review and migration/rollback policy are approved;
-- signed updater metadata and its revocation procedure are tested;
 - CI (`ci.yml`) passed on the release commit, which the workflow enforces;
-  and
+- the `Install tests` workflow passed against the previous release; and
 - a maintainer explicitly approves the protected publish job.
 
-Until native platform credentials and install/upgrade/rollback checks are
-approved, releases remain clearly marked as prereleases. The website must not
-present staging bundles as supported downloads.
+Run `Install tests` again after publishing. The binaries carry no Apple or
+Windows platform signature; users verify them with the checksums and Sigstore
+bundles. The website must not present staging bundles as supported downloads.
 
 ## Verification
 

@@ -1,7 +1,22 @@
 # Support
 
-Crumb is active, pre-release open-source software. It does not currently carry
-an uptime, compatibility, response-time, or long-term-support guarantee.
+Crumb is active open-source software. It carries no uptime, response-time, or
+long-term-support guarantee. Only the latest release receives fixes.
+
+## Compatibility
+
+From 2.9.0, a 2.x release does not remove or change the meaning of:
+
+- documented `crumb` commands and flags;
+- documented keys in `.crumb/agent.json`;
+- the `crumb exec` JSON and stream JSON fields;
+- the session export file.
+
+New commands, keys, fields and events may be added, so programs reading the
+output should ignore what they do not know. The terminal layout, message
+wording, model choices, Rust crate APIs and anything marked experimental may
+change in any release. A security fix may break compatibility; the changelog
+says so when it does.
 
 - Use [GitHub Issues](https://github.com/elixpo/crumb.elixpo/issues) for
   reproducible bugs and scoped feature proposals.

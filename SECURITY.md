@@ -10,7 +10,44 @@ steps, and any suggested mitigation.
 Do not disclose an unresolved vulnerability in a public issue or discussion.
 We will acknowledge a usable report, investigate it, coordinate a fix, and
 publish an advisory when disclosure is appropriate. No response-time guarantee
-is made while Crumb is pre-release.
+is made. Only the latest release receives security fixes.
+
+## Threat model
+
+Crumb runs a model that can read files, edit them and run commands as your user.
+Treat model output, repository contents, web pages, tool results and MCP servers
+as untrusted. No outside security review of Crumb has been done.
+
+What limits the agent:
+
+- Tool calls pass the permission mode and approval rules; a model cannot grant
+  itself permissions.
+- On Linux (Landlock) and macOS (Seatbelt), agent shell commands can write only
+  to the workspace, added directories, temporary directories and toolchain
+  caches, and known credential stores are hidden from them.
+- Credential environment variables are removed from agent shell commands.
+
+What does not:
+
+- The sandbox is best effort. Windows has none, and neither do older Linux
+  kernels. Full access and `"sandbox": false` turn it off.
+- Commands can read most files your user can read.
+- Network limits are off unless configured, and on Linux cover TCP ports only.
+- MCP servers, hooks, post-edit checks, external coding backends and
+  `run_disposable` scripts do not run in the sandbox. See
+  [spawned processes](docs/reference/spawned-processes.md).
+- The interactive shell and the VS Code extension ask you to trust a folder.
+  `crumb exec` and `crumb acp` use the project's `.crumb` settings without
+  asking, so run them only in folders you trust.
+
+For untrusted code, run Crumb in a container or a virtual machine.
+
+## Compromised or bad release
+
+Maintainers mark the release as a prerelease so installers stop offering it,
+publish a security advisory naming the affected versions, revoke any exposed
+credential, release a fixed version with a new number, and update the Homebrew,
+Scoop, WinGet and Debian packages. Published tags and assets are never replaced.
 
 ## High-priority boundaries
 

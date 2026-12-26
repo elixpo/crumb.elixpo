@@ -1,7 +1,7 @@
 # Changelog
 
-This file records notable public changes to Crumb. Until the first stable
-release, behavior and interfaces may change without compatibility guarantees.
+This file records notable public changes to Crumb. What stays compatible between
+releases is described in [SUPPORT.md](SUPPORT.md#compatibility).
 
 ## Unreleased
 
