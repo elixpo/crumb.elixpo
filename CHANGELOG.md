@@ -5,6 +5,8 @@ release, behavior and interfaces may change without compatibility guarantees.
 
 ## Unreleased
 
+- `crumb discord post CHANNEL_ID TEXT` sends a message from the terminal to a
+  channel listed in `discord.json`.
 - `crumb discord serve` no longer stops answering after a message: its
   notices from background threads were blocked on the output lock.
 - `crumb discord serve` turns no longer fail with "Ctrl-C signal handler

@@ -366,6 +366,7 @@ crumb discord serve [--background]
 crumb discord drafts
 crumb discord draft ID
 crumb discord approve ID
+crumb discord post CHANNEL_ID TEXT
 crumb discord reject ID
 ```
 

@@ -70,6 +70,16 @@ The same commands work outside the shell as `crumb discord drafts`,
 `crumb discord reject <id>`, so a bot run by systemd can be reviewed from any
 terminal in that project.
 
+## Posting from the terminal
+
+```sh
+crumb discord post <channel id> "Build is green"
+```
+
+Sends your own words as the bot to a channel listed in `.crumb/discord.json`.
+No model is involved, mentions never ping, and the audit log records the post.
+`serve` does not need to be running.
+
 ## Rules and digests
 
 Rules react to mentions, keywords and new threads; digests summarise channels
