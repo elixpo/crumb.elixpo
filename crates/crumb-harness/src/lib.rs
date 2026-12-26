@@ -30,7 +30,7 @@ pub use custom_agents::{
     CustomAgent, CustomAgentSet, MAX_CUSTOM_AGENT_NAME_BYTES, narrow_tools, parse_definition,
 };
 pub use parallel::{
-    ParallelAgentConfig, ParallelAgentLimits, WriteToolFactory, parse_team_progress,
+    ParallelAgentConfig, ParallelAgentLimits, UsageRecorder, WriteToolFactory, parse_team_progress,
     register_parallel_agent_tool, register_parallel_agent_tool_with_context, team_progress_label,
 };
 pub use team::{HelperState, HelperStatus, TeamRegistry};

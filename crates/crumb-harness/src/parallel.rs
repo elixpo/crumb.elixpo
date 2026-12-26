@@ -25,7 +25,7 @@ use crumb_agent::{
     SessionId, SessionJournal, ToolDescriptor, ToolHandler, ToolHost, ToolOutput, ToolTransport,
     tool_activity_label,
 };
-use crumb_llm::LlmProvider;
+use crumb_llm::{LlmProvider, TokenUsage};
 use serde_json::{Value, json};
 
 use crate::custom_agents::{CustomAgent, CustomAgentSet, narrow_tools};
@@ -99,7 +99,12 @@ pub struct ParallelAgentConfig {
     pub custom_agents: CustomAgentSet,
     /// The parent's hooks, told when each helper finishes.
     pub hooks: Option<Arc<dyn ToolHooks>>,
+    /// Told the model and tokens of each helper's turn.
+    pub record_usage: Option<UsageRecorder>,
 }
+
+/// Saves the tokens a model reported.
+pub type UsageRecorder = Arc<dyn Fn(&str, TokenUsage) + Send + Sync>;
 
 /// Adds a non-recursive `spawn_agents` tool backed by independent native Harness turns.
 ///
@@ -715,7 +720,7 @@ fn run_worker(worker: WorkerSpec) -> Result<Finding> {
     let roster = team_roster(&assignments);
     let role_text = helper_role_text(write, isolated);
     let turn = HarnessTurn {
-        model: config.model,
+        model: config.model.clone(),
         user_message: format!(
             "You are {logo} {name}, {role_text} Work only on your assignment, avoid duplicating sibling scopes, cite concrete paths or evidence, and flag dependencies, disagreements, or uncertainty for parent synthesis. Do not claim to be the final answer.\n\nShared objective:\n{objective}\n\nTeam assignments:\n{roster}\n\nYour assignment:\n{task}"
         ),
@@ -740,6 +745,7 @@ fn run_worker(worker: WorkerSpec) -> Result<Finding> {
         &cancellation,
         &mut events,
     ));
+    events.record_usage(config.record_usage.as_ref(), &config.model);
     let (text, failed) = match outcome {
         Ok(outcome) => {
             publish_activity(&activity, format!("{logo} {name} · Reported findings"));
@@ -1028,6 +1034,7 @@ struct TeamEvents {
     helper: Option<(TeamRegistry, u64)>,
     /// Input plus output tokens used so far.
     tokens: u64,
+    used: TokenUsage,
 }
 
 impl TeamEvents {
@@ -1039,6 +1046,13 @@ impl TeamEvents {
             changed_files: Vec::new(),
             helper: None,
             tokens: 0,
+            used: TokenUsage::default(),
+        }
+    }
+
+    fn record_usage(&self, record: Option<&UsageRecorder>, model: &str) {
+        if let Some(record) = record {
+            record(model, self.used);
         }
     }
 }
@@ -1048,6 +1062,12 @@ impl EventSink for TeamEvents {
         if let HarnessEvent::Usage(usage) = &event {
             let tokens = usage.input_tokens.saturating_add(usage.output_tokens);
             self.tokens = self.tokens.saturating_add(tokens);
+            let used = &mut self.used;
+            used.input_tokens = used.input_tokens.saturating_add(usage.input_tokens);
+            used.cached_input_tokens = used
+                .cached_input_tokens
+                .saturating_add(usage.cached_input_tokens);
+            used.output_tokens = used.output_tokens.saturating_add(usage.output_tokens);
             if let Some((registry, id)) = &self.helper {
                 registry.update(*id, |helper| {
                     helper.tokens = helper.tokens.saturating_add(tokens);
@@ -1337,6 +1357,7 @@ mod tests {
                 write_tools_for: None,
                 custom_agents: crate::CustomAgentSet::default(),
                 hooks: None,
+                record_usage: None,
             },
         )
         .expect("parallel tool registers");
@@ -1469,6 +1490,7 @@ mod tests {
                 project_instructions: Vec::new(),
                 custom_agents: crate::CustomAgentSet::default(),
                 hooks: None,
+                record_usage: None,
             },
         )
         .expect("parallel tool registers");
@@ -1669,6 +1691,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn registered_tool_runs_named_workers_and_journals_each_one() {
         let stops = Arc::new(StopRecorder::default());
         let hooks: Arc<dyn crate::ToolHooks> = Arc::<StopRecorder>::clone(&stops);
@@ -1678,6 +1701,11 @@ mod tests {
             Vec::new(),
             vec![
                 ChatEvent::TextDelta("evidence".to_owned()),
+                ChatEvent::Usage(TokenUsage {
+                    input_tokens: 10,
+                    cached_input_tokens: 4,
+                    output_tokens: 2,
+                }),
                 ChatEvent::Finished(FinishReason::Stop),
             ],
             EmbeddingResponse {
@@ -1685,6 +1713,16 @@ mod tests {
                 usage: TokenUsage::default(),
             },
         );
+        let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = Arc::clone(&recorded);
+        let record_usage: crate::UsageRecorder = Arc::new(move |model: &str, used: TokenUsage| {
+            log.lock().expect("usage lock").push((
+                model.to_owned(),
+                used.input_tokens,
+                used.cached_input_tokens,
+                used.output_tokens,
+            ));
+        });
         let mut host = ToolHost::default();
         register_parallel_agent_tool(
             &mut host,
@@ -1705,6 +1743,7 @@ mod tests {
                 write_tools_for: None,
                 custom_agents: crate::CustomAgentSet::default(),
                 hooks: Some(hooks),
+                record_usage: Some(record_usage),
             },
         )
         .expect("parallel tool registers");
@@ -1763,6 +1802,10 @@ mod tests {
             progress
                 .iter()
                 .any(|label| label.starts_with("🛠️ Builder ·"))
+        );
+        assert_eq!(
+            *recorded.lock().expect("usage lock"),
+            vec![("fixture".to_owned(), 10, 4, 2); 2]
         );
         stops.assert_finished(&["Builder", "UI Scout"]);
     }
@@ -1846,6 +1889,7 @@ mod tests {
             write_tools_for: None,
             custom_agents: crate::CustomAgentSet::default(),
             hooks: None,
+            record_usage: None,
         };
         let known = host
             .tools()
@@ -1901,6 +1945,7 @@ mod tests {
                 write_tools_for: None,
                 custom_agents: reviewer(Some(vec!["read_file", "ghost_tool"])),
                 hooks: None,
+                record_usage: None,
             },
         )
         .expect("parallel tool registers");

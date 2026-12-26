@@ -22,7 +22,7 @@ use crumb_agent::{
 };
 use crumb_harness::{
     ContextBudget, Conversation, EventSink, HarnessEvent, HarnessLimits, HarnessTurn,
-    NativeHarness, ParallelAgentConfig, ParallelAgentLimits, SelectedSkill,
+    NativeHarness, ParallelAgentConfig, ParallelAgentLimits, SelectedSkill, UsageRecorder,
     register_parallel_agent_tool_with_context,
 };
 use crumb_harness_cli::{CodingCliLaunch, run_text as run_coding_cli_text};
@@ -380,7 +380,18 @@ fn native_harness_limits(config: &AgentConfig) -> Result<HarnessLimits> {
 /// Retention for the route's declared window, capped by `max_context_tokens`.
 /// An undeclared window keeps the small default.
 fn native_context_budget(config: &AgentConfig, route: &crumb_agent::ModelRoute) -> ContextBudget {
-    let declared = config
+    if declares_context_window(config, route) {
+        ContextBudget::for_window(context_token_budget(config, route))
+    } else {
+        ContextBudget::default()
+    }
+}
+
+pub(crate) fn declares_context_window(
+    config: &AgentConfig,
+    route: &crumb_agent::ModelRoute,
+) -> bool {
+    config
         .providers
         .get(&route.provider)
         .is_some_and(|provider| {
@@ -389,12 +400,7 @@ fn native_context_budget(config: &AgentConfig, route: &crumb_agent::ModelRoute) 
                     .models
                     .iter()
                     .any(|model| model.id == route.model && model.context_window.is_some())
-        });
-    if declared {
-        ContextBudget::for_window(context_token_budget(config, route))
-    } else {
-        ContextBudget::default()
-    }
+        })
 }
 
 fn parallel_harness_limits(parent: HarnessLimits, limits: &AgentLimits) -> HarnessLimits {
@@ -2764,7 +2770,7 @@ impl AgentRuntime {
             label: "Summarising earlier turns".to_owned(),
             id: None,
         });
-        let summariser = Summariser::for_route(config, route);
+        let summariser = self.summariser(config, route, workspace);
         self.compaction_notice = self.compact_conversation(
             summariser.as_ref(),
             (AUTO_KEEP_TURNS, None, true),
@@ -2784,7 +2790,7 @@ impl AgentRuntime {
     ) -> Option<CompactionNotice> {
         let workspace = std::fs::canonicalize(workspace).ok()?;
         let route = crate::selected_text_route(config);
-        let summariser = route.and_then(|route| Summariser::for_route(config, route));
+        let summariser = route.and_then(|route| self.summariser(config, route, &workspace));
         let notice = self.compact_conversation(
             summariser.as_ref(),
             (COMMAND_KEEP_TURNS, focus, false),
@@ -2861,11 +2867,26 @@ impl AgentRuntime {
         };
         crate::memory_proposals::distill_on_exit(
             session.workspace(),
+            Some(session.id().as_str()),
             &conversation.snapshot(),
             &self.memory,
             &cancellation,
             writer,
         );
+    }
+
+    /// A summariser whose tokens count towards the active session.
+    fn summariser(
+        &self,
+        config: &AgentConfig,
+        route: &crumb_agent::ModelRoute,
+        workspace: &Path,
+    ) -> Option<Summariser> {
+        let mut summariser = Summariser::for_route(config, route)?;
+        summariser.record = self
+            .active_session_id()
+            .map(|session| usage_recorder(workspace, session, &route.provider));
+        Some(summariser)
     }
 
     fn compact_conversation(
@@ -3164,6 +3185,11 @@ impl AgentRuntime {
                 write_tools_for: Some(helper_tool_factory(config, helper_recall)),
                 custom_agents: crate::custom_agents::load(&workspace),
                 hooks: crate::hooks::tool_hooks(config, &workspace),
+                record_usage: Some(usage_recorder(
+                    &workspace,
+                    session.id().as_str(),
+                    &route.provider,
+                )),
             },
             helper_context.into_iter().collect(),
         )?;
@@ -4384,6 +4410,27 @@ fn context_token_budget(config: &AgentConfig, route: &crumb_agent::ModelRoute) -
 
 pub(crate) fn session_root(workspace: &Path) -> PathBuf {
     workspace.join(".crumb").join("sessions").join("crumb")
+}
+
+/// Records the tokens of requests made beside the main turn in `session`.
+pub(crate) fn usage_recorder(workspace: &Path, session: &str, provider: &str) -> UsageRecorder {
+    let root = session_root(workspace);
+    let (session, provider) = (session.to_owned(), provider.to_owned());
+    Arc::new(move |model: &str, usage: crumb_llm::TokenUsage| {
+        if usage.input_tokens.saturating_add(usage.output_tokens) > 0 {
+            // Accounting must not fail the request it describes.
+            let _ = crumb_agent::usage::record_usage(
+                &root,
+                &session,
+                (&provider, model),
+                (
+                    usage.input_tokens,
+                    usage.cached_input_tokens,
+                    usage.output_tokens,
+                ),
+            );
+        }
+    })
 }
 
 impl Drop for AgentRuntime {

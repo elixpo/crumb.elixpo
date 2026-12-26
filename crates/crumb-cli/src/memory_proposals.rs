@@ -375,6 +375,7 @@ pub(crate) fn parse_proposal(
 /// Ctrl+C, and every failure is silent.
 pub(crate) fn distill_on_exit(
     workspace: &Path,
+    session: Option<&str>,
     snapshot: &ConversationSnapshot,
     memory: &SessionMemory,
     cancellation: &CancellationToken,
@@ -394,11 +395,16 @@ pub(crate) fn distill_on_exit(
     let Ok(config) = crate::read_session_config(workspace) else {
         return;
     };
-    let Some(summariser) = crate::selected_text_route(&config)
-        .and_then(|route| crate::compaction::Summariser::for_route(&config, route))
-    else {
+    let Some((route, summariser)) = crate::selected_text_route(&config).and_then(|route| {
+        Some((
+            route,
+            crate::compaction::Summariser::for_route(&config, route)?,
+        ))
+    }) else {
         return;
     };
+    let record = session
+        .map(|session| crate::agent_runtime::usage_recorder(workspace, session, &route.provider));
     let project = ProjectId::for_workspace(workspace);
     let known = known_entries(&store, &project);
     let request = distill_request(&summariser.model, snapshot, &known);
@@ -407,7 +413,7 @@ pub(crate) fn distill_on_exit(
         "◇ Saving memory proposals from this session… (Ctrl+C skips)"
     );
     let _ = writer.flush();
-    let Some(answer) = wait_for_answer(summariser.provider, request, cancellation) else {
+    let Some(answer) = wait_for_answer(summariser.provider, request, cancellation, record) else {
         return;
     };
     let (proposed, accepted) = save_candidates(
@@ -541,12 +547,14 @@ fn wait_for_answer(
     provider: Arc<dyn crumb_llm::LlmProvider>,
     request: ChatRequest,
     cancellation: &CancellationToken,
+    record: Option<crumb_harness::UsageRecorder>,
 ) -> Option<String> {
     let (sender, receiver) = mpsc::channel();
     std::thread::Builder::new()
         .name("crumb-memory-distill".to_owned())
         .spawn(move || {
-            let answer = crate::compaction::request_text(provider, request, DISTILL_TIMEOUT);
+            let answer =
+                crate::compaction::request_text(provider, request, DISTILL_TIMEOUT, record);
             let _ = sender.send(answer);
         })
         .ok()?;

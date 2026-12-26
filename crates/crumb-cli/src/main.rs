@@ -12947,9 +12947,14 @@ fn show_session_config(
         writeln!(writer, "  effort      {effort}")?;
         writeln!(
             writer,
-            "  context     ~{} / {} tokens",
+            "  context     ~{} / {} tokens{}",
             compact_token_count(context_tokens),
-            compact_token_count(context_token_budget(&config, Some(route)))
+            compact_token_count(context_token_budget(&config, Some(route))),
+            if agent_runtime::declares_context_window(&config, route) {
+                ""
+            } else {
+                " · model's window not declared"
+            }
         )?;
         let efforts = config
             .providers
@@ -18752,6 +18757,13 @@ mod tests {
             super::context_token_budget(&config, Some(selected)),
             256_000
         );
+        assert!(super::agent_runtime::declares_context_window(
+            &config, selected
+        ));
+        assert!(!super::agent_runtime::declares_context_window(
+            &config,
+            &route("openai/unlisted")
+        ));
 
         config.active_model_pack = Some("deep".to_owned());
         let selected = super::selected_text_route(&config).expect("deep route");

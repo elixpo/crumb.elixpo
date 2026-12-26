@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use crumb_agent::{AgentConfig, ModelRoute};
-use crumb_harness::{Conversation, MAX_SUMMARY_BYTES, SavedTurn};
+use crumb_harness::{Conversation, MAX_SUMMARY_BYTES, SavedTurn, UsageRecorder};
 use crumb_llm::{ChatEvent, ChatMessage, ChatRequest, ChatRole, LlmProvider, ToolChoice};
 use crumb_memory::store::{
     COMPACTION_MEMORY_INSTRUCTION, IndexEntry, compaction_memory_prompt, split_compaction_answer,
@@ -142,6 +142,7 @@ pub(crate) struct Summariser {
     pub(crate) provider: Arc<dyn LlmProvider>,
     pub(crate) model: String,
     pub(crate) timeout: Duration,
+    pub(crate) record: Option<UsageRecorder>,
 }
 
 impl Summariser {
@@ -154,6 +155,7 @@ impl Summariser {
             provider,
             model: route.model.clone(),
             timeout: SUMMARY_TIMEOUT,
+            record: None,
         })
     }
 }
@@ -197,6 +199,7 @@ pub(crate) fn compact_with_memory(
             Arc::clone(&summariser.provider),
             request,
             summariser.timeout,
+            summariser.record.clone(),
         )
     });
     let (summary, candidates) = match answer.as_deref() {
@@ -312,7 +315,9 @@ pub(crate) fn request_text(
     provider: Arc<dyn LlmProvider>,
     request: ChatRequest,
     timeout: Duration,
+    record: Option<UsageRecorder>,
 ) -> Option<String> {
+    let model = request.model.clone();
     let (sender, receiver) = mpsc::channel();
     std::thread::Builder::new()
         .name("crumb-compact".to_owned())
@@ -327,8 +332,14 @@ pub(crate) fn request_text(
                             let mut stream = provider.chat_stream(request).await.ok()?;
                             let mut text = String::new();
                             while let Some(event) = stream.next().await.ok()? {
-                                if let ChatEvent::TextDelta(delta) = event {
-                                    text.push_str(&delta);
+                                match event {
+                                    ChatEvent::TextDelta(delta) => text.push_str(&delta),
+                                    ChatEvent::Usage(usage) => {
+                                        if let Some(record) = &record {
+                                            record(&model, usage);
+                                        }
+                                    }
+                                    _ => {}
                                 }
                             }
                             Some(text)
@@ -426,6 +437,7 @@ mod tests {
             )),
             model: "test-model".to_owned(),
             timeout: Duration::from_secs(5),
+            record: None,
         }
     }
 
@@ -463,6 +475,39 @@ mod tests {
     }
 
     #[test]
+    fn the_summary_request_reports_its_tokens() {
+        let used = TokenUsage {
+            input_tokens: 100,
+            cached_input_tokens: 60,
+            output_tokens: 7,
+        };
+        let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = Arc::clone(&recorded);
+        let mut summariser = summariser(vec![
+            ChatEvent::TextDelta("Summary.".to_owned()),
+            ChatEvent::Usage(used),
+            ChatEvent::Finished(FinishReason::Stop),
+        ]);
+        summariser.record = Some(Arc::new(move |model: &str, used: TokenUsage| {
+            log.lock()
+                .expect("usage lock")
+                .push((model.to_owned(), used));
+        }));
+        compact(
+            &mut conversation(5),
+            Some(&summariser),
+            AUTO_KEEP_TURNS,
+            None,
+            true,
+        )
+        .expect("compacted");
+        assert_eq!(
+            *recorded.lock().expect("usage lock"),
+            vec![("test-model".to_owned(), used)]
+        );
+    }
+
+    #[test]
     fn a_failed_summary_still_compacts_and_keeps_action_facts() {
         let mut conversation = conversation(4);
         let failing = Summariser {
@@ -483,6 +528,7 @@ mod tests {
             ),
             model: "test-model".to_owned(),
             timeout: Duration::from_secs(5),
+            record: None,
         };
         let notice = compact(
             &mut conversation,
@@ -694,6 +740,7 @@ mod tests {
             ),
             model: "test-model".to_owned(),
             timeout: Duration::from_secs(5),
+            record: None,
         };
         let mut conversation = self::conversation(4);
         let (notice, answer) = compact_with_memory(
