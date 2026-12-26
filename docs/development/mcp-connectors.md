@@ -2,7 +2,11 @@
 
 Crumb reaches third-party services through their own remote MCP servers and
 signs in to them with OAuth (`crumb mcp add|login|logout|enable|disable|list|remove`, or `/mcp` inside the terminal; see
-[mcp-boundary.md](mcp-boundary.md#signing-in-to-remote-mcp-servers)). Crumb
+[mcp-boundary.md](mcp-boundary.md#signing-in-to-remote-mcp-servers)). The `/mcp`
+panel can also search the public MCP registry on demand (press `s` or select
+"Search MCP registry…"), asking for confirmation with the full URL before
+adding a remote server and flagging local-only packages without installing them
+automatically. Crumb
 runs no proxy and holds no shared client secret: each user signs in to the
 provider directly, and tokens stay in their OS keyring.
 
