@@ -5,6 +5,19 @@ releases is described in [SUPPORT.md](SUPPORT.md#compatibility).
 
 ## Unreleased
 
+### Changed
+
+- `sensitive-only` mode now also asks before destructive commands that are
+  chained or quoted (`ls;rm`, `sh -c '...'`), `find -delete`, and git commands
+  that publish or discard work, such as `git restore` and `git branch -D`.
+- It no longer asks for a command only because it mentions `/etc`, `/usr` or
+  `/bin`, for `chmod` that is not recursive, or for a plain `curl` or `wget`
+  download. Uploads and downloads piped into a shell still ask.
+- The permission levels are now named Ask first (the default), Auto and
+  Unrestricted. The old setting values still work.
+- Editors can choose the permission level for a session, unless `crumb acp`
+  was started with `--approvals`.
+
 ## 2.9.1 - 2026-12-27
 
 ### Security

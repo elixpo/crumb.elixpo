@@ -6961,14 +6961,7 @@ fn record_approval_answer(
         }
         ApprovalAnswer::Mode(mode) => {
             persist_permission_mode(workspace, mode)?;
-            Some(
-                if mode == ApprovalMode::FullAccess {
-                    "full access"
-                } else {
-                    "ask only for sensitive actions"
-                }
-                .to_owned(),
-            )
+            Some(approval_mode_name(mode).to_owned())
         }
         ApprovalAnswer::Once | ApprovalAnswer::Deny => None,
     };
@@ -10614,7 +10607,7 @@ fn configure_permissions(command: &str, cwd: &Path, writer: &mut dyn Write) -> R
     }
     let [action, tool] = arguments.as_slice() else {
         bail!(
-            "usage: /permissions [always-ask|sensitive|full-access|allow-network|deny-network|allow-workspace|deny-workspace|allow-execution|deny-execution <tool>|network …]"
+            "usage: /permissions [ask|auto|unrestricted|allow-network|deny-network|allow-workspace|deny-workspace|allow-execution|deny-execution <tool>|network …]"
         );
     };
     let (scope, allow) = match *action {
@@ -10669,9 +10662,13 @@ fn configure_permissions(command: &str, cwd: &Path, writer: &mut dyn Write) -> R
 
 fn select_permission_mode(arguments: &[&str], cwd: &Path, writer: &mut dyn Write) -> Result<bool> {
     let selected_mode = match arguments {
-        ["always-ask"] | ["mode", "always-ask"] => Some(ApprovalMode::AlwaysAsk),
-        ["sensitive"] | ["mode", "sensitive"] => Some(ApprovalMode::SensitiveOnly),
-        ["full-access"] | ["mode", "full-access"] => Some(ApprovalMode::FullAccess),
+        ["ask" | "always-ask"] | ["mode", "ask" | "always-ask"] => Some(ApprovalMode::AlwaysAsk),
+        ["auto" | "sensitive"] | ["mode", "auto" | "sensitive"] => {
+            Some(ApprovalMode::SensitiveOnly)
+        }
+        ["unrestricted" | "full-access"] | ["mode", "unrestricted" | "full-access"] => {
+            Some(ApprovalMode::FullAccess)
+        }
         _ => None,
     };
     let Some(mode) = selected_mode else {
@@ -10693,7 +10690,7 @@ fn select_permission_mode(arguments: &[&str], cwd: &Path, writer: &mut dyn Write
         match mode {
             ApprovalMode::AlwaysAsk => "Crumb asks before every privileged tool.",
             ApprovalMode::SensitiveOnly => {
-                "Ordinary tools run directly; sensitive commands still require approval."
+                "Crumb works on its own and asks only before risky actions."
             }
             ApprovalMode::FullAccess => {
                 "All registered tools and shell commands run without prompting."
@@ -10795,7 +10792,7 @@ fn sandbox_status(config: &AgentConfig) -> &'static str {
     if cfg!(not(any(target_os = "linux", target_os = "macos"))) {
         "not available on this platform; agent commands run unconfined"
     } else if config.permissions.mode == ApprovalMode::FullAccess {
-        "off in full access; agent commands can read and write what you can"
+        "off in Unrestricted; agent commands can read and write what you can"
     } else if !config.permissions.sandbox {
         "off (permissions.sandbox = false); agent commands run unconfined"
     } else if !crumb_tools::sandbox_available() {
@@ -10811,9 +10808,9 @@ fn sandbox_status(config: &AgentConfig) -> &'static str {
 
 const fn approval_mode_name(mode: ApprovalMode) -> &'static str {
     match mode {
-        ApprovalMode::AlwaysAsk => "always ask",
-        ApprovalMode::SensitiveOnly => "ask on sensitive commands",
-        ApprovalMode::FullAccess => "full access",
+        ApprovalMode::AlwaysAsk => "Ask first",
+        ApprovalMode::SensitiveOnly => "Auto",
+        ApprovalMode::FullAccess => "Unrestricted",
     }
 }
 
@@ -21048,7 +21045,7 @@ mod tests {
         config.permissions.sandbox = false;
         assert!(sandbox_status(&config).starts_with(&expected("off (permissions.sandbox")));
         config.permissions.mode = ApprovalMode::FullAccess;
-        assert!(sandbox_status(&config).starts_with(&expected("off in full access")));
+        assert!(sandbox_status(&config).starts_with(&expected("off in Unrestricted")));
     }
 
     #[test]

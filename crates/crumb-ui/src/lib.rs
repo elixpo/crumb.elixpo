@@ -1541,7 +1541,7 @@ impl Renderer {
         let short_digest = digest.get(..12).unwrap_or(digest);
         if self.settings.output == OutputMode::ScreenReader {
             let mut prompt = format!(
-                "Approval required for {name}, risk {risk}, request {short_digest}. Enter or y allows once; n or escape denies. Saved for this project: a always allows this tool; s asks only for sensitive actions; f gives full access."
+                "Approval required for {name}, risk {risk}, request {short_digest}. Enter or y allows once; n or escape denies. Saved for this project: a always allows this tool; s switches to Auto; f to Unrestricted."
             );
             if let Some(detail) = detail {
                 let _ = write!(prompt, " Requested action: {detail}.");
@@ -1601,16 +1601,16 @@ impl Renderer {
                 &[
                     ("Enter/y", "once"),
                     ("a", "always this tool"),
-                    ("s", "ask only when sensitive"),
-                    ("f", "full access"),
+                    ("s", "auto mode"),
+                    ("f", "unrestricted"),
                     ("n/Esc", "deny"),
                     ("PgUp/PgDn", "scroll"),
                 ],
                 &[
                     ("y", "once"),
                     ("a", "always"),
-                    ("s", "sensitive only"),
-                    ("f", "full access"),
+                    ("s", "auto"),
+                    ("f", "unrestricted"),
                     ("n", "deny"),
                 ],
                 &[("y", "once"), ("n", "deny"), ("a/s/f", "save")],
@@ -1893,7 +1893,7 @@ const FOOTER_SEPARATOR: &str = " · ";
 
 /// The keys an approval prompt lists when its answer can be saved.
 const APPROVAL_KEYS_SAVING: &str =
-    "Enter/y once · a always this tool · s ask only when sensitive · f full access · n/Esc deny";
+    "Enter/y once · a always this tool · s auto mode · f unrestricted · n/Esc deny";
 
 /// The keys a one-shot approval prompt lists.
 const APPROVAL_KEYS_ONCE: &str = "Enter/y once · n/Esc deny";
@@ -3558,11 +3558,11 @@ mod tests {
 
         assert_eq!(
             renderer.approval_choice_bar(140, true),
-            "  Enter/y once · a always this tool · s ask only when sensitive · f full access · n/Esc deny · PgUp/PgDn scroll"
+            "  Enter/y once · a always this tool · s auto mode · f unrestricted · n/Esc deny · PgUp/PgDn scroll"
         );
         assert_eq!(
             renderer.approval_choice_bar(80, true),
-            "  y once · a always · s sensitive only · f full access · n deny"
+            "  y once · a always · s auto · f unrestricted · n deny"
         );
         assert_eq!(
             renderer.approval_choice_bar(40, true),
@@ -4017,7 +4017,7 @@ mod tests {
                 "0123456789abcdef",
                 None
             ),
-            "  │  ? Allow write_file · workspace write · 0123456789ab\n  │    Enter/y once · a always this tool · s ask only when sensitive · f full access · n/Esc deny"
+            "  │  ? Allow write_file · workspace write · 0123456789ab\n  │    Enter/y once · a always this tool · s auto mode · f unrestricted · n/Esc deny"
         );
         assert_eq!(
             renderer.agent_approval_prompt(
@@ -4026,7 +4026,7 @@ mod tests {
                 "0123456789abcdef",
                 Some("$ cargo test --workspace")
             ),
-            "  │  ? Allow run_shell · process execution · 0123456789ab\n  │    $ cargo test --workspace\n  │    Enter/y once · a always this tool · s ask only when sensitive · f full access · n/Esc deny"
+            "  │  ? Allow run_shell · process execution · 0123456789ab\n  │    $ cargo test --workspace\n  │    Enter/y once · a always this tool · s auto mode · f unrestricted · n/Esc deny"
         );
         assert_eq!(
             renderer.agent_tool_result("spawn_agents", true),
@@ -4176,7 +4176,7 @@ mod tests {
                 "0123456789abcdef",
                 None
             ),
-            "Approval required for write_file, risk workspace write, request 0123456789ab. Enter or y allows once; n or escape denies. Saved for this project: a always allows this tool; s asks only for sensitive actions; f gives full access."
+            "Approval required for write_file, risk workspace write, request 0123456789ab. Enter or y allows once; n or escape denies. Saved for this project: a always allows this tool; s switches to Auto; f to Unrestricted."
         );
         assert_eq!(
             renderer.peer_approval_prompt("share_peer_file", "fedcba9876543210", Some("Oreo")),

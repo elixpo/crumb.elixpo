@@ -200,6 +200,7 @@ pub(crate) struct ListedSession {
 
 /// The session setting shown as the ACP session mode.
 const MODE_SETTING: &str = "mode";
+const APPROVALS_SETTING: &str = "permissions";
 const MODEL_SETTING: &str = "model";
 const EFFORT_SETTING: &str = "effort";
 
@@ -1420,6 +1421,8 @@ struct Session {
     /// The session's permission mode. Like a terminal session, every
     /// session starts in `default`, and only the editor's user changes it.
     mode: PermissionMode,
+    /// The level the editor's user picked for this session; never saved.
+    approvals: Option<ApprovalMode>,
     /// The editor limits this session's edits, so it must see each of them.
     ask_every_time: bool,
     /// The runtime's helpers and commands, readable while a turn has it.
@@ -1485,6 +1488,7 @@ impl AcpBackend for RuntimeBackend {
                 map: runtime.agent_map(String::new()),
                 runtime: Some(runtime),
                 mode: PermissionMode::Default,
+                approvals: None,
                 ask_every_time: false,
             },
         );
@@ -1512,6 +1516,7 @@ impl AcpBackend for RuntimeBackend {
                 map: runtime.agent_map(String::new()),
                 runtime: Some(runtime),
                 mode: PermissionMode::Default,
+                approvals: None,
                 ask_every_time: false,
             },
         );
@@ -1590,6 +1595,11 @@ impl AcpBackend for RuntimeBackend {
             }
             settings.extend(model_setting(&config));
             settings.extend(effort_setting(&config));
+            // A level fixed by the launcher or a limited session is not offered.
+            if self.approvals.is_none() && !open.ask_every_time {
+                let current = open.approvals.unwrap_or(config.permissions.mode);
+                settings.push(approvals_setting(current));
+            }
         }
         Ok(settings)
     }
@@ -1609,6 +1619,12 @@ impl AcpBackend for RuntimeBackend {
                 if open.runtime.is_none() {
                     crate::permission_mode::set(mode);
                 }
+            }
+            APPROVALS_SETTING => {
+                open.approvals = Some(
+                    crate::parse_approval_flag(value)
+                        .ok_or_else(|| anyhow!("unknown permission level `{value}`"))?,
+                );
             }
             MODEL_SETTING => {
                 let runtime = open
@@ -1641,7 +1657,7 @@ impl AcpBackend for RuntimeBackend {
         // Pick up permissions remembered since the session opened, such as
         // an "always allow" chosen in the editor.
         if let Ok(mut config) = crate::read_agent_config(&open.cwd) {
-            if let Some(mode) = approvals {
+            if let Some(mode) = approvals.or(open.approvals) {
                 config.permissions.mode = mode;
             }
             open.config = config;
@@ -1752,6 +1768,44 @@ fn mode_setting(current: PermissionMode) -> SessionSetting {
                 };
                 choice(mode.id(), name, Some(mode.description()))
             })
+            .collect(),
+    }
+}
+
+/// The permission level, under the names the terminal uses.
+fn approvals_setting(current: ApprovalMode) -> SessionSetting {
+    let levels = [
+        (
+            ApprovalMode::AlwaysAsk,
+            "always-ask",
+            "Ask first",
+            "Asks before every write, command and network call",
+        ),
+        (
+            ApprovalMode::SensitiveOnly,
+            "sensitive-only",
+            "Auto",
+            "Works on its own and asks only before risky actions",
+        ),
+        (
+            ApprovalMode::FullAccess,
+            "full-access",
+            "Unrestricted",
+            "Never asks and turns the sandbox off",
+        ),
+    ];
+    SessionSetting {
+        id: APPROVALS_SETTING,
+        name: "Permissions",
+        category: "_permissions",
+        current: levels
+            .iter()
+            .find(|level| level.0 == current)
+            .map_or("always-ask", |level| level.1)
+            .to_owned(),
+        choices: levels
+            .iter()
+            .map(|(_, id, name, description)| choice(id, name, Some(description)))
             .collect(),
     }
 }

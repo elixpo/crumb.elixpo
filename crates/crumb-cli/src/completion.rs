@@ -786,9 +786,9 @@ mod tests {
 
         let nested = completer.complete("/permissions ", 13);
         for action in [
-            "always-ask",
-            "sensitive",
-            "full-access",
+            "ask",
+            "auto",
+            "unrestricted",
             "allow-all",
             "allow-network ",
             "deny-network ",
