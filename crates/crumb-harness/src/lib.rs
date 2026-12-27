@@ -251,14 +251,40 @@ const BOUNDARY_REFUSED: [&str; 3] = [
 ];
 const BOUNDARY_STOP: &str = "That folder is out of reach. Stop using tools: say which folder you need and what you could not check.";
 
-/// The most of one result the model is sent.
-fn result_limit(tool: &str) -> (usize, &'static str) {
-    match tool {
-        "run_shell" | "run_shell_outside_sandbox" | "check_background" | "run_disposable" => {
-            (MAX_SHELL_RESULT_BYTES, SHELL_RESULT_MARKER)
-        }
-        _ => (MAX_TOOL_RESULT_BYTES, TOOL_RESULT_MARKER),
+/// Room inside the shell limit for problem lines taken from the cut middle.
+const MAX_DIAGNOSTIC_BYTES: usize = 2 * 1024;
+const DIAGNOSTIC_HEADER: &str = "\n[problem lines from the cut part]\n";
+const DIAGNOSTIC_WORDS: [&str; 5] = ["error", "failed", "panicked", "fatal", "exception"];
+
+/// One tool result as the model is sent it.
+fn model_result(tool: &str, content: &str) -> String {
+    let shell = matches!(
+        tool,
+        "run_shell" | "run_shell_outside_sandbox" | "check_background" | "run_disposable"
+    );
+    if !shell || content.len() <= MAX_SHELL_RESULT_BYTES {
+        return elide_middle(content, MAX_TOOL_RESULT_BYTES, TOOL_RESULT_MARKER);
     }
+    let mut shown = elide_middle(
+        content,
+        MAX_SHELL_RESULT_BYTES - MAX_DIAGNOSTIC_BYTES,
+        SHELL_RESULT_MARKER,
+    );
+    let mut problems = String::from(DIAGNOSTIC_HEADER);
+    for line in content.lines() {
+        let lower = line.to_ascii_lowercase();
+        if DIAGNOSTIC_WORDS.iter().any(|word| lower.contains(word))
+            && !shown.contains(line)
+            && problems.len() + line.len() < MAX_DIAGNOSTIC_BYTES
+        {
+            problems.push_str(line);
+            problems.push('\n');
+        }
+    }
+    if problems.len() > DIAGNOSTIC_HEADER.len() {
+        shown.push_str(&problems);
+    }
+    shown
 }
 const TOOL_RESULT_MARKER: &str =
     "\n[... tool output truncated; run a narrower command to see the omitted part ...]\n";
@@ -1412,11 +1438,8 @@ impl NativeHarness {
                 failed_tools.push(call.name.clone());
             }
             pictures.extend(tool_pictures(&call.name, &result));
-            let (limit, marker) = result_limit(&call.name);
-            messages.push(ChatMessage::tool_result(
-                call.id,
-                elide_middle(&result.content, limit, marker),
-            ));
+            let shown = model_result(&call.name, &result.content);
+            messages.push(ChatMessage::tool_result(call.id, shown));
         }
         // After every result: providers reject anything between tool results.
         if !pictures.is_empty() {
@@ -5563,6 +5586,15 @@ mod tests {
                 self.0.cancel();
             }
         }
+    }
+
+    #[test]
+    fn a_cut_shell_result_keeps_its_error_lines() {
+        let noise = "ok module\n".repeat(2_000);
+        let output = format!("{noise}ERROR ledger.py: checksum mismatch\n{noise}");
+        let shown = super::model_result("run_shell", &output);
+        assert!(shown.len() <= super::MAX_SHELL_RESULT_BYTES);
+        assert!(shown.contains("ERROR ledger.py: checksum mismatch"));
     }
 
     #[tokio::test]
