@@ -70,6 +70,7 @@ compose run --rm -T agent cargo fetch --locked </dev/null
 
 status=0
 compose run --rm -T agent crumb exec --stream-json --approvals full-access \
+  --trust-workspace-config \
   --max-seconds 3600 --model "$model" -- "$task" </dev/null >"$RUN_DIR/run.jsonl" || status=$?
 
 # shellcheck disable=SC2016 # expands inside the container

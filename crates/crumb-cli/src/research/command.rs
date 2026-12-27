@@ -94,6 +94,10 @@ fn parse_words(words: &[&str]) -> Result<ResearchCommand> {
 ///
 /// Returns an error when the loop cannot start or its state is unreadable.
 pub(crate) fn run(command: &ResearchCommand, cwd: &Path, writer: &mut dyn Write) -> Result<()> {
+    if let ResearchCommand::Run { .. } = command {
+        // The spec and the project config both name commands to run.
+        crate::workspace_trust::require(&super::git::toplevel(cwd)?)?;
+    }
     match command {
         ResearchCommand::Run {
             spec,
@@ -487,6 +491,8 @@ fn launch_background(cwd: &Path, spec: &Path, writer: &mut dyn Write) -> Result<
     command
         .args(["research", "run", "--spec", &spec_text, "--job", &job_id])
         .current_dir(&workspace)
+        // Both callers, /research and a checked `research run`, already trust it.
+        .env(crate::workspace_trust::TRUSTED_ENV, &workspace)
         .stdin(Stdio::null())
         .stdout(log.try_clone().context("cannot share the loop log")?)
         .stderr(log);

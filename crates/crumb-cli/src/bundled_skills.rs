@@ -200,6 +200,14 @@ pub(crate) static ALL: &[BundledSkill] = &[
         "domain-modeling",
         "sharpen domain terminology with a glossary and ADRs"
     ),
+    community_skill!(
+        "incident-postmortem",
+        "draft a blameless postmortem from logs, timelines, and fixes"
+    ),
+    community_skill!(
+        "i18n-extraction",
+        "extract hard-coded UI messages into the project's translation stack"
+    ),
 ];
 
 pub(crate) fn get(id: &str) -> Option<&'static BundledSkill> {

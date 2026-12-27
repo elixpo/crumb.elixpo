@@ -42,6 +42,7 @@ ALLOWED_SCENARIO_KEYS = frozenset({
     "prompt",
     "category",
     "files",
+    "setup",
     "answer_contains",
     "answer_matches",
     "answer_excludes",
@@ -205,6 +206,8 @@ def prepare(scenario: dict, folder: Path, config: dict) -> None:
          "commit", "-qm", "seed"],
         cwd=folder, check=True,
     )
+    for command in scenario.get("setup", []):
+        subprocess.run(command, cwd=folder, shell=True, check=True)
 
 
 def run_crumb(
@@ -218,7 +221,7 @@ def run_crumb(
         completed = subprocess.run(
             [crumb, "exec", "--stream-json", *(["--model", model] if model else []), "--", prompt],
             cwd=folder, capture_output=True, text=True, timeout=timeout,
-            env={**os.environ, "NO_COLOR": "1"},
+            env={**os.environ, "NO_COLOR": "1", "CRUMB_TRUSTED_WORKSPACE": str(folder.resolve())},
         )
     except subprocess.TimeoutExpired:
         return None, f"timed out after {timeout}s", time.monotonic() - started, None

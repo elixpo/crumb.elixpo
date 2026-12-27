@@ -191,6 +191,7 @@ fn acp_image_and_audio_blocks_reach_the_model() {
     write_config(&workspace, &endpoint);
 
     let mut child = crumb(&home, &workspace)
+        .env("CRUMB_TRUSTED_WORKSPACE", &workspace)
         .arg("acp")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

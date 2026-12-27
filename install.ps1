@@ -62,6 +62,7 @@ try {
     Write-Host "    explain this workspace and show me where to start"
     Write-Host "    /help"
     Write-Host ""
+    Write-Host "  Using another coding agent too? Run: crumb connectors detect"
     Write-Host "  Docs: https://crumb.elixpo.com/docs/getting-started"
 } finally {
     Remove-Item -Recurse -Force $Temporary -ErrorAction SilentlyContinue

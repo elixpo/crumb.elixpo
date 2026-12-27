@@ -96,4 +96,5 @@ echo "    /auth login"
 echo "    explain this workspace and show me where to start"
 echo "    /help"
 echo
+echo "  Using another coding agent too? Run: crumb connectors detect"
 echo "  Docs: https://crumb.elixpo.com/docs/getting-started"

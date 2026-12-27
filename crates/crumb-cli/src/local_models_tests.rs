@@ -824,8 +824,10 @@ fn a_local_model_turn_registers_no_automatic_remote_tools() {
         .tools()
         .filter(|tool| tool.risk == RiskClass::NetworkAccess)
     {
+        // Discord tools exist only on a machine with a stored bot token.
         assert!(
-            ["web_fetch", "github_issue", "github", "github_write"].contains(&tool.name.as_str()),
+            ["web_fetch", "github_issue", "github", "github_write"].contains(&tool.name.as_str())
+                || tool.name.starts_with("discord_"),
             "{} reaches the network",
             tool.name
         );

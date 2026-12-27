@@ -94,5 +94,6 @@ it before using it.
 ## Add a scenario
 
 Create `evals/scenarios/<name>.json` with a `prompt`, the seed `files`, and at
-least one outcome check. Prefer checks a script can verify (tests pass, exact
+least one outcome check. Optional `setup` shell commands run after the seed
+commit, for scenarios that need git history. Prefer checks a script can verify (tests pass, exact
 values) over answer wording.

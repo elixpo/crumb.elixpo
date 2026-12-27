@@ -139,6 +139,7 @@ mod memory_proposals;
 mod memory_recall;
 mod memory_review;
 mod memory_serve;
+mod model_policy;
 mod network_permissions;
 mod next_reply;
 mod next_reply_model;
@@ -173,6 +174,7 @@ mod unsandboxed_scripts;
 mod usage_cost;
 mod user_settings;
 mod vim_mode;
+mod workspace_trust;
 
 #[cfg(test)]
 mod exec_hosted_tests;
@@ -345,6 +347,9 @@ Usage:
   crumb chat login|status|models|sessions|logout
                                 Use your chat.elixpo plan in Crumb
   crumb acp                     Run as an Agent Client Protocol agent (for editors)
+  crumb trust [--list | --remove] [<folder>]
+                                Let exec, acp, jobs and skill run use a
+                                folder's settings and the programs they start
   crumb mcp serve               Run Crumb as an MCP server (stdio)
   crumb mcp list|add|login|logout|remove
                                 Manage remote MCP servers and their sign-ins
@@ -391,8 +396,8 @@ exec options:
   --approval-timeout <secs>     Deny an unanswered approval after secs (default 300)
   --state-dir <dir>             Hosted mode: keep state in the workspace and dir only
   --allow-unconfined            Hosted mode: run commands even without an OS sandbox
-  --trust-workspace-config      Hosted mode: run hooks, MCP servers and other workspace commands
-  --allow-remote-mcp            Hosted mode: keep the workspace's remote MCP servers
+  --trust-workspace-config      Run hooks, MCP servers and other workspace commands
+  --allow-remote-mcp            Keep the workspace's remote MCP servers
 
 Project settings live in .crumb/agent.json; Crumb also follows AGENTS.md.
 Docs and issues: https://github.com/elixpo/crumb.elixpo
@@ -465,6 +470,7 @@ const COMMAND_USAGE: &[(&str, &str)] = &[
     ("research", research::USAGE),
     ("review", "usage: crumb review export <id|all>"),
     ("session", session_file::USAGE),
+    ("trust", workspace_trust::USAGE),
 ];
 
 /// Explains a command line `crumb` could not run: a known command with a
@@ -488,11 +494,17 @@ fn run_jobs_command(arguments: &[std::ffi::OsString]) -> Result<bool> {
         && action == "run"
     {
         let id = id.to_str().context("job identifier must be UTF-8")?;
-        run_job_worker(&current_process_dir()?, id, &mut io::stdout().lock())?;
+        let cwd = current_process_dir()?;
+        // A job file carries its own config, so the folder must be trusted.
+        workspace_trust::require(&cwd)?;
+        workspace_trust::require(&JobStore::new(cwd.clone()).load(id)?.workspace)?;
+        run_job_worker(&cwd, id, &mut io::stdout().lock())?;
         return Ok(true);
     }
     if matches!(arguments, [group, action] if group == "jobs" && action == "tick") {
-        launch_due_jobs(&current_process_dir()?, &mut io::stdout().lock())?;
+        let cwd = current_process_dir()?;
+        workspace_trust::require(&cwd)?;
+        launch_due_jobs(&cwd, &mut io::stdout().lock())?;
         return Ok(true);
     }
     if matches!(arguments, [group, action] if group == "jobs" && action == "list") {
@@ -513,10 +525,12 @@ fn run_server_command(arguments: &[OsString]) -> Result<bool> {
     if let Some(command) = parse_acp_command(arguments)? {
         // Routed Discord mentions (`discord.receive`); returns at once.
         discord_relay::shell::start_user_role("acp", false);
+        workspace_trust::enforce(hosted::WorkspaceTrust::None);
         acp::serve(command.approvals)?;
         return Ok(true);
     }
     if matches!(arguments, [group, action] if group == "mcp" && action == "serve") {
+        workspace_trust::enforce(hosted::WorkspaceTrust::None);
         serve_mcp()?;
         return Ok(true);
     }
@@ -538,6 +552,9 @@ fn run_command_line_action() -> Result<bool> {
         return Ok(true);
     }
     if let Some(exec) = parse_exec_request(&arguments)? {
+        if let ExecCommand::Run(request) = &exec {
+            workspace_trust::enforce(request.hosting.workspace_trust);
+        }
         run_exec_command(&exec)?;
         return Ok(true);
     }
@@ -644,6 +661,7 @@ fn run_skill_cli_command(arguments: &[OsString]) -> Result<bool> {
         .collect::<Result<Vec<_>>>()?;
     if arguments.first().is_some_and(|action| *action == "run") {
         let (selector, request) = parse_cli_skill_run(&arguments)?;
+        workspace_trust::enforce(hosted::WorkspaceTrust::None);
         run_skill_job(
             &current_process_dir()?,
             selector,
@@ -664,6 +682,9 @@ fn run_skill_cli_command(arguments: &[OsString]) -> Result<bool> {
 /// Runs `crumb mcp …` (other than `serve`) and `crumb discord …`; `false`
 /// for anything else.
 fn run_group_command(arguments: &[OsString]) -> Result<bool> {
+    if workspace_trust::run_cli(arguments)? {
+        return Ok(true);
+    }
     if let Some(command) = mcp_command::parse(arguments)? {
         mcp_command::run(command, &current_process_dir()?, &mut io::stdout().lock())?;
         return Ok(true);
@@ -1852,6 +1873,8 @@ fn launch_job_worker(cwd: &Path, id: &str) -> Result<()> {
     let mut child = Command::new(executable)
         .args(["jobs", "run", id])
         .current_dir(cwd)
+        // Both callers, /jobs and a checked `jobs tick`, already trust it.
+        .env(workspace_trust::TRUSTED_ENV, cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -1876,7 +1899,7 @@ fn launch_due_jobs(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
 }
 
 // `StdinLock` is not `Send`, and the server reads on its own thread.
-#[allow(clippy::bufreader_stdin)]
+#[allow(unknown_lints, clippy::bufreader_stdin)]
 fn serve_mcp() -> Result<()> {
     let workspace = current_process_dir()?;
     let mut config = read_agent_config(&workspace)?;
@@ -2192,7 +2215,7 @@ fn run_managed_repl(resume_session: Option<&str>) -> Result<ReplOutcome> {
     let (renderer, fullscreen) = session_display(interactive);
     let screen = AlternateScreenGuard::enter(fullscreen)?;
     let (platform, initial_cwd) = (Platform::current(), current_process_dir()?);
-    if interactive && !confirm_folder_trust(renderer, &initial_cwd, fullscreen)? {
+    if !confirm_folder_trust(renderer, &initial_cwd, interactive, fullscreen)? {
         return Ok(ReplOutcome::Exit);
     }
     config_guard::set_interactive(interactive);
@@ -4146,7 +4169,17 @@ impl FooterUsage {
     }
 }
 
-fn confirm_folder_trust(renderer: Renderer, workspace: &Path, fullscreen: bool) -> Result<bool> {
+fn confirm_folder_trust(
+    renderer: Renderer,
+    workspace: &Path,
+    interactive: bool,
+    fullscreen: bool,
+) -> Result<bool> {
+    if !interactive {
+        // Piped input gets no trust question.
+        workspace_trust::enforce(hosted::WorkspaceTrust::None);
+        return Ok(true);
+    }
     if !fullscreen {
         write!(
             io::stdout(),
@@ -4887,13 +4920,11 @@ type ConfigReader<'a> = &'a dyn Fn(&Path) -> io::Result<Option<Vec<u8>>>;
 
 fn read_agent_config_with(cwd: &Path, read: ConfigReader<'_>) -> Result<AgentConfig> {
     let (path, config_root, bytes) = locate_agent_config(cwd, read)?;
+    let from_project = bytes.is_some();
     let mut config = match bytes {
-        Some(bytes) => parse_agent_config(&path, &bytes)?,
-        None => builtin_agent_config(),
+        Some(bytes) => with_defaults(parse_agent_config(&path, &bytes)?),
+        None => default_config(),
     };
-    bundled_skills::apply_defaults(&mut config);
-    apply_builtin_model_packs(&mut config);
-    chat_elixpo::apply_provider(&mut config);
     if let Some(HarnessConfig::Process {
         command, cordis, ..
     }) = &mut config.harness
@@ -4917,7 +4948,20 @@ fn read_agent_config_with(cwd: &Path, read: ConfigReader<'_>) -> Result<AgentCon
             *directory = config_root.join(directory.as_path());
         }
     }
+    workspace_trust::apply(&mut config, &config_root, from_project);
     Ok(config)
+}
+
+/// The settings a folder without its own config gets.
+fn default_config() -> AgentConfig {
+    with_defaults(builtin_agent_config())
+}
+
+fn with_defaults(mut config: AgentConfig) -> AgentConfig {
+    bundled_skills::apply_defaults(&mut config);
+    apply_builtin_model_packs(&mut config);
+    chat_elixpo::apply_provider(&mut config);
+    config
 }
 
 /// Like [`agent_config_location`], also returning the file's bytes.
@@ -12301,10 +12345,11 @@ fn load_graph_settings(workspace: &Path) -> Result<crumb_graph::GraphSettings> {
 }
 
 fn apply_builtin_model_packs(config: &mut AgentConfig) {
+    let policy = &*model_policy::MODEL_POLICY;
     let has_model = |model: &str| {
         config
             .providers
-            .get("pollinations")
+            .get(&policy.provider)
             .is_some_and(|provider| {
                 provider
                     .models
@@ -12314,66 +12359,50 @@ fn apply_builtin_model_packs(config: &mut AgentConfig) {
     };
     // Every model here is free for Pollinations users without paid credit, so
     // a new account can use each pack before topping up.
-    if ![
-        "openai/gpt-6-luna",
-        "openai/gpt-6.1-terra",
-        "openai/gpt-6.2-sol",
-        "openai/gpt-6.3-astra",
-        "flux",
-        "klein",
-    ]
-    .into_iter()
-    .all(has_model)
+    if !policy
+        .packs
+        .iter()
+        .flat_map(|pack| {
+            [
+                &pack.router,
+                &pack.coder,
+                &pack.vision,
+                &pack.image_generation,
+            ]
+        })
+        .all(|model| has_model(model))
     {
         return;
     }
     let route = |model: &str| ModelRoute {
-        provider: "pollinations".to_owned(),
+        provider: policy.provider.clone(),
         model: model.to_owned(),
         reasoning_effort: None,
     };
-    for (id, label, router, coder, vision, image) in [
-        (
-            "quick",
-            "Quick Crumb",
-            "openai/gpt-6-luna",
-            "openai/gpt-6.1-terra",
-            "openai/gpt-6-luna",
-            "flux",
-        ),
-        (
-            "balanced",
-            "Balanced Crumb",
-            "openai/gpt-6-luna",
-            "openai/gpt-6.2-sol",
-            "openai/gpt-6.2-sol",
-            "klein",
-        ),
-        (
-            "deep",
-            "Deep Crumb",
-            "openai/gpt-6.2-sol",
-            "openai/gpt-6.3-astra",
-            "openai/gpt-6.2-sol",
-            "klein",
-        ),
-    ] {
+    let transcription = policy
+        .routes
+        .transcription
+        .first()
+        .filter(|model| has_model(model))
+        .map(|model| route(model));
+    let text_to_speech = has_model(&policy.text_to_speech).then(|| route(&policy.text_to_speech));
+    for pack in &policy.packs {
         config
             .model_packs
-            .entry(id.to_owned())
+            .entry(pack.id.clone())
             .or_insert_with(|| ModelPack {
-                label: label.to_owned(),
-                router: route(router),
-                vision: route(vision),
-                image_generation: route(image),
-                coder: route(coder),
+                label: pack.label.clone(),
+                router: route(&pack.router),
+                vision: route(&pack.vision),
+                image_generation: route(&pack.image_generation),
+                coder: route(&pack.coder),
                 voice: None,
-                transcription: has_model("whisper").then(|| route("whisper")),
-                text_to_speech: has_model("openai/tts-1").then(|| route("openai/tts-1")),
+                transcription: transcription.clone(),
+                text_to_speech: text_to_speech.clone(),
             });
     }
     if config.active_model_pack.is_none() {
-        config.active_model_pack = Some("balanced".to_owned());
+        config.active_model_pack = Some(policy.default_pack.clone());
     }
 }
 

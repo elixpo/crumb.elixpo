@@ -26,6 +26,14 @@ permissions:
   contents: read
 
 jobs:
+  catalogue:
+    name: Check the model policy against the catalogue
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - run: python3 scripts/check-model-policy.py
+
   evals:
     name: Run agent evals
     runs-on: ubuntu-latest
