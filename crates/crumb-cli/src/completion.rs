@@ -43,7 +43,7 @@ impl Completer for CrumbCompleter {
             return CompletionResult::fresh(Vec::new());
         };
         let (_, token) = current_token(prefix);
-        let suggestions = if let Some(argument) = prefix.strip_prefix(ADD_DIR_PREFIX) {
+        let mut suggestions = if let Some(argument) = prefix.strip_prefix(ADD_DIR_PREFIX) {
             add_dir_suggestions(argument, pos, &self.workspace.get())
         } else if prefix.starts_with('/') && !prefix.contains('\n') {
             slash_suggestions(prefix, pos, &self.workspace.get())
@@ -54,8 +54,31 @@ impl Completer for CrumbCompleter {
         } else {
             native_path_suggestions(prefix, pos, &self.workspace.get())
         };
+        if !suggestions.is_empty()
+            && let Some(command) = bare_command(prefix)
+        {
+            suggestions.insert(
+                0,
+                Suggestion {
+                    value: command.to_owned(),
+                    display_override: Some(palette_row(command, "Enter runs it as is")),
+                    span: Span::new(0, pos),
+                    append_whitespace: false,
+                    ..Suggestion::default()
+                },
+            );
+        }
         CompletionResult::fresh(suggestions)
     }
+}
+
+/// The command in `/command ` when it can also run without arguments.
+pub(crate) fn bare_command(line: &str) -> Option<&str> {
+    let command = line.strip_suffix(' ')?;
+    crumb_repl::SLASH_COMMANDS
+        .iter()
+        .any(|known| known.usage == command && command.starts_with('/'))
+        .then_some(command)
 }
 
 const ADD_DIR_PREFIX: &str = "/add-dir ";
@@ -278,6 +301,14 @@ fn slash_suggestions(prefix: &str, pos: usize, workspace: &Path) -> Vec<Suggesti
     commands.extend(configured_pack_actions(workspace));
     commands.extend(configured_skill_actions(workspace));
     commands.extend(crate::custom_commands::completion_entries(workspace));
+    if prefix.starts_with("/permissions session ") {
+        commands.extend(["default", "accept-edits", "plan"].map(|mode| {
+            (
+                format!("/permissions session {mode}"),
+                "permission mode for this session".to_owned(),
+            )
+        }));
+    }
     if prefix.starts_with("/mode") || prefix.starts_with("/effort") {
         commands.extend(
             configured_runtime_actions(workspace)
@@ -781,6 +812,15 @@ mod tests {
                 "missing nested skill suggestion for {action}"
             );
         }
+    }
+
+    #[test]
+    fn a_command_with_arguments_offers_itself_first() {
+        let mut completer = CrumbCompleter::new(CompletionWorkspace::new(PathBuf::from(".")));
+
+        let nested = completer.complete("/permissions ", 13);
+        assert_eq!(nested.suggestions()[0].value, "/permissions");
+        assert_eq!(completer.complete("/help ", 6).suggestions().len(), 0);
     }
 
     #[test]

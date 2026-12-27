@@ -6,7 +6,7 @@ handling, alternate-screen behavior, and resize events.
 
 Interactive Crumb sessions run inline, in the terminal's normal scrollback, so
 the terminal's own scrolling, search and text selection work as usual. The
-status items print above each prompt. Set `CRUMB_FULLSCREEN=1` for the
+context use, pack, mode, effort and key hints show below the input. Set `CRUMB_FULLSCREEN=1` for the
 full-screen view in the alternate screen, with a pinned footer. Screen-reader
 mode always runs inline.
 

@@ -13,9 +13,9 @@
 use std::fmt::Write as _;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -40,9 +40,13 @@ pub type WriteToolFactory = Arc<dyn Fn(&Path) -> Result<ToolHost> + Send + Sync>
 
 const SPAWN_AGENTS: &str = "spawn_agents";
 const PROPOSE_MEMORY: &str = "propose_memory";
-const NAMES: [&str; 8] = ["Koi", "Nyx", "Rune", "Echo", "Lux", "Mica", "Rook", "Zed"];
+const NAMES: [&str; 10] = [
+    "Koi", "Nyx", "Rune", "Echo", "Lux", "Mica", "Rook", "Zed", "Ivo", "Pax",
+];
 const LOGOS: [&str; 4] = ["◆", "●", "▲", "■"];
-const HARD_MAX_AGENTS: usize = 4;
+const HARD_MAX_AGENTS: usize = 10;
+/// Helpers running at once unless the request asks for more; the rest queue.
+pub const DEFAULT_RUNNING_AGENTS: usize = 4;
 /// Tools that stay with the parent: helpers cannot spawn helpers, ask the
 /// user directly, edit the parent's task list, or own background jobs.
 const PARENT_ONLY_TOOLS: [&str; 10] = [
@@ -73,7 +77,7 @@ pub struct ParallelAgentLimits {
 impl Default for ParallelAgentLimits {
     fn default() -> Self {
         Self {
-            max_agents: NonZeroUsize::new(4).expect("constant is non-zero"),
+            max_agents: NonZeroUsize::new(HARD_MAX_AGENTS).expect("constant is non-zero"),
             max_task_bytes: NonZeroUsize::new(8 * 1024).expect("constant is non-zero"),
             max_result_bytes: NonZeroUsize::new(16 * 1024).expect("constant is non-zero"),
         }
@@ -245,6 +249,7 @@ fn run_team(
         HelperIsolation::default()
     };
     let (activity_tx, activity_rx) = mpsc::sync_channel(64);
+    let slots = Arc::new(Slots::new(request.parallel));
     let mut workers = Vec::with_capacity(assignments.len());
     let mut notes = Vec::new();
     for (index, assignment) in assignments.iter().cloned().enumerate() {
@@ -294,10 +299,14 @@ fn run_team(
             cancellation: stop.clone(),
             activity: activity_tx.clone(),
         };
+        let slots = Arc::clone(&slots);
         workers.push(Some((
             thread::Builder::new()
                 .name(format!("crumb-{}", worker.name.to_ascii_lowercase()))
-                .spawn(move || run_worker(worker))
+                .spawn(move || {
+                    let _slot = slots.acquire(&worker.cancellation);
+                    run_worker(worker)
+                })
                 .context("failed to start parallel agent")?,
             stop,
         )));
@@ -425,6 +434,47 @@ fn apply_agent_type(
         )
     });
     (narrowed, warning)
+}
+
+/// Limits how many of a team's helpers run at once.
+struct Slots {
+    free: Mutex<usize>,
+    released: Condvar,
+}
+
+struct Slot<'a>(&'a Slots);
+
+impl Slots {
+    fn new(count: usize) -> Self {
+        Self {
+            free: Mutex::new(count),
+            released: Condvar::new(),
+        }
+    }
+
+    /// Waits for a free slot; a cancelled helper gets `None` and stops at once.
+    fn acquire(&self, cancellation: &CancellationToken) -> Option<Slot<'_>> {
+        let mut free = self.free.lock().unwrap_or_else(PoisonError::into_inner);
+        while *free == 0 {
+            if cancellation.is_cancelled() {
+                return None;
+            }
+            free = self
+                .released
+                .wait_timeout(free, Duration::from_millis(40))
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        *free -= 1;
+        Some(Slot(self))
+    }
+}
+
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        *self.0.free.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+        self.0.released.notify_one();
+    }
 }
 
 /// A running helper's thread and the token that stops it alone.
@@ -914,6 +964,8 @@ struct TeamRequest {
     objective: String,
     assignments: Vec<AgentAssignment>,
     write: bool,
+    /// How many helpers run at once.
+    parallel: usize,
 }
 
 #[derive(Clone)]
@@ -971,10 +1023,19 @@ fn parse_request(
         Some("write") => true,
         Some(_) => bail!("access must be read or write"),
     };
+    let parallel = match arguments.get("parallel") {
+        None => DEFAULT_RUNNING_AGENTS,
+        Some(value) => value
+            .as_u64()
+            .and_then(|count| usize::try_from(count).ok())
+            .filter(|count| (1..=HARD_MAX_AGENTS).contains(count))
+            .with_context(|| format!("parallel must be 1 to {HARD_MAX_AGENTS}"))?,
+    };
     Ok(TeamRequest {
         objective: objective.to_owned(),
         assignments,
         write,
+        parallel,
     })
 }
 
@@ -985,7 +1046,12 @@ fn parse_assignment(
     custom: &CustomAgentSet,
 ) -> Result<AgentAssignment> {
     let (name, logo, task, agent) = if let Some(task) = value.as_str() {
-        (Some(NAMES[index]), Some(LOGOS[index]), task, None)
+        (
+            Some(NAMES[index]),
+            Some(LOGOS[index % LOGOS.len()]),
+            task,
+            None,
+        )
     } else {
         let object = value
             .as_object()
@@ -1014,7 +1080,7 @@ fn parse_assignment(
         let task = text("task")?.context("agent task must be a string")?;
         (text("name")?, text("logo")?, task, agent)
     };
-    let logo = logo.unwrap_or(LOGOS[index]);
+    let logo = logo.unwrap_or(LOGOS[index % LOGOS.len()]);
     // A typed helper without a name is named in default_names_for_agent_types.
     let name = name.unwrap_or_default();
     let task = task.trim();
@@ -1208,7 +1274,7 @@ fn publish_activity(activity: &SyncSender<String>, label: String) {
 }
 
 fn descriptor(limits: ParallelAgentLimits, custom: &[CustomAgent]) -> ToolDescriptor {
-    let mut description = "Run two to four named agents concurrently toward one objective and get a bounded team report. access read (default) is for parallel investigation; write lets each agent edit files and run commands in its own non-overlapping scope, with every action approved by the user.".to_owned();
+    let mut description = "Run two to ten named agents toward one objective and get a bounded team report. Four run at once and the rest queue. access read (default) is for parallel investigation; write lets each agent edit files and run commands in its own non-overlapping scope, with every action approved by the user.".to_owned();
     let mut agent_object = json!({
         "type": "object",
         "properties": {
@@ -1244,6 +1310,12 @@ fn descriptor(limits: ParallelAgentLimits, custom: &[CustomAgent]) -> ToolDescri
                     "enum": ["read", "write"],
                     "description": "read (default) or write; give write agents non-overlapping files or folders."
                 },
+                "parallel": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": HARD_MAX_AGENTS,
+                    "description": "Agents running at once (default 4). Raise it only for light, independent work this machine can carry."
+                },
                 "objective": {
                     "type": "string",
                     "minLength": 1,
@@ -1254,7 +1326,7 @@ fn descriptor(limits: ParallelAgentLimits, custom: &[CustomAgent]) -> ToolDescri
                     "type": "array",
                     "minItems": min_items,
                     "maxItems": limits.max_agents.get().min(HARD_MAX_AGENTS),
-                    "description": "Two to four independent assignments. Use agent objects when custom terminal names and logos help distinguish roles.",
+                    "description": "Two to ten independent assignments; use as few as the work needs. Use agent objects when custom terminal names and logos help distinguish roles.",
                     "items": {
                         "oneOf": [
                             {"type": "string", "minLength": 1, "maxLength": limits.max_task_bytes.get()},
@@ -1674,21 +1746,36 @@ mod tests {
         )
         .expect("bounded team request");
         assert_eq!(request.objective, "ship it");
-        assert!(parse(&json!({"tasks":["one"]}), limits).is_err());
-        assert!(parse(&json!({"tasks":["one", "two", "three"]}), limits).is_err());
-        assert!(parse(&json!({"tasks":["too long!", "two"]}), limits).is_err());
+        // The default objective is longer than this byte limit, so each case names one.
+        let with = |tasks: &[&str]| json!({"objective":"ship it", "tasks":tasks});
+        assert!(parse(&with(&["one"]), limits).is_err());
+        assert!(parse(&with(&["one", "two", "three"]), limits).is_err());
+        assert!(parse(&with(&["too long!", "two"]), limits).is_err());
 
         let permissive = ParallelAgentLimits {
             max_agents: NonZeroUsize::new(8).unwrap(),
             ..limits
         };
-        assert!(
-            parse(
-                &json!({"tasks":["one", "two", "tri", "four", "five"]}),
-                permissive
-            )
-            .is_err()
-        );
+        let five = with(&["one", "two", "tri", "four", "five"]);
+        assert_eq!(parse(&five, permissive).expect("five tasks").parallel, 4);
+        let defaults = ParallelAgentLimits::default();
+        let tasks = (0..11).map(|n| n.to_string()).collect::<Vec<_>>();
+        assert!(parse(&json!({"tasks": tasks[..10]}), defaults).is_ok());
+        assert!(parse(&json!({"tasks": tasks}), defaults).is_err());
+        assert!(parse(&json!({"tasks":["a", "b"], "parallel": 11}), defaults).is_err());
+    }
+
+    #[test]
+    fn a_queued_helper_runs_when_a_slot_frees_or_stops_when_cancelled() {
+        let slots = super::Slots::new(1);
+        let token = CancellationToken::default();
+        let first = slots.acquire(&token);
+        assert!(first.is_some());
+        let cancelled = CancellationToken::default();
+        cancelled.cancel();
+        assert!(slots.acquire(&cancelled).is_none());
+        drop(first);
+        assert!(slots.acquire(&token).is_some());
     }
 
     #[test]

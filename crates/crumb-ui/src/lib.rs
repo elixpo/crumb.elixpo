@@ -274,8 +274,8 @@ impl Renderer {
         let punchline = startup_punchline();
         match self.settings.branding {
             BrandingMode::Full => format!(
-                "{}\n  {}\n  {}",
-                self.brand_art(terminal_width),
+                "  {}\n  {}\n  {}",
+                self.brand_art(terminal_width).replace('\n', "\n  "),
                 self.paint(punchline, Role::Strong),
                 self.paint(
                     "Try: explain this workspace · /help shows commands",
@@ -317,6 +317,34 @@ impl Renderer {
     }
 
     /// Renders the interactive workspace trust boundary.
+    #[must_use]
+    pub fn folder_trust_card(&self, workspace: &Path, width: u16) -> String {
+        let question = "Trust this folder for this session?";
+        if self.settings.output == OutputMode::ScreenReader {
+            return format!("{}\n{question} [y/N] ", workspace.display());
+        }
+        let width = usize::from(width.clamp(24, 100));
+        let inner = width.saturating_sub(4);
+        let row = |text: &str| format!("│ {:<inner$} │", fit_terminal_text(text, inner));
+        [
+            self.paint(&format!("╭{}╮", "─".repeat(width - 2)), Role::Muted),
+            self.paint(&row("Confirm folder trust"), Role::Strong),
+            self.paint(&row(&workspace.display().to_string()), Role::Muted),
+            self.paint(
+                &row("Crumb may read, edit, and run commands here with your permission."),
+                Role::Muted,
+            ),
+            self.paint(&format!("╰{}╯", "─".repeat(width - 2)), Role::Muted),
+            format!(
+                "{} {} {} ",
+                self.paint("╰──▶", Role::Prompt),
+                self.paint(question, Role::Strong),
+                self.paint("[y/N]", Role::Muted)
+            ),
+        ]
+        .join("\n")
+    }
+
     #[must_use]
     pub fn folder_trust(
         &self,
@@ -552,6 +580,21 @@ impl Renderer {
         self.paint(&format!("  {guide}"), Role::Muted)
     }
 
+    /// Keys that work below the inline composer, where the terminal owns
+    /// scrolling and selection.
+    #[must_use]
+    pub fn composer_inline_hotkeys(&self, terminal_width: u16) -> String {
+        let guide = if terminal_width < 52 {
+            "↵ send · / commands · ? help"
+        } else if terminal_width < 80 {
+            "Enter send · Shift+Tab permissions · / commands · ? help"
+        } else {
+            "Enter send · Shift+Enter newline · Shift+Tab permissions · Ctrl+R history · / · ?"
+        };
+        let guide = fit_terminal_text(guide, usize::from(terminal_width.saturating_sub(2)));
+        self.paint(&format!("  {guide}"), Role::Muted)
+    }
+
     /// Replaces the keyboard guide while the terminal, not Crumb, owns the
     /// mouse so text can be selected and copied.
     #[must_use]
@@ -660,6 +703,11 @@ impl Renderer {
                     format!("{RESET}{text}{}", active_theme().resume(Role::Muted))
                 }
                 FooterItem::StatusLine => strip_sgr(text),
+                FooterItem::Mode if self.settings.color => format!(
+                    "{}{}",
+                    active_theme().paint(text, permission_role(text)),
+                    active_theme().resume(Role::Muted)
+                ),
                 _ => text.clone(),
             })
             .collect::<Vec<_>>()
@@ -1408,6 +1456,31 @@ impl Renderer {
         output
     }
 
+    /// Text the model wrote before its final answer, in grey.
+    #[must_use]
+    pub fn agent_interim_for_width(&self, response: &str, terminal_width: u16) -> String {
+        strip_sgr(&self.agent_response_for_width(response, terminal_width))
+            .split('\n')
+            .map(|line| self.paint(line, Role::Muted))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// The last `rows` grey lines of a streaming answer; empty where lines
+    /// cannot be redrawn.
+    #[must_use]
+    pub fn agent_live_preview(&self, response: &str, width: u16, rows: u16) -> Vec<String> {
+        if self.settings.output != OutputMode::Rich || visible_agent_text(response).is_empty() {
+            return Vec::new();
+        }
+        let rendered = self.agent_interim_for_width(response, width);
+        let lines = rendered.split('\n').collect::<Vec<_>>();
+        lines[lines.len().saturating_sub(usize::from(rows))..]
+            .iter()
+            .map(|line| (*line).to_owned())
+            .collect()
+    }
+
     /// Renders bounded tool output as a distinct transcript block.
     #[must_use]
     pub fn agent_tool_output_for_width(&self, content: &str, terminal_width: u16) -> String {
@@ -1739,11 +1812,18 @@ impl Renderer {
     /// Starts a single-line terminal activity animation.
     #[must_use]
     pub fn activity(&self, label: &str) -> ActivityIndicator {
+        self.activity_since(label, Instant::now())
+    }
+
+    /// [`Self::activity`] with a timer that started earlier.
+    #[must_use]
+    pub fn activity_since(&self, label: &str, since: Instant) -> ActivityIndicator {
         ActivityIndicator::start(
             label,
             self.settings.output == OutputMode::Rich && self.settings.motion == MotionMode::Full,
             self.settings.color,
             None,
+            since,
         )
     }
 
@@ -1755,6 +1835,7 @@ impl Renderer {
             self.settings.output == OutputMode::Rich && self.settings.motion == MotionMode::Full,
             self.settings.color,
             Some(row),
+            Instant::now(),
         )
     }
 
@@ -1945,6 +2026,21 @@ fn approval_choices_text(choices: &[(&str, &str)]) -> String {
         .join(FOOTER_SEPARATOR)
 }
 
+/// The footer colour for a permission label: the more it allows, the louder.
+fn permission_role(label: &str) -> Role {
+    if label.contains("unrestricted") {
+        Role::ErrorStrong
+    } else if label.contains("accept edits") {
+        Role::Warning
+    } else if label.contains("plan mode") {
+        Role::Info
+    } else if label.contains("ask first") {
+        Role::Success
+    } else {
+        Role::Accent
+    }
+}
+
 /// A clickable item in the fullscreen footer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FooterItem {
@@ -1977,7 +2073,7 @@ impl FooterItem {
             ),
             Self::Mode => (
                 "Agent mode",
-                "How the agent works: auto, negotiate, or plan. Change it with /mode use <mode>.",
+                "What Crumb may do without asking. Change it with /permissions or Shift+Tab; change how the agent works with /mode use <mode>.",
             ),
             Self::Effort => (
                 "Reasoning effort",
@@ -2449,19 +2545,19 @@ pub struct ActivityIndicator {
 }
 
 impl ActivityIndicator {
-    fn start(label: &str, animated: bool, color: bool, row: Option<u16>) -> Self {
+    fn start(label: &str, animated: bool, color: bool, row: Option<u16>, since: Instant) -> Self {
         let running = Arc::new(AtomicBool::new(animated));
         let (stop_signal, stopped) = std::sync::mpsc::channel();
         let thread = animated.then(|| {
             let running = Arc::clone(&running);
             let label = label.to_owned();
-            thread::spawn(move || animate_activity(&label, color, &running, &stopped, row))
+            thread::spawn(move || animate_activity(&label, color, &running, &stopped, row, since))
         });
         Self {
             running,
             stop_signal: Some(stop_signal),
             thread,
-            started: Instant::now(),
+            started: since,
             label: label.to_owned(),
             visible: animated,
             color,
@@ -2533,9 +2629,9 @@ fn animate_activity(
     running: &AtomicBool,
     stopped: &std::sync::mpsc::Receiver<()>,
     row: Option<u16>,
+    started: Instant,
 ) {
     let mut frame = 0_usize;
-    let started = Instant::now();
     while running.load(Ordering::Acquire) {
         let cookie = COOKIE_SPINNER[frame];
         let elapsed = started.elapsed().as_secs_f32();
@@ -2579,7 +2675,7 @@ fn activity_line_frame(line: &str, row: Option<u16>) -> String {
             row.saturating_add(1)
         )
     } else {
-        format!("\r\x1b[2K{NO_WRAP}{line}{WRAP}")
+        format!("\r\x1b[2K{NO_WRAP}  {line}{WRAP}")
     }
 }
 
@@ -4272,7 +4368,10 @@ mod tests {
     #[test]
     fn activity_lines_are_drawn_without_autowrap() {
         let inline = super::activity_line_frame("Running command · $ long", None);
-        assert_eq!(inline, "\r\x1b[2K\x1b[?7lRunning command · $ long\x1b[?7h");
+        assert_eq!(
+            inline,
+            "\r\x1b[2K\x1b[?7l  Running command · $ long\x1b[?7h"
+        );
         let pinned = super::activity_line_frame("Reading", Some(9));
         assert!(pinned.starts_with("\x1b7\x1b[10;1H\x1b[2K\x1b[?7l"));
         assert!(pinned.ends_with("\x1b[?7h\x1b8"));

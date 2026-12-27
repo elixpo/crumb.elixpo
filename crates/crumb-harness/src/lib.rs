@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use crumb_agent::{
     AgentSession, ApprovalBroker, ApprovalDecision, ApprovalRequest, CancellationToken, RiskClass,
-    TaskBoard, ToolCallErrorKind, ToolHost, TurnStatus,
+    TaskBoard, ToolCallErrorKind, ToolHost, TurnInbox, TurnStatus,
 };
 use crumb_llm::{
     ChatEvent, ChatMessage, ChatRequest, ChatRole, FinishReason, ImageInput, LlmProvider,
@@ -30,9 +30,9 @@ pub use custom_agents::{
     CustomAgent, CustomAgentSet, MAX_CUSTOM_AGENT_NAME_BYTES, narrow_tools, parse_definition,
 };
 pub use parallel::{
-    MemoryProposalRegistrar, ParallelAgentConfig, ParallelAgentLimits, ToolObserver, UsageRecorder,
-    WriteToolFactory, parse_team_progress, register_parallel_agent_tool,
-    register_parallel_agent_tool_with_context, team_progress_label,
+    DEFAULT_RUNNING_AGENTS, MemoryProposalRegistrar, ParallelAgentConfig, ParallelAgentLimits,
+    ToolObserver, UsageRecorder, WriteToolFactory, parse_team_progress,
+    register_parallel_agent_tool, register_parallel_agent_tool_with_context, team_progress_label,
 };
 pub use team::{HelperState, HelperStatus, TeamRegistry};
 pub use tool_report::ToolSource;
@@ -817,6 +817,7 @@ pub struct NativeHarness {
     tasks: Option<TaskBoard>,
     verifier: Option<Arc<dyn TurnVerifier>>,
     hooks: Option<Arc<dyn ToolHooks>>,
+    inbox: Option<TurnInbox>,
 }
 
 /// User-configured hooks around tool calls and turn ends.
@@ -895,6 +896,13 @@ fn can_change_workspace(risk: RiskClass) -> bool {
     matches!(risk, RiskClass::WriteWorkspace | RiskClass::Destructive)
 }
 
+/// Frames a message the user sent while the turn was running.
+fn mid_turn_message(message: &str) -> String {
+    format!(
+        "The user sent this while you were working. Keep your current work unless it changes it, add any new task with update_tasks, and cover everything in your final answer.\n\n{message}"
+    )
+}
+
 fn verification_message(label: &str, output: &str) -> String {
     format!(
         "Automatic check `{label}` failed after your changes. Fix these problems, then give your final answer. If a problem is unrelated to your changes, say so instead of changing unrelated code.\n```\n{}\n```",
@@ -925,7 +933,15 @@ impl NativeHarness {
             tasks: None,
             verifier: None,
             hooks: None,
+            inbox: None,
         }
+    }
+
+    /// Adds messages sent during a turn before its next model step.
+    #[must_use]
+    pub fn with_inbox(mut self, inbox: TurnInbox) -> Self {
+        self.inbox = Some(inbox);
+        self
     }
 
     /// Sets how much earlier work is resent, to match the model's window.
@@ -1114,12 +1130,12 @@ impl NativeHarness {
         result
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     async fn run_inner(
         &self,
         session: &mut AgentSession,
         conversation: &mut Conversation,
-        turn: HarnessTurn,
+        mut turn: HarnessTurn,
         cancellation: &CancellationToken,
         sink: &mut dyn EventSink,
         metrics: &mut TurnMetrics,
@@ -1139,12 +1155,23 @@ impl NativeHarness {
         let mut evidence_noted = false;
         // A reached limit ends tool use but grants one tool-free summary round.
         let mut wrap_up: Option<HarnessErrorKind> = None;
+        // Read mid-turn; added to the request that history records.
+        let mut added = String::new();
         loop {
             if wrap_up.is_none() && metrics.model_rounds == self.limits.max_model_rounds.get() {
                 wrap_up = Some(HarnessErrorKind::ModelRoundLimit);
             }
             if let Some(limit) = wrap_up {
                 messages.push(wrap_up_instruction(limit));
+            } else if let Some(inbox) = &self.inbox {
+                for message in inbox.take() {
+                    added.push_str("\n\n");
+                    added.push_str(&message);
+                    messages.push(ChatMessage::text(
+                        ChatRole::User,
+                        mid_turn_message(&message),
+                    ));
+                }
             }
             metrics.model_rounds += 1;
             let tool_choice = (require_tool, suppress_tools_once || wrap_up.is_some());
@@ -1160,6 +1187,7 @@ impl NativeHarness {
             record_usage(&mut usage, round.usage);
             if let Some(limit) = wrap_up {
                 round.calls.clear();
+                turn.user_message.push_str(&added);
                 let mut outcome = finish_turn(&round, turn, conversation, sink, usage, metrics);
                 outcome.limit = Some(limit);
                 return Ok(outcome);
@@ -1184,6 +1212,7 @@ impl NativeHarness {
                     sink.emit(HarnessEvent::ResponseRevised);
                     continue;
                 }
+                turn.user_message.push_str(&added);
                 return Ok(finish_turn(
                     &round,
                     turn,
@@ -1796,6 +1825,11 @@ fn answer_load_tools(
             })
             .unwrap_or_default();
         definitions.retain(|tool| tool.name != LOAD_TOOLS);
+        let offered = requested
+            .iter()
+            .filter(|name| definitions.iter().any(|tool| &tool.name == *name))
+            .cloned()
+            .collect::<Vec<_>>();
         // Keep room for `load_tools` itself within the provider's limit.
         let mut room = MAX_OFFERED_TOOLS.saturating_sub(definitions.len() + 1);
         let mut loaded = Vec::new();
@@ -1815,10 +1849,11 @@ fn answer_load_tools(
         if !deferred.is_empty() {
             definitions.push(load_tools_definition(deferred));
         }
-        let reply = if names.is_empty() {
+        let ready = [offered, names].concat();
+        let reply = if ready.is_empty() {
             "No matching tools to load; the available names are listed in load_tools.".to_owned()
         } else {
-            format!("Loaded {}. Call them now.", names.join(", "))
+            format!("Ready: {}. Call them now.", ready.join(", "))
         };
         messages.push(ChatMessage::tool_result(call.id, reply));
     }
@@ -4689,7 +4724,19 @@ mod tests {
             definitions[0].name, "jev_decide",
             "load_tools leaves once nothing is deferred"
         );
-        assert!(messages[0].content.contains("Loaded jev_decide"));
+        assert!(messages[0].content.contains("Ready: jev_decide"));
+
+        super::answer_load_tools(
+            vec![crumb_llm::ToolCall {
+                id: "again".to_owned(),
+                name: "load_tools".to_owned(),
+                arguments: serde_json::json!({"names": ["jev_decide"]}),
+            }],
+            &mut definitions,
+            &mut remaining,
+            &mut messages,
+        );
+        assert!(messages[1].content.contains("Ready: jev_decide"));
     }
 
     #[test]

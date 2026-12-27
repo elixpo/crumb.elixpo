@@ -155,7 +155,7 @@ impl CommandCatalog {
         // example "add a function fn f() -> String to main.rs".
         if let Some(command) = command_word(trimmed)
             && !self.is_command(command)
-            && looks_like_sentence(trimmed)
+            && (looks_like_sentence(trimmed) || asks_for_help(trimmed))
         {
             let route = route_for_unknown(policy.unknown_input);
             return decision(
@@ -262,8 +262,82 @@ const fn route_for_unknown(policy: UnknownInputPolicy) -> InputRoute {
     }
 }
 
+fn bare_word(word: &str) -> String {
+    word.trim_matches(sentence_punctuation)
+        .replace('’', "'")
+        .to_ascii_lowercase()
+}
+
+/// Chat openers such as "nice, can you ..." that may collide with a command name.
+fn looks_conversational(words: &[&str]) -> bool {
+    let comma_lead = words.first().is_some_and(|word| {
+        word.strip_suffix(',')
+            .is_some_and(|lead| !lead.is_empty() && lead.chars().all(char::is_alphabetic))
+    });
+    if words.len() >= 3 && comma_lead {
+        return true;
+    }
+    let filler = words
+        .iter()
+        .take_while(|word| {
+            matches!(
+                bare_word(word).as_str(),
+                "nice"
+                    | "ok"
+                    | "okay"
+                    | "hey"
+                    | "hi"
+                    | "hello"
+                    | "thanks"
+                    | "cool"
+                    | "great"
+                    | "good"
+                    | "awesome"
+                    | "perfect"
+                    | "alright"
+                    | "sure"
+                    | "yes"
+                    | "no"
+                    | "well"
+                    | "so"
+                    | "now"
+                    | "also"
+                    | "and"
+                    | "then"
+            )
+        })
+        .count();
+    let rest = &words[filler..];
+    let Some(first) = rest.first().map(|word| bare_word(word)) else {
+        return false;
+    };
+    let second = rest.get(1).map(|word| bare_word(word)).unwrap_or_default();
+    let opener = matches!(first.as_str(), "please" | "pls" | "let's" | "lets")
+        || matches!(
+            (first.as_str(), second.as_str()),
+            ("can" | "could" | "would" | "will", "you" | "we") | ("i", "want" | "need")
+        );
+    (opener && rest.len() >= 2) || (filler > 0 && looks_like_agent_imperative(&first, rest))
+}
+
+/// A polite request anywhere in a line that does not start with a command.
+fn asks_for_help(input: &str) -> bool {
+    let words = input.split_whitespace().collect::<Vec<_>>();
+    if words.len() < 4 || words.iter().any(|word| is_flag(word)) {
+        return false;
+    }
+    let words = words.iter().map(|word| bare_word(word)).collect::<Vec<_>>();
+    words.iter().any(|word| word == "please")
+        || words
+            .windows(2)
+            .any(|pair| matches!(pair[0].as_str(), "can" | "could" | "would") && pair[1] == "you")
+}
+
 fn looks_like_sentence(input: &str) -> bool {
     let words = input.split_whitespace().collect::<Vec<_>>();
+    if looks_conversational(&words) {
+        return true;
+    }
     let first = words
         .first()
         .map_or("", |word| word.trim_matches(sentence_punctuation));
@@ -627,6 +701,31 @@ mod tests {
             "git log --oneline | head",
         ] {
             let decision = catalog().route(command, &RoutePolicy::default());
+            assert_eq!(decision.route, InputRoute::Native, "{command}");
+        }
+    }
+
+    #[test]
+    fn chat_openers_reach_the_agent_even_when_they_name_a_command() {
+        let catalog =
+            CommandCatalog::with_commands(["nice", "yes", "make", "echo"].map(str::to_owned));
+        for request in [
+            "nice, can you create a file .md with my name \"ayushman bhattacharya\" in it and then commit",
+            "nice can you commit it",
+            "ok now commit the changes",
+            "great, add a README",
+            "the tests in test_calc.py fail, can you fix them",
+        ] {
+            let decision = catalog.route(request, &RoutePolicy::default());
+            assert_eq!(decision.route, InputRoute::Agent, "{request}");
+        }
+        for command in [
+            "nice -n 5 make",
+            "yes | head",
+            "echo can you hear me",
+            "nice make",
+        ] {
+            let decision = catalog.route(command, &RoutePolicy::default());
             assert_eq!(decision.route, InputRoute::Native, "{command}");
         }
     }

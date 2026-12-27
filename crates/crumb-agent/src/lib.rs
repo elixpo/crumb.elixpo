@@ -50,7 +50,7 @@ pub use session::{
     export_session, list_sessions, search_sessions, session_attachments, session_summary,
     set_session_archived, set_session_label, trash_session,
 };
-pub use steering::{SteeringAction, SteeringQueue};
+pub use steering::{SteeringAction, SteeringQueue, TurnInbox};
 pub use tasks::{
     Task, TaskBoard, TaskStatus, UPDATE_TASKS, register_update_tasks_tool, render_tasks,
     task_summary,

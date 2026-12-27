@@ -9,8 +9,10 @@ use anyhow::{Context, Result, bail};
 use crumb_agent::{AgentConfig, HarnessConfig, Modality, ModelRoute, ProviderProtocol};
 use sha2::{Digest, Sha256};
 
+/// Per file. There is no limit on how many files a request has.
 pub(crate) const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
-pub(crate) const MAX_ATTACHMENTS: usize = 5;
+/// Backstop on one request's media, so it cannot exhaust memory.
+pub(crate) const MAX_REQUEST_MEDIA_BYTES: usize = 50 * 1024 * 1024;
 /// Where attached audio is kept; only audio from here is sent to a model.
 pub(crate) const AUDIO_DIR: &str = ".crumb/artifacts/audio/";
 
@@ -68,9 +70,6 @@ pub(crate) fn append_reference(request: &mut String, reference: &str) {
 
 /// `request` with each `--attach` file added to it.
 pub(crate) fn attach_files(workspace: &Path, request: &str, files: &[PathBuf]) -> Result<String> {
-    if files.len() > MAX_ATTACHMENTS {
-        bail!("a request can include at most {MAX_ATTACHMENTS} attachments");
-    }
     let mut request = request.to_owned();
     for file in files {
         let (_, reference) = read_file(&workspace.join(file))

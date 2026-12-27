@@ -10,13 +10,11 @@ use image::imageops::FilterType;
 use image::{ColorType, ImageEncoder, RgbaImage};
 use sha2::{Digest, Sha256};
 
+use super::media::{MAX_ATTACHMENT_BYTES, MAX_REQUEST_MEDIA_BYTES};
 use super::{MAX_PASTE_ARTIFACT_BYTES, persist_paste_artifact};
 
-pub(crate) const MAX_PENDING_IMAGES: usize = 5;
 const MAX_IMAGE_DIMENSION: usize = 8_192;
 const MAX_IMAGE_RGBA_BYTES: usize = 32 * 1024 * 1024;
-const MAX_ENCODED_IMAGE_BYTES: usize = 12 * 1024 * 1024;
-const MAX_PENDING_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 const COMPOSER_INPUT_COLUMN: u16 = 4;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -113,8 +111,9 @@ impl PendingComposerArtifacts {
             return CaptureOutcome::Insert(paste);
         }
         if paste.len() > MAX_PASTE_ARTIFACT_BYTES {
+            // Notices are cut at 48 columns.
             return CaptureOutcome::Rejected(format!(
-                "paste is {} but text artifacts are limited to {}",
+                "paste {} > {}: save it here, then type @",
                 human_bytes(paste.len()),
                 human_bytes(MAX_PASTE_ARTIFACT_BYTES)
             ));
@@ -129,7 +128,7 @@ impl PendingComposerArtifacts {
             .sum::<usize>();
         if retained.saturating_add(paste.len()) > super::MAX_PENDING_PASTE_BYTES {
             return CaptureOutcome::Rejected(format!(
-                "pending text artifacts exceed {}",
+                "pastes full ({}): save it here, then type @",
                 human_bytes(super::MAX_PENDING_PASTE_BYTES)
             ));
         }
@@ -162,11 +161,6 @@ impl PendingComposerArtifacts {
             .iter()
             .filter(|artifact| matches!(artifact.data, PendingArtifactData::Image { .. }))
             .count();
-        if image_count >= MAX_PENDING_IMAGES {
-            return CaptureOutcome::Rejected(format!(
-                "a request can include at most {MAX_PENDING_IMAGES} images"
-            ));
-        }
         if image.width == 0
             || image.height == 0
             || image.width > MAX_IMAGE_DIMENSION
@@ -199,11 +193,11 @@ impl PendingComposerArtifacts {
                 "clipboard image could not be encoded: {error}"
             ));
         }
-        if png.len() > MAX_ENCODED_IMAGE_BYTES {
+        if png.len() > MAX_ATTACHMENT_BYTES {
             return CaptureOutcome::Rejected(format!(
-                "clipboard image is {} but one image is limited to {}",
+                "image {} > {}: crop or shrink it",
                 human_bytes(png.len()),
-                human_bytes(MAX_ENCODED_IMAGE_BYTES)
+                human_bytes(MAX_ATTACHMENT_BYTES)
             ));
         }
         let retained = self
@@ -214,10 +208,10 @@ impl PendingComposerArtifacts {
                 PendingArtifactData::Text(_) => None,
             })
             .sum::<usize>();
-        if retained.saturating_add(png.len()) > MAX_PENDING_IMAGE_BYTES {
+        if retained.saturating_add(png.len()) > MAX_REQUEST_MEDIA_BYTES {
             return CaptureOutcome::Rejected(format!(
-                "pending images exceed {}",
-                human_bytes(MAX_PENDING_IMAGE_BYTES)
+                "images full ({}): send these first",
+                human_bytes(MAX_REQUEST_MEDIA_BYTES)
             ));
         }
         self.push(
@@ -511,10 +505,7 @@ mod tests {
 
     use arboard::ImageData;
 
-    use super::{
-        ArtifactHit, CaptureOutcome, MAX_PENDING_IMAGES, PendingComposerArtifacts,
-        image_preview_lines,
-    };
+    use super::{ArtifactHit, CaptureOutcome, PendingComposerArtifacts, image_preview_lines};
 
     #[test]
     fn large_text_is_a_pending_chip_and_materializes_beside_the_question() {
@@ -540,9 +531,9 @@ mod tests {
     }
 
     #[test]
-    fn image_clipboard_data_is_bounded_to_five_and_previewable() {
+    fn clipboard_images_have_no_count_limit_and_are_previewable() {
         let mut pending = PendingComposerArtifacts::default();
-        for _ in 0..MAX_PENDING_IMAGES {
+        for _ in 0..12 {
             assert_eq!(
                 pending.capture_rgba(&ImageData {
                     width: 2,
@@ -552,14 +543,6 @@ mod tests {
                 CaptureOutcome::Attached
             );
         }
-        assert!(matches!(
-            pending.capture_rgba(&ImageData {
-                width: 2,
-                height: 2,
-                bytes: Cow::Owned(vec![255; 16]),
-            }),
-            CaptureOutcome::Rejected(message) if message.contains("at most 5")
-        ));
         let preview = pending.preview_latest().expect("preview");
         let super::ArtifactPreview::Image { png, .. } = preview else {
             panic!("expected image")

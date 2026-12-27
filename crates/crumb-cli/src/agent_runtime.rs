@@ -21,9 +21,9 @@ use crumb_agent::{
     session_attachments, session_summary,
 };
 use crumb_harness::{
-    ContextBudget, Conversation, EventSink, HarnessEvent, HarnessLimits, HarnessTurn,
-    NativeHarness, ParallelAgentConfig, ParallelAgentLimits, SelectedSkill, UsageRecorder,
-    register_parallel_agent_tool_with_context,
+    ContextBudget, Conversation, DEFAULT_RUNNING_AGENTS, EventSink, HarnessEvent, HarnessLimits,
+    HarnessTurn, NativeHarness, ParallelAgentConfig, ParallelAgentLimits, SelectedSkill,
+    UsageRecorder, register_parallel_agent_tool_with_context,
 };
 use crumb_harness_cli::{CodingCliLaunch, run_text as run_coding_cli_text};
 use crumb_harness_dsh::{
@@ -547,6 +547,7 @@ pub struct AgentTurnTask {
     worker: JoinHandle<TurnThreadResult>,
     map: Arc<AgentMapSource>,
     tasks_file: Option<PathBuf>,
+    inbox: crumb_agent::TurnInbox,
 }
 
 /// Background, explicitly accepted inbound A2A turn.
@@ -664,6 +665,15 @@ impl AgentTurnTask {
         self.worker.is_finished()
     }
 
+    /// Hands `message` to the running turn without interrupting it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the unread messages would pass a limit.
+    pub fn add_message(&self, message: &str, max_messages: usize, max_bytes: usize) -> Result<()> {
+        self.inbox.push(message, max_messages, max_bytes)
+    }
+
     pub fn cancel(&self) {
         self.cancellation.cancel();
     }
@@ -730,6 +740,8 @@ pub struct AgentRuntime {
     pending_brief: Option<String>,
     /// Helper agents of this runtime, for the agent map.
     team: crumb_harness::TeamRegistry,
+    /// Messages for the running turn.
+    inbox: crumb_agent::TurnInbox,
     /// The active session's id and background jobs, readable while a turn runs.
     jobs_slot: crate::running::SessionJobsSlot,
     /// Saves files' previous content per turn so `/rewind` can restore them.
@@ -1249,6 +1261,7 @@ impl AgentRuntime {
             hooked_session: None,
             pending_brief: None,
             team: crumb_harness::TeamRegistry::default(),
+            inbox: crumb_agent::TurnInbox::default(),
             jobs_slot: std::sync::Arc::default(),
             turn_checkpoints: crumb_tools::TurnCheckpoints::default(),
             last_request: None,
@@ -2254,7 +2267,7 @@ impl AgentRuntime {
     ///
     /// Returns an error for a zero channel capacity or worker spawn failure.
     pub fn spawn_turn_with(
-        self,
+        mut self,
         request: String,
         config: AgentConfig,
         workspace: PathBuf,
@@ -2264,6 +2277,8 @@ impl AgentRuntime {
         if activity_capacity == 0 {
             bail!("agent activity channel capacity must be positive");
         }
+        let inbox = crumb_agent::TurnInbox::default();
+        self.inbox = inbox.clone();
         let tasks_file = self.session.as_ref().map(|session| {
             session_root(session.workspace())
                 .join(session.id().as_str())
@@ -2318,6 +2333,7 @@ impl AgentRuntime {
             worker,
             map: Arc::new(map),
             tasks_file,
+            inbox,
         })
     }
 
@@ -2601,11 +2617,11 @@ impl AgentRuntime {
         let mut trusted_context = runtime_context(
             memory.context,
             request,
-            self.token_usage(),
+            (self.token_usage(), self.provider_token_usage()),
             self.native_conversation
                 .as_ref()
                 .map_or(0, Conversation::len),
-            context_token_budget(config, route),
+            (config, route),
             &workspace,
         );
         trusted_context.extend(self.turn_notes(&background, config));
@@ -2881,6 +2897,11 @@ impl AgentRuntime {
         self.compaction_notice.take()
     }
 
+    /// Messages sent during the last turn that it never read.
+    pub(crate) fn take_unread_messages(&self) -> Vec<String> {
+        self.inbox.take()
+    }
+
     /// The line about memory proposals made since the last call, once.
     pub(crate) fn take_memory_notice(&self) -> Option<String> {
         self.memory.take_notice()
@@ -2898,7 +2919,11 @@ impl AgentRuntime {
 
     /// Distills the active session into memory proposals as the user
     /// leaves. Ctrl+C skips it, and every failure is silent.
-    pub(crate) fn distill_memory_on_exit(&self, writer: &mut dyn std::io::Write) {
+    pub(crate) fn distill_memory_on_exit(
+        &self,
+        renderer: crumb_ui::Renderer,
+        writer: &mut dyn std::io::Write,
+    ) {
         let (Some(session), Some(conversation)) =
             (self.session.as_ref(), self.native_conversation.as_ref())
         else {
@@ -2915,6 +2940,7 @@ impl AgentRuntime {
             &conversation.snapshot(),
             &self.memory,
             &cancellation,
+            renderer,
             writer,
         );
     }
@@ -2982,6 +3008,7 @@ impl AgentRuntime {
             self.resume_brief.take(),
             crate::permission_mode::turn_context().filter(|_| self.unattended.is_none()),
             crate::add_dir::turn_context_for(config),
+            full_access_context(config).filter(|_| self.unattended.is_none()),
         ]
         .into_iter()
         .flatten()
@@ -3206,7 +3233,7 @@ impl AgentRuntime {
         let team_limits = ParallelAgentLimits::default();
         let (helper_context, helper_recall) = std::mem::take(&mut self.helper_memory);
         let child_output_tokens = max_output_tokens.map(|tokens| {
-            tokens.div_ceil(u32::try_from(team_limits.max_agents.get()).unwrap_or(u32::MAX))
+            tokens.div_ceil(u32::try_from(DEFAULT_RUNNING_AGENTS).unwrap_or(u32::MAX))
         });
         let session = self
             .session
@@ -3251,6 +3278,7 @@ impl AgentRuntime {
         self.restrict_tools(&mut tools);
         let harness = with_turn_checks(
             NativeHarness::new(provider, tools, approvals, harness_limits)
+                .with_inbox(self.inbox.clone())
                 .with_context_budget(native_context_budget(config, route))
                 .with_task_board(tasks),
             config,
@@ -3790,8 +3818,6 @@ fn has_image_extension(path: &str) -> bool {
         })
 }
 
-const MAX_REQUEST_IMAGES: usize = 5;
-
 fn load_request_images(
     workspace: &Path,
     request: &str,
@@ -3799,7 +3825,9 @@ fn load_request_images(
 ) -> Result<Vec<ImageInput>> {
     let canonical_workspace = std::fs::canonicalize(workspace)
         .with_context(|| format!("workspace `{}` is unavailable", workspace.display()))?;
-    let limit = usize::try_from(configured_limit.unwrap_or(10 * 1024 * 1024)).unwrap_or(usize::MAX);
+    let limit = configured_limit.map_or(crate::media::MAX_REQUEST_MEDIA_BYTES, |limit| {
+        usize::try_from(limit).unwrap_or(usize::MAX)
+    });
     let mut images = Vec::new();
     let mut total = 0_usize;
     let mut seen = BTreeSet::new();
@@ -3826,8 +3854,14 @@ fn load_request_images(
         if !seen.insert(canonical.clone()) {
             continue;
         }
-        if images.len() == MAX_REQUEST_IMAGES {
-            bail!("a request can include at most {MAX_REQUEST_IMAGES} image attachments");
+        let size = std::fs::metadata(&canonical)
+            .with_context(|| format!("failed to inspect image attachment `{path}`"))?
+            .len();
+        if size > crate::media::MAX_ATTACHMENT_BYTES as u64 {
+            bail!(
+                "`{path}` is over the {}-byte per-file limit; use a smaller copy",
+                crate::media::MAX_ATTACHMENT_BYTES
+            );
         }
         let data = std::fs::read(&canonical)
             .with_context(|| format!("failed to read image attachment `{path}`"))?;
@@ -3855,9 +3889,33 @@ fn runtime_session_context(
     )
 }
 
+fn runtime_route_context(
+    config: &AgentConfig,
+    route: &crumb_agent::ModelRoute,
+    (input, cached, output): (u64, u64, u64),
+) -> String {
+    format!(
+        "Runtime route (authoritative): text model `{}/{}`; pack {}; mode {}; effort {}. Provider-reported session tokens: input {input} (cached {cached}), output {output}. Crumb records no price and sets no spending cap. When asked which model you run on, name it.",
+        route.provider,
+        route.model,
+        crate::active_pack_label(config),
+        crate::agent_mode_name(config.mode),
+        config
+            .reasoning_effort_for(route)
+            .map_or("default", crate::effort_display_name),
+    )
+}
+
+/// Only the user picks the permission mode, so this never widens access itself.
+fn full_access_context(config: &AgentConfig) -> Option<String> {
+    (config.permissions.mode == crumb_agent::ApprovalMode::FullAccess).then(|| {
+        "The user granted full access: run_shell is not sandboxed and may read and edit any folder on this machine, overriding any narrower directory note. When asked about other work, `~/.crumb/sessions/workspaces.json` lists folders with sessions, and each keeps history in `.crumb/sessions/crumb/<id>/conversation.json`. Go only where the request needs, never open credentials, and say which outside folders you changed.".to_owned()
+    })
+}
+
 fn runtime_workspace_context(workspace: &Path) -> String {
     format!(
-        "Runtime workspace (authoritative): cwd=`{}`. run_shell may inspect ancestors, home, absolute paths, and installed programs when policy permits; file tools stay workspace-scoped. For an unscoped locate request inspect cwd, ancestors, then home with valid bounded commands. Never invent paths or results.",
+        "Runtime workspace (authoritative): cwd=`{}`. run_shell may inspect ancestors, home, absolute paths, and installed programs when policy permits; file tools stay workspace-scoped. For an unscoped locate request inspect cwd, ancestors, then home with valid bounded commands. When the user asks about this machine or who uses it, check with run_shell (whoami, getent passwd, git config --global user.name, home folder names) before saying you cannot. Never invent paths or results.",
         workspace.display()
     )
 }
@@ -3865,9 +3923,9 @@ fn runtime_workspace_context(workspace: &Path) -> String {
 fn runtime_context(
     memory: Option<String>,
     request: &str,
-    usage: (u64, u64, u32),
+    (usage, provider_usage): ((u64, u64, u32), (u64, u64, u64)),
     retained_turns: usize,
-    context_limit: u64,
+    (config, route): (&AgentConfig, &crumb_agent::ModelRoute),
     workspace: &Path,
 ) -> Vec<String> {
     let mut context = memory.into_iter().collect::<Vec<_>>();
@@ -3875,8 +3933,9 @@ fn runtime_context(
         context.push(runtime_session_context(
             usage,
             retained_turns,
-            context_limit,
+            context_token_budget(config, route),
         ));
+        context.push(runtime_route_context(config, route, provider_usage));
     }
     context.push(runtime_workspace_context(workspace));
     context
@@ -3891,6 +3950,12 @@ fn request_needs_session_context(request: &str) -> bool {
         "memory",
         "remember",
         "compaction",
+        "model",
+        "effort",
+        "budget",
+        "cost",
+        "spend",
+        "usage",
     ]
     .iter()
     .any(|term| request.contains(term))
@@ -4259,6 +4324,7 @@ fn is_bundled_skill(skill: &SkillConfig) -> bool {
     crate::bundled_skills::id_from_path(&skill.path).is_some()
 }
 
+#[allow(clippy::too_many_lines)]
 fn skill_is_relevant(skill: &SkillConfig, request: &str) -> bool {
     let request = request.to_ascii_lowercase();
     let words = request
@@ -4353,6 +4419,32 @@ fn skill_is_relevant(skill: &SkillConfig, request: &str) -> bool {
         ]),
         "crumb-commands" => crumb_command_skill_relevant(&request),
         "crumb-support" => crumb_support_skill_relevant(&request, &contains_any),
+        "crumb-awareness" => contains_any(&[
+            "budget",
+            "token usage",
+            "tokens",
+            "spend",
+            "which model",
+            "what model",
+            "your settings",
+            "your config",
+            "other sessions",
+            "previous sessions",
+            "your plugins",
+            "your skills",
+            "recursive",
+            "crumb exec",
+            "ram",
+            "cpu",
+            "gpu",
+            "disk space",
+            "system info",
+            "this machine",
+            "laptop",
+            "my system",
+            "other agents",
+            "running sessions",
+        ]),
         "polli" => polli_skill_relevant(&contains_any),
         // A built-in skill without routing words is never added to every
         // turn: the agent loads it with `load_skill` from the Available
@@ -4430,7 +4522,18 @@ fn crumb_command_skill_relevant(request: &str) -> bool {
         "what does",
         "how do i use",
         "question mark",
-        "permissions",
+        "permission",
+        "permisson",
+        "keybinding",
+        "keyboard",
+        "hotkey",
+        "change the model",
+        "change model",
+        "change the theme",
+        "change theme",
+        "change the mode",
+        "reasoning effort",
+        "in crumb",
         "model pack",
         "session command",
         "memory command",
@@ -4440,7 +4543,6 @@ fn crumb_command_skill_relevant(request: &str) -> bool {
         "/effort",
         "/session",
         "/memory",
-        "/permissions",
         "? config",
     ]
     .iter()
@@ -4831,12 +4933,12 @@ mod tests {
     use crumb_profile::{ProfileDocument, ProfileReference, ProfileSelectionStore, ProfileStore};
 
     use super::{
-        AgentRuntime, MAX_REQUEST_IMAGES, NativeEventBridge, PeerEventBridge, PeerInspectionKind,
-        PeerInspectionPart, ResumeContinuity, SessionRuntimeKey, SessionRuntimeState,
-        UnattendedTurn, apply_profile_effort, apply_profile_model, apply_profile_selection,
-        apply_profile_skills, attach_profile_context, attach_skill_context,
-        load_enabled_skill_context, load_request_images, peer_task_state_label,
-        request_needs_coder, select_request_route, short_peer_digest, validate_skill_path,
+        AgentRuntime, NativeEventBridge, PeerEventBridge, PeerInspectionKind, PeerInspectionPart,
+        ResumeContinuity, SessionRuntimeKey, SessionRuntimeState, UnattendedTurn,
+        apply_profile_effort, apply_profile_model, apply_profile_selection, apply_profile_skills,
+        attach_profile_context, attach_skill_context, load_enabled_skill_context,
+        load_request_images, peer_task_state_label, request_needs_coder, select_request_route,
+        short_peer_digest, validate_skill_path,
     };
 
     #[test]
@@ -5229,6 +5331,7 @@ mod tests {
             hooked_session: None,
             pending_brief: None,
             team: crumb_harness::TeamRegistry::default(),
+            inbox: crumb_agent::TurnInbox::default(),
             jobs_slot: std::sync::Arc::default(),
             turn_checkpoints: crumb_tools::TurnCheckpoints::default(),
             last_request: None,
@@ -5357,10 +5460,10 @@ mod tests {
     }
 
     #[test]
-    fn image_attachments_are_limited_to_five_unique_inputs() {
+    fn image_attachments_have_a_size_limit_and_no_count_limit() {
         let workspace = tempfile::tempdir().expect("workspace");
         let mut request = String::from("inspect");
-        for index in 0..=MAX_REQUEST_IMAGES {
+        for index in 0..12 {
             let filename = format!("screen-{index}.png");
             std::fs::write(workspace.path().join(&filename), b"\x89PNG\r\n\x1a\n")
                 .expect("image fixture");
@@ -5369,10 +5472,15 @@ mod tests {
             request.push_str(&filename);
         }
 
-        let error = load_request_images(workspace.path(), &request, None)
-            .expect_err("sixth unique image must be rejected");
+        let images = load_request_images(workspace.path(), &request, None).expect("images load");
+        assert_eq!(images.len(), 12);
 
-        assert!(error.to_string().contains("at most 5 image attachments"));
+        std::fs::File::create(workspace.path().join("huge.png"))
+            .and_then(|file| file.set_len(crate::media::MAX_ATTACHMENT_BYTES as u64 + 1))
+            .expect("oversized fixture");
+        let error = load_request_images(workspace.path(), "@file:huge.png", None)
+            .expect_err("oversized image must be rejected");
+        assert!(error.to_string().contains("per-file limit"));
     }
 
     #[test]

@@ -2209,6 +2209,7 @@ fn session_display(interactive: bool) -> (Renderer, bool) {
     (Renderer::new(settings), fullscreen)
 }
 
+#[allow(clippy::too_many_lines)]
 fn run_managed_repl(resume_session: Option<&str>) -> Result<ReplOutcome> {
     let (started_at, stdin, stdout) = (Instant::now(), io::stdin(), io::stdout());
     let interactive = stdin.is_terminal() && stdout.is_terminal();
@@ -2251,9 +2252,10 @@ fn run_managed_repl(resume_session: Option<&str>) -> Result<ReplOutcome> {
     loop {
         transcript.capture_cursor();
         let cwd = active_cwd(session.as_ref())?;
-        let status = permission_mode::decorate_status(repl_prompt_status(&cwd, fullscreen));
-        let prompt = render_repl_prompt(renderer, &cwd, platform, last_exit_code, fullscreen);
-        transcript.prepare_composer(platform, &cwd, interactive, agent_runtime.as_ref())?;
+        let footer_shown = fullscreen || !renderer.is_screen_reader();
+        let status = permission_mode::decorate_status(repl_prompt_status(&cwd, footer_shown));
+        let prompt = render_repl_prompt(renderer, &cwd, platform, last_exit_code);
+        transcript.prepare_composer(agent_runtime.as_ref())?;
         let submission = read_repl_submission(
             line_editor.as_mut(),
             &stdin,
@@ -2318,7 +2320,6 @@ fn render_repl_prompt(
     cwd: &Path,
     platform: Platform,
     last_exit_code: Option<i32>,
-    fullscreen: bool,
 ) -> String {
     render_prompt(
         renderer,
@@ -2326,7 +2327,6 @@ fn render_repl_prompt(
         platform,
         last_exit_code,
         size().map_or(80, |(columns, _)| columns),
-        !fullscreen,
     )
 }
 
@@ -2334,6 +2334,10 @@ fn dispatch_repl_event(
     event: InputEvent,
     context: &mut InputContext<'_>,
 ) -> Result<Option<ReplOutcome>> {
+    // Only a shell command has an exit status; a bare Enter keeps it, as in bash.
+    if !matches!(&event, InputEvent::NativeInput(line) if line.trim().is_empty()) {
+        *context.last_exit_code = None;
+    }
     let result = handle_repl_event(event, context);
     // Discord notices that arrived while the prompt was up.
     discord::shell::write_pending_notices(context.renderer, context.writer)?;
@@ -2972,16 +2976,7 @@ impl FullscreenTranscript {
 
     /// Gets the screen ready for the next prompt. An open task panel is
     /// repainted first when the list changed, for example after `/new`.
-    fn prepare_composer(
-        &mut self,
-        platform: Platform,
-        cwd: &Path,
-        interactive: bool,
-        runtime: Option<&AgentRuntime>,
-    ) -> io::Result<()> {
-        if interactive && !self.enabled {
-            write_inline_status(self.renderer, platform, cwd, runtime)?;
-        }
+    fn prepare_composer(&mut self, runtime: Option<&AgentRuntime>) -> io::Result<()> {
         if let Some(runtime) = runtime {
             self.sync_task_panel(runtime.task_snapshot())?;
         }
@@ -3768,20 +3763,14 @@ impl TerminalModeTracker {
     }
 }
 
-/// Inline has no pinned footer, so its items go above each prompt.
-fn write_inline_status(
-    renderer: Renderer,
-    platform: Platform,
-    cwd: &Path,
-    runtime: Option<&AgentRuntime>,
-) -> io::Result<()> {
-    let items = context_footer_items(platform, cwd, FooterUsage::of(runtime));
-    let width = size().map_or(80, |(columns, _)| columns);
-    writeln!(
-        io::stdout(),
-        "\n{}",
-        renderer.render_footer_items(&items, width)
-    )
+/// Reedline clears below the input on submit, but not for a host command.
+fn clear_inline_footer(signal: &Signal, fullscreen: bool) -> io::Result<()> {
+    if !fullscreen && matches!(signal, Signal::HostCommand(_)) {
+        let mut terminal = io::stderr();
+        terminal.write_all(b"\x1b[J")?;
+        terminal.flush()?;
+    }
+    Ok(())
 }
 
 fn read_repl_submission(
@@ -3825,6 +3814,7 @@ fn read_repl_submission(
         Arc::clone(&editor.paste_artifacts),
         Arc::clone(&editor.composer_input_rows),
     ))?;
+    clear_inline_footer(&signal, fullscreen)?;
     Ok(match signal {
         Signal::Success(command) => {
             next_reply::clear();
@@ -3901,7 +3891,7 @@ fn finish_managed_repl(
     let session_tokens = runtime.map_or(0, |runtime| runtime.token_usage().1);
     drop(screen);
     if let Some(runtime) = runtime {
-        runtime.distill_memory_on_exit(&mut io::stdout());
+        runtime.distill_memory_on_exit(renderer, &mut io::stdout());
     }
     writeln!(
         io::stdout(),
@@ -3991,8 +3981,8 @@ fn render_startup(
     if !branding.is_empty() {
         writeln!(
             writer,
-            "{branding}\n\n{}\n",
-            renderer.startup_status(&startup)
+            "\n{branding}\n\n{}\n",
+            indent_terminal_block(&renderer.startup_status(&startup), 2)
         )?;
     }
     Ok(0)
@@ -4074,15 +4064,14 @@ fn refresh_context_footer(
     transcript: &Arc<Mutex<TranscriptState>>,
     header_rows: u16,
 ) -> Result<()> {
-    if !fullscreen {
-        return Ok(());
-    }
     let items = context_footer_items(platform, cwd, usage);
     let mut state = transcript
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     state.footer_items = items;
-    render_transcript_footer(&state, renderer, header_rows)?;
+    if fullscreen {
+        render_transcript_footer(&state, renderer, header_rows)?;
+    }
     Ok(())
 }
 
@@ -4120,6 +4109,13 @@ fn context_footer_items(
     let width = size().map_or(100, |(columns, _)| columns);
     let git = GitSegment::discover(cwd);
     let mut items = footer_items(&startup, git.as_ref(), width);
+    for (item, text) in &mut items {
+        match item {
+            FooterItem::Mode => *text = footer_mode_label(config.mode, config.permissions.mode),
+            FooterItem::Effort => *text = format!("effort {text}"),
+            _ => {}
+        }
+    }
     cache_timer::decorate(&mut items, std::time::Instant::now());
     status_line::footer_items(
         items,
@@ -4141,6 +4137,27 @@ fn context_footer_items(
         },
         width,
     )
+}
+
+/// The permission level, prefixed by the agent mode when it is not `auto`.
+fn footer_mode_label(agent: AgentMode, approval: ApprovalMode) -> String {
+    let level = approval_mode_name(approval).to_ascii_lowercase();
+    if agent == AgentMode::Auto {
+        format!("● {level}")
+    } else {
+        format!("● {} · {level}", agent_mode_name(agent))
+    }
+}
+
+/// Shows the Shift+Tab session mode in place of the saved permission level.
+fn live_footer_items(items: &[(FooterItem, String)]) -> Vec<(FooterItem, String)> {
+    let mut items = items.to_vec();
+    if let Some(label) = permission_mode::label(permission_mode::current())
+        && let Some((_, text)) = items.iter_mut().find(|(item, _)| *item == FooterItem::Mode)
+    {
+        label.clone_into(text);
+    }
+    items
 }
 
 /// Lets a finished status-line run redraw the fullscreen footer.
@@ -4215,11 +4232,9 @@ fn confirm_folder_trust(
         return Ok(true);
     }
     if !fullscreen {
-        write!(
-            io::stdout(),
-            "{}\nTrust this folder for this session? [y/N] ",
-            workspace.display()
-        )?;
+        let columns = size().map_or(80, |(columns, _)| columns);
+        let card = renderer.folder_trust_card(workspace, columns.saturating_sub(4));
+        write!(io::stdout(), "{}", indent_terminal_block(&card, 2))?;
         io::stdout().flush()?;
         let mut answer = String::new();
         io::stdin().read_line(&mut answer)?;
@@ -4683,7 +4698,6 @@ impl AgentTerminal {
             self.platform,
             self.last_exit_code,
             columns,
-            false,
         );
         let status = permission_mode::decorate_status(repl_prompt_status(&self.cwd, true));
         render_idle_composer(renderer, self.header_rows, &prompt, &status)?;
@@ -4713,6 +4727,7 @@ fn handle_input(command: &str, context: &mut InputContext<'_>) -> Result<Option<
     let mut agent_config = load_effective_agent_config(context.cwd, context.writer)?;
     let mut decision = route_with_conversation_context(command, context, &mut agent_config)?;
     if !matches!(decision.route, InputRoute::Native) {
+        memory_proposals::note_user_input(command);
         prepare_agent_context(&mut decision, context, &agent_config)?;
         let decision = context.command_context.attach_to(decision, &agent_config);
         let terminal = AgentTerminal::from_input(context);
@@ -5352,34 +5367,21 @@ fn write_block_with_line_break(
     Ok(())
 }
 
-/// Prints the reply's finished lines, formatted; scrollback cannot be repainted.
-fn write_inline_response(
+/// Prints inline text that turned out not to be the final answer.
+fn flush_interim_response(
     state: &mut HarnessRenderState,
+    indicator: &mut Option<crumb_ui::ActivityIndicator>,
     renderer: Renderer,
     writer: &mut dyn Write,
-    finished: bool,
-) -> io::Result<()> {
-    let visible = crumb_ui::visible_agent_text(&state.live_text);
-    let width = size().map_or(80, |(columns, _)| columns);
-    for line in state
-        .live_stream
-        .settled_lines(renderer, &visible, width, finished)
-    {
-        write_turn_line(writer, format_args!("{line}"))?;
-    }
-    writer.flush()
-}
-
-fn close_inline_response(
-    state: &mut HarnessRenderState,
-    renderer: Renderer,
-    writer: &mut dyn Write,
-) -> io::Result<()> {
-    if state.response_open {
-        write_inline_response(state, renderer, writer, true)?;
-        state.response_open = false;
-        state.live_text.clear();
-        state.live_stream = crumb_ui::StreamingResponse::default();
+) -> Result<()> {
+    let text = std::mem::take(&mut state.live_text);
+    state.writing_since = None;
+    if !crumb_ui::visible_agent_text(&text).is_empty() {
+        finish_activity_line(indicator, writer)?;
+        draw_live_preview(state, writer, Vec::new())?;
+        let width = size().map_or(80, |(columns, _)| columns);
+        write_turn_block(writer, &renderer.agent_interim_for_width(&text, width))?;
+        writer.flush()?;
     }
     Ok(())
 }
@@ -5396,6 +5398,12 @@ fn agent_sequence_limits(config: &AgentConfig) -> Result<(usize, usize, usize)> 
     ))
 }
 
+/// Commands and attachments need a turn of their own.
+fn joins_running_turn(message: &str) -> bool {
+    !message.starts_with(['/', '!']) && !message.contains("@file:")
+}
+
+#[allow(clippy::too_many_lines)]
 fn execute_agent_sequence(
     initial_request: String,
     config: &AgentConfig,
@@ -5466,6 +5474,13 @@ fn execute_agent_sequence(
         };
         active_runtime = returned_runtime;
         live_context_tokens = active_runtime.token_usage().0;
+        // Messages the turn never read run next, ahead of queued ones.
+        for message in active_runtime.take_unread_messages().iter().rev() {
+            if let Err(error) = steering.submit(SteeringAction::Steer, message) {
+                let note = format!("Follow-up rejected · {error}");
+                record_turn_notice(&note, renderer, writer, terminal)?;
+            }
+        }
         notify::turn_finished(turn_started, result.is_ok(), config, workspace);
         let quiet = terminal.interactive && steering.is_empty();
         suggest_next_reply(&result, interruption, quiet, &persisted_request, config);
@@ -5582,13 +5597,9 @@ fn finish_agent_turn(
             PausedTurnAction::Cancel => Ok(AgentSequenceStep::Stop),
         },
         TurnInterruption::None | TurnInterruption::Paused => {
-            // A streamed answer is already on screen (and, fullscreen, in the
-            // transcript); only close the inline line instead of reprinting.
-            if streamed_response && result.is_ok() {
-                if !ui.terminal.fullscreen {
-                    writeln!(ui.writer)?;
-                }
-            } else {
+            // Inline prints only the settled result here, so it alone is white.
+            // Fullscreen already has a streamed answer in its transcript.
+            if !(ui.terminal.fullscreen && streamed_response && result.is_ok()) {
                 let renderer = ui.renderer;
                 ui.write_block(|writer| render_agent_result(result, renderer, writer))?;
             }
@@ -5635,13 +5646,10 @@ struct ActiveTurnContext<'a> {
 #[derive(Default)]
 struct HarnessRenderState {
     streamed_response: bool,
-    /// Fullscreen text of the response block still streaming.
+    /// Response text still streaming; inline, not yet known to be the answer.
     live_text: String,
     /// The transcript changed and needs one repaint for the current batch.
     transcript_dirty: bool,
-    /// An inline response block is being written; any other activity ends it
-    /// so narration, tool lines, and the answer each start on their own line.
-    response_open: bool,
     active_tool: Option<(String, Option<String>)>,
     file_edits: BTreeMap<String, (u64, u64)>,
     /// The rendered lines of `live_text`, kept between deltas so each one
@@ -5655,8 +5663,61 @@ struct HarnessRenderState {
     pending_edit_diff: Option<Vec<String>>,
     /// The current step's reasoning, when `/reasoning` is on.
     reasoning: reasoning::Reasoning,
+    /// Inline: preview lines now on screen, above the activity line.
+    preview: Vec<String>,
+    writing_since: Option<Instant>,
 }
 
+/// Replaces the preview, rewriting only from the first changed line. The
+/// cursor must be on the line below it, and is left there.
+fn draw_live_preview(
+    state: &mut HarnessRenderState,
+    writer: &mut dyn Write,
+    lines: Vec<String>,
+) -> io::Result<()> {
+    if state.preview.is_empty() && lines.is_empty() {
+        return Ok(());
+    }
+    let kept = state
+        .preview
+        .iter()
+        .zip(&lines)
+        .take_while(|(shown, next)| shown == next)
+        .count();
+    let up = state.preview.len() - kept;
+    // Synchronized output; no autowrap, so each line is exactly one row.
+    write!(writer, "\x1b[?2026h")?;
+    if up > 0 {
+        write!(writer, "\x1b[{up}A")?;
+    }
+    write!(writer, "\r\x1b[J\x1b[?7l")?;
+    for line in &lines[kept..] {
+        write!(writer, "{line}{}", turn_line_break())?;
+    }
+    write!(writer, "\x1b[?7h\x1b[?2026l")?;
+    writer.flush()?;
+    state.preview = lines;
+    Ok(())
+}
+
+/// Removes the preview before something else is printed; it is redrawn after.
+fn clear_live_preview(
+    state: &mut HarnessRenderState,
+    input: &mut SteeringInput,
+    activity: &mut Option<crumb_ui::ActivityIndicator>,
+    writer: &mut dyn Write,
+) -> Result<()> {
+    if state.preview.is_empty() {
+        return Ok(());
+    }
+    input.clear_line(writer)?;
+    finish_activity_line(activity, writer)?;
+    draw_live_preview(state, writer, Vec::new())?;
+    state.transcript_dirty = true;
+    Ok(())
+}
+
+#[allow(clippy::result_large_err)] // the task is handed back to keep running
 fn promote_agent_turn(
     task: agent_runtime::AgentTurnTask,
     request: &str,
@@ -5772,7 +5833,7 @@ fn observe_agent_turn(
         input.redraw(writer)?;
     }
     while !task.is_finished() {
-        if abandon_cancelled_turn(&task, &mut input, &mut activity, writer)? {
+        if abandon_cancelled_turn(&task, &mut input, &mut activity, &mut render_state, writer)? {
             drop((enhanced_keys, raw_mode));
             return Ok(TurnObservation::Abandoned);
         }
@@ -5780,6 +5841,7 @@ fn observe_agent_turn(
             &task,
             &mut input,
             &mut activity,
+            &mut render_state,
             renderer,
             writer,
             terminal,
@@ -5801,6 +5863,7 @@ fn observe_agent_turn(
             && handle_pending_terminal_events(
                 &mut input,
                 &mut activity,
+                &mut render_state,
                 &task,
                 steering,
                 writer,
@@ -5876,10 +5939,12 @@ fn record_turn_prediction(
 /// the agent task has disconnected.
 /// Shows a pending tool approval or agent question, then resumes the turn's
 /// activity line and steering input.
+#[allow(clippy::too_many_arguments)]
 fn handle_pending_prompts(
     task: &agent_runtime::AgentTurnTask,
     input: &mut SteeringInput,
     activity: &mut Option<crumb_ui::ActivityIndicator>,
+    render_state: &mut HarnessRenderState,
     renderer: Renderer,
     writer: &mut dyn Write,
     terminal: &AgentTerminal,
@@ -5890,6 +5955,7 @@ fn handle_pending_prompts(
     if approval.is_none() && question.is_none() {
         return Ok(());
     }
+    clear_live_preview(render_state, input, activity, writer)?;
     input.clear_line(writer)?;
     if let Some(indicator) = activity.take() {
         indicator.finish();
@@ -6124,11 +6190,13 @@ fn abandon_cancelled_turn(
     task: &agent_runtime::AgentTurnTask,
     input: &mut SteeringInput,
     activity: &mut Option<crumb_ui::ActivityIndicator>,
+    render_state: &mut HarnessRenderState,
     writer: &mut dyn Write,
 ) -> Result<bool> {
     if !input.abandon && !input.cancel_overdue() {
         return Ok(false);
     }
+    clear_live_preview(render_state, input, activity, writer)?;
     if let Some(indicator) = activity.take() {
         indicator.finish();
     }
@@ -6145,26 +6213,43 @@ fn abandon_cancelled_turn(
 fn handle_pending_terminal_events(
     input: &mut SteeringInput,
     activity: &mut Option<crumb_ui::ActivityIndicator>,
+    render_state: &mut HarnessRenderState,
     task: &agent_runtime::AgentTurnTask,
     steering: &mut SteeringQueue,
     writer: &mut dyn Write,
     terminal: &AgentTerminal,
 ) -> Result<bool> {
     loop {
-        if handle_active_terminal_event(
-            &read_terminal_event()?,
-            input,
-            activity,
-            task,
-            steering,
-            writer,
-            terminal,
-        )? {
+        let event = read_terminal_event()?;
+        if may_print_during_turn(&event) {
+            clear_live_preview(render_state, input, activity, writer)?;
+        }
+        if handle_active_terminal_event(&event, input, activity, task, steering, writer, terminal)?
+        {
             return Ok(true);
         }
         if !poll_terminal_event(Duration::ZERO)? {
             return Ok(false);
         }
+    }
+}
+
+/// Whether handling `event` can write above the steering line; plain typing
+/// cannot, so it leaves the preview alone.
+fn may_print_during_turn(event: &TerminalEvent) -> bool {
+    match event {
+        TerminalEvent::Key(key) => {
+            key.kind == KeyEventKind::Press
+                && (key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                    || matches!(
+                        key.code,
+                        TerminalKeyCode::Enter | TerminalKeyCode::Esc | TerminalKeyCode::Tab
+                    ))
+        }
+        TerminalEvent::Paste(_) | TerminalEvent::Resize(..) => true,
+        _ => false,
     }
 }
 
@@ -6350,9 +6435,16 @@ fn finish_live_transcript(
     terminal: &AgentTerminal,
 ) -> Result<()> {
     let renderer = input.renderer;
+    if !terminal.fullscreen {
+        clear_live_preview(state, input, activity, writer)?;
+        // The settled result prints the answer; nothing is left to preview.
+        state.transcript_dirty = false;
+    }
     flush_reasoning(state, input, activity, renderer, writer, terminal)?;
     flush_live_transcript(state, input, activity, renderer, writer, terminal, true)?;
-    close_inline_response(state, renderer, writer)?;
+    if !terminal.fullscreen {
+        finish_activity_line(activity, writer)?;
+    }
     if let Ok(mut transcript) = terminal.transcript.lock() {
         transcript.close_live_block();
     }
@@ -6380,6 +6472,7 @@ fn flush_reasoning(
             .append_tool_output(block.collapsed, block.expanded, block.body);
         state.transcript_dirty = true;
     } else {
+        clear_live_preview(state, input, activity, writer)?;
         input.clear_line(writer)?;
         finish_activity_line(activity, writer)?;
         turn_line!(writer, "{}", block.expanded)?;
@@ -6413,6 +6506,23 @@ fn flush_live_transcript(
     }
     state.transcript_dirty = false;
     state.last_live_paint = Some(Instant::now());
+    if !terminal.fullscreen {
+        if !terminal.interactive {
+            return Ok(());
+        }
+        let (columns, rows) = size().unwrap_or((80, 24));
+        // Leave room for the activity line and typed input below.
+        let lines = renderer.agent_live_preview(&state.live_text, columns, rows.saturating_sub(4));
+        if lines.is_empty() {
+            return Ok(());
+        }
+        input.clear_line(writer)?;
+        finish_activity_line(activity, writer)?;
+        draw_live_preview(state, writer, lines)?;
+        let since = *state.writing_since.get_or_insert_with(Instant::now);
+        *activity = Some(renderer.activity_since("Writing response", since));
+        return restore_steering_input(input, activity, writer);
+    }
     input.clear_line(writer)?;
     {
         let transcript = terminal
@@ -6556,9 +6666,8 @@ fn render_usage_activity(
         &terminal.transcript,
         terminal.header_rows,
     )?;
-    // Inline, the spinner shares the line an open response is using;
-    // fullscreen, streaming text already shows progress.
-    let streaming = render_state.response_open || !render_state.live_text.is_empty();
+    // Fullscreen streaming text already shows progress.
+    let streaming = terminal.fullscreen && !render_state.live_text.is_empty();
     if !streaming {
         *activity = Some(start_activity_at(
             renderer,
@@ -7805,21 +7914,32 @@ impl SteeringInput {
             |message| (SteeringAction::Replace, message),
         );
         self.clear_line(writer)?;
+        // A plain message joins the running turn; anything else waits its turn.
+        if action == SteeringAction::Steer && joins_running_turn(message) {
+            let (max_messages, max_bytes) = steering.limits();
+            match task.add_message(message, max_messages, max_bytes) {
+                Ok(()) => {
+                    self.render_transcript(message, writer)?;
+                    self.note(writer, format_args!("Added to the current work"))?;
+                }
+                Err(error) => self.note(writer, format_args!("Follow-up rejected · {error}"))?,
+            }
+            self.line.clear();
+            self.visible = false;
+            writer.flush()?;
+            return Ok(SteeringInputAction::Continue);
+        }
+        let action = match action {
+            SteeringAction::Steer => SteeringAction::Queue,
+            other => other,
+        };
         match steering.submit(action, message) {
             Ok(()) => {
                 self.render_transcript(message, writer)?;
-                let status = match action {
-                    SteeringAction::Steer => {
-                        self.interruption = TurnInterruption::Steered;
-                        task.cancel();
-                        "Steering active turn".to_owned()
-                    }
-                    SteeringAction::Queue => {
-                        format!("Follow-up queued · {} waiting", steering.len())
-                    }
-                    SteeringAction::Replace => {
-                        format!("Replaced follow-ups · {} waiting", steering.len())
-                    }
+                let status = if action == SteeringAction::Replace {
+                    format!("Replaced follow-ups · {} waiting", steering.len())
+                } else {
+                    format!("Follow-up queued · {} waiting", steering.len())
                 };
                 self.note(writer, format_args!("{status}"))?;
             }
@@ -8307,6 +8427,8 @@ fn render_harness_activity(
         }
         HarnessActivity::Notice { text } => {
             finish_activity_line(indicator, writer)?;
+            draw_live_preview(state, writer, Vec::new())?;
+            state.transcript_dirty |= !fullscreen && !state.live_text.is_empty();
             record_turn_notice(text, renderer, writer, terminal)?;
         }
         HarnessActivity::RequestAccepted => {
@@ -8330,29 +8452,32 @@ fn render_response_activity(
     writer: &mut dyn Write,
     fullscreen: bool,
 ) -> Result<bool> {
-    let continues_response = matches!(
+    let interim_ended = matches!(
         activity,
-        HarnessActivity::ResponseDelta { .. } | HarnessActivity::Usage { .. }
+        HarnessActivity::ToolStarted { .. }
+            | HarnessActivity::ApprovalRequired { .. }
+            | HarnessActivity::ResponseRevised
+            | HarnessActivity::Failed { .. }
+            | HarnessActivity::Cancelled
     );
-    if !continues_response {
-        close_inline_response(state, renderer, writer)?;
+    if interim_ended && !fullscreen {
+        flush_interim_response(state, indicator, renderer, writer)?;
     }
     match activity {
         HarnessActivity::ResponseDelta { text } => {
-            if fullscreen {
-                state.streamed_response = true;
+            state.streamed_response = true;
+            // Inline previews the text until it is known not to be the answer.
+            if !fullscreen {
+                state.live_text.push_str(text);
+                state.transcript_dirty = true;
+                state.writing_since.get_or_insert_with(Instant::now);
+            }
+            if indicator
+                .as_ref()
+                .is_none_or(|active| active.label() != "Writing response")
+            {
                 replace_activity(indicator, renderer, "Writing response", fullscreen);
-                return Ok(true);
             }
-            // Clearing the line on every delta would erase the text streamed
-            // so far; only a new block takes over the activity line.
-            if !state.response_open {
-                finish_activity_line(indicator, writer)?;
-                state.streamed_response = true;
-                state.response_open = true;
-            }
-            state.live_text.push_str(text);
-            write_inline_response(state, renderer, writer, false)?;
         }
         HarnessActivity::ReasoningDelta { .. } => {
             replace_activity(indicator, renderer, "Reasoning", fullscreen);
@@ -8369,14 +8494,13 @@ fn render_response_activity(
             }
             replace_activity(indicator, renderer, "Revising", fullscreen);
         }
-        HarnessActivity::ResponseCorrected { text } => {
-            // Fullscreen renders the final, corrected answer when the turn
-            // settles; inline output already streamed and needs the fix shown.
+        HarnessActivity::ResponseCorrected { .. } => {
+            // The settled result carries the correction, so drop the draft.
             if !fullscreen {
+                state.live_text.clear();
+                state.writing_since = None;
                 finish_activity_line(indicator, writer)?;
-                turn_line!(writer, "{}", renderer.agent_activity("Corrected answer"))?;
-                write_turn_block(writer, &terminal_agent_response(renderer, text))?;
-                writer.flush()?;
+                draw_live_preview(state, writer, Vec::new())?;
             }
         }
         _ => return Ok(false),
@@ -8774,7 +8898,6 @@ fn render_prompt(
     platform: Platform,
     last_exit_code: Option<i32>,
     terminal_width: u16,
-    show_location: bool,
 ) -> String {
     let git = GitSegment::discover(cwd);
     renderer.prompt(&PromptContext {
@@ -8783,7 +8906,8 @@ fn render_prompt(
         git: git.as_ref(),
         last_exit_code,
         terminal_width,
-        show_location,
+        // The composer prompt and footer already show the folder and branch.
+        show_location: false,
     })
 }
 
@@ -15608,6 +15732,19 @@ struct CompletionOverlay {
     transcript: Arc<Mutex<TranscriptState>>,
     paste_artifacts: Arc<Mutex<PendingComposerArtifacts>>,
     composer_line: Mutex<String>,
+    /// Only full screen may draw at absolute rows.
+    fullscreen: bool,
+    had_text: bool,
+    /// Inline only: reedline swaps the `path $` indicator for the menu's.
+    indicator: String,
+    workspace: CompletionWorkspace,
+    /// Set when an accepted command has arguments left to offer.
+    reopen: AtomicBool,
+    /// Whether the user moved off the first row since the list last changed.
+    moved: bool,
+    /// Tells the edit mode that Enter should run the command as typed.
+    run_as_is: Arc<AtomicBool>,
+    repaint: Arc<std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>>,
 }
 
 struct CrumbHighlighter;
@@ -15630,20 +15767,46 @@ fn sanitize_completion_menu_body(body: &str) -> String {
 }
 
 impl CompletionOverlay {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         menu: IdeMenu,
         renderer: Renderer,
         header_rows: u16,
         transcript: Arc<Mutex<TranscriptState>>,
         paste_artifacts: Arc<Mutex<PendingComposerArtifacts>>,
+        fullscreen: bool,
+        workspace: CompletionWorkspace,
+        run_as_is: Arc<AtomicBool>,
     ) -> Self {
         Self {
+            workspace,
+            reopen: AtomicBool::new(false),
+            moved: false,
+            run_as_is,
+            repaint: Arc::default(),
             menu,
             renderer,
             header_rows,
             transcript,
             paste_artifacts,
             composer_line: Mutex::new(String::new()),
+            fullscreen,
+            had_text: false,
+            indicator: String::new(),
+        }
+    }
+
+    fn refresh_indicator(&mut self) {
+        if self.fullscreen {
+            return;
+        }
+        self.indicator = self
+            .paste_artifacts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .composer_prefix(std::env::var_os("NO_COLOR").is_none(), None);
+        if !self.indicator.is_empty() {
+            self.indicator.push(' ');
         }
     }
 
@@ -15707,6 +15870,9 @@ impl CompletionOverlay {
     }
 
     fn clear_overlay(&self) {
+        if !self.fullscreen {
+            return;
+        }
         // The transcript redraw does not cover the rows under the menu.
         let (columns, _, composer_row) = self.overlay_rows();
         let rows = size().map_or(24, |(_, rows)| rows);
@@ -15832,7 +15998,7 @@ fn idle_composer_footer_frame(
     let _ = write!(
         frame,
         "\x1b[{context_row};1H\x1b[2K{}",
-        renderer.render_footer_items(&state.footer_items, columns)
+        renderer.render_footer_items(&live_footer_items(&state.footer_items), columns)
     );
     let _ = write!(
         frame,
@@ -15874,8 +16040,8 @@ impl Menu for CompletionOverlay {
         "completion_menu"
     }
 
-    fn indicator(&self) -> &'static str {
-        ""
+    fn indicator(&self) -> &str {
+        &self.indicator
     }
 
     fn is_active(&self) -> bool {
@@ -15892,14 +16058,29 @@ impl Menu for CompletionOverlay {
 
     fn menu_event(&mut self, event: MenuEvent) {
         let closing = matches!(event, MenuEvent::Deactivate);
+        if matches!(event, MenuEvent::Activate(_)) {
+            self.had_text = false;
+            self.refresh_indicator();
+        }
         let event = match event {
             MenuEvent::MoveUp => MenuEvent::PreviousElement,
             MenuEvent::MoveDown => MenuEvent::NextElement,
             event => event,
         };
+        match event {
+            MenuEvent::NextElement | MenuEvent::PreviousElement => self.moved = true,
+            _ => self.moved = false,
+        }
+        if closing || self.moved {
+            self.run_as_is.store(false, Ordering::Relaxed);
+        }
         self.menu.menu_event(event);
         if closing {
-            self.clear_overlay();
+            if self.reopen.swap(false, Ordering::Relaxed) {
+                self.menu.menu_event(MenuEvent::Activate(false));
+            } else {
+                self.clear_overlay();
+            }
         }
     }
 
@@ -15935,20 +16116,66 @@ impl Menu for CompletionOverlay {
         completer: &mut dyn Completer,
         painter: &Painter,
     ) {
+        self.refresh_indicator();
+        // An open menu hides the placeholder, so close it once its text is erased.
+        if !self.fullscreen {
+            if !editor.get_buffer().is_empty() {
+                self.had_text = true;
+            } else if std::mem::take(&mut self.had_text) {
+                self.menu.menu_event(MenuEvent::Deactivate);
+            }
+        }
         self.menu.update_working_details(editor, completer, painter);
+        // An active menu hides the inline footer, even one with nothing to list.
+        if !self.fullscreen && self.menu.is_active() && self.menu.get_values().is_empty() {
+            self.menu.menu_event(MenuEvent::Deactivate);
+            // This frame's hint was already skipped.
+            if let Some(repaint) = self.repaint.get() {
+                repaint();
+            }
+        }
+        let offered = completion::bare_command(editor.get_buffer()).is_some_and(|command| {
+            self.menu
+                .get_values()
+                .first()
+                .is_some_and(|first| first.value == command)
+        });
+        self.run_as_is.store(
+            offered && !self.moved && self.menu.is_active(),
+            Ordering::Relaxed,
+        );
         self.track_composer_line(editor);
     }
 
     fn replace_in_buffer(&self, editor: &mut Editor) {
         self.menu.replace_in_buffer(editor);
+        let line = editor.get_buffer();
+        let has_arguments = line.starts_with('/')
+            && line.ends_with(' ')
+            && !CrumbCompleter::new(self.workspace.clone())
+                .complete(line, line.len())
+                .suggestions()
+                .is_empty();
+        self.reopen.store(has_arguments, Ordering::Relaxed);
         self.track_composer_line(editor);
     }
 
-    fn menu_required_lines(&self, _terminal_columns: u16) -> u16 {
-        0
+    fn menu_required_lines(&self, terminal_columns: u16) -> u16 {
+        if self.fullscreen || self.menu.get_values().is_empty() {
+            0
+        } else {
+            self.menu.menu_required_lines(terminal_columns)
+        }
     }
 
-    fn menu_string(&self, _available_lines: u16, use_ansi_coloring: bool) -> String {
+    fn menu_string(&self, available_lines: u16, use_ansi_coloring: bool) -> String {
+        if !self.fullscreen {
+            if self.menu.get_values().is_empty() {
+                return String::new();
+            }
+            let menu = self.menu.menu_string(available_lines, use_ansi_coloring);
+            return sanitize_completion_menu_body(&menu);
+        }
         if self.menu.get_values().is_empty() {
             return self.overlay_frame("");
         }
@@ -15960,7 +16187,11 @@ impl Menu for CompletionOverlay {
     }
 
     fn min_rows(&self) -> u16 {
-        0
+        if self.fullscreen || self.menu.get_values().is_empty() {
+            0
+        } else {
+            self.menu.min_rows()
+        }
     }
 
     fn get_values(&self) -> &[Suggestion] {
@@ -16043,20 +16274,27 @@ fn create_line_editor(
         .with_padding(0)
         .with_cursor_offset(i16::try_from(FULLSCREEN_SIDE_GUTTER).unwrap_or(2))
         .with_correct_cursor_pos(true);
-    let menu = CompletionOverlay::new(
+    let run_as_is = Arc::new(AtomicBool::new(false));
+    let mut menu = CompletionOverlay::new(
         menu,
         renderer,
         header_rows,
         transcript,
         Arc::clone(&paste_artifacts),
+        fullscreen,
+        workspace.clone(),
+        Arc::clone(&run_as_is),
     );
     let composer_input_rows = Arc::new(AtomicU16::new(1));
-    let edit_mode = CrumbEditMode::new(
+    let mut edit_mode = CrumbEditMode::new(
         keybindings,
         composer_dock.clone(),
         Arc::clone(&paste_artifacts),
     );
-    let editor = Reedline::create()
+    edit_mode.run_as_is = run_as_is;
+    let repaint = Arc::new(std::sync::OnceLock::new());
+    menu.repaint = Arc::clone(&repaint);
+    let mut editor = Reedline::create()
         // Lets supporting terminals report Shift+Enter apart from Enter.
         .use_kitty_keyboard_enhancement(true)
         // A paste arrives as one event, so its new lines do not submit it;
@@ -16072,6 +16310,8 @@ fn create_line_editor(
         .with_menu(ReedlineMenu::EngineCompleter(Box::new(menu)))
         .with_persistent_menus(true)
         .with_edit_mode(Box::new(edit_mode));
+    let signal = editor.repaint_signal();
+    let _ = repaint.set(Box::new(move || signal.request_repaint()));
     Ok(InteractiveLineEditor {
         editor,
         workspace,
@@ -16183,6 +16423,10 @@ fn composer_artifact_state(
     header_rows: u16,
 ) -> (Arc<Mutex<PendingComposerArtifacts>>, Option<ComposerDock>) {
     let artifacts = Arc::new(Mutex::new(PendingComposerArtifacts::default()));
+    *INLINE_FOOTER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+        (!fullscreen && !renderer.is_screen_reader()).then(|| (renderer, Arc::clone(&transcript)));
     let dock = fullscreen.then_some(ComposerDock {
         renderer,
         transcript,
@@ -16197,6 +16441,7 @@ struct CrumbEditMode {
     paste_artifacts: Arc<Mutex<PendingComposerArtifacts>>,
     preview_modal: Option<ArtifactPreviewModal>,
     footer_tip_open: bool,
+    run_as_is: Arc<AtomicBool>,
 }
 
 #[derive(Clone)]
@@ -16241,6 +16486,7 @@ impl CrumbEditMode {
             paste_artifacts,
             preview_modal: None,
             footer_tip_open: false,
+            run_as_is: Arc::default(),
         }
     }
 
@@ -16326,6 +16572,15 @@ impl EditMode for CrumbEditMode {
             self.close_footer_tip();
         }
         match event {
+            // The first Enter accepts the bare command, the second submits it.
+            TerminalEvent::Key(key)
+                if key.kind == KeyEventKind::Press
+                    && key.code == TerminalKeyCode::Enter
+                    && key.modifiers.is_empty()
+                    && self.run_as_is.swap(false, Ordering::Relaxed) =>
+            {
+                ReedlineEvent::Multiple(vec![ReedlineEvent::Enter, ReedlineEvent::Enter])
+            }
             TerminalEvent::Paste(paste) => self.capture_text_paste(&paste),
             TerminalEvent::Key(key)
                 if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
@@ -16989,8 +17244,32 @@ fn predicted_reply(history: &dyn History) -> Option<String> {
     })
 }
 
-impl Hinter for CrumbHinter {
-    fn handle(
+/// Set for the inline composer, which draws its footer below the input.
+static INLINE_FOOTER: Mutex<Option<(Renderer, Arc<Mutex<TranscriptState>>)>> = Mutex::new(None);
+
+/// Context meter and keys, on their own lines; empty outside inline mode.
+fn inline_footer(columns: u16) -> String {
+    let slot = INLINE_FOOTER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((renderer, transcript)) = slot.as_ref() else {
+        return String::new();
+    };
+    let items = transcript
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .footer_items
+        .clone();
+    format!(
+        "\n{}\n{}",
+        renderer.render_footer_items(&live_footer_items(&items), columns),
+        renderer.composer_inline_hotkeys(columns)
+    )
+}
+
+impl CrumbHinter {
+    /// The text after the cursor: a predicted reply, placeholder, or history.
+    fn hint(
         &mut self,
         line: &str,
         pos: usize,
@@ -17050,6 +17329,20 @@ impl Hinter for CrumbHinter {
         self.placeholder_visible = false;
         self.history
             .handle(line, pos, history, use_ansi_coloring, cwd)
+    }
+}
+
+impl Hinter for CrumbHinter {
+    fn handle(
+        &mut self,
+        line: &str,
+        pos: usize,
+        history: &dyn History,
+        use_ansi_coloring: bool,
+        cwd: &str,
+    ) -> String {
+        let hint = self.hint(line, pos, history, use_ansi_coloring, cwd);
+        hint + &inline_footer(size().map_or(80, |(columns, _)| columns))
     }
 
     fn complete_hint(&self) -> String {
@@ -17203,7 +17496,7 @@ fn prompt_model_status(cwd: &Path) -> String {
                 .reasoning_effort_for(route)
                 .map_or("default", effort_display_name);
             format!(
-                "pack {} · {} · {effort}",
+                "pack {} · mode {} · {effort}",
                 active_pack_label(&config),
                 agent_mode_name(config.mode)
             )
@@ -17216,10 +17509,10 @@ fn prompt_model_status(cwd: &Path) -> String {
     status
 }
 
-/// Fullscreen shows the pack, mode, and effort in the footer, so the line
-/// above the composer keeps only an active profile.
-fn repl_prompt_status(cwd: &Path, fullscreen: bool) -> String {
-    if fullscreen {
+/// The footer shows the pack, mode, and effort, so the prompt's status then
+/// keeps only an active profile.
+fn repl_prompt_status(cwd: &Path, footer_shown: bool) -> String {
+    if footer_shown {
         selected_profile_id(cwd).map_or_else(String::new, |profile| format!("profile {profile}"))
     } else {
         prompt_model_status(cwd)
@@ -17234,18 +17527,18 @@ fn active_pack_label(config: &AgentConfig) -> &str {
         .map_or("Custom", |pack| pack.label.as_str())
 }
 
-/// The model shown in the footer: the pack's name, or for a model on this
-/// machine its id and the local label. Connected providers are never shown
-/// as local.
+/// The model's name, plus the local label for a model on this machine.
+/// Connected providers are never shown as local.
 fn footer_model_label(config: &AgentConfig, route: &ModelRoute) -> String {
-    let local = config
-        .providers
-        .get(&route.provider)
-        .is_some_and(|provider| local_models::is_local_provider(&route.provider, provider));
-    if local {
-        format!("{} · {}", route.model, local_models::LOCAL_LABEL)
+    let provider = config.providers.get(&route.provider);
+    let name = provider
+        .and_then(|provider| provider.models.iter().find(|model| model.id == route.model))
+        .and_then(|model| model.display_name.as_deref())
+        .unwrap_or(&route.model);
+    if provider.is_some_and(|provider| local_models::is_local_provider(&route.provider, provider)) {
+        format!("{name} · {}", local_models::LOCAL_LABEL)
     } else {
-        active_pack_label(config).to_owned()
+        name.to_owned()
     }
 }
 
@@ -20250,6 +20543,24 @@ mod tests {
             .map(|(_, text)| text.as_str())
             .collect::<Vec<_>>();
         assert_eq!(texts, ["xxxxx", "last"]);
+    }
+
+    #[test]
+    fn the_preview_rewrites_only_changed_lines_and_clears() {
+        let mut state = super::HarnessRenderState::default();
+        let mut draw = |lines: &[&str]| {
+            let mut output = Vec::new();
+            let lines = lines.iter().map(|line| (*line).to_owned()).collect();
+            super::draw_live_preview(&mut state, &mut output, lines).expect("draw");
+            String::from_utf8(output).expect("utf-8")
+        };
+
+        draw(&["one", "tw"]);
+        let update = draw(&["one", "two"]);
+        assert!(update.contains("\x1b[1A") && update.contains("two"));
+        assert!(!update.contains("one"));
+        assert!(draw(&[]).contains("\x1b[2A"));
+        assert_eq!(draw(&[]), "");
     }
 
     #[test]

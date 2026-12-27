@@ -1027,9 +1027,6 @@ pub(crate) fn prompt_text(blocks: &Value) -> Result<Prompt, (i64, String)> {
                 parts.push(format!("<context uri=\"{uri}\">\n{text}\n</context>"));
             }
             Some(kind @ ("image" | "audio")) => {
-                if media.len() == crate::media::MAX_ATTACHMENTS {
-                    return Err((INVALID_PARAMS, "prompt has too many attachments".to_owned()));
-                }
                 let kind = if kind == "image" {
                     Modality::Image
                 } else {

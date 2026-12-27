@@ -18,6 +18,19 @@
 - Network activity never blocks terminal startup.
 - The terminal remains usable when every AI feature fails.
 
+## Direction: Crumb builds Crumb
+
+The goal is recursive improvement: Crumb does more of its own development while a
+person keeps control of what ships.
+
+- Each self-made change is small, on a branch, and passes the checks below before
+  review. It counts as an improvement only when tests or `evals/` show it.
+- A person reviews and merges. Crumb never merges, releases, or pushes to `main`
+  on its own.
+- Crumb never loosens its own permissions, sandbox, trust, budget, evals, or
+  these rules without an explicit human request for that change.
+- Unattended work has an agreed token and time budget and stops when it is spent.
+
 ## Development
 
 - Keep work packages small and commit each independently.

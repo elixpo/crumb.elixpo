@@ -130,7 +130,7 @@ fn redraw_context_row(
     let context_row = crate::composer_context_row(composer_row).saturating_add(1);
     let frame = format!(
         "\x1b7\x1b[?7l\x1b[{context_row};1H\x1b[2K{}\x1b[?7h\x1b8",
-        renderer.render_footer_items(&state.footer_items, columns)
+        renderer.render_footer_items(&crate::live_footer_items(&state.footer_items), columns)
     );
     let _frame = crumb_ui::lock_terminal_output();
     let mut stdout = io::stdout();
