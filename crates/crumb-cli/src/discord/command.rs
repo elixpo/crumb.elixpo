@@ -140,7 +140,13 @@ pub(crate) fn run(command: DiscordCommand, writer: &mut dyn Write) -> Result<()>
             Ok(())
         }
         DiscordCommand::Post { channel_id, text } => post(writer, &channel_id, &text),
-        DiscordCommand::Serve => serve(writer),
+        DiscordCommand::Serve => {
+            // The folder's discord.json decides who can drive the bot.
+            crate::workspace_trust::require(
+                &std::env::current_dir().context("no current folder")?,
+            )?;
+            serve(writer)
+        }
         DiscordCommand::ServeBackground => {
             store::set_autostart(true)?;
             writeln!(

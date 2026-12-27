@@ -1,5 +1,12 @@
 # Initial model policy
 
+The CLI's packs and media routes are in
+[`crates/crumb-cli/assets/model-policy.json`](../../crates/crumb-cli/assets/model-policy.json).
+Other apps can fetch it by release tag:
+`https://raw.githubusercontent.com/elixpo/crumb.elixpo/<tag>/crates/crumb-cli/assets/model-policy.json`.
+A weekly check fails when a pack's model or a first-choice route leaves the
+Pollinations catalogue. The notes below describe the website connector.
+
 The connector requests only the models Crumb currently exposes. The source
 snapshot is `docs/pollinations_models.md`; runtime identifiers are centralized
 in `crumb.elixpo/lib/model-policy.ts`.

@@ -110,8 +110,14 @@ fi
 # The request is read from a file into one argument; a shell never parses it.
 request=$(cat "$REQUEST_FILE")
 # The GitHub token is not passed to Crumb.
+# Only this repository's own code may use its project settings.
+trusted=()
+if [ "$fork" = false ]; then
+  trusted=("CRUMB_TRUSTED_WORKSPACE=$(git rev-parse --show-toplevel 2>/dev/null || pwd)")
+fi
 set +e
-env -u GH_TOKEN -u GITHUB_TOKEN crumb "${args[@]}" -- "$request" \
+env -u GH_TOKEN -u GITHUB_TOKEN -u CRUMB_TRUSTED_WORKSPACE ${trusted[@]+"${trusted[@]}"} \
+  crumb "${args[@]}" -- "$request" \
   >"$state/result.json" 2>"$state/stderr.log"
 code=$?
 set -e

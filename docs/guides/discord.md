@@ -29,8 +29,9 @@ Every setting lives in `.crumb/discord.json`; the
    <server id> --channel <channel id>` to write `.crumb/discord.json`. Nothing
    happens until this file lists the server and at least one channel, for you
    too. See [Finding ids](discord-config.md#finding-ids).
-7. Run `crumb discord serve` in that folder, or `crumb discord serve
-   --background` to let the interactive terminal keep the bot online.
+7. Run `crumb trust` once in that folder, then `crumb discord serve`, or
+   `crumb discord serve --background` to let the interactive terminal keep the
+   bot online.
 
 `crumb discord status` checks the token, lists the bot's servers, says whether
 Message Content looks enabled, and checks `.crumb/discord.json`: the servers

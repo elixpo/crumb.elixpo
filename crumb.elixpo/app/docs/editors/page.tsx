@@ -114,7 +114,7 @@ export default function EditorsPage() {
     },
   },
 })`}</Code>
-    <p><code>:Avante acp sessions</code> lists Crumb&apos;s sessions. <code>:Avante acp modes</code> and <code>models</code> have nothing to show yet, because Crumb offers no modes or model options. They are coming in the next release (PRs #556 and #570).</p>
+    <p><code>:Avante acp sessions</code> lists Crumb&apos;s sessions, and <code>:Avante acp modes</code> and <code>models</code> show the modes and models Crumb offers.</p>
 
     <h2 id="emacs">Emacs: agent-shell</h2>
     <p><a href="https://github.com/xenodium/agent-shell" {...ext}>agent-shell</a> does not document adding an agent by command. This copies the shape of its built-in agents and uses an internal function, <code>agent-shell--make-acp-client</code>, which may change:</p>

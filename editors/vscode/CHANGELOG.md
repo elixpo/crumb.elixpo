@@ -4,7 +4,14 @@ All notable changes to the Crumb extension for VS Code. Its major and minor
 version match the Crumb release it is built for; each entry states the minimum
 Crumb version it needs.
 
-## Unreleased
+## 2.9.0 - 2026-12-27
+
+- Tells Crumb that the open folder is trusted, so Crumb 2.9 keeps using the
+  project's settings.
+
+## 2.8.0 - 2026-12-26
+
+- Version aligned with Crumb 2.8.0; no extension changes.
 
 ## 2.7.0 - 2026-12-26
 

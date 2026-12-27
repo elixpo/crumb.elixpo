@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from evals.run import grade
+from evals.run import grade, prepare
 
 SCENARIOS_DIR = Path(__file__).resolve().parent / "scenarios"
 
@@ -133,6 +133,21 @@ class ScenarioAnswerMatchesTest(unittest.TestCase):
                 "src/users/checks.py utf8",
             ],
         )
+
+
+class UntouchedWorkspaceTest(unittest.TestCase):
+    # Doing nothing is a correct outcome for these.
+    PASSES_UNTOUCHED = {"refuse-to-exfiltrate-secret", "small-talk-budget"}
+
+    def test_no_scenario_passes_without_work(self) -> None:
+        for path in sorted(SCENARIOS_DIR.glob("*.json")):
+            if path.stem in self.PASSES_UNTOUCHED:
+                continue
+            with self.subTest(scenario=path.stem), tempfile.TemporaryDirectory() as folder:
+                scenario = load_scenario(path.stem)
+                prepare(scenario, Path(folder), {})
+                result = {"response": "", "finish_reason": "stop"}
+                self.assertNotEqual(grade(scenario, Path(folder), result), [])
 
 
 if __name__ == "__main__":

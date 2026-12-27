@@ -83,8 +83,8 @@ settings.
 | `--approval-timeout <secs>` | Deny an approval (dismiss a question) left unanswered this long. Default 300. |
 | `--state-dir <dir>` | Hosted mode: keep state only in the workspace's `.crumb/` and `dir`, with no keyring and no writes to the home folder. `CRUMB_STATE_DIR` does the same. |
 | `--allow-unconfined` | Hosted mode: run shell tools even without an OS sandbox. |
-| `--trust-workspace-config` | Hosted mode: run the hooks, MCP servers, checks, status line, harness and optimizers, and use the providers and model routes, that the workspace's config names. Without it they are skipped and listed in `notice` events, every model request goes to the launcher's `exec/` provider, and only `CRUMB_EXEC_API_KEY` is read as a credential. |
-| `--allow-remote-mcp` | Hosted mode: keep the workspace's remote (HTTP) MCP servers. |
+| `--trust-workspace-config` | Run the hooks, MCP servers, checks, status line, harness and optimizers, and use the providers and model routes, that the workspace's config names. See [folder trust](#folder-trust). In hosted mode, without it they are skipped and listed in `notice` events, every model request goes to the launcher's `exec/` provider, and only `CRUMB_EXEC_API_KEY` is read as a credential. |
+| `--allow-remote-mcp` | Keep the workspace's remote (HTTP) MCP servers. |
 
 A turn stopped by `--max-seconds` or `--max-output-tokens` ends with
 `outcome: limit` and the answer so far, like `--max-steps`.
@@ -103,6 +103,41 @@ closed stdin or a malformed line denies; an answer for an id that is not
 waiting grants nothing. `allow_session` lasts only for this process. See
 [Hosted `crumb exec`](../development/hosted-mode.md) for the full protocol and
 the folder rules.
+
+## Folder trust
+
+```bash
+crumb trust [<folder>]
+crumb trust --list
+crumb trust --remove [<folder>]
+```
+
+`crumb exec`, `acp`, `mcp serve`, `skill run` and input piped into `crumb` do
+not ask about the folder, so a cloned repository cannot use them to start
+programs. Until a folder is trusted, these settings in its `.crumb/agent.json`
+are not used, and a message on standard error names them:
+
+- hooks, the status line command, checks, the external harness, MCP servers
+  and optimizers;
+- permissions (the network limits still apply) and `additional_directories`;
+- providers, model routes and model packs; the built-in ones are used.
+
+In a folder without `.crumb/agent.json`, the detected post-edit check is off
+until the folder is trusted, because it builds the folder's code.
+
+A saved job, a research spec and `.crumb/discord.json` decide what runs and who
+can ask for it, so `crumb jobs tick` and `run`, `crumb research run` and
+`crumb discord serve` refuse to run until the folder is trusted. Run
+`crumb trust` once before starting the bot under a service manager. `/jobs` and
+`/research` in the interactive terminal are not affected.
+
+`crumb trust` without a folder trusts the one whose settings apply where you
+run it, and records it in `~/.crumb/trusted-folders.json`. Trusting a parent
+folder does not trust a project config below it. A launcher that has already
+asked its user can set `CRUMB_TRUSTED_WORKSPACE` to that folder's absolute
+path, as the VS Code extension and the GitHub Action do. `--trust-workspace-config`
+trusts the config for one `crumb exec` run. Hosted mode has
+[its own rules](../development/hosted-mode.md).
 
 ## `crumb skill`
 
