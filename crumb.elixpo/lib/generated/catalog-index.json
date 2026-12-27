@@ -593,6 +593,72 @@
       }
     },
     {
+      "slug": "i18n-extraction",
+      "id": "i18n-extraction",
+      "name": "i18n-extraction",
+      "summary": "Extract hard-coded UI messages into the project's translation stack.",
+      "description": "Extract hard-coded UI messages for translation using the project's existing i18n stack. Use for requests to add translations or make an interface translatable. For copy editing alone, keep the task in the existing copy or catalog.",
+      "author": "Elixpo",
+      "license": "MIT",
+      "version": null,
+      "source": "community",
+      "type": "skill",
+      "category": "General",
+      "capabilities": [],
+      "contents": {
+        "skills": 1,
+        "commands": 0,
+        "agents": 0,
+        "hooks": 0,
+        "mcp_servers": 0
+      },
+      "install": {
+        "note": "Ships with Crumb. Turn it on to use it.",
+        "commands": [
+          "crumb skill enable i18n-extraction",
+          "@skill:i18n-extraction <your request>"
+        ]
+      },
+      "repository_path": "skills/community/i18n-extraction/SKILL.md",
+      "document": {
+        "path": "SKILL.md",
+        "markdown": "# Extract UI messages for translation\n\n1. Find the translation stack before editing. Check the dependency manifest and lockfile, locale configuration, nearby translation calls, and source-language catalogs. Confirm which library owns the target UI and how it loads namespaces, resolves missing messages, and generates catalog or type files. In a monorepo, check the target package's configuration. If there is no established stack for that package, report the gap and ask before adding a dependency.\n2. Inventory user-facing strings in scope. Check visible text, errors, placeholders, accessible names, and dynamic text. Keep identifiers, protocol values, and machine-readable output stable. Reuse an existing key only when the message has the same meaning, context, and interpolation variables. Follow the local naming convention for new keys. Keep keys stable when wording changes and supply context for short or ambiguous labels.\n3. Put the full sentence or phrase in a single message. Pass names and counts as typed variables so translators can reorder them. Use the project's rich-text mechanism for links or emphasis and its locale-aware formatters for dates, times, numbers, and currencies. Keep accessible text in the same extraction scope as the visible UI.\n4. Use the library's locale-aware plural selection with a numeric count. Supply the fallback form the format requires, then add other plural categories according to each target locale. Keep zero-specific wording only when the product calls for it. Review placeholder names and types across variants.\n5. Follow the repo's source-catalog workflow and run its existing extraction, compile, type generation, or locale validation commands as applicable. Check the UI in the source locale and a second locale, including counts 0, 1, and 2. Where supported, also test a locale with extra plural categories, a long translation, and right-to-left layout. Check that no key or raw placeholder appears on screen. Report any locales or checks that remain pending.\n\n## Plural examples\n\nFor a project using i18next's current JSON format, define the forms in the existing namespace and pass a numeric `count`.\n\n```json\n{\n  \"downloads.remaining_one\": \"{{count}} download remaining\",\n  \"downloads.remaining_other\": \"{{count}} downloads remaining\"\n}\n```\n\n```js\nt(\"downloads.remaining\", { count: remaining });\n```\n\nMatch the project's catalog layout and key separator. A project using nested keys would put `remaining_one` and `remaining_other` under `downloads`.\n\nFor a project already using ICU MessageFormat, keep the selector and all variants in a single message. Here `=0` is an explicit product message, `one` is locale-dependent, and `other` supplies the fallback.\n\n```text\n{count, plural, =0 {All downloads finished} one {# download remaining} other {# downloads remaining}}\n```\n\nWith Fluent, use a selector on the count and a default variant such as `*[other]`. With gettext, follow the repo's `ngettext` and catalog plural-form conventions. Preserve the placeholder conventions of the active library.\n\nReferences: [i18next plurals](https://www.i18next.com/translation-function/plurals), [ICU syntax](https://formatjs.github.io/docs/core-concepts/icu-syntax/), [Fluent selectors](https://projectfluent.org/fluent/guide/selectors.html).\n\n## Translator handoff\n\nList each new key and its namespace or catalog path, source text, screen and usage context, variables with their types, and plural variants. Mark any target locales awaiting translation. Call out any intentionally reused keys separately so the list identifies the exact translation work."
+      }
+    },
+    {
+      "slug": "incident-postmortem",
+      "id": "incident-postmortem",
+      "name": "incident-postmortem",
+      "summary": "Draft a blameless postmortem from logs, timelines, and fixes.",
+      "description": "Draft a blameless postmortem or root cause analysis after an incident using logs, timelines, and fixes supplied by the user. For live diagnosis or recovery, use failure-autopsy.",
+      "author": "Elixpo",
+      "license": "MIT",
+      "version": null,
+      "source": "community",
+      "type": "skill",
+      "category": "General",
+      "capabilities": [],
+      "contents": {
+        "skills": 1,
+        "commands": 0,
+        "agents": 0,
+        "hooks": 0,
+        "mcp_servers": 0
+      },
+      "install": {
+        "note": "Ships with Crumb. Turn it on to use it.",
+        "commands": [
+          "crumb skill enable incident-postmortem",
+          "@skill:incident-postmortem <your request>"
+        ]
+      },
+      "repository_path": "skills/community/incident-postmortem/SKILL.md",
+      "document": {
+        "path": "SKILL.md",
+        "markdown": "# Incident postmortem\n\n## Review the evidence\n\n1. Use the incident notes, excerpts, and files the user supplies or identifies. Assign each usable source a short label. Keep raw logs and identifiers out of the draft. Mask credentials, personal details, and identifying URL parameters with placeholders such as `[redacted token]` or `[affected user]`. Check quotations, links, and tables for the same data before sharing the draft.\n2. Record the time zone, timestamp, observed event, and source for each confirmed timeline entry. Convert timestamps to a common zone only when the source gives enough information. Preserve the original zone or mark it as unknown otherwise. Use approximate times where the evidence supports only an estimate. If sources disagree, identify the discrepancy under open questions.\n3. Summarize the observed impact, including confirmed scope, duration, and affected behavior. Mark missing counts or times as unknown. Distinguish an observed recovery event from a proposed fix or a report that service appeared to recover.\n4. Describe the failure mechanism and contributing conditions in terms of system behavior, safeguards, and information available at the time. Label unverified explanations as hypotheses. If the cause remains unresolved, summarize the evidence and include a question or a check that could confirm it. For diagnosis of an active failure, hand off to `@skill:failure-autopsy`.\n5. Propose follow-up actions tied to findings. Give each action an owner placeholder unless the user supplied an owner cleared for the draft. Add a concrete verification step with a measurable result or a reproducible check. Use role names when the audience does not need personal identifiers.\n\n## Draft template\n\n### Summary\n\n[What happened, how it was detected, and the confirmed recovery status.]\n\n### Impact\n\n[Affected behavior, scope, and duration. Mark any missing measurements.]\n\n### Timeline\n\n| Time and zone | Observed event | Source |\n| --- | --- | --- |\n| [Timestamp or range] | [Confirmed event] | [Evidence label] |\n\n### Root cause and contributing factors\n\n[Confirmed failure mechanism, if known. Identify contributing conditions and the evidence for each. Label hypotheses and capture missing evidence under open questions.]\n\n### Actions\n\n| Follow-up | Owner | Verification |\n| --- | --- | --- |\n| [Specific change tied to a finding] | [Owner TBD] | [Check and expected result] |\n\n### Open questions\n\n[Unresolved cause, impact, timing, or recovery questions and the evidence needed to answer them.]"
+      }
+    },
+    {
       "slug": "jupyter-notebook",
       "id": "jupyter-notebook",
       "name": "jupyter-notebook",
