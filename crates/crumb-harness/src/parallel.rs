@@ -1545,7 +1545,12 @@ mod tests {
             "each write is approved"
         );
         assert!(output.text.contains("[complete]:"), "{}", output.text);
-        assert!(output.text.contains("note written"), "{}", output.text);
+        // The report carries each helper's answer, not a dump of its tool output.
+        assert!(
+            output.text.contains("Wrote the note and checked it."),
+            "{}",
+            output.text
+        );
         assert_eq!(*seen.lock().expect("tool lock"), vec!["note_write"; 2]);
     }
 
