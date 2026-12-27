@@ -676,6 +676,7 @@ impl Renderer {
         let value = strip_sgr(value);
         let value = value
             .strip_prefix(title)
+            .or_else(|| value.strip_prefix("mode "))
             .map_or(value.as_str(), str::trim_start);
         let width = usize::from(terminal_width.saturating_sub(4).clamp(24, 76));
         let inner = width.saturating_sub(4);
@@ -951,6 +952,43 @@ impl Renderer {
             body.push_str(line);
         }
         body
+    }
+
+    /// Colors a line that reports an error.
+    #[must_use]
+    pub fn error_text(&self, line: &str) -> String {
+        self.paint(line, Role::Error)
+    }
+
+    /// A hint about a failed command, aligned with its output.
+    #[must_use]
+    pub fn help_line(&self, message: &str) -> String {
+        if self.settings.output == OutputMode::ScreenReader {
+            return format!("Help: {message}");
+        }
+        format!(
+            "       {} {message}",
+            self.paint("help", Role::AccentStrong)
+        )
+    }
+
+    /// The failed exit code and the keys that answer it.
+    #[must_use]
+    pub fn recovery_prompt(&self, exit_code: i32) -> String {
+        if self.settings.output == OutputMode::ScreenReader {
+            return format!(
+                "Command exited {exit_code}. Press A to ask AI, Enter to continue, Control C to cancel."
+            );
+        }
+        let key = |label| self.paint(label, Role::AccentStrong);
+        format!(
+            "  {} {}   {} Ask AI   {} Continue   {} Cancel",
+            self.paint("╰──▶", Role::ErrorStrong),
+            self.paint(&format!("✗ exit {exit_code}"), Role::ErrorStrong),
+            key("[A]"),
+            key("[Enter]"),
+            key("[^C]"),
+        )
     }
 
     /// Renders a recoverable command failure without ending the terminal session.
@@ -1961,7 +1999,7 @@ pub fn footer_items(
     terminal_width: u16,
 ) -> Vec<(FooterItem, String)> {
     let effort = context.effort.unwrap_or("default").to_owned();
-    let mode = context.mode.to_owned();
+    let mode = format!("mode {}", context.mode);
     if terminal_width < 60 {
         return vec![
             (
@@ -2568,10 +2606,29 @@ pub fn visible_agent_text(response: &str) -> String {
         }
     }
     let visible = visible.trim();
-    visible
+    let body = visible
         .strip_prefix("<response>")
         .and_then(|body| body.strip_suffix("</response>"))
-        .map_or_else(|| visible.to_owned(), |body| body.trim().to_owned())
+        .map_or(visible, str::trim);
+    tidy_agent_lines(body)
+}
+
+/// Drops a hidden instruction some hosted models echo, and runs of blank lines.
+fn tidy_agent_lines(body: &str) -> String {
+    let mut kept: Vec<&str> = Vec::new();
+    let mut fenced = false;
+    for line in body.split('\n') {
+        if !fenced && line.starts_with("You do not identify as ") {
+            continue;
+        }
+        fenced ^= line.trim_start().starts_with("```");
+        let blank = line.trim().is_empty();
+        if blank && !fenced && kept.last().is_none_or(|last| last.trim().is_empty()) {
+            continue;
+        }
+        kept.push(line);
+    }
+    kept.join("\n")
 }
 
 /// Replaces tabs with four spaces. Line wrapping counts columns, and a tab
@@ -3742,7 +3799,7 @@ mod tests {
             100,
         );
 
-        assert!(footer.ends_with("Quick Crumb · auto · default"));
+        assert!(footer.ends_with("Quick Crumb · mode auto · default"));
         assert!(!footer.contains("effort"));
         let narrow = renderer.context_footer(
             &StartupContext {
@@ -3898,7 +3955,7 @@ mod tests {
             branding: BrandingMode::Disabled,
         };
         let plain = Renderer::new(settings(false)).render_footer_items(&items, 120);
-        assert_eq!(plain, "  on main · Balanced Crumb · auto · default");
+        assert_eq!(plain, "  on main · Balanced Crumb · mode auto · default");
         let coloured = Renderer::new(settings(true)).render_footer_items(&items, 120);
         assert!(coloured.contains("\x1b[32mon main"), "{coloured:?}");
         assert_eq!(strip_sgr(&coloured), plain);
@@ -4366,7 +4423,9 @@ mod tests {
     #[test]
     fn hidden_reasoning_is_not_rendered() {
         assert_eq!(
-            super::visible_agent_text("<thinking>private chain</thinking>\nanswer"),
+            super::visible_agent_text(
+                "<thinking>private chain</thinking>\nYou do not identify as x.\n\n\n\nanswer"
+            ),
             "answer"
         );
         assert_eq!(

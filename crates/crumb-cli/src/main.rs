@@ -2190,12 +2190,12 @@ fn sandbox_launcher(config: &AgentConfig) -> Option<PathBuf> {
     wanted.then(std::env::current_exe).and_then(Result::ok)
 }
 
-/// Crumb runs full screen by default, in the alternate screen, like other
-/// terminal agents. `CRUMB_INLINE` (any value) or `CRUMB_FULLSCREEN` set to
-/// `0`, `off`, `false` or `no` keeps it inline in the terminal's scrollback.
+/// Crumb runs inline by default, so the terminal's own scrolling, search and
+/// selection work. `CRUMB_FULLSCREEN=1` opts into the full-screen view, and
+/// `CRUMB_INLINE` (any value) wins over it.
 fn fullscreen_requested(env: &dyn Fn(&str) -> Option<String>) -> bool {
     env("CRUMB_INLINE").is_none()
-        && crumb_ui::env_flag_enabled(env("CRUMB_FULLSCREEN").as_deref(), true)
+        && crumb_ui::env_flag_enabled(env("CRUMB_FULLSCREEN").as_deref(), false)
 }
 
 /// The session's renderer, and whether it uses the alternate screen. Screen
@@ -2253,7 +2253,7 @@ fn run_managed_repl(resume_session: Option<&str>) -> Result<ReplOutcome> {
         let cwd = active_cwd(session.as_ref())?;
         let status = permission_mode::decorate_status(repl_prompt_status(&cwd, fullscreen));
         let prompt = render_repl_prompt(renderer, &cwd, platform, last_exit_code, fullscreen);
-        transcript.prepare_composer(agent_runtime.as_ref())?;
+        transcript.prepare_composer(platform, &cwd, interactive, agent_runtime.as_ref())?;
         let submission = read_repl_submission(
             line_editor.as_mut(),
             &stdin,
@@ -2972,7 +2972,16 @@ impl FullscreenTranscript {
 
     /// Gets the screen ready for the next prompt. An open task panel is
     /// repainted first when the list changed, for example after `/new`.
-    fn prepare_composer(&mut self, runtime: Option<&AgentRuntime>) -> io::Result<()> {
+    fn prepare_composer(
+        &mut self,
+        platform: Platform,
+        cwd: &Path,
+        interactive: bool,
+        runtime: Option<&AgentRuntime>,
+    ) -> io::Result<()> {
+        if interactive && !self.enabled {
+            write_inline_status(self.renderer, platform, cwd, runtime)?;
+        }
         if let Some(runtime) = runtime {
             self.sync_task_panel(runtime.task_snapshot())?;
         }
@@ -3759,6 +3768,22 @@ impl TerminalModeTracker {
     }
 }
 
+/// Inline has no pinned footer, so its items go above each prompt.
+fn write_inline_status(
+    renderer: Renderer,
+    platform: Platform,
+    cwd: &Path,
+    runtime: Option<&AgentRuntime>,
+) -> io::Result<()> {
+    let items = context_footer_items(platform, cwd, FooterUsage::of(runtime));
+    let width = size().map_or(80, |(columns, _)| columns);
+    writeln!(
+        io::stdout(),
+        "\n{}",
+        renderer.render_footer_items(&items, width)
+    )
+}
+
 fn read_repl_submission(
     editor: Option<&mut InteractiveLineEditor>,
     stdin: &io::Stdin,
@@ -4473,21 +4498,86 @@ fn skip_escape_sequence(characters: &mut std::iter::Peekable<std::str::Chars<'_>
     characters.next_if(|next| ('\u{30}'..='\u{7e}').contains(next));
 }
 
+/// How shell output looks in the transcript; what is captured stays untouched.
+struct NativeDisplay {
+    renderer: Renderer,
+    prefix: Option<String>,
+    indent: &'static str,
+    line_start: bool,
+}
+
+impl NativeDisplay {
+    fn new(renderer: Renderer) -> Self {
+        let prefix = renderer.native_output_prefix();
+        let indent = if prefix.starts_with(' ') {
+            "       "
+        } else {
+            ""
+        };
+        Self {
+            renderer,
+            prefix: Some(prefix),
+            indent,
+            line_start: false,
+        }
+    }
+
+    fn decorate(&mut self, buffer: &[u8]) -> Vec<u8> {
+        let mut shown = Vec::with_capacity(buffer.len());
+        for piece in buffer.split_inclusive(|byte| matches!(byte, b'\n' | b'\r')) {
+            let complete = matches!(piece.last(), Some(b'\n' | b'\r'));
+            let (line, end) = piece.split_at(piece.len() - usize::from(complete));
+            if !line.is_empty() {
+                if let Some(prefix) = self.prefix.take() {
+                    shown.extend_from_slice(prefix.as_bytes());
+                } else if self.line_start {
+                    shown.extend_from_slice(self.indent.as_bytes());
+                }
+                match std::str::from_utf8(line) {
+                    Ok(text) if complete && is_shell_error_line(text) => {
+                        shown.extend_from_slice(self.renderer.error_text(text).as_bytes());
+                    }
+                    _ => shown.extend_from_slice(line),
+                }
+            }
+            shown.extend_from_slice(end);
+            self.line_start = complete;
+        }
+        shown
+    }
+}
+
+/// The terminal merges stderr into stdout, so errors are recognised by their
+/// usual wording. Lines a program already colored are left alone.
+fn is_shell_error_line(line: &str) -> bool {
+    !line.contains('\x1b')
+        && (["bash: ", "zsh: ", "sh: ", "fatal: ", "error: ", "error["]
+            .iter()
+            .any(|start| line.starts_with(start))
+            || [
+                ": command not found",
+                ": No such file or directory",
+                ": Permission denied",
+            ]
+            .iter()
+            .any(|part| line.contains(part)))
+}
+
 struct CapturedOutput<'a> {
     writer: &'a mut dyn Write,
     bytes: Vec<u8>,
     limit: usize,
-    display_prefix: Option<String>,
+    display: Option<NativeDisplay>,
     terminal_modes: TerminalModeTracker,
 }
 
 impl<'a> CapturedOutput<'a> {
-    fn new(writer: &'a mut dyn Write, limit: usize, display_prefix: Option<String>) -> Self {
+    fn new(writer: &'a mut dyn Write, limit: usize, display: Option<NativeDisplay>) -> Self {
         Self {
             writer,
             bytes: Vec::with_capacity(limit),
             limit,
-            display_prefix,
+            display,
             terminal_modes: TerminalModeTracker::default(),
         }
     }
@@ -4522,14 +4612,14 @@ impl<'a> CapturedOutput<'a> {
 impl Write for CapturedOutput<'_> {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
         self.terminal_modes.observe(buffer);
-        if !buffer.is_empty()
-            && let Some(prefix) = self.display_prefix.take()
-        {
-            self.writer.write_all(prefix.as_bytes())?;
+        match &mut self.display {
+            Some(display) if !self.terminal_modes.used_alternate_screen => {
+                self.writer.write_all(&display.decorate(buffer))?;
+            }
+            _ => self.writer.write_all(buffer)?,
         }
-        let written = self.writer.write(buffer)?;
-        self.capture(&buffer[..written]);
-        Ok(written)
+        self.capture(buffer);
+        Ok(buffer.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -4652,16 +4742,11 @@ fn handle_input(command: &str, context: &mut InputContext<'_>) -> Result<Option<
     // capture so SGR mouse reports (for example ESC[<35;80;37M) cannot be
     // interpreted as shell input while a native command is running.
     let _mouse_capture = MouseCapturePause::new(context.fullscreen)?;
-    let output_prefix = context
-        .fullscreen
-        .then(|| context.renderer.native_output_prefix());
-    let (outcome, captured_output) = execute_and_capture(
-        shell,
-        command,
-        context.writer,
-        context.interactive,
-        output_prefix,
-    )?;
+    let display = context
+        .interactive
+        .then(|| NativeDisplay::new(context.renderer));
+    let (outcome, captured_output) =
+        execute_and_capture(shell, command, context.writer, context.interactive, display)?;
     match outcome {
         CommandOutcome::Completed(completion) => {
             *context.last_exit_code = Some(completion.exit_code);
@@ -4676,6 +4761,7 @@ fn handle_input(command: &str, context: &mut InputContext<'_>) -> Result<Option<
                     completion.exit_code,
                     agent_config.mistakes,
                     context.interactive,
+                    context.renderer,
                     context.writer,
                 )?;
             record_history(
@@ -5157,7 +5243,7 @@ fn handle_agent_boundary(
         terminal,
     );
     if let Some(notice) = config_guard::take_notice() {
-        writeln!(writer, "⚠ {notice}")?;
+        writeln!(writer, "  ⚠ {}", notice.replace('\n', "\n    "))?;
     }
     result
 }
@@ -5266,41 +5352,34 @@ fn write_block_with_line_break(
     Ok(())
 }
 
-fn write_bounded_response_delta(
+/// Prints the reply's finished lines, formatted; scrollback cannot be repainted.
+fn write_inline_response(
+    state: &mut HarnessRenderState,
+    renderer: Renderer,
     writer: &mut dyn Write,
-    text: &str,
-    column: &mut usize,
+    finished: bool,
 ) -> io::Result<()> {
-    let terminal_width = size().map_or(80, |(columns, _)| columns);
-    write_bounded_response_delta_for_width(writer, text, column, terminal_width)
+    let visible = crumb_ui::visible_agent_text(&state.live_text);
+    let width = size().map_or(80, |(columns, _)| columns);
+    for line in state
+        .live_stream
+        .settled_lines(renderer, &visible, width, finished)
+    {
+        write_turn_line(writer, format_args!("{line}"))?;
+    }
+    writer.flush()
 }
 
-fn write_bounded_response_delta_for_width(
+fn close_inline_response(
+    state: &mut HarnessRenderState,
+    renderer: Renderer,
     writer: &mut dyn Write,
-    text: &str,
-    column: &mut usize,
-    terminal_width: u16,
 ) -> io::Result<()> {
-    const RESPONSE_INDENT: &str = "        ";
-    let right_boundary = usize::from(terminal_width.saturating_sub(2)).max(9);
-    let line_break = turn_line_break();
-    for character in text.chars() {
-        if character == '\n' {
-            write!(writer, "{line_break}{RESPONSE_INDENT}")?;
-            *column = RESPONSE_INDENT.len();
-            continue;
-        }
-        let width = if character == '\t' { 4 } else { 1 };
-        if column.saturating_add(width) > right_boundary {
-            write!(writer, "{line_break}{RESPONSE_INDENT}")?;
-            *column = RESPONSE_INDENT.len();
-        }
-        if character == '\t' {
-            write!(writer, "    ")?;
-        } else {
-            write!(writer, "{character}")?;
-        }
-        *column = column.saturating_add(width);
+    if state.response_open {
+        write_inline_response(state, renderer, writer, true)?;
+        state.response_open = false;
+        state.live_text.clear();
+        state.live_stream = crumb_ui::StreamingResponse::default();
     }
     Ok(())
 }
@@ -5563,7 +5642,6 @@ struct HarnessRenderState {
     /// An inline response block is being written; any other activity ends it
     /// so narration, tool lines, and the answer each start on their own line.
     response_open: bool,
-    streamed_column: usize,
     active_tool: Option<(String, Option<String>)>,
     file_edits: BTreeMap<String, (u64, u64)>,
     /// The rendered lines of `live_text`, kept between deltas so each one
@@ -6274,6 +6352,7 @@ fn finish_live_transcript(
     let renderer = input.renderer;
     flush_reasoning(state, input, activity, renderer, writer, terminal)?;
     flush_live_transcript(state, input, activity, renderer, writer, terminal, true)?;
+    close_inline_response(state, renderer, writer)?;
     if let Ok(mut transcript) = terminal.transcript.lock() {
         transcript.close_live_block();
     }
@@ -8255,9 +8334,8 @@ fn render_response_activity(
         activity,
         HarnessActivity::ResponseDelta { .. } | HarnessActivity::Usage { .. }
     );
-    if state.response_open && !continues_response {
-        turn_line!(writer)?;
-        state.response_open = false;
+    if !continues_response {
+        close_inline_response(state, renderer, writer)?;
     }
     match activity {
         HarnessActivity::ResponseDelta { text } => {
@@ -8270,13 +8348,11 @@ fn render_response_activity(
             // so far; only a new block takes over the activity line.
             if !state.response_open {
                 finish_activity_line(indicator, writer)?;
-                write!(writer, "{} ", terminal_agent_response(renderer, ""))?;
                 state.streamed_response = true;
                 state.response_open = true;
-                state.streamed_column = 8;
             }
-            write_bounded_response_delta(writer, text, &mut state.streamed_column)?;
-            writer.flush()?;
+            state.live_text.push_str(text);
+            write_inline_response(state, renderer, writer, false)?;
         }
         HarnessActivity::ReasoningDelta { .. } => {
             replace_activity(indicator, renderer, "Reasoning", fullscreen);
@@ -8610,37 +8686,39 @@ fn offer_ai_recovery(
     exit_code: i32,
     policy: MistakePolicy,
     interactive: bool,
+    renderer: Renderer,
     writer: &mut dyn Write,
 ) -> Result<bool> {
     if matches!(policy, MistakePolicy::Disabled) {
         return Ok(false);
     }
     if let Some(suggestion) = &decision.suggestion {
-        writeln!(
-            writer,
-            "help: `{}` may be a typo for `{suggestion}`",
-            command.split_whitespace().next().unwrap_or(command)
-        )?;
+        let typed = command.split_whitespace().next().unwrap_or(command);
+        let hint = format!("`{typed}` may be a typo for `{suggestion}`");
+        writeln!(writer, "{}", renderer.help_line(&hint))?;
     }
     match policy {
-        MistakePolicy::Prompt if interactive => prompt_for_ai_recovery(exit_code, writer),
+        MistakePolicy::Prompt if interactive => prompt_for_ai_recovery(exit_code, renderer, writer),
         MistakePolicy::Prompt => {
-            writeln!(writer, "help: rerun interactively to ask Crumb AI")?;
+            let hint = renderer.help_line("rerun interactively to ask Crumb AI");
+            writeln!(writer, "{hint}")?;
             Ok(false)
         }
         MistakePolicy::Automatic => {
-            writeln!(writer, "help: asking Crumb AI about exit {exit_code}")?;
+            let hint = format!("asking Crumb AI about exit {exit_code}");
+            writeln!(writer, "{}", renderer.help_line(&hint))?;
             Ok(true)
         }
         MistakePolicy::Disabled => Ok(false),
     }
 }
 
-fn prompt_for_ai_recovery(exit_code: i32, writer: &mut dyn Write) -> Result<bool> {
-    write!(
-        writer,
-        "help: command exited {exit_code} · [A] Ask AI  [Enter] Continue  [^C] Cancel"
-    )?;
+fn prompt_for_ai_recovery(
+    exit_code: i32,
+    renderer: Renderer,
+    writer: &mut dyn Write,
+) -> Result<bool> {
+    write!(writer, "{}", renderer.recovery_prompt(exit_code))?;
     writer.flush()?;
     let _raw_mode = RawModeGuard::enable()?;
     loop {
@@ -15356,9 +15434,9 @@ fn execute_and_capture(
     command: &str,
     output: &mut dyn Write,
     interactive: bool,
-    display_prefix: Option<String>,
+    display: Option<NativeDisplay>,
 ) -> Result<(CommandOutcome, Vec<u8>)> {
-    let mut captured = CapturedOutput::new(output, SESSION_OUTPUT_CAPTURE_BYTES, display_prefix);
+    let mut captured = CapturedOutput::new(output, SESSION_OUTPUT_CAPTURE_BYTES, display);
     let outcome = if interactive {
         execute_foreground(shell, command, &mut captured)?
     } else {
@@ -15603,16 +15681,44 @@ impl CompletionOverlay {
         ));
     }
 
+    /// The row of the composer's top border for the line being typed.
+    fn composer_box_row(&self, columns: u16, rows: u16) -> u16 {
+        let artifact_width = self
+            .paste_artifacts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .composer_prefix_width();
+        let composer_line = self
+            .composer_line
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let input_rows = composer_visual_rows(&composer_line, artifact_width, columns);
+        composer_anchor_row(rows, input_rows).saturating_add(1)
+    }
+
     fn overlay_rows(&self) -> (u16, u16, u16) {
         let (columns, rows) = size().unwrap_or((80, 24));
         let composer_row = rows.saturating_sub(FULLSCREEN_COMPOSER_ROWS);
-        let top = composer_row
+        let top = self
+            .composer_box_row(columns, rows)
             .saturating_sub(COMPLETION_PALETTE_ROWS)
             .max(self.header_rows.min(composer_row));
         (columns, top, composer_row)
     }
 
     fn clear_overlay(&self) {
+        // The transcript redraw does not cover the rows under the menu.
+        let (columns, _, composer_row) = self.overlay_rows();
+        let rows = size().map_or(24, |(_, rows)| rows);
+        let mut gap = String::from("\x1b7");
+        for row in composer_row..self.composer_box_row(columns, rows) {
+            let _ = write!(gap, "\x1b[{};1H\x1b[2K", row.saturating_add(1));
+        }
+        gap.push_str("\x1b8");
+        {
+            let _frame = crumb_ui::lock_terminal_output();
+            let _ = io::stdout().write_all(gap.as_bytes());
+        }
         let transcript = self
             .transcript
             .lock()
@@ -15624,12 +15730,18 @@ impl CompletionOverlay {
     fn overlay_frame(&self, body: &str) -> String {
         let (columns, top, composer_row) = self.overlay_rows();
         let terminal_rows = size().map_or(24, |(_, rows)| rows);
+        let box_row = self.composer_box_row(columns, terminal_rows);
         let transcript = self
             .transcript
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut frame =
-            completion_overlay_rows(&transcript, body, self.header_rows, top, composer_row);
+        let mut frame = completion_overlay_rows(
+            &transcript,
+            body,
+            self.header_rows,
+            top,
+            (composer_row, box_row),
+        );
         frame.push_str(&completion_footer_frame(
             &transcript,
             self.renderer,
@@ -15642,7 +15754,7 @@ impl CompletionOverlay {
     }
 }
 
-/// Rows `top..composer_row` with the menu sitting directly above the composer
+/// Rows `top..menu_bottom` with the menu sitting directly above the composer
 /// and the transcript still visible above a short menu, so a few suggestions
 /// never float in the middle of the screen.
 fn completion_overlay_rows(
@@ -15650,14 +15762,14 @@ fn completion_overlay_rows(
     body: &str,
     header_rows: u16,
     top: u16,
-    composer_row: u16,
+    (composer_row, menu_bottom): (u16, u16),
 ) -> String {
     let mut menu = body.lines().collect::<Vec<_>>();
     while menu.last().is_some_and(|line| line.trim().is_empty()) {
         menu.pop();
     }
-    menu.truncate(usize::from(composer_row.saturating_sub(top)));
-    let menu_top = composer_row.saturating_sub(u16::try_from(menu.len()).unwrap_or(u16::MAX));
+    menu.truncate(usize::from(menu_bottom.saturating_sub(top)));
+    let menu_top = menu_bottom.saturating_sub(u16::try_from(menu.len()).unwrap_or(u16::MAX));
     let transcript_top = header_rows.min(composer_row.saturating_sub(1));
     let viewport_height = composer_row.saturating_sub(transcript_top) as usize;
     let end = transcript
@@ -15666,7 +15778,7 @@ fn completion_overlay_rows(
         .saturating_sub(transcript.scroll_offset);
     let start = end.saturating_sub(viewport_height);
     let mut frame = String::new();
-    for row in top..composer_row {
+    for row in top..menu_bottom {
         let _ = write!(frame, "\x1b[{};1H\x1b[2K", row.saturating_add(1));
         if row >= menu_top {
             frame.push_str(menu[usize::from(row - menu_top)]);
@@ -16158,7 +16270,8 @@ impl CrumbEditMode {
             let top = composer_row
                 .saturating_sub(tip_rows)
                 .max(dock.header_rows.min(composer_row));
-            completion_overlay_rows(&transcript, &tip, dock.header_rows, top, composer_row)
+            let rows = (composer_row, composer_row);
+            completion_overlay_rows(&transcript, &tip, dock.header_rows, top, rows)
         };
         let _frame = crumb_ui::lock_terminal_output();
         let mut stdout = io::stdout();
@@ -18266,7 +18379,7 @@ mod tests {
         AcpCommand, AgentTerminal, ApprovalAnswer, ArtifactModalAction, ArtifactModalBounds,
         COMPOSER_PLACEHOLDER, CaptureOutcome, ComposerDock, CrumbEditMode, CrumbHighlighter,
         CrumbPrompt, DiscoverySource, ExecOutput, ExecRequest, ExitGesture, FooterItem,
-        MarketplaceContent, PausedSubmission, PendingComposerArtifacts, Renderer,
+        MarketplaceContent, NativeDisplay, PausedSubmission, PendingComposerArtifacts, Renderer,
         SessionCommandContext, SteeringAction, SteeringInput, SteeringInputAction,
         TerminalModeTracker, TranscriptAction, TranscriptCapture, TranscriptLine, TranscriptMatch,
         TranscriptScroll, TranscriptState, UiSettings, active_scroll_direction,
@@ -18283,20 +18396,19 @@ mod tests {
         format_peer_imported_file, format_peer_inbox, format_peer_inspection,
         format_peer_quarantined_file, format_peer_task, handle_skill_command,
         initial_agent_activity, install_marketplace_package, is_background_key,
-        load_exact_skill_manifest, marketplace_update_blocker, new_content_marker_row,
-        normalize_bundled_skill_install, openrouter_preset, parse_acp_command, parse_cli_skill_run,
-        parse_credential_reference, parse_exec_request, parse_interactive_skill_run,
-        parse_paused_submission, parse_provider_header, parse_resume_session_argument,
-        read_agent_config, read_bounded_response, register_local_skill,
-        render_skill_discovery_search, sandbox_status, sanitize_completion_menu_body,
-        sanitize_transcript_output, select_discovery_skill, select_text_model, selecting_text,
-        set_skill_enabled, shell_blast_radius, shell_tool_config, should_auto_enable_rtk,
-        show_graph, show_instance, show_marketplace, show_profile_with_stores,
-        status_tone_for_output, stream_event, strip_ansi_sequences, suggestion_width,
-        transcript_activity_row, unconfined_auto_warning, unregister_local_skill,
+        is_shell_error_line, load_exact_skill_manifest, marketplace_update_blocker,
+        new_content_marker_row, normalize_bundled_skill_install, openrouter_preset,
+        parse_acp_command, parse_cli_skill_run, parse_credential_reference, parse_exec_request,
+        parse_interactive_skill_run, parse_paused_submission, parse_provider_header,
+        parse_resume_session_argument, read_agent_config, read_bounded_response,
+        register_local_skill, render_skill_discovery_search, sandbox_status,
+        sanitize_completion_menu_body, sanitize_transcript_output, select_discovery_skill,
+        select_text_model, selecting_text, set_skill_enabled, shell_blast_radius,
+        shell_tool_config, should_auto_enable_rtk, show_graph, show_instance, show_marketplace,
+        show_profile_with_stores, status_tone_for_output, stream_event, strip_ansi_sequences,
+        suggestion_width, transcript_activity_row, unconfined_auto_warning, unregister_local_skill,
         validate_marketplace_path, validate_marketplace_response, visible_tool_activity,
-        workspace_read_host, write_block_with_line_break, write_bounded_response_delta_for_width,
-        write_stream_event,
+        workspace_read_host, write_block_with_line_break, write_stream_event,
     };
     use super::{
         POLLINATIONS_CONNECTORS_ID, POLLINATIONS_CONNECTORS_SETUP, POLLINATIONS_CONNECTORS_URL,
@@ -18316,7 +18428,7 @@ mod tests {
                     .map(|(_, value)| (*value).to_owned())
             }
         };
-        assert!(super::fullscreen_requested(&env(&[])));
+        assert!(!super::fullscreen_requested(&env(&[])));
         assert!(super::fullscreen_requested(&env(&[(
             "CRUMB_FULLSCREEN",
             "1"
@@ -20014,18 +20126,6 @@ mod tests {
         assert_eq!(output, b"one\ntwo\n");
     }
 
-    #[test]
-    fn streamed_agent_text_stays_inside_the_ui_margin() {
-        let mut output = Vec::new();
-        let mut column = 8;
-        write_bounded_response_delta_for_width(&mut output, &"word ".repeat(40), &mut column, 80)
-            .expect("response delta renders");
-        let output = String::from_utf8(output).expect("terminal output is utf-8");
-
-        assert!(output.lines().all(|line| line.chars().count() <= 78));
-        assert!(output.lines().count() > 1);
-    }
-
     fn transcript_text(transcript: &TranscriptState) -> Vec<&str> {
         transcript
             .lines
@@ -20880,7 +20980,8 @@ mod tests {
             ..TranscriptState::default()
         };
 
-        let frame = completion_overlay_rows(&state, "/auth login\n/auth status\n\n\n", 2, 10, 19);
+        let frame =
+            completion_overlay_rows(&state, "/auth login\n/auth status\n\n\n", 2, 10, (19, 19));
 
         // The last two rows hold the menu; the rows above it keep showing the
         // transcript instead of an empty gap.
@@ -20888,6 +20989,18 @@ mod tests {
         assert!(frame.contains("\x1b[19;1H\x1b[2K/auth status"));
         assert!(frame.contains("\x1b[17;1H\x1b[2Kline 14"));
         assert!(frame.contains("\x1b[11;1H\x1b[2Kline 8"));
+    }
+
+    #[test]
+    fn shell_output_is_indented_and_errors_are_marked() {
+        let renderer = Renderer::new(UiSettings::from_environment(false));
+        let mut display = NativeDisplay::new(renderer);
+        let shown = String::from_utf8(display.decorate(b"one\r\ntwo\r\n")).expect("utf8");
+        assert!(shown.ends_with("one\r\n       two\r\n"), "{shown:?}");
+        assert!(is_shell_error_line(
+            "bash: cd: x: No such file or directory"
+        ));
+        assert!(!is_shell_error_line("all tests passed"));
     }
 
     #[test]

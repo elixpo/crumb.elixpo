@@ -262,7 +262,8 @@ fn slash_suggestions(prefix: &str, pos: usize, workspace: &Path) -> Vec<Suggesti
     let mut commands = crumb_repl::SLASH_COMMANDS
         .iter()
         .filter(|command| {
-            !is_setting_command(command.usage)
+            prefix.len() > 1
+                || !is_setting_command(command.usage)
                 || command.usage.starts_with("/auth")
                 || command.usage.starts_with("/permissions")
                 || command.usage == "/skill"
@@ -277,6 +278,13 @@ fn slash_suggestions(prefix: &str, pos: usize, workspace: &Path) -> Vec<Suggesti
     commands.extend(configured_pack_actions(workspace));
     commands.extend(configured_skill_actions(workspace));
     commands.extend(crate::custom_commands::completion_entries(workspace));
+    if prefix.starts_with("/mode") || prefix.starts_with("/effort") {
+        commands.extend(
+            configured_runtime_actions(workspace)
+                .into_iter()
+                .map(|(_, command, description)| (command, description)),
+        );
+    }
     if prefix.starts_with("/style") {
         commands.extend(crate::output_styles::completion_entries(workspace));
     }
@@ -285,7 +293,9 @@ fn slash_suggestions(prefix: &str, pos: usize, workspace: &Path) -> Vec<Suggesti
     }
     commands
         .into_iter()
-        .filter(|(usage, _)| usage.starts_with(prefix))
+        .filter(|(usage, _)| {
+            usage.starts_with(prefix) && !(usage.ends_with(' ') && usage == prefix)
+        })
         .map(|(usage, description)| suggestion(&usage, &description, Span::new(0, pos)))
         .collect()
 }
@@ -1008,6 +1018,21 @@ mod tests {
                 .iter()
                 .all(|suggestion| suggestion.value != "/config")
         );
+    }
+
+    #[test]
+    fn typing_a_setting_command_suggests_it() {
+        let mut completer = CrumbCompleter::new(CompletionWorkspace::new(PathBuf::from(".")));
+        for line in ["/model", "/model use "] {
+            let result = completer.complete(line, line.len());
+            assert!(
+                result
+                    .suggestions()
+                    .iter()
+                    .any(|suggestion| suggestion.value.starts_with(line)),
+                "{line}"
+            );
+        }
     }
 
     #[test]
