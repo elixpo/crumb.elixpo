@@ -100,6 +100,7 @@ mod acp;
 mod add_dir;
 mod agent_runtime;
 mod agent_tool;
+mod agent_window;
 mod bundled_skills;
 mod cache_command;
 mod cache_timer;
@@ -169,6 +170,7 @@ mod shell_completion;
 mod skill_discovery;
 mod status_line;
 mod steering_line;
+mod table;
 mod terminal_setup;
 mod theme_command;
 mod unsandboxed_scripts;
@@ -219,6 +221,15 @@ fn main() -> Result<()> {
         .is_some_and(|argument| argument == crumb_tools::SANDBOX_EXEC_ARG)
     {
         return sandbox_exec(std::env::args_os().skip(2).collect());
+    }
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|argument| argument == agent_window::WATCH_ARG)
+    {
+        let feed = std::env::args_os()
+            .nth(2)
+            .context("the agents window needs its feed file")?;
+        return agent_window::watch(Path::new(&feed));
     }
     theme_command::load();
     reasoning::load();
@@ -2291,6 +2302,7 @@ fn run_managed_repl(resume_session: Option<&str>) -> Result<ReplOutcome> {
         FullscreenTranscript::new(fullscreen, renderer, header_rows, transcript_state.clone());
     let mut exit_gesture = ExitGesture::default();
     let title = TitleGuard::enter(interactive);
+    let _agent_feed = agent_window::FeedGuard;
     let identity_cwd = current_process_dir()?;
 
     loop {
@@ -2392,6 +2404,11 @@ fn dispatch_repl_event(
     let result = handle_repl_event(event, context);
     // Discord notices that arrived while the prompt was up.
     discord::shell::write_pending_notices(context.renderer, context.writer)?;
+    if let Some(runtime) = context.agent_runtime.as_mut() {
+        for line in runtime.new_peer_arrivals() {
+            writeln!(context.writer, "{line}")?;
+        }
+    }
     // Relay consent questions and new drafts, between commands.
     discord_relay::shell::prompt_pending(context.writer)?;
     match result {
@@ -2526,7 +2543,7 @@ fn handle_repl_event(
         InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
             if running_panel::opens(&command, context.interactive) =>
         {
-            running_panel::run_command(context).map(|()| None)
+            running_panel::run_command(&command, context).map(|()| None)
         }
         InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
             if panel_command(&command).is_some() =>
@@ -5190,13 +5207,19 @@ fn agent_config_location(cwd: &Path) -> (PathBuf, PathBuf) {
 }
 
 fn instance_store(cwd: &Path) -> InstanceStore {
-    for directory in cwd.ancestors() {
+    instance_store_below(cwd, hosted::user_home().as_deref())
+}
+
+fn instance_store_below(cwd: &Path, home: Option<&Path>) -> InstanceStore {
+    // `~/.crumb` is the user's own folder, not a project every subfolder joins.
+    let shared = |directory: &Path| directory != cwd && home == Some(directory);
+    for directory in cwd.ancestors().take_while(|directory| !shared(directory)) {
         if directory.join(".crumb").join("instance.json").is_file() {
             return InstanceStore::for_workspace(directory);
         }
     }
     let (_, workspace) = agent_config_location(cwd);
-    InstanceStore::for_workspace(&workspace)
+    InstanceStore::for_workspace(if shared(&workspace) { cwd } else { &workspace })
 }
 
 fn instance_workspace(cwd: &Path) -> Result<PathBuf> {
@@ -7936,11 +7959,18 @@ impl SteeringInput {
     /// just closes it: the turn's approval prompt shows next.
     fn show_running_panel(
         &self,
+        command: &str,
         task: &agent_runtime::AgentTurnTask,
         writer: &mut dyn Write,
     ) -> Result<()> {
         let workspace = current_process_dir().unwrap_or_default();
         let board = running::terminal_board(Some(task.agent_map()), &workspace);
+        if command == "/agents" {
+            let folder = workspace.file_name().unwrap_or_default();
+            let message = agent_window::open(board, folder.to_string_lossy().into_owned())
+                .unwrap_or_else(|error| format!("  Could not open the agents window: {error:#}"));
+            return self.note(writer, format_args!("{message}"));
+        }
         let note = task.agent_map().view().main;
         match running_panel::run(&board, &note, self.renderer, self.fullscreen)? {
             running_panel::PanelExit::Empty => {
@@ -7984,7 +8014,7 @@ impl SteeringInput {
             self.clear_line(writer)?;
             // The running view opens as a modal; `/agents N` still prints one entry.
             if running_panel::opens(&input, true) {
-                self.show_running_panel(task, writer)?;
+                self.show_running_panel(&input, task, writer)?;
             } else {
                 self.note(
                     writer,
@@ -10733,25 +10763,29 @@ fn show_peers(
         .context("local A2A runtime is unavailable")?
         .peer_agents()?;
     writeln!(writer, "◆ Local A2A · protocol 1.0")?;
+    let mut rows = vec![vec![
+        crumb_tools::short_peer_id(&metadata.instance_id).to_owned(),
+        metadata.name,
+        "this session".to_owned(),
+    ]];
+    let others = peers.len();
+    rows.extend(peers.into_iter().map(|peer| {
+        vec![
+            crumb_tools::short_peer_id(&peer.instance_id).to_owned(),
+            peer.name,
+            format!("active · A2A {}", peer.protocol_version),
+        ]
+    }));
     writeln!(
         writer,
-        "  this  {} · {}",
-        crumb_tools::short_peer_id(&metadata.instance_id),
-        metadata.name
+        "{}",
+        table::render(&["Id", "Name", "Status"], &rows, table::terminal_width())
     )?;
-    if peers.is_empty() {
-        writeln!(writer, "  peers none active")?;
-    } else {
-        writeln!(writer, "  peers {} active", peers.len())?;
-        for peer in peers {
-            writeln!(
-                writer,
-                "    {} · {} · A2A {}",
-                crumb_tools::short_peer_id(&peer.instance_id),
-                peer.name,
-                peer.protocol_version
-            )?;
-        }
+    if others == 0 {
+        writeln!(
+            writer,
+            "  No other agent is running · start crumb in another folder"
+        )?;
     }
     Ok(())
 }
@@ -18842,13 +18876,13 @@ mod tests {
         follow_up_composer_row, follow_up_cursor_sequence, format_peer_discarded_file,
         format_peer_imported_file, format_peer_inbox, format_peer_inspection,
         format_peer_quarantined_file, format_peer_task, handle_skill_command,
-        initial_agent_activity, install_marketplace_package, is_background_key,
-        is_shell_error_line, load_exact_skill_manifest, marketplace_update_blocker,
-        new_content_marker_row, normalize_bundled_skill_install, openrouter_preset,
-        parse_acp_command, parse_cli_skill_run, parse_credential_reference, parse_exec_request,
-        parse_interactive_skill_run, parse_paused_submission, parse_provider_header,
-        parse_resume_session_argument, read_agent_config, read_bounded_response,
-        register_local_skill, render_skill_discovery_search, sandbox_status,
+        initial_agent_activity, install_marketplace_package, instance_store_below,
+        is_background_key, is_shell_error_line, load_exact_skill_manifest,
+        marketplace_update_blocker, new_content_marker_row, normalize_bundled_skill_install,
+        openrouter_preset, parse_acp_command, parse_cli_skill_run, parse_credential_reference,
+        parse_exec_request, parse_interactive_skill_run, parse_paused_submission,
+        parse_provider_header, parse_resume_session_argument, read_agent_config,
+        read_bounded_response, register_local_skill, render_skill_discovery_search, sandbox_status,
         sanitize_completion_menu_body, sanitize_transcript_output, select_discovery_skill,
         select_text_model, selecting_text, set_skill_enabled, shell_blast_radius,
         shell_tool_config, should_auto_enable_rtk, show_graph, show_instance, show_marketplace,
@@ -21206,6 +21240,20 @@ mod tests {
             "path": "private/roadmap.md"
         }));
         assert_eq!(selector.as_deref(), Some("Miso agent"));
+    }
+
+    #[test]
+    fn subfolders_of_home_get_their_own_agent_identity() {
+        let home = tempfile::tempdir().expect("home");
+        let project = home.path().join("project");
+        std::fs::create_dir(&project).expect("project folder");
+        crumb_instance::InstanceStore::for_workspace(home.path())
+            .load_or_create()
+            .expect("home identity");
+
+        let store = instance_store_below(&project, Some(home.path()));
+
+        assert!(store.path().starts_with(&project));
     }
 
     #[test]

@@ -38,7 +38,7 @@ pub(crate) fn opens(command: &str, interactive: bool) -> bool {
 }
 
 /// Runs `/running` (or bare `/agents`, `/jobs`) at the prompt.
-pub(crate) fn run_command(context: &mut InputContext<'_>) -> Result<()> {
+pub(crate) fn run_command(command: &str, context: &mut InputContext<'_>) -> Result<()> {
     let map = context.agent_runtime.as_ref().map(|runtime| {
         let config = crate::read_agent_config(context.cwd).unwrap_or_default();
         runtime.agent_map(crate::agent_map_main_label(
@@ -53,14 +53,20 @@ pub(crate) fn run_command(context: &mut InputContext<'_>) -> Result<()> {
         writeln!(context.writer, "{}", plain_list(&board.snapshot(), width))?;
         return Ok(());
     }
+    if command == "/agents" {
+        let folder = context.cwd.file_name().unwrap_or_default();
+        let message = crate::agent_window::open(board, folder.to_string_lossy().into_owned())?;
+        writeln!(context.writer, "{message}")?;
+        return Ok(());
+    }
     let note = map.as_ref().map(|map| map.view().main).unwrap_or_default();
     if run(&board, &note, context.renderer, context.fullscreen)? == PanelExit::Empty {
         writeln!(
             context.writer,
-            "◆ Nothing is running · helper agents, background commands and local jobs show here"
+            "  ◆ Nothing is running · helper agents, background commands and local jobs show here"
         )?;
         if let Some(hint) = crate::custom_agents::hint(context.cwd) {
-            writeln!(context.writer, "{hint}")?;
+            writeln!(context.writer, "  {hint}")?;
         }
     }
     if context.fullscreen {

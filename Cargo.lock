@@ -740,6 +740,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-tungstenite",
+ "unicode-width",
  "url",
  "zeroize",
 ]

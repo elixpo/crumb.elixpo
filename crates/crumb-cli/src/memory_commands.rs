@@ -29,6 +29,7 @@ use crumb_memory::store::{
 
 use crate::memory_migration::MemoryPlace;
 use crate::memory_review::{entry_line, run_text_command, visible, write_broken};
+use crate::table;
 
 const USAGE: &str = "usage: /memory [status | list | show [<id> | project | global] | remember [project|global] <text> | forget <id> | replace <id> <text> | tag|untag <id> <tag> | search <words> | review | auto-accept | distill on|off]";
 
@@ -305,9 +306,8 @@ fn status(place: &MemoryPlace, writer: &mut dyn Write) -> Result<()> {
         writeln!(writer, "\n  {name} · {} active entries", entries.len())?;
         if entries.is_empty() {
             writeln!(writer, "    nothing yet · /memory remember <text>")?;
-        }
-        for entry in entries {
-            write_detail(entry, now, writer)?;
+        } else {
+            write_entries(&entries, now, writer)?;
         }
     }
     let pending = place.store.pending(Some(&place.project))?;
@@ -317,8 +317,8 @@ fn status(place: &MemoryPlace, writer: &mut dyn Write) -> Result<()> {
         "\n  {} proposals waiting · /memory review",
         pending.entries.len()
     )?;
-    for entry in &pending.entries {
-        write_detail(entry, now, writer)?;
+    if !pending.entries.is_empty() {
+        write_entries(&pending.entries.iter().collect::<Vec<_>>(), now, writer)?;
     }
     write_broken(&broken, writer)?;
     for (name, scope, path) in [
@@ -345,50 +345,53 @@ fn status(place: &MemoryPlace, writer: &mut dyn Write) -> Result<()> {
     Ok(())
 }
 
-/// One entry with where it came from; control characters never reach the screen.
-fn write_detail(
-    entry: &Entry,
+/// Entries as a table with where each came from.
+fn write_entries(
+    entries: &[&Entry],
     now: chrono::DateTime<chrono::Utc>,
     writer: &mut dyn Write,
 ) -> Result<()> {
-    let clean = |text: &str| text.replace(char::is_control, " ");
+    let rows = entries
+        .iter()
+        .map(|entry| {
+            let age = now.signed_duration_since(entry.created);
+            let age = match (age.num_days(), age.num_hours(), age.num_minutes()) {
+                (days @ 1.., ..) => format!("{days} d ago"),
+                (_, hours @ 1.., _) => format!("{hours} h ago"),
+                (.., minutes @ 1..) => format!("{minutes} min ago"),
+                _ => "just now".to_owned(),
+            };
+            let author = match entry.provenance.writer {
+                Writer::User => "you",
+                Writer::Agent => "agent",
+            };
+            let mut notes = Vec::new();
+            if entry.pinned {
+                notes.push("pinned".to_owned());
+            }
+            if entry.provenance.tainted {
+                notes.push("tainted".to_owned());
+            }
+            notes.extend(entry.tags.iter().map(|tag| format!("#{tag}")));
+            vec![
+                entry.entry_type.as_str().to_owned(),
+                entry.summary.clone(),
+                author.to_owned(),
+                age,
+                notes.join(" "),
+                entry.id.clone(),
+            ]
+        })
+        .collect::<Vec<_>>();
     writeln!(
         writer,
-        "    • [{}] {}",
-        entry.entry_type.as_str(),
-        clean(&entry.summary)
+        "{}",
+        table::render(
+            &["Type", "Summary", "By", "Added", "Notes", "Id"],
+            &rows,
+            table::terminal_width()
+        )
     )?;
-    let body = entry.body.trim();
-    if !body.is_empty() && body != entry.summary {
-        for line in body.lines().take(3) {
-            writeln!(writer, "      {}", clean(line))?;
-        }
-        if body.lines().count() > 3 {
-            writeln!(writer, "      … /memory show {}", entry.id)?;
-        }
-    }
-    let age = now.signed_duration_since(entry.created);
-    let age = match (age.num_days(), age.num_hours(), age.num_minutes()) {
-        (days @ 1.., ..) => format!("{days} d ago"),
-        (_, hours @ 1.., _) => format!("{hours} h ago"),
-        (.., minutes @ 1..) => format!("{minutes} min ago"),
-        _ => "just now".to_owned(),
-    };
-    let author = match entry.provenance.writer {
-        Writer::User => "you",
-        Writer::Agent => "an agent",
-    };
-    let mut facts = format!("{} · by {author} · {age}", entry.id);
-    if entry.pinned {
-        facts.push_str(" · pinned");
-    }
-    if entry.provenance.tainted {
-        facts.push_str(" · tainted");
-    }
-    for tag in &entry.tags {
-        facts.extend([" · #", &clean(tag)]);
-    }
-    writeln!(writer, "      {facts}")?;
     Ok(())
 }
 
