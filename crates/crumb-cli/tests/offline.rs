@@ -1,5 +1,5 @@
-//! The terminal with a dead model provider: startup does not contact it,
-//! shell commands run, and a failed turn leaves the shell usable.
+//! The terminal when AI, MCP or memory fails: startup does not contact the
+//! model provider, shell commands run, and the shell stays usable.
 
 // Drives a POSIX shell, and `HOME` does not move the profile folder on Windows.
 #![cfg(unix)]
@@ -18,6 +18,12 @@ const SHELL_COMMAND: &str = "echo shell-$((40+2))\n";
 /// Runs the REPL on piped `input` in a fresh home and workspace whose only
 /// model provider is `base_url`, and returns what it printed.
 fn repl(base_url: &str, input: &str) -> String {
+    repl_with(&config(base_url), None, input)
+}
+
+/// Like [`repl`], with this project config and, if given, these bytes as both
+/// memory files.
+fn repl_with(config: &Value, memory: Option<&str>, input: &str) -> String {
     let root = tempfile::tempdir().expect("temp dir");
     let home = root.path().join("home");
     let workspace = root.path().join("work");
@@ -25,9 +31,18 @@ fn repl(base_url: &str, input: &str) -> String {
     std::fs::create_dir_all(workspace.join(".crumb")).expect("workspace");
     std::fs::write(
         workspace.join(".crumb").join("agent.json"),
-        config(base_url),
+        serde_json::to_vec_pretty(config).expect("JSON"),
     )
     .expect("config written");
+    if let Some(memory) = memory {
+        std::fs::create_dir_all(home.join(".crumb/memory")).expect("memory folder");
+        for path in [
+            home.join(".crumb/memory/MEMORY.md"),
+            workspace.join(".crumb/MEMORY.md"),
+        ] {
+            std::fs::write(path, memory).expect("memory written");
+        }
+    }
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_crumb"))
         .current_dir(&workspace)
@@ -71,7 +86,7 @@ fn repl(base_url: &str, input: &str) -> String {
     reader.join().expect("reader")
 }
 
-fn config(base_url: &str) -> Vec<u8> {
+fn config(base_url: &str) -> Value {
     let mut config: Value =
         serde_json::from_str(include_str!("../assets/default-agent.json")).expect("default config");
     let mut provider = config["providers"]["pollinations"].clone();
@@ -85,7 +100,13 @@ fn config(base_url: &str) -> Vec<u8> {
     let route = serde_json::json!({"provider": "offline", "model": "offline-model"});
     config["models"] = serde_json::json!({"text": [route.clone()], "web_search": [route]});
     config["active_model_pack"] = Value::Null;
-    serde_json::to_vec_pretty(&config).expect("JSON")
+    config
+}
+
+/// A URL on this machine where nothing listens.
+fn dead_url() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    format!("http://{}/v1", listener.local_addr().expect("address"))
 }
 
 #[test]
@@ -108,15 +129,37 @@ fn startup_and_shell_commands_never_contact_a_provider_that_does_not_answer() {
 
 #[test]
 fn a_failed_ai_turn_reports_why_and_the_shell_still_works() {
-    let base_url = {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-        format!("http://{}/v1", listener.local_addr().expect("address"))
-    };
-
-    let output = repl(&base_url, &format!(": say hello\n{SHELL_COMMAND}"));
+    let output = repl(&dead_url(), &format!(": say hello\n{SHELL_COMMAND}"));
 
     let (_, after_error) = output
         .split_once("Offline isn't running at")
         .unwrap_or_else(|| panic!("no clear error: {output}"));
     assert!(after_error.contains("shell-42"), "{output}");
+}
+
+#[test]
+fn unreachable_mcp_servers_and_connectors_leave_the_shell_working() {
+    let mut config = config(&dead_url());
+    config["mcp_servers"] = serde_json::json!([
+        {"id": "local", "command": "/nonexistent/mcp-server", "enabled": true},
+        {"id": "remote", "transport": "streamable_http", "url": dead_url(), "enabled": true},
+    ]);
+
+    let output = repl_with(&config, None, &format!(": say hello\n{SHELL_COMMAND}"));
+
+    // The turn got past both servers and failed only at the model.
+    let (_, after_error) = output
+        .split_once("Offline isn't running at")
+        .unwrap_or_else(|| panic!("the turn stopped early: {output}"));
+    assert!(after_error.contains("shell-42"), "{output}");
+}
+
+#[test]
+fn unreadable_memory_leaves_the_shell_working() {
+    let input = format!("{SHELL_COMMAND}: say hello\necho after-$((40+3))\n");
+
+    let output = repl_with(&config(&dead_url()), Some("not a memory file"), &input);
+
+    assert!(output.contains("shell-42"), "{output}");
+    assert!(output.contains("after-43"), "{output}");
 }
