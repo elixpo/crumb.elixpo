@@ -1109,7 +1109,7 @@ body {
 }
 .stamp {
   color: var(--muted);
-  font-size: 0.8em;
+  font-size: 0.95em;
   font-variant-numeric: tabular-nums;
 }
 .user-stamp {
@@ -1288,7 +1288,7 @@ summary.live .ico {
 }
 .working .word {
   font-weight: 600;
-  color: var(--vscode-charts-orange, #d18a4a);
+  color: var(--icon);
 }
 .working .time {
   color: var(--vscode-foreground);
@@ -1510,4 +1510,124 @@ summary.live .ico {
 .history-row:hover .history-action,
 .history-row:focus-within .history-action {
   opacity: 1;
+}
+
+/* Icons: white on dark themes, and as tall as the text beside them */
+:root {
+  --icon: var(--vscode-foreground);
+  --gutter: 16px;
+}
+body.vscode-dark,
+body.vscode-high-contrast:not(.vscode-high-contrast-light) {
+  --icon: #fff;
+}
+.icon {
+  font-size: inherit;
+}
+.ico,
+.icon svg,
+.diff-button svg,
+.drop > button > .ico:last-child,
+#sendMore svg {
+  width: 1em;
+  height: 1em;
+}
+.ico,
+.icon svg,
+.tool[data-status] .tool-icon .ico,
+summary.live .ico,
+.working .glyph {
+  color: var(--icon);
+}
+/* On a filled button, or to show a pressed one, the icon follows its button. */
+.send-split .icon svg,
+.menu button.on .ico,
+.history-toggle.on .ico,
+.turn-actions .icon[aria-pressed="true"] .ico {
+  color: inherit;
+}
+
+/* One left edge for everything read in the chat */
+#log {
+  padding-inline: var(--gutter);
+}
+.plan {
+  padding-inline: var(--gutter);
+}
+#chatHeader {
+  padding-left: calc(var(--gutter) - (28px - 1em) / 2);
+}
+.ask-card,
+.queue,
+.running-strip {
+  margin-inline: 10px;
+}
+.markdown ul,
+.markdown ol {
+  padding-left: 1.5em;
+}
+.turn-actions {
+  margin-left: -6px;
+}
+.turn-actions .icon {
+  min-width: 28px;
+  height: 28px;
+}
+.turn-actions .icon .ico {
+  width: 16px;
+  height: 16px;
+}
+.tool-icon {
+  flex: none;
+}
+/* Details under a row start where its words do. */
+details.tool > :not(summary) {
+  margin-left: calc(1em + 8px);
+}
+details.thought > .markdown {
+  margin-left: 0.5em;
+  padding-left: calc(0.5em + 7px);
+}
+.working .glyph {
+  width: 1em;
+  font-size: inherit;
+}
+
+/* Composer text and controls at the editor's own size */
+#composer {
+  font-size: var(--vscode-font-size, 13px);
+}
+#composer #permission button,
+#composer #pickers button {
+  font-size: 1em;
+}
+#usage svg {
+  width: 16px;
+  height: 16px;
+}
+#usage circle {
+  stroke: color-mix(in srgb, var(--vscode-foreground) 30%, transparent);
+}
+#usage .ring-fill {
+  stroke: var(--accent);
+}
+#usage.high .ring-fill {
+  stroke: var(--vscode-editorWarning-foreground);
+}
+
+/* Roomier lines; commands stand out */
+.message {
+  line-height: 1.7;
+}
+details.thought > summary,
+details.tool > summary {
+  padding: 4px 0;
+}
+.tool .output,
+.diff {
+  line-height: 1.6;
+}
+.tool[data-kind="execute"] .verb,
+.tool[data-kind="execute"] .title {
+  color: color-mix(in srgb, var(--vscode-charts-orange, #d18a4a) 75%, var(--vscode-foreground));
 }

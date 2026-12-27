@@ -13,6 +13,24 @@
   gap: 8px;
   align-items: baseline;
   padding: 2px 0;
+  cursor: pointer;
+}
+
+.plan details[open] .plan-active {
+  display: none;
+}
+
+.plan-active {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.plan-toggle {
+  margin-left: auto;
+  color: var(--vscode-textLink-foreground);
+  font-size: 0.9em;
 }
 
 .plan-title {

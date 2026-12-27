@@ -122,7 +122,7 @@
 
   function show() {
     clearTimeout(timer);
-    if (card) {
+    if (card || ring.hasAttribute("data-empty")) {
       return;
     }
     card = node("div", "context-card");

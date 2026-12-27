@@ -511,6 +511,7 @@
     const [icon, running, done] = ACTIVITY[key];
     const state = tool.details.dataset.status;
     const live = state === "pending" || state === "in_progress";
+    tool.details.dataset.kind = key;
     if (tool.iconName !== icon) {
       tool.iconName = icon;
       tool.icon.replaceChildren(window.crumbIcon(icon));

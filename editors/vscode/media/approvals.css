@@ -109,3 +109,22 @@ button.link:hover {
   margin: -2px 0 6px 12px;
   font-size: 0.95em;
 }
+
+.diff-links button.diff-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border: 1px solid var(--vscode-button-border, var(--vscode-panel-border));
+  border-radius: 4px;
+}
+
+.diff-button svg {
+  width: 14px;
+  height: 14px;
+}
+
+.diff-file {
+  opacity: 0.75;
+  font-family: var(--vscode-editor-font-family);
+}

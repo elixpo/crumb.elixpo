@@ -140,8 +140,10 @@
     }
     row.replaceChildren(
       ...message.files.map((file, index) => {
-        const link = element("button", "link", "View diff: " + file);
+        const link = element("button", "secondary diff-button");
+        link.append(window.crumbIcon("edit"), element("span", "", "Open diff"), element("span", "diff-file", file));
         link.type = "button";
+        link.title = "Open the changes to " + file + " in the diff editor";
         link.addEventListener("click", () => {
           vscode.postMessage({ type: "viewDiff", toolId: message.id, index });
         });
