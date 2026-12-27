@@ -5,6 +5,23 @@ releases is described in [SUPPORT.md](SUPPORT.md#compatibility).
 
 ## Unreleased
 
+## 2.9.2 - 2026-12-27
+
+### Added
+
+- The agent can read images, PDF, Word, Excel, PowerPoint, OpenDocument, EPUB
+  and RTF files from the workspace. PDF reading needs poppler, which the
+  installers and packages now bring in.
+- The agent can type into a background job it started, after asking.
+- `/agents` opens a live window of what is running, and terminal sessions can
+  message each other.
+- The input box stays in place while the agent works.
+- Plain sentences reach the agent without a leading `:`.
+
+### Fixed
+
+- Keys typed before an approval prompt appears no longer answer it.
+
 ### Changed
 
 - `sensitive-only` mode now also asks before destructive commands that are
