@@ -23,7 +23,7 @@ mod workspace;
 
 pub use a2a::{
     LIST_PEER_AGENTS_TOOL, ListPeerAgentsTool, SEND_PEER_MESSAGE_TOOL, SHARE_PEER_FILE_TOOL,
-    SendPeerMessageTool, SharePeerFileTool, register_a2a_tools,
+    SendPeerMessageTool, SharePeerFileTool, register_a2a_tools, short_peer_id,
 };
 pub use background::{
     BackgroundJobs, CHECK_BACKGROUND, JobRecord, JobStatus, START_BACKGROUND, STOP_BACKGROUND,

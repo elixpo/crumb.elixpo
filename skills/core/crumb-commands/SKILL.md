@@ -12,7 +12,7 @@ Answer from this reference. Be concise and name the exact command. Never execute
 - Natural text follows the configured router; prefix `:` to force an agent request.
 - `/` then Tab completes Crumb commands. `?` is the short form of `/help`.
 - `? config` shows the effective session configuration and its sources.
-- `@file:<path>` and `@folder:<path>` attach bounded workspace context. `/context` explains all inline references; `/attach` and `/detach` manage persistent session context.
+- `@file:<path>` and `@folder:<path>` attach bounded context. `@name` finds files at any depth in the workspace; `~/`, `/` and `../` paths reach outside it when the user types them; quote paths with spaces. `/attach` stays inside the workspace. `/context` explains all inline references; `/attach` and `/detach` manage persistent session context.
 
 ## Common questions
 
@@ -34,7 +34,7 @@ Answer from this reference. Be concise and name the exact command. Never execute
 - Ctrl+C cancels. During a turn, Esc clears a typed follow-up, or cancels when nothing is typed.
 - During a turn: Enter adds a message to the running work (commands and `@file:` messages wait their turn), Ctrl+Enter queues a follow-up, Up edits the last queued one, Ctrl+B moves the turn to the background, `/queue` opens the queue.
 - Attachments: Ctrl+V attaches, Alt+P previews, Alt+X removes.
-- Ctrl+O expands or collapses the latest tool output.
+- Ctrl+O expands or collapses the latest tool output. Inline, long output is folded and Ctrl+O prints it in full; press again for earlier blocks.
 - Full screen only: PageUp/PageDown and Ctrl+Home/Ctrl+End scroll; F9 toggles mouse text selection.
 - Approval prompt: y or Enter allows once, a always allows this tool, s switches to auto, f to unrestricted, n or Esc denies.
 

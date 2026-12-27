@@ -2073,7 +2073,7 @@ const DISCORD_TERMS: &[&str] = &["discord"];
 
 const PEER_TERMS: &[&str] = &[
     "peer", "peers", "agent", "agents", "session", "sessions", "send", "share", "message",
-    "teammate",
+    "teammate", "tell", "ask", "ping",
 ];
 
 fn situational_tool_relevant(name: &str, words: &[String]) -> bool {

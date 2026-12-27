@@ -3799,11 +3799,9 @@ fn request_needs_coder(request: &str) -> bool {
 }
 
 fn request_has_image_reference(request: &str) -> bool {
-    request.split_whitespace().any(|token| {
-        token
-            .strip_prefix("@file:")
-            .is_some_and(|path| has_image_extension(path.trim_matches(['\'', '"', ',', ';'])))
-    })
+    crate::context::references(request)
+        .into_iter()
+        .any(|(folder, path)| !folder && has_image_extension(path))
 }
 
 fn has_image_extension(path: &str) -> bool {
@@ -3831,24 +3829,21 @@ fn load_request_images(
     let mut images = Vec::new();
     let mut total = 0_usize;
     let mut seen = BTreeSet::new();
-    for token in request.split_whitespace() {
-        let Some(path) = token.strip_prefix("@file:") else {
-            continue;
-        };
-        let path = path.trim_matches(['\'', '"', ',', ';']);
+    for (folder, path) in crate::context::references(request) {
         // Images by name, and audio that was attached; other files stay text.
-        if !has_image_extension(path) && !path.starts_with(crate::media::AUDIO_DIR) {
+        if folder || (!has_image_extension(path) && !path.starts_with(crate::media::AUDIO_DIR)) {
             continue;
         }
-        let candidate = if Path::new(path).is_absolute() {
-            PathBuf::from(path)
-        } else {
-            canonical_workspace.join(path)
-        };
+        let candidate = canonical_workspace.join(crate::context::expand_home(path));
+        // A missing reference was already reported to the user.
+        if !candidate.exists() {
+            continue;
+        }
         let canonical = std::fs::canonicalize(&candidate).with_context(|| {
             format!("image attachment `{}` is unavailable", candidate.display())
         })?;
-        if !canonical.starts_with(&canonical_workspace) {
+        if !canonical.starts_with(&canonical_workspace) && !crate::context::user_granted(&canonical)
+        {
             bail!("image attachments must stay inside the trusted workspace");
         }
         if !seen.insert(canonical.clone()) {

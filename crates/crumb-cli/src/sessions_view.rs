@@ -164,6 +164,39 @@ pub(crate) fn show_folder_groups(cwd: &Path, writer: &mut dyn Write) -> Result<(
     Ok(())
 }
 
+/// The sessions `/memory` lists: recent ones here, and other folders.
+pub(crate) fn show_known_sessions(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
+    let now = now_ms();
+    let sessions = used_sessions(&session_root(cwd));
+    writeln!(writer, "\n  Sessions in this folder · {}", sessions.len())?;
+    for session in sessions.iter().take(8) {
+        let row = session_row(session, now);
+        let label = row.label.replace(char::is_control, " ");
+        writeln!(writer, "    {label} · {}", row.detail)?;
+    }
+    if sessions.len() > 8 {
+        writeln!(writer, "    … /sessions shows all")?;
+    }
+    let current = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let others = folder_groups()
+        .into_iter()
+        .filter(|group| group.path != current)
+        .collect::<Vec<_>>();
+    if !others.is_empty() {
+        writeln!(writer, "  Other folders with sessions · {}", others.len())?;
+        for group in others.iter().take(5) {
+            writeln!(
+                writer,
+                "    {} · {} · {}",
+                group.path.display(),
+                group.sessions,
+                relative_time(now, group.last_event_ms),
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn session_row(session: &SessionSummary, now: u64) -> DialogRow {
     let label = session.label.clone().unwrap_or_else(|| {
         let id = session.id.as_str();

@@ -23,8 +23,8 @@ use std::io::Write;
 use anyhow::{Context, Result, anyhow, bail};
 use crumb_memory::MemoryScope;
 use crumb_memory::store::{
-    Entry, EntryDraft, EntryScope, EntryStatus, EntryType, Provenance, Surface, is_valid_entry_id,
-    split_content,
+    Entry, EntryDraft, EntryScope, EntryStatus, EntryType, Provenance, Surface, Writer,
+    is_valid_entry_id, split_content,
 };
 
 use crate::memory_migration::MemoryPlace;
@@ -289,16 +289,38 @@ fn search(query: &str, place: &MemoryPlace, writer: &mut dyn Write) -> Result<()
 
 fn status(place: &MemoryPlace, writer: &mut dyn Write) -> Result<()> {
     writeln!(writer, "◆ Memory · {}", place.store.root().display())?;
+    let now = chrono::Utc::now();
+    let mut broken = Vec::new();
     for (name, scope) in [
-        ("global", EntryScope::Global),
-        ("project", EntryScope::Project(place.project.clone())),
+        ("Global", EntryScope::Global),
+        ("This project", EntryScope::Project(place.project.clone())),
     ] {
-        let count = active_entries(&scope, place)?.len();
-        writeln!(writer, "  {name:<8} {count:>3} active entries")?;
+        let listing = place.store.list(&scope)?;
+        broken.extend(listing.broken);
+        let entries = listing
+            .entries
+            .iter()
+            .filter(|entry| entry.status == EntryStatus::Active)
+            .collect::<Vec<_>>();
+        writeln!(writer, "\n  {name} · {} active entries", entries.len())?;
+        if entries.is_empty() {
+            writeln!(writer, "    nothing yet · /memory remember <text>")?;
+        }
+        for entry in entries {
+            write_detail(entry, now, writer)?;
+        }
     }
-    let pending = place.store.pending(Some(&place.project))?.entries.len();
-    writeln!(writer, "  {pending} proposals waiting · /memory review")?;
-    writeln!(writer, "  Old MEMORY.md files (kept, no longer written):")?;
+    let pending = place.store.pending(Some(&place.project))?;
+    broken.extend(pending.broken);
+    writeln!(
+        writer,
+        "\n  {} proposals waiting · /memory review",
+        pending.entries.len()
+    )?;
+    for entry in &pending.entries {
+        write_detail(entry, now, writer)?;
+    }
+    write_broken(&broken, writer)?;
     for (name, scope, path) in [
         ("user", MemoryScope::User, place.legacy.user.path()),
         ("project", MemoryScope::Project, place.legacy.project.path()),
@@ -308,14 +330,65 @@ fn status(place: &MemoryPlace, writer: &mut dyn Write) -> Result<()> {
         } else if path.exists() {
             "not moved yet, still read as before"
         } else {
-            "none"
+            continue;
         };
-        writeln!(writer, "    {name:<8} {state} · {}", path.display())?;
+        writeln!(
+            writer,
+            "  Old {name} MEMORY.md · {state} · {}",
+            path.display()
+        )?;
     }
     writeln!(
         writer,
-        "  Models read memory as context, never as permission."
+        "\n  Models read memory as context, never as permission."
     )?;
+    Ok(())
+}
+
+/// One entry with where it came from; control characters never reach the screen.
+fn write_detail(
+    entry: &Entry,
+    now: chrono::DateTime<chrono::Utc>,
+    writer: &mut dyn Write,
+) -> Result<()> {
+    let clean = |text: &str| text.replace(char::is_control, " ");
+    writeln!(
+        writer,
+        "    • [{}] {}",
+        entry.entry_type.as_str(),
+        clean(&entry.summary)
+    )?;
+    let body = entry.body.trim();
+    if !body.is_empty() && body != entry.summary {
+        for line in body.lines().take(3) {
+            writeln!(writer, "      {}", clean(line))?;
+        }
+        if body.lines().count() > 3 {
+            writeln!(writer, "      … /memory show {}", entry.id)?;
+        }
+    }
+    let age = now.signed_duration_since(entry.created);
+    let age = match (age.num_days(), age.num_hours(), age.num_minutes()) {
+        (days @ 1.., ..) => format!("{days} d ago"),
+        (_, hours @ 1.., _) => format!("{hours} h ago"),
+        (.., minutes @ 1..) => format!("{minutes} min ago"),
+        _ => "just now".to_owned(),
+    };
+    let author = match entry.provenance.writer {
+        Writer::User => "you",
+        Writer::Agent => "an agent",
+    };
+    let mut facts = format!("{} · by {author} · {age}", entry.id);
+    if entry.pinned {
+        facts.push_str(" · pinned");
+    }
+    if entry.provenance.tainted {
+        facts.push_str(" · tainted");
+    }
+    for tag in &entry.tags {
+        facts.extend([" · #", &clean(tag)]);
+    }
+    writeln!(writer, "      {facts}")?;
     Ok(())
 }
 

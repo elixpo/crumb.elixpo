@@ -42,7 +42,7 @@ impl Completer for CrumbCompleter {
         let Some(prefix) = line.get(..pos) else {
             return CompletionResult::fresh(Vec::new());
         };
-        let (_, token) = current_token(prefix);
+        let (_, token) = reference_token(prefix);
         let mut suggestions = if let Some(argument) = prefix.strip_prefix(ADD_DIR_PREFIX) {
             add_dir_suggestions(argument, pos, &self.workspace.get())
         } else if prefix.starts_with('/') && !prefix.contains('\n') {
@@ -281,6 +281,18 @@ fn current_token(line: &str) -> (usize, &str) {
     (start, &line[start..])
 }
 
+/// Like `current_token`, but an unclosed quoted reference keeps its spaces.
+fn reference_token(line: &str) -> (usize, &str) {
+    ["@file:\"", "@folder:\""]
+        .into_iter()
+        .filter_map(|marker| {
+            let start = line.rfind(marker)?;
+            (!line[start + marker.len()..].contains('"')).then_some((start, &line[start..]))
+        })
+        .max_by_key(|(start, _)| *start)
+        .unwrap_or_else(|| current_token(line))
+}
+
 fn slash_suggestions(prefix: &str, pos: usize, workspace: &Path) -> Vec<Suggestion> {
     let mut commands = crumb_repl::SLASH_COMMANDS
         .iter()
@@ -441,26 +453,23 @@ fn configured_skill_actions(workspace: &Path) -> Vec<(String, String)> {
 }
 
 fn reference_suggestions(line: &str, pos: usize, workspace: &Path) -> Vec<Suggestion> {
-    let (start, token) = current_token(line);
+    let (start, token) = reference_token(line);
     if !token.starts_with('@') {
         return Vec::new();
     }
     let span = Span::new(start, pos);
     if let Some(path) = token.strip_prefix("@file:") {
-        return path_suggestions(workspace, path, false, span);
+        return path_suggestions(workspace, path, Listing::Files, span);
     }
     if let Some(path) = token.strip_prefix("@folder:") {
-        return path_suggestions(workspace, path, true, span);
+        return path_suggestions(workspace, path, Listing::Folders, span);
     }
-    path_suggestions(workspace, token.trim_start_matches('@'), false, span)
-        .into_iter()
-        .chain(path_suggestions(
-            workspace,
-            token.trim_start_matches('@'),
-            true,
-            span,
-        ))
-        .collect()
+    path_suggestions(
+        workspace,
+        token.trim_start_matches('@'),
+        Listing::Both,
+        span,
+    )
 }
 
 fn native_path_suggestions(line: &str, pos: usize, workspace: &Path) -> Vec<Suggestion> {
@@ -539,60 +548,98 @@ fn config_path(workspace: &Path) -> Option<PathBuf> {
     })
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Listing {
+    Files,
+    Folders,
+    Both,
+}
+
+const MAX_SCANNED_ENTRIES: usize = 20_000;
+
+/// Entries of the typed folder. Inside the workspace a name also matches at
+/// any depth; elsewhere only the typed folder is listed.
+#[allow(clippy::too_many_lines)]
 fn path_suggestions(
     workspace: &Path,
     typed: &str,
-    directories_only: bool,
+    listing: Listing,
     span: Span,
 ) -> Vec<Suggestion> {
-    let typed_path = Path::new(typed);
-    let parent = typed_path.parent().unwrap_or_else(|| Path::new(""));
-    let fragment = typed_path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("");
-    let directory = workspace.join(parent);
-    let Ok(canonical_workspace) = std::fs::canonicalize(workspace) else {
-        return Vec::new();
-    };
-    let Ok(canonical_directory) = std::fs::canonicalize(&directory) else {
-        return Vec::new();
-    };
-    if !canonical_directory.starts_with(&canonical_workspace) {
-        return Vec::new();
-    }
-    let Ok(entries) = std::fs::read_dir(canonical_directory) else {
-        return Vec::new();
-    };
-    let marker = if directories_only {
-        "@folder:"
-    } else {
-        "@file:"
-    };
-    let mut suggestions = entries
-        .flatten()
-        .filter_map(|entry| {
-            let file_type = entry.file_type().ok()?;
-            if (directories_only && !file_type.is_dir())
-                || (!directories_only && !file_type.is_file())
+    let typed = typed.trim_start_matches(['"', '\'']);
+    let (parent, fragment) = typed.split_at(typed.rfind('/').map_or(0, |slash| slash + 1));
+    let directory = workspace.join(crate::context::expand_home(parent));
+    let nested = !fragment.is_empty()
+        && std::fs::canonicalize(workspace)
+            .and_then(|root| Ok(std::fs::canonicalize(&directory)?.starts_with(root)))
+            .unwrap_or(false);
+    let needle = fragment.to_lowercase();
+    let show_hidden = fragment.starts_with('.');
+    let mut pending = std::collections::VecDeque::from([(directory, String::new(), 0_usize)]);
+    let mut scanned = 0_usize;
+    let mut found = Vec::new();
+    while let Some((directory, prefix, depth)) = pending.pop_front() {
+        let Ok(entries) = std::fs::read_dir(directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            scanned += 1;
+            let (Ok(name), Ok(file_type)) = (entry.file_name().into_string(), entry.file_type())
+            else {
+                continue;
+            };
+            if name.starts_with('.') && !show_hidden {
+                continue;
+            }
+            let is_directory = if file_type.is_symlink() {
+                entry.path().is_dir()
+            } else {
+                file_type.is_dir()
+            };
+            let relative = format!("{prefix}{name}");
+            // Links are listed but never followed.
+            if nested
+                && file_type.is_dir()
+                && !name.starts_with('.')
+                && !matches!(name.as_str(), "target" | "node_modules")
             {
-                return None;
+                pending.push_back((entry.path(), format!("{relative}/"), depth + 1));
             }
-            let name = entry.file_name().into_string().ok()?;
-            if !name.starts_with(fragment) {
-                return None;
+            let lower = name.to_lowercase();
+            let starts = lower.starts_with(&needle);
+            if !(starts || nested && lower.contains(&needle))
+                || (listing == Listing::Folders && !is_directory)
+            {
+                continue;
             }
-            let path = parent.join(name);
-            Some(suggestion(
-                &format!("{marker}{}", path.display()),
-                if directories_only { "folder" } else { "file" },
-                span,
-            ))
-        })
+            let (marker, suffix, description) = match (is_directory, listing) {
+                (false, _) => ("@file:", "", "file"),
+                (true, Listing::Files) => ("@file:", "/", "open folder"),
+                (true, _) => ("@folder:", "", "folder"),
+            };
+            let path = format!("{parent}{relative}{suffix}");
+            let value = if path.contains(char::is_whitespace) {
+                let close = if suffix.is_empty() { "\"" } else { "" };
+                format!("{marker}\"{path}{close}")
+            } else {
+                format!("{marker}{path}")
+            };
+            let mut candidate = suggestion(&value, description, span);
+            if !suffix.is_empty() {
+                candidate.append_whitespace = false;
+            }
+            found.push(((!starts, depth, is_directory, value), candidate));
+        }
+        if scanned >= MAX_SCANNED_ENTRIES {
+            break;
+        }
+    }
+    found.sort_by(|left, right| left.0.cmp(&right.0));
+    found
+        .into_iter()
         .take(100)
-        .collect::<Vec<_>>();
-    suggestions.sort_by(|left, right| left.value.cmp(&right.value));
-    suggestions
+        .map(|(_, candidate)| candidate)
+        .collect()
 }
 
 fn suggestion(value: &str, description: &str, span: Span) -> Suggestion {
@@ -1000,6 +1047,26 @@ mod tests {
         let result = completer.complete("explain @Car", 12);
         assert_eq!(result.suggestions()[0].value, "@file:Cargo.lock");
         assert_eq!(result.suggestions()[0].span.start, 8);
+    }
+
+    #[test]
+    fn file_references_find_nested_and_outside_files() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        std::fs::create_dir_all(workspace.path().join("src/deep")).expect("folders");
+        std::fs::write(workspace.path().join("src/deep/notes.txt"), "").expect("fixture");
+        let outside = tempfile::tempdir().expect("outside");
+        std::fs::write(outside.path().join("other.txt"), "").expect("fixture");
+        let mut completer =
+            CrumbCompleter::new(CompletionWorkspace::new(workspace.path().to_path_buf()));
+
+        let nested = completer.complete("@notes", 6);
+        assert_eq!(nested.suggestions()[0].value, "@file:src/deep/notes.txt");
+        let line = format!("@{}/oth", outside.path().display());
+        let absolute = completer.complete(&line, line.len());
+        assert_eq!(
+            absolute.suggestions()[0].value,
+            format!("@file:{}/other.txt", outside.path().display())
+        );
     }
 
     #[test]

@@ -155,7 +155,7 @@ impl CommandCatalog {
         // example "add a function fn f() -> String to main.rs".
         if let Some(command) = command_word(trimmed)
             && !self.is_command(command)
-            && (looks_like_sentence(trimmed) || asks_for_help(trimmed))
+            && (looks_like_sentence(trimmed) || asks_for_help(trimmed) || asks_with_verb(trimmed))
         {
             let route = route_for_unknown(policy.unknown_input);
             return decision(
@@ -333,6 +333,46 @@ fn asks_for_help(input: &str) -> bool {
             .any(|pair| matches!(pair[0].as_str(), "can" | "could" | "would") && pair[1] == "you")
 }
 
+/// A request verb that is not installed, followed by plain words or prose.
+fn asks_with_verb(input: &str) -> bool {
+    let words = input.split_whitespace().collect::<Vec<_>>();
+    let Some((first, rest)) = words.split_first() else {
+        return false;
+    };
+    let verb = matches!(
+        bare_word(first).as_str(),
+        "run"
+            | "execute"
+            | "open"
+            | "read"
+            | "find"
+            | "make"
+            | "build"
+            | "use"
+            | "get"
+            | "give"
+            | "list"
+            | "count"
+            | "print"
+            | "start"
+            | "stop"
+            | "delete"
+            | "move"
+            | "copy"
+            | "generate"
+            | "launch"
+    );
+    // Quoted text belongs to a command's argument, so it is not prose.
+    let prose = !input.contains(['"', '\''])
+        && rest.iter().any(|word| {
+            matches!(
+                bare_word(word).as_str(),
+                "a" | "an" | "the" | "me" | "my" | "this" | "these" | "then" | "please"
+            )
+        });
+    verb && !rest.is_empty() && (prose || !looks_like_shell_arguments(rest))
+}
+
 fn looks_like_sentence(input: &str) -> bool {
     let words = input.split_whitespace().collect::<Vec<_>>();
     if looks_conversational(&words) {
@@ -434,7 +474,28 @@ fn looks_like_agent_imperative(first: &str, words: &[&str]) -> bool {
     }
     let ambiguous_lead = matches!(
         first,
-        "find" | "make" | "open" | "read" | "get" | "run" | "build" | "use"
+        "find"
+            | "make"
+            | "open"
+            | "read"
+            | "get"
+            | "run"
+            | "build"
+            | "use"
+            | "test"
+            | "which"
+            | "list"
+            | "count"
+            | "sort"
+            | "split"
+            | "kill"
+            | "start"
+            | "stop"
+            | "install"
+            | "print"
+            | "time"
+            | "help"
+            | "look"
     );
     let conversational_glue = words.iter().skip(1).any(|word| {
         matches!(
@@ -860,5 +921,38 @@ mod tests {
     fn edit_distance_is_deterministic() {
         assert_eq!(edit_distance("gti", "git"), 1);
         assert_eq!(edit_distance("hello", "help"), 2);
+    }
+
+    #[test]
+    fn english_requests_are_not_run_as_commands() {
+        let catalog = CommandCatalog::with_commands(
+            ["run0", "which", "test", "time", "make", "open"].map(str::to_owned),
+        );
+        let policy = RoutePolicy::default();
+        for input in [
+            "run ls -R and seq 1 100, then describe the results",
+            "run the tests",
+            "execute all checks",
+            "which is the largest file",
+            "test the terminal",
+        ] {
+            assert_eq!(
+                catalog.route(input, &policy).route,
+                InputRoute::Agent,
+                "{input}"
+            );
+        }
+        for input in [
+            "which make",
+            "time make test",
+            "test -f notes",
+            "open notes.txt",
+        ] {
+            assert_eq!(
+                catalog.route(input, &policy).route,
+                InputRoute::Native,
+                "{input}"
+            );
+        }
     }
 }

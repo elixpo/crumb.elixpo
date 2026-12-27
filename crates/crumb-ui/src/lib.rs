@@ -777,6 +777,12 @@ impl Renderer {
         self.paint(&placeholder, Role::Placeholder)
     }
 
+    /// Sets the hint shown under inline activity lines while a turn runs.
+    pub fn activity_hint(&self, hint: &str) -> ActivityHint {
+        *activity_hint() = Some(self.paint(hint, Role::Placeholder));
+        ActivityHint(())
+    }
+
     /// Renders bounded follow-up text inside the active composer.
     #[must_use]
     pub fn composer_follow_up(&self, input: &str, available_width: u16) -> String {
@@ -2659,11 +2665,40 @@ fn animate_activity(
 /// a label wider than the terminal (a long shell command) is clipped at the
 /// edge instead of wrapping, which would leave a stale copy on every tick.
 fn write_activity_line(line: &str, row: Option<u16>) {
-    let rendered = activity_line_frame(line, row);
+    let mut rendered = activity_line_frame(line, row);
+    if row.is_none()
+        && !line.is_empty()
+        && let Some(hint) = activity_hint().as_deref()
+    {
+        rendered.push_str(&activity_hint_frame(hint));
+    }
     let _frame = lock_terminal_output();
     let mut terminal = io::stderr();
     let _ = terminal.write_all(rendered.as_bytes());
     let _ = terminal.flush();
+}
+
+static ACTIVITY_HINT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+fn activity_hint() -> std::sync::MutexGuard<'static, Option<String>> {
+    ACTIVITY_HINT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Draws the hint on the row below, leaving the cursor on the activity line.
+fn activity_hint_frame(hint: &str) -> String {
+    format!("\r\n\x1b[2K\x1b[?7l  {hint}\x1b[?7h\x1b[1A\r")
+}
+
+/// Shows a hint under inline activity lines until dropped.
+#[must_use]
+pub struct ActivityHint(());
+
+impl Drop for ActivityHint {
+    fn drop(&mut self) {
+        *activity_hint() = None;
+    }
 }
 
 fn activity_line_frame(line: &str, row: Option<u16>) -> String {
@@ -2681,6 +2716,12 @@ fn activity_line_frame(line: &str, row: Option<u16>) -> String {
 
 fn clear_activity_line(row: Option<u16>) {
     write_activity_line("", row);
+    if row.is_none() && activity_hint().is_some() {
+        let _frame = lock_terminal_output();
+        let mut terminal = io::stderr();
+        let _ = terminal.write_all(b"\r\x1b[J");
+        let _ = terminal.flush();
+    }
 }
 
 /// Removes provider reasoning wrappers from text intended for the terminal.

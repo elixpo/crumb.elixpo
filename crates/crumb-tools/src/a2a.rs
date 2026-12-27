@@ -20,6 +20,15 @@ const MAX_PEER_SELECTOR_BYTES: usize = 256;
 const MAX_CONTEXT_ID_BYTES: usize = 256;
 const MAX_MEDIA_TYPE_BYTES: usize = 128;
 
+/// The six-character id people use for an agent.
+#[must_use]
+pub fn short_peer_id(instance_id: &str) -> &str {
+    instance_id
+        .strip_prefix("crumb_")
+        .and_then(|hex| hex.get(..6))
+        .unwrap_or(instance_id)
+}
+
 /// Registers the outbound local A2A tools backed by one long-lived runtime.
 ///
 /// No inbound receive or artifact-import tool is registered. Receiving and
@@ -151,6 +160,7 @@ fn list_peer_agents(
         .into_iter()
         .map(|peer| {
             json!({
+                "id": short_peer_id(&peer.instance_id),
                 "instance_id": peer.instance_id,
                 "name": peer.name,
                 "protocol_version": peer.protocol_version,
@@ -295,7 +305,10 @@ struct PeerTarget {
 
 fn resolve_peer(runtime: &A2aRuntime, selector: &str) -> Result<PeerTarget> {
     let own = runtime.own_peer()?;
-    if selector == own.instance_id || selector == own.name {
+    if selector == own.instance_id
+        || selector == short_peer_id(&own.instance_id)
+        || selector == own.name
+    {
         bail!("cannot send an A2A message to this Crumb instance");
     }
     let peers = runtime.list_peers()?;
@@ -305,12 +318,14 @@ fn resolve_peer(runtime: &A2aRuntime, selector: &str) -> Result<PeerTarget> {
             name: peer.name.clone(),
         });
     }
-    let mut named = peers.into_iter().filter(|peer| peer.name == selector);
-    let peer = named
+    let mut matching = peers
+        .into_iter()
+        .filter(|peer| peer.name == selector || short_peer_id(&peer.instance_id) == selector);
+    let peer = matching
         .next()
         .with_context(|| format!("no active peer matches `{selector}`"))?;
-    if named.next().is_some() {
-        bail!("peer name `{selector}` is ambiguous; use an exact instance ID");
+    if matching.next().is_some() {
+        bail!("peer `{selector}` is ambiguous; use an exact instance ID");
     }
     Ok(PeerTarget {
         instance_id: peer.instance_id,
@@ -387,7 +402,7 @@ fn ensure_active(cancellation: &CancellationToken) -> Result<()> {
 fn list_descriptor() -> ToolDescriptor {
     ToolDescriptor {
         name: LIST_PEER_AGENTS_TOOL.to_owned(),
-        description: "List active local Crumb peer agents by stable instance ID and display name. Does not expose process, endpoint, message, or file data.".to_owned(),
+        description: "List active local Crumb peer agents by short id, stable instance ID and display name. Does not expose process, endpoint, message, or file data.".to_owned(),
         input_schema: json!({
             "type": "object",
             "properties": {},
@@ -401,7 +416,7 @@ fn list_descriptor() -> ToolDescriptor {
 fn send_descriptor() -> ToolDescriptor {
     ToolDescriptor {
         name: SEND_PEER_MESSAGE_TOOL.to_owned(),
-        description: "Send one bounded message to an active local Crumb peer. Select by exact instance ID or an unambiguous exact display name. Requires peer-communication approval.".to_owned(),
+        description: "Send one bounded message to an active local Crumb peer. Select by the peer's short id, exact instance ID or unambiguous exact display name. Requires peer-communication approval.".to_owned(),
         input_schema: json!({
             "type": "object",
             "properties": {
