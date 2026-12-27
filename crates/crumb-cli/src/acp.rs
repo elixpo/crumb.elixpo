@@ -452,29 +452,35 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
             extension if extension.starts_with(memory::METHOD_PREFIX) => {
                 self.memory_request(extension, params)
             }
-            extras::COMPACT_METHOD => {
-                let session = session_param(params)?;
-                let focus = params
-                    .get("focus")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|focus| !focus.is_empty());
-                let message = self
-                    .backend
-                    .compact(&session, focus)
-                    .map_err(|error| internal(&error))?;
-                Ok(json!({"message": message}))
+            extension if extension == extras::COMPACT_METHOD => {
+                self.extras_request(extension, params)
             }
             extension if extension.starts_with(extras::MCP_PREFIX) => {
-                let session = session_param(params)?;
-                let cwd = self
-                    .backend
-                    .session_cwd(&session)
-                    .ok_or_else(|| (INVALID_PARAMS, "unknown session".to_owned()))?;
-                extras::mcp_request(extension, params, &cwd)
+                self.extras_request(extension, params)
             }
             other => Err((METHOD_NOT_FOUND, format!("method not found: {other}"))),
         }
+    }
+
+    fn extras_request(&mut self, method: &str, params: &Value) -> Result<Value, (i64, String)> {
+        let session = session_param(params)?;
+        if method == extras::COMPACT_METHOD {
+            let focus = params
+                .get("focus")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|focus| !focus.is_empty());
+            let message = self
+                .backend
+                .compact(&session, focus)
+                .map_err(|error| internal(&error))?;
+            return Ok(json!({"message": message}));
+        }
+        let cwd = self
+            .backend
+            .session_cwd(&session)
+            .ok_or_else(|| (INVALID_PARAMS, "unknown session".to_owned()))?;
+        extras::mcp_request(method, params, &cwd)
     }
 
     /// The modes and config options a new or resumed session starts with.
@@ -667,47 +673,16 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
                         break;
                     }
                 };
-                match message {
-                    Incoming::Notification { method, params }
-                        if method == "session/cancel"
-                            && params.get("sessionId").and_then(Value::as_str)
-                                == Some(session.as_str()) =>
-                    {
-                        cancelled = true;
-                        turn.cancel();
-                        approvals.clear();
-                        questions.clear();
-                    }
-                    Incoming::Response { id, result } => {
-                        if let Some(prompt) = id.as_u64().and_then(|id| approvals.remove(&id)) {
-                            let choice = permission_choice(result.as_ref(), prompt.always);
-                            prompt.resolve(choice);
-                        } else if let Some(pending) =
-                            id.as_u64().and_then(|id| questions.remove(&id))
-                        {
-                            let answer =
-                                extras::question_answer(result.as_ref(), &pending.question);
-                            pending.answer(answer);
-                        }
-                    }
-                    Incoming::Request { id, method, .. } if method == "session/prompt" => {
-                        self.reply(
-                            &id,
-                            Err((
-                                INVALID_REQUEST,
-                                "a prompt is already running; wait for it or cancel it".to_owned(),
-                            )),
-                        )?;
-                    }
-                    Incoming::Request { id, method, params } if method == STEER_METHOD => {
-                        let reply = steer(&turn, &session, &params);
-                        self.reply(&id, reply)?;
-                    }
-                    Incoming::Request { id, method, params } => {
-                        self.answer(&id, &method, &params)?;
-                    }
-                    Incoming::Invalid(error) => self.send(&error)?,
-                    Incoming::Notification { .. } => {}
+                if matches!(&message, Incoming::Notification { method, params }
+                    if method == "session/cancel"
+                        && params.get("sessionId").and_then(Value::as_str) == Some(session.as_str()))
+                {
+                    cancelled = true;
+                    turn.cancel();
+                    approvals.clear();
+                    questions.clear();
+                } else {
+                    self.turn_message(message, &session, &turn, &mut approvals, &mut questions)?;
                 }
             }
             self.notify_running()?;
@@ -762,6 +737,47 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
         };
         self.notify_context(&session)?;
         self.reply(id, reply)
+    }
+
+    /// Handles what the editor sends while a turn runs, other than a cancel.
+    fn turn_message(
+        &mut self,
+        message: Incoming,
+        session: &str,
+        turn: &B::Turn,
+        approvals: &mut BTreeMap<u64, ApprovalPrompt>,
+        questions: &mut BTreeMap<u64, PendingQuestion>,
+    ) -> Result<()> {
+        match message {
+            Incoming::Response { id, result } => {
+                if let Some(prompt) = id.as_u64().and_then(|id| approvals.remove(&id)) {
+                    let choice = permission_choice(result.as_ref(), prompt.always);
+                    prompt.resolve(choice);
+                } else if let Some(pending) = id.as_u64().and_then(|id| questions.remove(&id)) {
+                    let answer = extras::question_answer(result.as_ref(), &pending.question);
+                    pending.answer(answer);
+                }
+            }
+            Incoming::Request { id, method, .. } if method == "session/prompt" => {
+                self.reply(
+                    &id,
+                    Err((
+                        INVALID_REQUEST,
+                        "a prompt is already running; wait for it or cancel it".to_owned(),
+                    )),
+                )?;
+            }
+            Incoming::Request { id, method, params } if method == STEER_METHOD => {
+                let reply = steer(turn, session, &params);
+                self.reply(&id, reply)?;
+            }
+            Incoming::Request { id, method, params } => {
+                self.answer(&id, &method, &params)?;
+            }
+            Incoming::Invalid(error) => self.send(&error)?,
+            Incoming::Notification { .. } => {}
+        }
+        Ok(())
     }
 
     /// Asks the editor about one tool call and returns the request's id. An
