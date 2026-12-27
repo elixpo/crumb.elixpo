@@ -62,6 +62,9 @@ export function activate(context: vscode.ExtensionContext): void {
     new DiscordInbox(context, chat, log).register(),
     new MemoryView(chat, log),
   );
+  if (vscode.workspace.getConfiguration("crumb").get<boolean>("openOnStartup")) {
+    void vscode.commands.executeCommand("crumb.chat.focus");
+  }
   // A session link that opened this window's folder continues here.
   void resumePendingLink(context, chat).catch((error: unknown) => log.appendLine(String(error)));
 }

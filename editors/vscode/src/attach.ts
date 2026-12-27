@@ -2,6 +2,8 @@
 
 import * as path from "path";
 import * as vscode from "vscode";
+import type { AgentConnection } from "./acpClient";
+import { clipboardImage, screenshot } from "./capture";
 import { ContextItem, fileItem, isSecretFile, pickContext, selectionItem } from "./context";
 
 export type NewItem = Omit<ContextItem, "id">;
@@ -14,12 +16,19 @@ const MAX_TEXT = 100_000;
 const MAX_RECENT = 15;
 
 /** Shows the menu; returns the items to attach, or a message saying why not. */
-export async function attachMenu(cwd: string, resume: () => void): Promise<NewItem[] | string> {
+export async function attachMenu(
+  cwd: string,
+  resume: () => void,
+  mcp?: () => Promise<NewItem[] | string>,
+): Promise<NewItem[] | string> {
   const entry = (icon: string, label: string, run: Entry["run"]): Entry => ({ label: `$(${icon}) ${label}`, run });
   const entries: Entry[] = [
     entry("files", "Open Editors", openEditors),
     entry("folder", "Files & Folders...", filesAndFolders),
     entry("file-media", "Image...", image),
+    entry("device-camera", "Screenshot Window or Region", screenshot),
+    ...(process.platform === "linux" ? [entry("clippy", "Image from Clipboard", clipboardImage)] : []),
+    ...(mcp ? [entry("plug", "MCP Resources...", mcp)] : []),
     entry("list-selection", "Selection or Workspace File...", one),
     entry("bookmark", "Instructions...", () => fromFolder(cwd, "Instructions", ["AGENTS.md", "CLAUDE.md"])),
     entry("lightbulb", "Skills...", () => named(cwd, ".crumb/skills", "Skill")),
@@ -45,6 +54,36 @@ export async function attachMenu(cwd: string, resume: () => void): Promise<NewIt
     matchOnDescription: true,
   });
   return (await picked?.run?.()) || [];
+}
+
+/** Picks one resource of the workspace's MCP servers and reads its text. */
+export async function mcpResources(agent: AgentConnection, sessionId: string): Promise<NewItem[] | string> {
+  const listed = (await agent.extension("_crumb/mcp/resources", { sessionId })) as {
+    resources?: { server: string; uri: string; name: string; description?: string | null }[];
+    problems?: { server: string; message: string }[];
+  };
+  const resources = listed.resources ?? [];
+  if (!resources.length) {
+    const problem = listed.problems?.[0];
+    return problem
+      ? `${problem.server}: ${problem.message}`
+      : "No MCP resources. Add a local server to .crumb/agent.json.";
+  }
+  const picked = await vscode.window.showQuickPick(
+    resources.map((resource) => ({
+      label: resource.name,
+      description: resource.server,
+      detail: resource.description ?? resource.uri,
+      resource,
+    })),
+    { placeHolder: "Attach an MCP resource", matchOnDescription: true, matchOnDetail: true },
+  );
+  if (!picked) {
+    return [];
+  }
+  const { server, uri, name } = picked.resource;
+  const read = (await agent.extension("_crumb/mcp/read", { sessionId, server, uri })) as { text?: string };
+  return [textItem(name, uri, `MCP resource ${uri} from ${server}:\n${read.text ?? ""}`)];
 }
 
 function recentFiles(): vscode.Uri[] {

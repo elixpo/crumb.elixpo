@@ -42,6 +42,7 @@
   "main": "./out/extension.js",
   "activationEvents": [
     "onUri",
+    "onStartupFinished",
     "workspaceContains:.crumb/sessions/crumb"
   ],
   "capabilities": {
@@ -116,6 +117,7 @@
       { "command": "crumb.newTerminalSession", "title": "New Crumb Terminal Session", "category": "Crumb" },
       { "command": "crumb.openCustomizations", "title": "Customizations", "category": "Crumb", "icon": "$(gear)" },
       { "command": "crumb.undoLastEdit", "title": "Undo Last Edit", "category": "Crumb" },
+      { "command": "crumb.redoLastEdit", "title": "Redo Last Undone Edit", "category": "Crumb" },
       { "command": "crumb.moveToEditor", "title": "Move Chat into Editor Area", "category": "Crumb" },
       { "command": "crumb.moveToWindow", "title": "Move Chat into New Window", "category": "Crumb" },
       { "command": "crumb.openSettings", "title": "Chat Settings", "category": "Crumb" },
@@ -449,7 +451,8 @@
           "group": "navigation@2"
         },
         { "command": "crumb.undoLastEdit", "when": "view == crumb.chat", "group": "1_edit@1" },
-        { "command": "crumb.resumeSession", "when": "view == crumb.chat", "group": "1_edit@2" },
+        { "command": "crumb.redoLastEdit", "when": "view == crumb.chat", "group": "1_edit@2" },
+        { "command": "crumb.resumeSession", "when": "view == crumb.chat", "group": "1_edit@3" },
         { "command": "crumb.moveToEditor", "when": "view == crumb.chat", "group": "2_move@1" },
         { "command": "crumb.moveToWindow", "when": "view == crumb.chat", "group": "2_move@2" },
         { "command": "crumb.continueInTerminal", "when": "view == crumb.chat", "group": "2_move@3" },
@@ -586,6 +589,11 @@
           "default": "",
           "scope": "machine",
           "markdownDescription": "Path to the `crumb` executable. Leave empty to use `crumb` from your `PATH`."
+        },
+        "crumb.openOnStartup": {
+          "type": "boolean",
+          "default": false,
+          "markdownDescription": "Show the Crumb chat when the window opens."
         }
       }
     },

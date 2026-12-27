@@ -132,6 +132,8 @@ export interface SessionInfo {
 export interface AgentHandlers {
   update(sessionId: string, update: SessionUpdate): void;
   requestPermission(request: PermissionRequest): Promise<PermissionAnswer>;
+  /** The agent's `ask_user` question; `undefined` dismisses it. */
+  ask?(params: unknown): Promise<unknown>;
   log(line: string): void;
   exited(reason: string): void;
   /** Crumb's own `_`-prefixed notifications, such as `_crumb/discord/drafts_changed`. */
@@ -216,6 +218,7 @@ export class AgentConnection {
       clientCapabilities: {
         fs: { readTextFile: false, writeTextFile: false },
         terminal: false,
+        ...(this.handlers.ask ? { _meta: { "com.elixpo.crumb/ask": true } } : {}),
       },
       clientInfo: { name: "crumb-vscode", title: "Crumb for VS Code", version },
     })) as InitializeResult;
@@ -380,6 +383,13 @@ export class AgentConnection {
 
   /** Requests from Crumb to the editor. */
   private async answer(id: number | string, method: string, params: unknown): Promise<void> {
+    if (method === "_crumb/ask" && this.handlers.ask) {
+      const result = await this.handlers.ask(params).catch(() => undefined);
+      if (!this.closed) {
+        this.write({ jsonrpc: "2.0", id, result: result ?? {} });
+      }
+      return;
+    }
     if (method !== "session/request_permission") {
       this.write({
         jsonrpc: "2.0",

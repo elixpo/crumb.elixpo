@@ -16,8 +16,11 @@ import {
   ToolCallContent,
 } from "./acpClient";
 import { ApprovalFromWebview, ApprovalToWebview, Approvals, CHAT_GROUP } from "./approvals";
-import { ContextChip, ContextItem, ContextStore, contextBlocks, pickContext } from "./context";
-import { attachMenu } from "./attach";
+import { ContextChip, ContextItem, ContextStore, contextBlocks, pickContext, selectionItem, activeEditor } from "./context";
+import { attachMenu, mcpResources } from "./attach";
+import { askQuestion, QuestionRequest } from "./ask";
+import { screenshot } from "./capture";
+import { ACTIONS, expandPrompt, parseSlash, PROMPTS } from "./slash";
 import { AuthState, authState } from "./auth";
 import { CHANGED, RUNNING, STOP, describeItem, isActive, parseSnapshot, runningMethods } from "./running";
 import { FolderChoice, folderOf } from "./folder";
@@ -91,19 +94,6 @@ interface RunningCard {
   active: boolean;
 }
 
-/** Commands the extension runs itself; custom commands go to Crumb. */
-const BUILT_IN: Record<string, string> = {
-  new: "Start a new chat",
-  resume: "Resume an earlier session",
-  terminal: "Continue this session in the terminal",
-  agents: "Show sub-agents and running tasks",
-  memory: "Show this project's memory",
-  customize: "Open agents, skills, instructions and hooks",
-  undo: "Undo Crumb's last edit",
-  settings: "Open Crumb settings",
-  login: "Sign in",
-};
-
 const SKIP_SIGN_IN = "crumb.skipSignIn";
 const MAX_IMAGE_BASE64 = 14_000_000;
 const IN_EDITOR = "<p>The chat is open in an editor tab. Close that tab to bring it back.</p>";
@@ -168,6 +158,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   private sessionId?: string;
   /** The folder the current session belongs to. */
   private sessionCwd?: string;
+  /** Closes an open question when its turn ends. */
+  private asking?: vscode.CancellationTokenSource;
   private busy = false;
   /** Sessions beside the chat's own, by id. */
   private readonly side = new Map<string, SideHandlers>();
@@ -415,32 +407,243 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   private postCommands(): void {
     const custom = (this.sessionId ? this.commandLists.get(this.sessionId) : undefined) ?? [];
     const names = new Set(custom.map((command) => command.name));
-    const builtIn = Object.entries(BUILT_IN)
+    const builtIn = [
+      ...Object.entries(ACTIONS),
+      ...Object.entries(PROMPTS).map(([name, template]) => [name, template.description]),
+    ]
       .filter(([name]) => !names.has(name))
       .map(([name, description]) => ({ name, description }));
     this.post({ type: "commands", commands: [...custom, ...builtIn] });
   }
 
-  /** Runs a built-in command; false when `text` is something else. */
-  private builtIn(text: string): boolean {
-    const name = /^\/([a-z]+)$/.exec(text)?.[1];
+  /**
+   * Handles a `/` command: true when it ran here, or the request to send
+   * instead; false for any other text.
+   */
+  private slash(text: string): boolean | string {
+    const parsed = parseSlash(text);
     const custom = this.sessionId ? this.commandLists.get(this.sessionId) : undefined;
-    if (!name || !(name in BUILT_IN) || custom?.some((command) => command.name === name)) {
+    if (!parsed || custom?.some((command) => command.name === parsed.name)) {
       return false;
     }
+    const { name, args } = parsed;
+    if (Object.hasOwn(PROMPTS, name)) {
+      if (PROMPTS[name].selection && this.attachments.isEmpty) {
+        const selection = selectionItem(activeEditor());
+        if (typeof selection !== "string") {
+          this.attachments.add(selection);
+        }
+      }
+      return expandPrompt(name, args);
+    }
+    if (!Object.hasOwn(ACTIONS, name)) {
+      return false;
+    }
+    const run = (command: string, ...rest: unknown[]) => vscode.commands.executeCommand(command, ...rest);
     const commands: Record<string, () => unknown> = {
       new: () => this.newSession(),
+      clear: () => this.newSession(),
       resume: () => this.resumeSession(),
-      terminal: () => this.continueInTerminal(),
+      compact: () => this.compact(args),
+      context: () => this.showContext(),
+      status: () => this.showStatus(),
+      model: () => this.choose("model", args),
+      effort: () => this.choose("effort", args),
+      mode: () => this.choose("mode", args),
+      plan: () => this.choose("mode", "plan"),
+      permissions: () => this.choose("permissions", args),
+      tools: () => this.choose("tools", args),
       agents: () => this.openPanel("running"),
+      tasks: () => this.showTasks(),
       memory: () => this.openPanel("memory"),
-      customize: () => vscode.commands.executeCommand("crumb.openCustomizations"),
-      undo: () => vscode.commands.executeCommand("crumb.undoLastEdit"),
-      settings: () => vscode.commands.executeCommand("crumb.openSettings"),
+      mcp: () => this.attachResource(),
+      screenshot: () => this.attachScreenshot(),
+      customize: () => run("crumb.openCustomizations"),
+      skills: () => run("crumb.openCustomizations"),
+      hooks: () => run("crumb.openCustomizations"),
+      plugins: () => run("crumb.openCustomizations"),
+      rewind: () => run("crumb.checkpoints.focus"),
+      undo: () => run("crumb.undoLastEdit"),
+      redo: () => run("crumb.redoLastEdit"),
+      copy: () => this.copyAnswer(),
+      export: () => this.exportChat(),
+      settings: () => run("crumb.openSettings"),
+      config: () => run("crumb.openSettings"),
       login: () => this.signIn(),
+      logout: () => this.inTerminal("/auth logout"),
+      doctor: () => this.inTerminal("/doctor"),
+      cost: () => this.inTerminal("/cost"),
+      terminal: () => this.continueInTerminal(),
+      help: () => this.showHelp(),
     };
-    void commands[name]();
+    void commands[name]?.();
     return true;
+  }
+
+  private notice(text: string, level: "info" | "error" = "info"): void {
+    this.post({ type: "notice", level, text });
+  }
+
+  /** Picks a setting by name, or from a list when none is given. */
+  private async choose(id: string, wanted: string): Promise<void> {
+    await this.ensureSession();
+    const view = this.pickers.view().find((candidate) => candidate.id === id);
+    if (!view) {
+      this.notice(`This session offers no ${id} setting.`);
+      return;
+    }
+    const lower = wanted.toLowerCase();
+    let value = view.choices.find(
+      (choice) => choice.value.toLowerCase() === lower || choice.name.toLowerCase() === lower,
+    )?.value;
+    if (value === undefined) {
+      const picked = await vscode.window.showQuickPick(
+        view.choices.map((choice) => ({
+          label: choice.name,
+          description: choice.value === view.value ? "current" : undefined,
+          detail: choice.description,
+          value: choice.value,
+        })),
+        { placeHolder: view.name },
+      );
+      value = picked?.value;
+    }
+    if (value !== undefined) {
+      await this.pick(id, value);
+    }
+  }
+
+  private showContext(): void {
+    this.notice(
+      this.usage
+        ? `Context: ${this.usage.used.toLocaleString()} of ${this.usage.size.toLocaleString()} tokens (estimated).`
+        : "Context use is not known yet. Send a message first.",
+    );
+  }
+
+  private showStatus(): void {
+    const settings = this.pickers.view().map((view) => {
+      const current = view.choices.find((choice) => choice.value === view.value);
+      return `${view.name}: ${current?.name ?? view.value}`;
+    });
+    this.notice([`Session: ${this.sessionId ?? "not started"}`, `Folder: ${this.root}`, ...settings].join("\n"));
+  }
+
+  private showHelp(): void {
+    const lines = [
+      ...Object.entries(ACTIONS),
+      ...Object.entries(PROMPTS).map(([name, template]) => [name, template.description]),
+    ].map(([name, description]) => `/${name}  ${description}`);
+    this.notice(lines.join("\n"));
+  }
+
+  private async compact(focus: string): Promise<void> {
+    if (this.agentMeta["com.elixpo.crumb/compact"] !== true) {
+      this.notice("Update Crumb to compact from the chat.");
+      return;
+    }
+    if (!this.sessionId || !this.connection || this.busy) {
+      this.notice("There is nothing to compact yet.");
+      return;
+    }
+    this.setBusy(true);
+    try {
+      const result = (await this.connection.extension("_crumb/compact", { sessionId: this.sessionId, focus })) as {
+        message?: string;
+      };
+      this.notice(result.message ?? "Compacted.");
+    } catch (error) {
+      this.notice(describe(error), "error");
+    } finally {
+      this.setBusy(false);
+      this.sendQueued();
+    }
+  }
+
+  private async attachResource(): Promise<void> {
+    await this.ensureSession();
+    const connection = this.connection;
+    const sessionId = this.sessionId;
+    if (!connection || !sessionId || this.busy || this.agentMeta["com.elixpo.crumb/mcp-resources"] !== true) {
+      this.notice("MCP resources need an idle session and an up-to-date Crumb.");
+      return;
+    }
+    await this.attachFrom(() => mcpResources(connection, sessionId));
+  }
+
+  private attachScreenshot(): Promise<void> {
+    if (!this.canSendImages) {
+      this.notice("The configured model does not take images.");
+      return Promise.resolve();
+    }
+    return this.attachFrom(screenshot);
+  }
+
+  /** The newest answer's text. */
+  private lastAnswer(): string {
+    let answer = "";
+    for (const message of this.transcript) {
+      if (message.type === "user") {
+        answer = "";
+      } else if (message.type === "chunk" && message.kind === "message") {
+        answer += message.text;
+      }
+    }
+    return answer;
+  }
+
+  private async copyAnswer(): Promise<void> {
+    const answer = this.lastAnswer();
+    if (!answer) {
+      this.notice("There is no answer to copy yet.");
+      return;
+    }
+    await vscode.env.clipboard.writeText(answer);
+    this.notice("Copied the last answer.");
+  }
+
+  private async exportChat(): Promise<void> {
+    let content = "";
+    let previous = "";
+    for (const message of this.transcript) {
+      if (message.type === "user") {
+        content += `\n\n## You\n\n${message.text}`;
+        previous = "user";
+      } else if (message.type === "chunk" && message.kind === "message") {
+        content += previous === "message" ? message.text : `\n\n## Crumb\n\n${message.text}`;
+        previous = "message";
+      } else if (message.type === "tool" && message.title) {
+        content += `\n\n- ${message.title}`;
+        previous = "tool";
+      }
+    }
+    const document = await vscode.workspace.openTextDocument({ language: "markdown", content: content.trim() });
+    await vscode.window.showTextDocument(document);
+  }
+
+  /** Types a terminal-only command into a new Crumb terminal. */
+  private inTerminal(command: string): void {
+    const terminal = vscode.window.createTerminal({ name: "Crumb", cwd: this.root, shellPath: crumbCommand() });
+    terminal.show();
+    terminal.sendText(command);
+  }
+
+  private async ask(params: unknown): Promise<unknown> {
+    const request = params as QuestionRequest;
+    if (request.sessionId !== this.sessionId) {
+      return undefined;
+    }
+    await this.show();
+    const source = new vscode.CancellationTokenSource();
+    this.asking = source;
+    try {
+      return await askQuestion(request, source.token);
+    } finally {
+      source.dispose();
+      if (this.asking === source) {
+        this.asking = undefined;
+      }
+    }
   }
 
   private enqueue(text: string): void {
@@ -509,8 +712,20 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   }
 
   private async attachMore(): Promise<void> {
+    const connection = this.connection;
+    const sessionId = this.sessionId;
+    const mcp =
+      connection && sessionId && !this.busy && this.agentMeta["com.elixpo.crumb/mcp-resources"] === true
+        ? () => mcpResources(connection, sessionId)
+        : undefined;
+    await this.attachFrom(() =>
+      attachMenu(this.sessionCwd ?? this.folders.current(), () => void this.resumeSession(), mcp),
+    );
+  }
+
+  private async attachFrom(source: () => Promise<import("./attach").NewItem[] | string>): Promise<void> {
     try {
-      const items = await attachMenu(this.sessionCwd ?? this.folders.current(), () => void this.resumeSession());
+      const items = await source();
       if (typeof items === "string") {
         void vscode.window.showWarningMessage(items);
       } else {
@@ -727,6 +942,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   }
 
   cancel(): void {
+    this.asking?.cancel();
     // Crumb drops its waiting approvals on cancel; close their cards too.
     this.approvals.cancelAll(CHAT_GROUP);
     if (this.busy && this.sessionId && this.connection && !this.connection.isClosed) {
@@ -962,10 +1178,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   }
 
   private async prompt(raw: string): Promise<void> {
-    const text = raw.trim();
-    if (this.builtIn(text)) {
+    const typed = raw.trim();
+    const command = this.slash(typed);
+    if (command === true) {
       return;
     }
+    const text = command || typed;
     if (this.busy || (!text && this.attachments.isEmpty)) {
       return;
     }
@@ -981,7 +1199,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     this.setBusy(true);
     let stopped = false;
     const items: ContextItem[] = this.attachments.take();
-    this.post({ type: "user", text, attachments: items.length ? items.map((item) => item.label) : undefined });
+    this.post({ type: "user", text: typed, attachments: items.length ? items.map((item) => item.label) : undefined });
     let sent = false;
     try {
       const blocks = [...(text ? [{ type: "text" as const, text }] : []), ...(await contextBlocks(items))];
@@ -1006,6 +1224,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       this.post({ type: "notice", level: "error", text: withHint(describe(error)) });
       announceTurnEnd(this.view?.visible === true, describe(error), true);
     } finally {
+      this.asking?.cancel();
       this.approvals.cancelAll(CHAT_GROUP);
       this.setBusy(false);
       this.sessionChanged.fire();
@@ -1048,6 +1267,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         }
         return this.side.get(request.sessionId)?.requestPermission(request) ?? Promise.resolve(undefined);
       },
+      ask: (params) => this.ask(params),
       log: (line) => this.log.appendLine(line),
       exited: (reason) => this.exited(connection, reason),
       extensionNotification: (method, params) => {
