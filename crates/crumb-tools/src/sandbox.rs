@@ -42,7 +42,7 @@ pub const SEATBELT_EXEC: &str = "/usr/bin/sandbox-exec";
 
 /// Appended to failed command output when the sandbox was active, so the
 /// model asks for approval instead of retrying blocked writes.
-pub(crate) const SANDBOX_HINT: &str = "Note: agent commands run in a sandbox that only allows writing inside the workspace, directories the user added with /add-dir, temporary directories and toolchain caches, and cannot read credential stores such as ~/.ssh, ~/.gnupg or ~/.config/gh (so git over SSH and the gh CLI fail there; prefer the github tools). Installing programs (cargo install, npm install -g, go install, rustup toolchain install) fails there on purpose, because installed programs later run outside the sandbox; ask the user to run such installs in their own shell. If the user really wants this command to write elsewhere or use those credentials, run it with run_shell_outside_sandbox, which asks the user to approve it; do not retry it with run_shell.";
+pub(crate) const SANDBOX_HINT: &str = "Note: agent commands run in a sandbox that only allows writing inside the workspace, directories the user added with /add-dir, temporary directories and toolchain caches, and cannot read credential stores such as ~/.ssh, ~/.gnupg or ~/.config/gh (so git over SSH and the gh CLI fail there; prefer the github tools). On Linux they also cannot open Unix sockets, so Docker, systemctl and ssh-agent fail there. Installing programs (cargo install, npm install -g, go install, rustup toolchain install) fails there on purpose, because installed programs later run outside the sandbox; ask the user to run such installs in their own shell. If the user really wants this command to write elsewhere or use those credentials, run it with run_shell_outside_sandbox, which asks the user to approve it; do not retry it with run_shell.";
 
 /// Credential stores under the home directory hidden from agent commands.
 const HIDDEN_IN_HOME: &[&str] = &[
@@ -828,11 +828,47 @@ pub fn restrict_current_thread_with(
         })
         .and_then(landlock::RulesetCreated::restrict_self)
         .map_err(|error| error.to_string())?;
+    block_unix_sockets()?;
     Ok(landlock_restriction(
         !network.is_restricted(),
         &status.ruleset,
         status.landlock,
     ))
+}
+
+/// Stops the current thread and its children from creating Unix sockets.
+///
+/// Landlock does not limit connecting to them, and a service on one (the user's
+/// systemd, Docker, an SSH agent) runs outside the sandbox. `io_uring` is
+/// refused because it can open sockets without the `socket` call. Socket pairs,
+/// which programs use to talk to their own children, still work.
+#[cfg(target_os = "linux")]
+fn block_unix_sockets() -> Result<(), String> {
+    use libseccomp::{ScmpAction, ScmpArgCompare, ScmpCompareOp, ScmpFilterContext, ScmpSyscall};
+
+    const EPERM: i32 = 1;
+    const AF_UNIX: u64 = 1;
+    // The kernel reads the domain as an int, so the upper bits are ignored here too.
+    const INT_MASK: u64 = 0xffff_ffff;
+
+    let apply = || -> Result<(), libseccomp::error::SeccompError> {
+        let mut filter = ScmpFilterContext::new(ScmpAction::Allow)?;
+        filter.add_rule_conditional(
+            ScmpAction::Errno(EPERM),
+            ScmpSyscall::from_name("socket")?,
+            &[ScmpArgCompare::new(
+                0,
+                ScmpCompareOp::MaskedEqual(INT_MASK),
+                AF_UNIX,
+            )],
+        )?;
+        filter.add_rule(
+            ScmpAction::Errno(EPERM),
+            ScmpSyscall::from_name("io_uring_setup")?,
+        )?;
+        filter.load()
+    };
+    apply().map_err(|error| format!("cannot block Unix sockets: {error}"))
 }
 
 /// The Landlock ABI this kernel offers (`None` without Landlock), probed on
@@ -1199,6 +1235,30 @@ mod tests {
             to_other.expect_err("a direct connection is refused"),
             std::io::ErrorKind::PermissionDenied
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_restricted_thread_cannot_open_unix_sockets() {
+        use std::os::unix::net::{UnixDatagram, UnixStream};
+
+        if landlock_abi().is_none() {
+            return;
+        }
+        let (socket, pair) = std::thread::spawn(|| {
+            restrict_current_thread_with(&[], &[], NetworkAccess::Any).expect("ruleset");
+            (
+                UnixDatagram::unbound().map_err(|error| error.kind()),
+                UnixStream::pair().map(drop),
+            )
+        })
+        .join()
+        .expect("thread");
+        assert_eq!(
+            socket.expect_err("a Unix socket is refused"),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert!(pair.is_ok(), "socket pairs still work");
     }
 
     #[test]

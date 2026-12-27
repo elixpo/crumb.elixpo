@@ -116,7 +116,7 @@ When the input box is empty, Crumb shows a likely next reply as grey text: after
 
 Crumb asks before sensitive actions, keeps permissions in your hands, and shows the exact command it wants to run. You can work in planning mode, approve one action at a time, or allow broader access for a trusted workspace.
 
-On Linux, commands Crumb runs for you are also confined by the kernel (Landlock): they can read your system, except credential stores such as `~/.ssh`, `~/.gnupg` and `~/.config/gh`, and can only write inside the project, temporary folders and toolchain caches. Toolchain `bin` folders such as `~/.cargo/bin` and anything on your `PATH` stay read-only, so run `cargo install`, `npm install -g` and the like in your own shell. Unpacked dependency sources (`~/.cargo/registry`, `~/.cargo/git`, Go's module cache) are read-only too, because your own builds later run them: when the agent needs a new dependency, run `cargo fetch` or `go mod download` in your own terminal. Token variables such as `GH_TOKEN` are never passed to agent commands, in any mode. When a command you asked for really needs to write elsewhere, Crumb asks you to approve running just that command outside the sandbox. Your own shell commands are never sandboxed. Full-access mode, or `"permissions": {"sandbox": false}`, turns this off.
+On Linux, commands Crumb runs for you are also confined by the kernel (Landlock): they can read your system, except credential stores such as `~/.ssh`, `~/.gnupg` and `~/.config/gh`, and can only write inside the project, temporary folders and toolchain caches. Toolchain `bin` folders such as `~/.cargo/bin` and anything on your `PATH` stay read-only, so run `cargo install`, `npm install -g` and the like in your own shell. Unpacked dependency sources (`~/.cargo/registry`, `~/.cargo/git`, Go's module cache) are read-only too, because your own builds later run them: when the agent needs a new dependency, run `cargo fetch` or `go mod download` in your own terminal. Sandboxed commands on Linux cannot open Unix sockets either, so Docker, `systemctl` and `ssh-agent` need approval to run outside. Token variables such as `GH_TOKEN` are never passed to agent commands, in any mode. When a command you asked for really needs to write elsewhere, Crumb asks you to approve running just that command outside the sandbox. Your own shell commands are never sandboxed. Full-access mode, or `"permissions": {"sandbox": false}`, turns this off.
 
 If an AI service is unavailable, your terminal still works.
 
@@ -216,7 +216,8 @@ You need stable Rust 1.95 or newer with clippy and rustfmt (see
 [`rust-toolchain.toml`](rust-toolchain.toml)). CI runs the tests
 on Linux, macOS and Windows; `scripts/test-install.sh` needs a POSIX shell
 (use WSL or Git Bash on Windows). No Elixpo keys or AI provider account are
-needed.
+needed. On Linux, also install the libseccomp headers (`libseccomp-dev`, or
+`libseccomp-devel` on Fedora).
 
 ```bash
 cargo fmt --all --check

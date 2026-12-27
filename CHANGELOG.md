@@ -5,6 +5,14 @@ releases is described in [SUPPORT.md](SUPPORT.md#compatibility).
 
 ## Unreleased
 
+### Security
+
+- Linux: sandboxed agent commands can no longer open Unix sockets, which let
+  them reach services outside the sandbox such as the user's systemd, Docker or
+  an SSH agent. Commands that need one must run through
+  `run_shell_outside_sandbox`, which asks first. Building Crumb on Linux now
+  needs the libseccomp headers (`libseccomp-dev`).
+
 ## 2.9.0 - 2026-12-27
 
 Includes the 2.8.0 changes below, which were not released separately.
