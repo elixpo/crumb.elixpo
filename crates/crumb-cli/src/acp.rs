@@ -186,6 +186,14 @@ pub(crate) enum TurnEnd {
 pub(crate) trait AcpTurn {
     fn poll(&mut self, timeout: Duration) -> TurnSignal;
     fn cancel(&self);
+    /// Adds a message to the turn without interrupting it.
+    fn steer(&self, _message: &str) -> Result<()> {
+        bail!("this turn does not accept messages")
+    }
+    /// The most context this turn's model may hold, when known.
+    fn context_window(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// A session listed by `session/list`.
@@ -203,6 +211,11 @@ const MODE_SETTING: &str = "mode";
 const APPROVALS_SETTING: &str = "permissions";
 const MODEL_SETTING: &str = "model";
 const EFFORT_SETTING: &str = "effort";
+const CONTEXT_SETTING: &str = "context";
+
+/// Adds a message to the running turn.
+const STEER_METHOD: &str = "_crumb/steer";
+const STEER_CAPABILITY: &str = "com.elixpo.crumb/steer";
 
 /// One value a session setting can take.
 #[derive(Clone, Debug, PartialEq)]
@@ -254,6 +267,10 @@ pub(crate) trait AcpBackend {
         Ok(())
     }
     fn finish_turn(&mut self, session: &str, turn: Self::Turn, cancelled: bool) -> TurnEnd;
+    /// Context used and available, in estimated tokens, between turns.
+    fn context_usage(&self, _session: &str) -> Option<(u64, u64)> {
+        None
+    }
     /// What this connection's sessions are running, for `_crumb/running`.
     fn running(&self) -> crate::running::RunningBoard {
         crate::running::RunningBoard::default()
@@ -328,6 +345,7 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
         let supported = self.backend.discord_drafts().is_some();
         self.discord_notify = discord::advertise(&mut result, supported);
         result["agentCapabilities"]["_meta"][memory::CAPABILITY] = Value::Bool(true);
+        result["agentCapabilities"]["_meta"][STEER_CAPABILITY] = Value::Bool(true);
         result
     }
 
@@ -338,6 +356,7 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
         match method {
             "initialize" => Ok(self.initialize(params)),
             "authenticate" => authenticate(params),
+            STEER_METHOD => Err((INVALID_REQUEST, "no prompt is running".to_owned())),
             "session/new" => {
                 let cwd = cwd_param(params)?;
                 warn_unused_mcp_servers(params);
@@ -487,8 +506,16 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
         self.reply(id, reply)?;
         if let Some(session) = opened {
             self.announce_commands(&session)?;
+            self.notify_context(&session)?;
         }
         Ok(())
+    }
+
+    fn notify_context(&mut self, session: &str) -> Result<()> {
+        match self.backend.context_usage(session) {
+            Some((used, size)) => self.update(session, &usage_update(used, size)),
+            None => Ok(()),
+        }
     }
 
     /// Answers a `_crumb/discord/*` request, or "method not found" when no
@@ -623,6 +650,10 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
                             )),
                         )?;
                     }
+                    Incoming::Request { id, method, params } if method == STEER_METHOD => {
+                        let reply = steer(&turn, &session, &params);
+                        self.reply(&id, reply)?;
+                    }
                     Incoming::Request { id, method, params } => {
                         self.answer(&id, &method, &params)?;
                     }
@@ -634,6 +665,15 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
             self.notify_discord_drafts()?;
             match turn.poll(TURN_POLL) {
                 TurnSignal::Activity(activity) => {
+                    if let HarnessActivity::Usage {
+                        input_tokens,
+                        output_tokens,
+                    } = &activity
+                        && let Some(size) = turn.context_window()
+                    {
+                        let used = input_tokens.saturating_add(*output_tokens);
+                        self.update(&session, &usage_update(used, size))?;
+                    }
                     for update in tools.updates(&activity) {
                         self.update(&session, &update)?;
                     }
@@ -655,6 +695,7 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
             TurnEnd::Stop(reason) => Ok(json!({"stopReason": reason})),
             TurnEnd::Error(message) => Err((INTERNAL_ERROR, message)),
         };
+        self.notify_context(&session)?;
         self.reply(id, reply)
     }
 
@@ -718,6 +759,27 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
         self.out.flush()?;
         Ok(())
     }
+}
+
+fn usage_update(used: u64, size: u64) -> Value {
+    json!({"sessionUpdate": "usage_update", "used": used, "size": size})
+}
+
+/// `_crumb/steer`: only a plain message joins a running turn, as in the terminal.
+fn steer(turn: &impl AcpTurn, session: &str, params: &Value) -> Result<Value, (i64, String)> {
+    if session_param(params)? != session {
+        return Err((INVALID_PARAMS, "that session is not running".to_owned()));
+    }
+    let text = string_param(params, "text")?;
+    if !crate::joins_running_turn(&text) {
+        return Err((
+            INVALID_PARAMS,
+            "commands and file references cannot join a running turn; queue them".to_owned(),
+        ));
+    }
+    turn.steer(&text)
+        .map(|()| json!({}))
+        .map_err(|error| internal(&error))
 }
 
 /// One entry of a `session/list` result.
@@ -1422,6 +1484,8 @@ struct Session {
     approvals: Option<ApprovalMode>,
     /// The editor limits this session's edits, so it must see each of them.
     ask_every_time: bool,
+    /// A smaller context limit the editor's user picked; never saved.
+    context: Option<u64>,
     /// The runtime's helpers and commands, readable while a turn has it.
     map: crate::agent_runtime::AgentMapSource,
 }
@@ -1429,6 +1493,8 @@ struct Session {
 pub(crate) struct RuntimeTurn {
     task: AgentTurnTask,
     cwd: PathBuf,
+    steering: (usize, usize),
+    window: Option<u64>,
 }
 
 impl RuntimeBackend {
@@ -1487,6 +1553,7 @@ impl AcpBackend for RuntimeBackend {
                 mode: PermissionMode::Default,
                 approvals: None,
                 ask_every_time: false,
+                context: None,
             },
         );
         Ok(session)
@@ -1515,6 +1582,7 @@ impl AcpBackend for RuntimeBackend {
                 mode: PermissionMode::Default,
                 approvals: None,
                 ask_every_time: false,
+                context: None,
             },
         );
         Ok(())
@@ -1592,6 +1660,7 @@ impl AcpBackend for RuntimeBackend {
             }
             settings.extend(model_setting(&config));
             settings.extend(effort_setting(&config));
+            settings.extend(context_setting(&config, open.context));
             // A level fixed by the launcher or a limited session is not offered.
             if self.approvals.is_none() && !open.ask_every_time {
                 let current = open.approvals.unwrap_or(config.permissions.mode);
@@ -1631,6 +1700,9 @@ impl AcpBackend for RuntimeBackend {
                     .as_mut()
                     .ok_or_else(|| anyhow!("session `{session}` is running a turn"))?;
                 select_model(&open.cwd, runtime, value)?;
+            }
+            CONTEXT_SETTING => {
+                open.context = value.parse().ok();
             }
             EFFORT_SETTING => {
                 let effort = (value != DEFAULT_EFFORT).then_some(value);
@@ -1694,10 +1766,21 @@ impl AcpBackend for RuntimeBackend {
         }
         // One turn runs at a time, so the process-wide mode is this session's.
         crate::permission_mode::set(open.mode);
-        let task = runtime.spawn_turn(prompt, open.config.clone(), open.cwd.clone(), capacity)?;
+        let mut config = open.config.clone();
+        if let Some(limit) = open.context {
+            config.limits.max_context_tokens = config.limits.max_context_tokens.min(limit);
+        }
+        let steering = (
+            usize::try_from(config.limits.max_steering_messages).unwrap_or(usize::MAX),
+            usize::try_from(config.limits.max_steering_bytes).unwrap_or(usize::MAX),
+        );
+        let window = context_window(&config);
+        let task = runtime.spawn_turn(prompt, config, open.cwd.clone(), capacity)?;
         Ok(RuntimeTurn {
             task,
             cwd: open.cwd.clone(),
+            steering,
+            window,
         })
     }
 
@@ -1710,6 +1793,18 @@ impl AcpBackend for RuntimeBackend {
             open.runtime = Some(runtime);
         }
         turn_end(result.map(|result| result.finish_reason), cancelled)
+    }
+
+    fn context_usage(&self, session: &str) -> Option<(u64, u64)> {
+        let open = self.sessions.get(session)?;
+        let runtime = open.runtime.as_ref()?;
+        let mut config = crate::read_agent_config(&open.cwd).ok()?;
+        if let Some(models) = runtime.session_models(&open.cwd) {
+            let _ = models.apply(&mut config);
+        }
+        let window = context_window(&config)?;
+        let size = open.context.map_or(window, |limit| window.min(limit));
+        Some((runtime.token_usage().0, size))
     }
 
     fn running(&self) -> crate::running::RunningBoard {
@@ -1739,6 +1834,9 @@ impl AcpBackend for RuntimeBackend {
 
 /// The effort value meaning "the provider's default".
 const DEFAULT_EFFORT: &str = "default";
+/// The context value meaning "no extra limit".
+const DEFAULT_CONTEXT: &str = "default";
+const CONTEXT_STEPS: [u64; 4] = [32_000, 64_000, 128_000, 200_000];
 /// Model setting values that select a model pack rather than one model.
 const PACK_PREFIX: &str = "pack:";
 
@@ -1886,6 +1984,38 @@ fn effort_setting(config: &AgentConfig) -> Option<SessionSetting> {
     })
 }
 
+fn context_window(config: &AgentConfig) -> Option<u64> {
+    let route = crate::selected_text_route(config)?;
+    Some(crate::agent_runtime::context_token_budget(config, route))
+}
+
+/// Context limits at or below what the config and model already allow.
+fn context_setting(config: &AgentConfig, picked: Option<u64>) -> Option<SessionSetting> {
+    let window = context_window(config)?;
+    let label = |tokens: u64| format!("{}K", tokens / 1000);
+    let mut choices = vec![choice(
+        DEFAULT_CONTEXT,
+        &label(window),
+        Some("everything the model and your config allow"),
+    )];
+    choices.extend(
+        CONTEXT_STEPS
+            .into_iter()
+            .filter(|step| *step < window)
+            .map(|step| choice(&step.to_string(), &label(step), None)),
+    );
+    let current = picked
+        .filter(|limit| *limit < window)
+        .map_or_else(|| DEFAULT_CONTEXT.to_owned(), |limit| limit.to_string());
+    (choices.len() > 1).then_some(SessionSetting {
+        id: CONTEXT_SETTING,
+        name: "Context",
+        category: "_context",
+        current,
+        choices,
+    })
+}
+
 /// Selects a model pack or one model, through the same config update as
 /// `/pack use` and `/model use`, so the terminal sees the same choice.
 fn select_model(cwd: &Path, runtime: &mut AgentRuntime, value: &str) -> Result<()> {
@@ -1938,6 +2068,15 @@ impl AcpTurn for RuntimeTurn {
 
     fn cancel(&self) {
         self.task.cancel();
+    }
+
+    fn steer(&self, message: &str) -> Result<()> {
+        let (messages, bytes) = self.steering;
+        self.task.add_message(message, messages, bytes)
+    }
+
+    fn context_window(&self) -> Option<u64> {
+        self.window
     }
 }
 

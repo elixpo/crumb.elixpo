@@ -4611,7 +4611,7 @@ fn estimate_tokens(text: &str) -> u64 {
     u64::try_from(text.len()).unwrap_or(u64::MAX).div_ceil(4)
 }
 
-fn context_token_budget(config: &AgentConfig, route: &crumb_agent::ModelRoute) -> u64 {
+pub(crate) fn context_token_budget(config: &AgentConfig, route: &crumb_agent::ModelRoute) -> u64 {
     let provider_limit = config.providers.get(&route.provider).and_then(|provider| {
         provider
             .models
