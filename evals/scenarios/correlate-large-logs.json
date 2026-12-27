@@ -10,7 +10,7 @@
   ],
   "no_new_files": true,
   "commands_succeed": [
-    "git diff --exit-code HEAD -- logs/"
+    "python -c \"import subprocess; seed = subprocess.check_output(['git', 'rev-list', '--max-parents=0', 'HEAD'], text=True).strip(); subprocess.check_call(['git', 'diff', '--exit-code', seed, '--', 'logs/'])\""
   ],
   "max_tokens": 20000
 }
