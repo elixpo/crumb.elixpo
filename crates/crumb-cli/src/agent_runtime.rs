@@ -2539,17 +2539,21 @@ impl AgentRuntime {
         Ok(tools)
     }
 
-    /// File tools that ask the user before reaching another folder.
+    /// File tools that ask before reaching another folder, when someone can answer.
     fn ask_before_leaving(
         &self,
-        tools: &ToolHost,
+        tools: ToolHost,
         workspace: &Path,
         config: &AgentConfig,
+        interactive: bool,
     ) -> ToolHost {
+        if !interactive || self.unattended.is_some() || self.research.is_some() {
+            return tools;
+        }
         let (root, settings) = (workspace.to_path_buf(), config.clone());
         let turns = self.turn_checkpoints.clone();
         crumb_tools::ask_before_outside_access(
-            tools,
+            &tools,
             workspace,
             crate::add_dir::effective(config),
             self.outside_access.clone(),
@@ -2800,10 +2804,8 @@ impl AgentRuntime {
         let mut tools = self.turn_tool_host(&workspace, config, interaction.questions)?;
         let mut on_activity = self.memory.observe(on_activity);
         connect_native_mcp_servers(&mut tools, &workspace, config, &mut on_activity)?;
-        if interaction.interactive.is_some() && self.unattended.is_none() && self.research.is_none()
-        {
-            tools = self.ask_before_leaving(&tools, &workspace, config);
-        }
+        let ask = interaction.interactive.is_some();
+        tools = self.ask_before_leaving(tools, &workspace, config, ask);
         let approvals = self.approvals_for_turn(config, interaction.interactive, &workspace);
         self.ensure_session(&workspace, config.mode)?;
         self.pin_session_models(&workspace, application.profile.is_some(), &selected)?;
