@@ -1,5 +1,6 @@
 import * as vscode from "vscode";
-import { ChatViewProvider } from "./chatView";
+import { ChatViewProvider, crumbCommand } from "./chatView";
+import { Customizations } from "./customize";
 import { activeEditor, fileItem, selectionItem } from "./context";
 import { CheckpointsView } from "./checkpointsView";
 import { RunningView } from "./runningView";
@@ -12,6 +13,11 @@ export function activate(context: vscode.ExtensionContext): void {
   const log = vscode.window.createOutputChannel("Crumb");
   const chat = new ChatViewProvider(context, log);
   const inlineAsk = new InlineAsk(chat);
+  const customizations = new Customizations(
+    () => chat.root,
+    (text) => chat.send(text),
+    context.extensionUri,
+  );
   context.subscriptions.push(
     log,
     inlineAsk,
@@ -29,6 +35,25 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand("crumb.addSelection", () => addSelection(chat)),
     vscode.commands.registerCommand("crumb.addFile", (uri?: vscode.Uri, uris?: vscode.Uri[]) => addFiles(chat, uri, uris)),
     vscode.commands.registerCommand("crumb.showTasks", () => chat.showTasks()),
+    vscode.commands.registerCommand("crumb.newChatEditor", () => {
+      chat.newSession();
+      return chat.openInEditor();
+    }),
+    vscode.commands.registerCommand("crumb.newChatWindow", () => {
+      chat.newSession();
+      return chat.openInEditor(true);
+    }),
+    vscode.commands.registerCommand("crumb.moveToEditor", () => chat.openInEditor()),
+    vscode.commands.registerCommand("crumb.moveToWindow", () => chat.openInEditor(true)),
+    vscode.commands.registerCommand("crumb.newTerminalSession", () =>
+      vscode.window.createTerminal({ name: "Crumb", shellPath: crumbCommand() }).show(),
+    ),
+    vscode.commands.registerCommand("crumb.openCustomizations", () => customizations.show()),
+    vscode.commands.registerCommand("crumb.openSettings", () =>
+      vscode.commands.executeCommand("workbench.action.openSettings", "@ext:elixpo.crumb-agent"),
+    ),
+    vscode.commands.registerCommand("crumb.showRunning", () => chat.openPanel("running")),
+    vscode.commands.registerCommand("crumb.showMemory", () => chat.openPanel("memory")),
     new CheckpointsView(chat, log),
     new RunningView(chat, log).register(),
     vscode.commands.registerCommand("crumb.askSelection", () => inlineAsk.start()),

@@ -22,7 +22,7 @@
   },
   "qna": "https://github.com/elixpo/crumb.elixpo/issues",
   "engines": {
-    "vscode": "^1.90.0"
+    "vscode": "^1.106.0"
   },
   "categories": [
     "AI",
@@ -53,6 +53,13 @@
   },
   "contributes": {
     "viewsContainers": {
+      "secondarySidebar": [
+        {
+          "id": "crumb-chat",
+          "title": "Crumb",
+          "icon": "media/crumb.svg"
+        }
+      ],
       "activitybar": [
         {
           "id": "crumb",
@@ -61,13 +68,26 @@
         }
       ]
     },
+    "submenus": [
+      {
+        "id": "crumb.new",
+        "label": "New Chat",
+        "icon": "$(add)"
+      },
+      {
+        "id": "crumb.editor",
+        "label": "Crumb"
+      }
+    ],
     "views": {
-      "crumb": [
+      "crumb-chat": [
         {
           "type": "webview",
           "id": "crumb.chat",
           "name": "Chat"
-        },
+        }
+      ],
+      "crumb": [
         {
           "id": "crumb.checkpoints",
           "name": "Checkpoints",
@@ -91,6 +111,16 @@
       ]
     },
     "commands": [
+      { "command": "crumb.newChatEditor", "title": "New Chat Editor", "category": "Crumb" },
+      { "command": "crumb.newChatWindow", "title": "New Chat Window", "category": "Crumb" },
+      { "command": "crumb.newTerminalSession", "title": "New Crumb Terminal Session", "category": "Crumb" },
+      { "command": "crumb.openCustomizations", "title": "Customizations", "category": "Crumb", "icon": "$(gear)" },
+      { "command": "crumb.undoLastEdit", "title": "Undo Last Edit", "category": "Crumb" },
+      { "command": "crumb.moveToEditor", "title": "Move Chat into Editor Area", "category": "Crumb" },
+      { "command": "crumb.moveToWindow", "title": "Move Chat into New Window", "category": "Crumb" },
+      { "command": "crumb.openSettings", "title": "Chat Settings", "category": "Crumb" },
+      { "command": "crumb.showRunning", "title": "Show Agents and Tasks", "category": "Crumb" },
+      { "command": "crumb.showMemory", "title": "Show Memory", "category": "Crumb" },
       {
         "command": "crumb.newSession",
         "title": "New Session",
@@ -275,6 +305,12 @@
     ],
     "keybindings": [
       {
+        "command": "crumb.newSession",
+        "key": "ctrl+n",
+        "mac": "cmd+n",
+        "when": "focusedView == crumb.chat || activeWebviewPanelId == crumb.chatPanel"
+      },
+      {
         "command": "crumb.addSelection",
         "key": "ctrl+alt+k",
         "mac": "cmd+alt+k",
@@ -288,6 +324,12 @@
       }
     ],
     "menus": {
+      "crumb.new": [
+        { "command": "crumb.newSession", "group": "new@1" },
+        { "command": "crumb.newChatEditor", "group": "new@2" },
+        { "command": "crumb.newChatWindow", "group": "new@3" },
+        { "command": "crumb.newTerminalSession", "group": "terminal@1" }
+      ],
       "editor/title": [
         {
           "command": "crumb.acceptEdit",
@@ -397,15 +439,24 @@
           "group": "folder"
         },
         {
-          "command": "crumb.newSession",
+          "submenu": "crumb.new",
           "when": "view == crumb.chat",
           "group": "navigation@1"
         },
         {
-          "command": "crumb.resumeSession",
+          "command": "crumb.openCustomizations",
           "when": "view == crumb.chat",
           "group": "navigation@2"
         },
+        { "command": "crumb.undoLastEdit", "when": "view == crumb.chat", "group": "1_edit@1" },
+        { "command": "crumb.resumeSession", "when": "view == crumb.chat", "group": "1_edit@2" },
+        { "command": "crumb.moveToEditor", "when": "view == crumb.chat", "group": "2_move@1" },
+        { "command": "crumb.moveToWindow", "when": "view == crumb.chat", "group": "2_move@2" },
+        { "command": "crumb.continueInTerminal", "when": "view == crumb.chat", "group": "2_move@3" },
+        { "command": "crumb.showRunning", "when": "view == crumb.chat", "group": "3_show@1" },
+        { "command": "crumb.showMemory", "when": "view == crumb.chat", "group": "3_show@2" },
+        { "command": "crumb.openSettings", "when": "view == crumb.chat", "group": "4_settings@1" },
+        { "command": "crumb.showLog", "when": "view == crumb.chat", "group": "4_settings@2" },
         {
           "command": "crumb.refreshCheckpoints",
           "when": "view == crumb.checkpoints",
@@ -415,11 +466,6 @@
           "command": "crumb.running.refresh",
           "when": "view == crumb.running",
           "group": "navigation"
-        },
-        {
-          "command": "crumb.continueInTerminal",
-          "when": "view == crumb.chat",
-          "group": "navigation@3"
         },
         {
           "command": "crumb.discord.refresh",
@@ -543,12 +589,6 @@
         }
       }
     },
-    "submenus": [
-      {
-        "id": "crumb.editor",
-        "label": "Crumb"
-      }
-    ],
     "viewsWelcome": [
       {
         "view": "crumb.discord",

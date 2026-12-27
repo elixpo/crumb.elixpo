@@ -11,6 +11,7 @@
   const input = document.getElementById("input");
   const send = document.getElementById("send");
   const stop = document.getElementById("stop");
+  const sendMore = document.getElementById("sendMore");
   const links = window.crumbLinks;
   const { escapeHtml, renderMarkdown } = window.crumbMarkdown;
 
@@ -54,15 +55,21 @@
 
   function welcome() {
     const node = element("div", "welcome");
+    const panda = element("img");
+    panda.src = document.body.dataset.panda;
+    panda.alt = "";
+    node.appendChild(panda);
     node.appendChild(element("p", "", "Ask Crumb to explain, change or run something in this workspace."));
-    node.appendChild(element("p", "hint", "Crumb asks before it edits files or runs commands."));
+    node.appendChild(element("p", "hint", "@ attaches a file, / runs a command, + adds more context."));
     log.appendChild(node);
   }
 
   function addUser(text, attachments) {
     current = null;
     log.querySelector(".welcome")?.remove();
-    const node = element("div", "message user", text);
+    const node = element("div", "message user");
+    const body = element("div", "user-text", text);
+    node.appendChild(body);
     if (attachments && attachments.length) {
       const list = element("div", "attached");
       for (const label of attachments) {
@@ -71,6 +78,16 @@
       node.appendChild(list);
     }
     append(node);
+    if (body.scrollHeight > body.clientHeight + 4) {
+      body.classList.add("clipped");
+      const more = element("button", "link", "Show more");
+      more.type = "button";
+      more.addEventListener("click", () => {
+        const open = body.classList.toggle("open");
+        more.textContent = open ? "Show less" : "Show more";
+      });
+      body.after(more);
+    }
   }
 
   function setChips(items) {
@@ -118,7 +135,7 @@
   function addUserChunk(text) {
     if (current && current.kind === "user") {
       current.text += text;
-      current.body.textContent = current.text;
+      current.body.querySelector(".user-text").textContent = current.text;
       return;
     }
     addUser(text);
@@ -135,6 +152,7 @@
       const follow = atBottom();
       for (const block of dirty) {
         block.body.innerHTML = links.linkify(renderMarkdown(block.text));
+        window.crumbHighlight.decorate(block.body);
       }
       dirty.clear();
       if (follow) {
@@ -160,8 +178,9 @@
       summary.append(status, title);
       const files = element("ul", "files");
       const output = element("pre", "output");
-      details.append(summary, files, output);
-      tool = { details, status, title, files, output };
+      const diffs = element("div");
+      details.append(summary, files, diffs, output);
+      tool = { details, status, title, files, diffs, output };
       tools.set(update.id, tool);
       current = null;
       append(details);
@@ -188,6 +207,39 @@
     if (update.output !== undefined) {
       tool.output.innerHTML = links.linkify(escapeHtml(update.output));
     }
+    if (update.diffs) {
+      tool.diffs.replaceChildren(...update.diffs.map(diffBlock));
+    }
+  }
+
+  /** The changed middle of a file, with three lines of context around it. */
+  function diffBlock(diff) {
+    const before = diff.oldText ? diff.oldText.split("\n") : [];
+    const after = diff.newText.split("\n");
+    let head = 0;
+    while (head < before.length && head < after.length && before[head] === after[head]) {
+      head++;
+    }
+    let tail = 0;
+    while (
+      tail < before.length - head &&
+      tail < after.length - head &&
+      before[before.length - 1 - tail] === after[after.length - 1 - tail]
+    ) {
+      tail++;
+    }
+    const node = element("div", "diff");
+    node.appendChild(element("div", "path", diff.path));
+    const add = (lines, className, sign) => {
+      for (const line of lines.slice(0, 400)) {
+        node.appendChild(element("div", className, sign + line));
+      }
+    };
+    add(before.slice(Math.max(0, head - 3), head), "", "  ");
+    add(before.slice(head, before.length - tail), "del", "- ");
+    add(after.slice(head, after.length - tail), "add", "+ ");
+    add(after.slice(after.length - tail, after.length - tail + 3), "", "  ");
+    return node;
   }
 
   const STOP_NOTE = {
@@ -212,8 +264,9 @@
 
   function setBusy(value) {
     busy = value;
-    send.disabled = value;
     stop.hidden = !value;
+    send.title = value ? "Add to the current turn (Enter), queue (Alt+Enter)" : "Send (Enter)";
+    sendMore.hidden = !value;
   }
 
   function reset() {
@@ -240,13 +293,20 @@
 
   // ---- Wiring -----------------------------------------------------------------
 
-  function submit() {
+  /** While a turn runs, `how` says whether to steer it, queue or replace it. */
+  function submit(how) {
     const text = input.value;
-    if (busy || (!text.trim() && !chipCount)) {
+    if (!text.trim() && !chipCount) {
       return;
     }
     input.value = "";
-    vscode.postMessage({ type: "prompt", text });
+    grow();
+    vscode.postMessage(busy ? { type: "followUp", text, how: how || "steer" } : { type: "prompt", text });
+  }
+
+  function grow() {
+    input.style.height = "auto";
+    input.style.height = input.scrollHeight + "px";
   }
 
   form.addEventListener("submit", (event) => {
@@ -256,13 +316,44 @@
   input.addEventListener("keydown", (event) => {
     if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
       event.preventDefault();
-      submit();
+      submit(event.altKey ? "queue" : undefined);
     } else if (event.key === "Escape" && busy) {
       event.preventDefault();
       vscode.postMessage({ type: "cancel" });
     }
   });
   stop.addEventListener("click", () => vscode.postMessage({ type: "cancel" }));
+  input.addEventListener("input", grow);
+  document.getElementById("attach").addEventListener("click", () => vscode.postMessage({ type: "attach" }));
+  sendMore.addEventListener("click", () => {
+    window.crumbMenu(
+      "send",
+      "While Crumb works",
+      [
+        { value: "steer", name: "Add to the current turn", description: "Enter" },
+        { value: "queue", name: "Queue for after this turn", description: "Alt+Enter" },
+        { value: "now", name: "Stop and send now" },
+      ],
+      "steer",
+      submit,
+    );
+  });
+  // A pasted image is attached; pasted text goes into the box as usual.
+  input.addEventListener("paste", (event) => {
+    for (const item of event.clipboardData?.items ?? []) {
+      const file = item.type.startsWith("image/") ? item.getAsFile() : null;
+      if (!file) {
+        continue;
+      }
+      event.preventDefault();
+      const reader = new FileReader();
+      reader.onload = () => {
+        const data = String(reader.result).split(",")[1];
+        vscode.postMessage({ type: "image", data, mimeType: file.type });
+      };
+      reader.readAsDataURL(file);
+    }
+  });
 
   // Typing `@` at the start of a word opens the extension's picker.
   input.addEventListener("input", (event) => {

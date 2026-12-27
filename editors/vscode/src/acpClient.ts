@@ -14,6 +14,7 @@ export interface TextContent {
 /** A prompt content block Crumb accepts (see `prompt_text` in acp.rs). */
 export type ContentBlock =
   | { type: "text"; text: string }
+  | { type: "image"; data: string; mimeType: string }
   | { type: "resource_link"; uri: string; name: string }
   | { type: "resource"; resource: { uri: string; text: string; mimeType?: string } };
 
@@ -231,6 +232,11 @@ export class AgentConnection {
   /** Whether the agent replays a session's conversation on `session/load`. */
   get canLoadSessions(): boolean {
     return this.loadSessions;
+  }
+
+  /** Runs one of the agent's sign-in methods. */
+  async authenticate(methodId: string): Promise<void> {
+    await this.request("authenticate", { methodId });
   }
 
   async newSession(cwd: string, meta?: Record<string, unknown>): Promise<NewSessionResult> {

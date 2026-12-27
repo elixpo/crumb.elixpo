@@ -104,8 +104,20 @@ export class CheckpointsView implements vscode.TreeDataProvider<Node>, vscode.Di
       source.onDidChangeSession(() => void this.refresh()),
       vscode.commands.registerCommand("crumb.refreshCheckpoints", () => this.refresh()),
       vscode.commands.registerCommand("crumb.rewindToCheckpoint", (node?: Node) => this.rewindTo(node)),
+      vscode.commands.registerCommand("crumb.undoLastEdit", () => this.undoLast()),
     );
     void this.refresh();
+  }
+
+  /** Rewinds the newest turn that edited files, after the usual confirmation. */
+  private async undoLast(): Promise<void> {
+    await this.refresh();
+    const checkpoint = [...this.checkpoints].reverse().find((candidate) => !candidate.rewound);
+    if (!checkpoint) {
+      void vscode.window.showInformationMessage("There is no edit by Crumb to undo in this session.");
+      return;
+    }
+    await this.rewindTo({ kind: "checkpoint", checkpoint });
   }
 
   dispose(): void {

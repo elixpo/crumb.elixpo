@@ -14,37 +14,92 @@
     }
   }
 
-  function picker(view) {
-    const select = document.createElement("select");
-    select.className = "picker";
-    select.title = view.name;
-    select.setAttribute("aria-label", view.name);
-    let group = null;
-    for (const choice of view.choices) {
-      const option = new Option(choice.name, choice.value);
-      if (choice.description) {
-        option.title = choice.description;
-      }
-      if (choice.group) {
-        if (!group || group.label !== choice.group) {
-          group = document.createElement("optgroup");
-          group.label = choice.group;
-          select.appendChild(group);
-        }
-        group.appendChild(option);
-      } else {
-        group = null;
-        select.appendChild(option);
-      }
+  /** Crumb's mode names, shown as agent, edit and plan. */
+  const MODE_NAMES = { Default: "Agent", "Accept edits": "Edit", Plan: "Plan" };
+  const composer = document.getElementById("composer");
+  let openMenu = null;
+
+  function closeMenu() {
+    openMenu?.menu.remove();
+    openMenu = null;
+  }
+
+  function node(tag, className, text) {
+    const created = document.createElement(tag);
+    created.className = className;
+    if (text !== undefined) {
+      created.textContent = text;
     }
-    select.value = view.value;
-    select.addEventListener("change", () => {
-      post({ type: "pick", id: view.id, value: select.value });
+    return created;
+  }
+
+  /** A popup list above the composer. */
+  function showMenu(owner, title, choices, current, pick) {
+    const reopen = openMenu?.owner !== owner;
+    closeMenu();
+    if (!reopen) {
+      return;
+    }
+    const menu = node("div", "menu");
+    menu.setAttribute("role", "menu");
+    menu.appendChild(node("div", "title", title));
+    let group = null;
+    for (const choice of choices) {
+      if (choice.group && choice.group !== group) {
+        group = choice.group;
+        menu.appendChild(node("div", "group", group));
+      }
+      const item = node("button", choice.value === current ? "on" : "", choice.name);
+      item.type = "button";
+      item.setAttribute("role", "menuitem");
+      if (choice.description) {
+        item.appendChild(node("small", "", choice.description));
+      }
+      item.addEventListener("click", () => {
+        closeMenu();
+        pick(choice.value);
+        input.focus();
+      });
+      menu.appendChild(item);
+    }
+    composer.appendChild(menu);
+    openMenu = { owner, menu };
+    (menu.querySelector("button.on") || menu.querySelector("button"))?.focus();
+  }
+  window.crumbMenu = showMenu;
+
+  document.addEventListener("click", (event) => {
+    if (openMenu && !openMenu.menu.contains(event.target) && !event.target.closest(".drop, #sendMore")) {
+      closeMenu();
+    }
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && openMenu) {
+      closeMenu();
+      input.focus();
+    }
+  });
+
+  function picker(view) {
+    const choices = view.isMode
+      ? view.choices.map((choice) => ({ ...choice, name: MODE_NAMES[choice.name] || choice.name }))
+      : view.choices;
+    const selected = choices.find((choice) => choice.value === view.value);
+    const wrapper = node("span", "drop");
+    const button = node("button", "", selected ? selected.name : view.name);
+    button.type = "button";
+    button.title = view.name;
+    button.setAttribute("aria-label", `${view.name}: ${button.textContent}`);
+    button.setAttribute("aria-haspopup", "menu");
+    button.addEventListener("click", () => {
+      showMenu(view.id, view.name, choices, view.value, (value) => post({ type: "pick", id: view.id, value }));
     });
-    return select;
+    wrapper.appendChild(button);
+    return wrapper;
   }
 
   function render(views) {
+    closeMenu();
     container.replaceChildren(...views.map(picker));
     container.hidden = views.length === 0;
     hasMode = views.some((view) => view.isMode);

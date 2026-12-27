@@ -21,8 +21,10 @@ const BINARY_SNIFF_BYTES = 8_000;
 
 export interface ContextItem {
   id: string;
-  kind: "selection" | "file";
+  kind: "selection" | "file" | "text" | "image";
   uri: vscode.Uri;
+  /** For images: the type of the base64 data in `text`. */
+  mimeType?: string;
   /** Short chip text, such as `main.rs:10-20`. */
   label: string;
   /** Longer text for the chip's tooltip, such as the relative path. */
@@ -240,7 +242,11 @@ function excludeGlob(): string {
 export async function contextBlocks(items: ContextItem[]): Promise<ContentBlock[]> {
   const blocks: ContentBlock[] = [];
   for (const item of items) {
-    if (item.kind === "selection") {
+    if (item.kind === "text") {
+      blocks.push({ type: "resource", resource: { uri: item.uri.toString(), text: item.text ?? "" } });
+    } else if (item.kind === "image") {
+      blocks.push({ type: "image", data: item.text ?? "", mimeType: item.mimeType ?? "image/png" });
+    } else if (item.kind === "selection") {
       const fragment = item.startLine === item.endLine ? `L${item.startLine}` : `L${item.startLine}-${item.endLine}`;
       blocks.push({
         type: "resource",
