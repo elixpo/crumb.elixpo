@@ -5,13 +5,20 @@ releases is described in [SUPPORT.md](SUPPORT.md#compatibility).
 
 ## Unreleased
 
+## 2.9.1 - 2026-12-27
+
 ### Security
 
-- Linux: sandboxed agent commands can no longer open Unix sockets, which let
+- [GHSA-gj36-vfq7-r6hh](https://github.com/elixpo/crumb.elixpo/security/advisories/GHSA-gj36-vfq7-r6hh).
+  Linux: sandboxed agent commands can no longer open Unix sockets, which let
   them reach services outside the sandbox such as the user's systemd, Docker or
   an SSH agent. Commands that need one must run through
   `run_shell_outside_sandbox`, which asks first. Building Crumb on Linux now
   needs the libseccomp headers (`libseccomp-dev`).
+
+### Added
+
+- Opt-in `incident-postmortem` and `i18n-extraction` skills.
 
 ## 2.9.0 - 2026-12-27
 
