@@ -2004,6 +2004,46 @@ fn register_external_mcp_servers(
     Ok(diagnostics)
 }
 
+/// The file and search tools over `workspace` and `additional` folders.
+fn workspace_file_host(
+    workspace: &Path,
+    config: &AgentConfig,
+    additional: &[PathBuf],
+) -> Result<ToolHost> {
+    let max_output_bytes = usize::try_from(config.limits.max_output_bytes)
+        .map_err(|_| anyhow!("max_output_bytes exceeds this platform's address space"))?;
+    let max_directory_entries = usize::try_from(config.limits.max_directory_entries)
+        .map_err(|_| anyhow!("max_directory_entries exceeds this platform's address space"))?;
+    let max_file_write_bytes = usize::try_from(config.limits.max_file_write_bytes)
+        .map_err(|_| anyhow!("max_file_write_bytes exceeds this platform's address space"))?;
+    let mut host = ToolHost::default();
+    register_workspace_read_tools_with_dirs(
+        &mut host,
+        workspace,
+        additional,
+        WorkspaceToolLimits {
+            max_output_bytes,
+            max_directory_entries,
+        },
+    )?;
+    register_workspace_write_tool_with_dirs(
+        &mut host,
+        workspace,
+        additional,
+        WorkspaceWriteLimits {
+            max_file_bytes: max_file_write_bytes,
+        },
+        crumb_tools::TurnCheckpoints::default(),
+    )?;
+    register_code_search_tool_with_dirs(
+        &mut host,
+        workspace,
+        additional,
+        CodeSearchLimits { max_output_bytes },
+    )?;
+    Ok(host)
+}
+
 fn workspace_read_host(
     workspace: &Path,
     config: &AgentConfig,
@@ -7327,9 +7367,14 @@ fn approval_prompt_for_request(
             preview.as_deref(),
         );
     }
+    let risk = if request.tool == crumb_agent::OUTSIDE_ACCESS {
+        "outside the workspace"
+    } else {
+        approval_risk_label(request.risk)
+    };
     renderer.agent_approval_prompt(
         &request.tool,
-        approval_risk_label(request.risk),
+        risk,
         &request.arguments_digest,
         trusted_tool_detail(&request.tool, pending.arguments()).as_deref(),
     )
@@ -7434,6 +7479,7 @@ fn trusted_tool_detail(name: &str, arguments: &serde_json::Value) -> Option<Stri
         return Some(crumb_agent::task_summary(&tasks));
     }
     let field = match name {
+        crumb_agent::OUTSIDE_ACCESS => "request",
         "run_shell" | "run_shell_outside_sandbox" | "start_background" => "command",
         "web_search" => "query",
         "web_fetch" => "url",

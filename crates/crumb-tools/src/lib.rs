@@ -15,6 +15,7 @@ mod github_write;
 mod legacy;
 mod network_proxy;
 mod notebook;
+mod outside;
 mod rewind;
 mod sandbox;
 mod shell;
@@ -57,6 +58,7 @@ pub use network_proxy::{
     session_refusals,
 };
 pub use notebook::{NotebookEdit, edit_notebook, notebook_view};
+pub use outside::{OutsideAccess, ask_before_outside_access};
 pub use rewind::{
     BeforeState, FileCheckpoint, FilePreview, PreviewAction, REWIND_MAX_FILE_BYTES, RestoreReport,
     RewindPreview, TurnCheckpoints, TurnManifest, checkpoint_id, detach_conversation,

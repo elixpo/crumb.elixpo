@@ -441,6 +441,8 @@ fn configured_max_output_tokens(
 struct NativeEventBridge<'a> {
     on_activity: &'a mut dyn FnMut(HarnessActivity) -> Result<()>,
     error: Option<anyhow::Error>,
+    /// Kept so a stopped turn's tokens are still counted.
+    spent: crumb_llm::TokenUsage,
 }
 
 impl<'a> NativeEventBridge<'a> {
@@ -448,6 +450,7 @@ impl<'a> NativeEventBridge<'a> {
         Self {
             on_activity,
             error: None,
+            spent: crumb_llm::TokenUsage::default(),
         }
     }
 
@@ -458,6 +461,14 @@ impl<'a> NativeEventBridge<'a> {
 
 impl EventSink for NativeEventBridge<'_> {
     fn emit(&mut self, event: HarnessEvent) {
+        if let HarnessEvent::Usage(usage) = &event {
+            let spent = &mut self.spent;
+            spent.input_tokens = spent.input_tokens.saturating_add(usage.input_tokens);
+            spent.cached_input_tokens = spent
+                .cached_input_tokens
+                .saturating_add(usage.cached_input_tokens);
+            spent.output_tokens = spent.output_tokens.saturating_add(usage.output_tokens);
+        }
         if self.error.is_some() {
             return;
         }
@@ -748,6 +759,7 @@ pub struct AgentRuntime {
     jobs_slot: crate::running::SessionJobsSlot,
     /// Saves files' previous content per turn so `/rewind` can restore them.
     turn_checkpoints: crumb_tools::TurnCheckpoints,
+    outside_access: crumb_tools::OutsideAccess,
     /// What the last native request carried, for `/context`.
     last_request: Option<LastRequest>,
     /// Taint, provenance and notices for memory proposals from this runtime.
@@ -1311,6 +1323,7 @@ impl AgentRuntime {
             inbox: crumb_agent::TurnInbox::default(),
             jobs_slot: std::sync::Arc::default(),
             turn_checkpoints: crumb_tools::TurnCheckpoints::default(),
+            outside_access: crumb_tools::OutsideAccess::default(),
             last_request: None,
             memory: crate::memory_proposals::SessionMemory::default(),
             research: None,
@@ -2526,6 +2539,35 @@ impl AgentRuntime {
         Ok(tools)
     }
 
+    /// File tools that ask the user before reaching another folder.
+    fn ask_before_leaving(
+        &self,
+        tools: &ToolHost,
+        workspace: &Path,
+        config: &AgentConfig,
+    ) -> ToolHost {
+        let (root, settings) = (workspace.to_path_buf(), config.clone());
+        let turns = self.turn_checkpoints.clone();
+        crumb_tools::ask_before_outside_access(
+            tools,
+            workspace,
+            crate::add_dir::effective(config),
+            self.outside_access.clone(),
+            crate::add_dir::access_scope,
+            move |folders| {
+                let mut host = crate::workspace_file_host(&root, &settings, folders)?;
+                crate::rewind::attach_turn_checkpoints(
+                    &mut host,
+                    &root,
+                    folders,
+                    settings.limits.max_file_write_bytes,
+                    &turns,
+                )?;
+                Ok(host)
+            },
+        )
+    }
+
     /// The active session's background jobs, created on first use. Switching
     /// sessions drops the previous registry, which stops its running jobs.
     fn background_jobs(
@@ -2758,6 +2800,10 @@ impl AgentRuntime {
         let mut tools = self.turn_tool_host(&workspace, config, interaction.questions)?;
         let mut on_activity = self.memory.observe(on_activity);
         connect_native_mcp_servers(&mut tools, &workspace, config, &mut on_activity)?;
+        if interaction.interactive.is_some() && self.unattended.is_none() && self.research.is_none()
+        {
+            tools = self.ask_before_leaving(&tools, &workspace, config);
+        }
         let approvals = self.approvals_for_turn(config, interaction.interactive, &workspace);
         self.ensure_session(&workspace, config.mode)?;
         self.pin_session_models(&workspace, application.profile.is_some(), &selected)?;
@@ -3533,9 +3579,23 @@ impl AgentRuntime {
                 saved?;
             }
         }
+        let spent = events.spent;
         let finished = events.finish();
         if outcome.is_err() {
             self.context_tokens_estimate = self.context_tokens_estimate.max(peak_context);
+            if spent.input_tokens.saturating_add(spent.output_tokens) > 0 {
+                // Accounting must not hide why the turn stopped.
+                let _ = crumb_agent::usage::record_usage(
+                    &session_root(&workspace),
+                    session_id,
+                    (&route.provider, &route.model),
+                    (
+                        spent.input_tokens,
+                        spent.cached_input_tokens,
+                        spent.output_tokens,
+                    ),
+                );
+            }
         }
         finished?;
         let outcome = outcome.map_err(anyhow::Error::new)?;
@@ -5538,6 +5598,7 @@ mod tests {
             inbox: crumb_agent::TurnInbox::default(),
             jobs_slot: std::sync::Arc::default(),
             turn_checkpoints: crumb_tools::TurnCheckpoints::default(),
+            outside_access: crumb_tools::OutsideAccess::default(),
             last_request: None,
             memory: crate::memory_proposals::SessionMemory::default(),
             research: None,

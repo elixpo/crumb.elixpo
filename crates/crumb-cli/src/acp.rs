@@ -1421,9 +1421,14 @@ impl ToolCalls {
             self.announced.push_back((name.to_owned(), id.clone()));
             (id, false)
         };
+        let title = arguments
+            .get("request")
+            .and_then(Value::as_str)
+            .filter(|_| name == crumb_agent::OUTSIDE_ACCESS)
+            .unwrap_or(name);
         let mut call = json!({
             "toolCallId": id,
-            "title": name,
+            "title": title,
             "kind": tool_kind(name),
             "status": "pending",
             "rawInput": arguments,

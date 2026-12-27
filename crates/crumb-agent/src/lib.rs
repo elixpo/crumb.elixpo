@@ -57,9 +57,9 @@ pub use tasks::{
 };
 pub use tools::{
     ApprovalBroker, ApprovalDecision, ApprovalRequest, ConfiguredApprovals, DenyAllApprovals,
-    McpOAuth, McpServer, McpToolHints, McpTransport, OutputKind, RiskClass, TokenOptimizer,
-    ToolCallError, ToolCallErrorKind, ToolDescriptor, ToolHandler, ToolHost, ToolOutput,
-    ToolRegistry, ToolTransport, tool_activity_label,
+    McpOAuth, McpServer, McpToolHints, McpTransport, OUTSIDE_ACCESS, OutputKind, RiskClass,
+    TokenOptimizer, ToolCallError, ToolCallErrorKind, ToolDescriptor, ToolHandler, ToolHost,
+    ToolOutput, ToolRegistry, ToolTransport, tool_activity_label,
 };
 pub use unattended::{
     UNATTENDED_BUILTIN_TOOLS, UNATTENDED_DISCORD_READ_TOOLS, UnattendedApprovals,

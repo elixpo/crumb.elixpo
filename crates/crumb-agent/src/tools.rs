@@ -558,8 +558,19 @@ const CREDENTIAL_MARKERS: &[&str] = &[
     "find-internet-password",
 ];
 
+/// Approval name for reaching a folder outside the workspace.
+pub const OUTSIDE_ACCESS: &str = "outside_access";
+
 /// Native implementation of one registered tool.
 pub trait ToolHandler: Send + Sync {
+    /// What the user must allow before these arguments run, if anything.
+    fn access_request(&self, _arguments: &serde_json::Value) -> Option<serde_json::Value> {
+        None
+    }
+
+    /// The user's answer to [`Self::access_request`].
+    fn access_decided(&self, _access: &serde_json::Value, _allowed: bool) {}
+
     /// Normalizes arguments before approval, activity reporting, and execution.
     /// The default preserves the provider request exactly. Implementations may
     /// apply deterministic, non-mutating optimizations such as command proxy
@@ -842,6 +853,9 @@ impl ToolHost {
                 "tool implementation unavailable",
             )
         })?;
+        if let Some(access) = handler.access_request(arguments) {
+            authorize_access(handler.as_ref(), &access, approvals, cancellation)?;
+        }
         let output = match handler.call_with_progress(arguments, cancellation, progress) {
             Ok(output) => output,
             Err(_) if cancellation.is_cancelled() => {
@@ -864,6 +878,36 @@ impl ToolHost {
             ));
         }
         Ok(output)
+    }
+}
+
+fn authorize_access(
+    handler: &dyn ToolHandler,
+    access: &serde_json::Value,
+    approvals: &dyn ApprovalBroker,
+    cancellation: &CancellationToken,
+) -> std::result::Result<(), ToolCallError> {
+    let request = ApprovalRequest {
+        tool: OUTSIDE_ACCESS.to_owned(),
+        risk: RiskClass::CredentialSensitive,
+        arguments_digest: crate::session::digest(access.to_string().as_bytes()),
+    };
+    let decision = approvals.decide(&request, access, cancellation);
+    if cancellation.is_cancelled() {
+        return Err(ToolCallError::new(
+            ToolCallErrorKind::Cancelled,
+            "tool call cancelled",
+        ));
+    }
+    let allowed = decision == ApprovalDecision::AllowOnce;
+    handler.access_decided(access, allowed);
+    if allowed {
+        Ok(())
+    } else {
+        Err(ToolCallError::new(
+            ToolCallErrorKind::Denied,
+            "access to this folder was not allowed; do not retry, say what you could not check",
+        ))
     }
 }
 

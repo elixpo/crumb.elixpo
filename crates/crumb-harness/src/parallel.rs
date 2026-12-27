@@ -22,8 +22,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 use crumb_agent::{
     AgentMode, AgentSession, ApprovalBroker, ApprovalDecision, ApprovalRequest, CancellationToken,
-    DenyAllApprovals, RiskClass, SessionId, SessionJournal, ToolDescriptor, ToolHandler, ToolHost,
-    ToolOutput, ToolTransport, tool_activity_label,
+    DenyAllApprovals, OUTSIDE_ACCESS, RiskClass, SessionId, SessionJournal, ToolDescriptor,
+    ToolHandler, ToolHost, ToolOutput, ToolTransport, tool_activity_label,
 };
 use crumb_llm::{LlmProvider, TokenUsage};
 use serde_json::{Value, json};
@@ -335,7 +335,7 @@ fn run_team(
 }
 
 /// Who decides a team's tool calls. A read-only team may only reach the
-/// parent's broker to propose memory.
+/// parent's broker to propose memory or ask for a folder.
 fn team_approvals(config: &ParallelAgentConfig, write: bool) -> Result<Arc<dyn ApprovalBroker>> {
     if write {
         return config
@@ -343,10 +343,14 @@ fn team_approvals(config: &ParallelAgentConfig, write: bool) -> Result<Arc<dyn A
             .clone()
             .context("write access needs an approval channel; run a read-only team instead");
     }
-    Ok(match (&config.approvals, &config.memory_proposals) {
-        (Some(parent), Some(_)) => Arc::new(ProposalsOnly(Arc::clone(parent))),
-        _ => Arc::new(DenyAllApprovals),
+    Ok(match &config.approvals {
+        Some(parent) => Arc::new(ProposalsOnly(Arc::clone(parent))),
+        None => Arc::new(DenyAllApprovals),
     })
+}
+
+fn read_helper_may_ask(tool: &str) -> bool {
+    tool == PROPOSE_MEMORY || tool == OUTSIDE_ACCESS
 }
 
 struct ProposalsOnly(Arc<dyn ApprovalBroker>);
@@ -358,7 +362,7 @@ impl ApprovalBroker for ProposalsOnly {
         arguments: &Value,
         cancellation: &CancellationToken,
     ) -> ApprovalDecision {
-        if request.tool == PROPOSE_MEMORY {
+        if read_helper_may_ask(&request.tool) {
             self.0.decide(request, arguments, cancellation)
         } else {
             ApprovalDecision::Deny
@@ -366,7 +370,7 @@ impl ApprovalBroker for ProposalsOnly {
     }
 
     fn denial_message(&self, request: &ApprovalRequest) -> String {
-        if request.tool == PROPOSE_MEMORY {
+        if read_helper_may_ask(&request.tool) {
             self.0.denial_message(request)
         } else {
             DenyAllApprovals.denial_message(request)
@@ -1275,7 +1279,7 @@ fn publish_activity(activity: &SyncSender<String>, label: String) {
 }
 
 fn descriptor(limits: ParallelAgentLimits, custom: &[CustomAgent]) -> ToolDescriptor {
-    let mut description = "Run two to ten named agents toward one objective and get a bounded team report. Four run at once and the rest queue. access read (default) is for parallel investigation; write lets each agent edit files and run commands in its own non-overlapping scope, with every action approved by the user. Read agents have no shell and can only read inside this workspace and folders added with /add-dir, so never delegate files outside it to them.".to_owned();
+    let mut description = "Run two to ten named agents toward one objective and get a bounded team report. Four run at once and the rest queue. access read (default) is for parallel investigation; write lets each agent edit files and run commands in its own non-overlapping scope, with every action approved by the user. Read agents have no shell; reading outside this workspace asks the user first. Delegate only when the work splits into large independent parts: each agent costs as much as your own turn. For finding or checking something, search_code yourself.".to_owned();
     let mut agent_object = json!({
         "type": "object",
         "properties": {
