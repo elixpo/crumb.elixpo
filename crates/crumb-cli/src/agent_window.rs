@@ -1,6 +1,7 @@
 //! `/agents` in its own terminal window. The session writes what is running to
 //! an owner-only file, and `crumb __watch-agents <file>` draws it live.
 
+use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -10,6 +11,9 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
+use crossterm::cursor::{Hide, Show};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
 use serde::{Deserialize, Serialize};
 
 use crate::running::RunningBoard;
@@ -148,10 +152,33 @@ fn now_ms() -> u64 {
         })
 }
 
-/// The window's side: redraws until the session stops writing.
+/// Gives the terminal back however the window ends.
+struct Screen;
+
+impl Screen {
+    fn enter() -> Result<Self> {
+        terminal::enable_raw_mode()?;
+        let screen = Self;
+        // No line wrap, so a narrow window never scrolls the frame.
+        write!(std::io::stdout(), "\x1b]0;crumb agents\x07\x1b[?7l")?;
+        crossterm::execute!(std::io::stdout(), EnterAlternateScreen, Hide)?;
+        Ok(screen)
+    }
+}
+
+impl Drop for Screen {
+    fn drop(&mut self) {
+        let _ = crossterm::execute!(std::io::stdout(), Show, LeaveAlternateScreen);
+        let _ = write!(std::io::stdout(), "\x1b[?7h");
+        let _ = terminal::disable_raw_mode();
+    }
+}
+
+/// The window's side: redraws until closed or the session stops writing.
 pub(crate) fn watch(path: &Path) -> Result<()> {
+    let screen = Screen::enter()?;
     let mut stdout = std::io::stdout();
-    write!(stdout, "\x1b]0;crumb agents\x07")?;
+    let color = std::env::var_os("NO_COLOR").is_none();
     loop {
         let feed = fs::read(path)
             .ok()
@@ -160,33 +187,73 @@ pub(crate) fn watch(path: &Path) -> Result<()> {
         let Some(feed) = feed else {
             break;
         };
-        write!(
-            stdout,
-            "\x1b[H\x1b[2J{}",
-            draw(&feed, table::terminal_width())
-        )?;
+        let (width, height) = terminal::size().unwrap_or((100, 30));
+        let mut frame = draw(&feed, usize::from(width), usize::from(height));
+        if color {
+            frame = paint(&frame);
+        }
+        write!(stdout, "\x1b[H{}\x1b[J", frame.replace('\n', "\x1b[K\r\n"))?;
         stdout.flush()?;
-        thread::sleep(REFRESH);
+        // A resize also ends the wait, so the table refits at once.
+        if event::poll(REFRESH)?
+            && let Event::Key(key) = event::read()?
+            && closes(key)
+        {
+            return Ok(());
+        }
     }
+    drop(screen);
     writeln!(stdout, "\n  The Crumb session ended.")?;
     Ok(())
 }
 
-fn draw(feed: &Feed, width: usize) -> String {
+fn closes(key: KeyEvent) -> bool {
+    key.kind == KeyEventKind::Press
+        && match key.code {
+            KeyCode::Char('c' | 'd') => key.modifiers.contains(KeyModifiers::CONTROL),
+            KeyCode::Char('q') | KeyCode::Esc => true,
+            _ => false,
+        }
+}
+
+fn draw(feed: &Feed, width: usize, height: usize) -> String {
     let title = feed.title.replace(char::is_control, " ");
+    let summary = feed.summary.replace(char::is_control, " ");
+    // Header, table frame and footer take the other lines.
+    let room = height.saturating_sub(11).max(1);
     let body = if feed.rows.is_empty() {
-        "  Nothing is running yet. Helpers appear here as they start.".to_owned()
+        "  Nothing is running yet.\n  Helpers appear here as they start.".to_owned()
     } else {
-        table::render(
+        let shown = &feed.rows[..feed.rows.len().min(room)];
+        let mut body = table::render(
             &["Agent", "Kind", "Status", "Time", "Tokens", "Activity"],
-            &feed.rows,
-            width,
-        )
+            shown,
+            width.saturating_sub(2),
+        );
+        if shown.len() < feed.rows.len() {
+            let _ = write!(body, "\n  + {} more", feed.rows.len() - shown.len());
+        }
+        body
     };
+    let rule = "─".repeat(width.saturating_sub(4).min(96));
     format!(
-        "\n  ◆ Agents · {title}\n  {}\n\n{body}\n\n  Live · Ctrl+C closes · approve and stop from the chat\n",
-        feed.summary.replace(char::is_control, " ")
+        "\n  ◆ CRUMB AGENTS · {title}\n  {rule}\n  {summary}\n\n{body}\n\n  {rule}\n  Live · q, Esc or Ctrl+C closes · approve and stop from the chat\n"
     )
+}
+
+/// Colours the finished frame; cell text has no escapes by now.
+fn paint(frame: &str) -> String {
+    let mut painted = frame.replacen("◆ CRUMB AGENTS", "\x1b[1;36m◆ CRUMB AGENTS\x1b[0m", 1);
+    for (status, code) in [
+        ("● running", "36"),
+        ("? needs approval", "1;33"),
+        ("✓ done", "32"),
+        ("✗ failed", "31"),
+        ("■ cancelled", "2"),
+    ] {
+        painted = painted.replace(status, &format!("\x1b[{code}m{status}\x1b[0m"));
+    }
+    painted
 }
 
 /// The terminal programs to try, in order.
@@ -204,7 +271,7 @@ fn window_commands(executable: &str, file: &str) -> Vec<(&'static str, Vec<Strin
     }
     if cfg!(target_os = "macos") {
         let quote = |text: &str| format!("'{}'", text.replace('\'', r"'\''"));
-        let shell = format!("{} {WATCH_ARG} {}", quote(executable), quote(file));
+        let shell = format!("{} {WATCH_ARG} {}; exit", quote(executable), quote(file));
         let script = shell.replace('\\', "\\\\").replace('"', "\\\"");
         return vec![(
             "osascript",
@@ -255,7 +322,19 @@ fn spawn_window(executable: &Path, file: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Feed, draw};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    use super::{Feed, closes, draw};
+
+    #[test]
+    fn ctrl_c_q_and_escape_close_the_window() {
+        let key = |code, modifiers| closes(KeyEvent::new(code, modifiers));
+
+        assert!(key(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(key(KeyCode::Char('q'), KeyModifiers::NONE));
+        assert!(key(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!key(KeyCode::Char('c'), KeyModifiers::NONE));
+    }
 
     #[test]
     fn the_window_draws_a_table_without_escapes() {
@@ -272,7 +351,7 @@ mod tests {
                 "reading \x1b[2J".to_owned(),
             ]],
         };
-        let screen = draw(&feed, 100);
+        let screen = draw(&feed, 100, 30);
 
         assert!(screen.contains("│ helper"));
         assert!(!screen.contains('\x1b'));

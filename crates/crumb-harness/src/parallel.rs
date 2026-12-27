@@ -49,7 +49,7 @@ const HARD_MAX_AGENTS: usize = 10;
 pub const DEFAULT_RUNNING_AGENTS: usize = 4;
 /// Tools that stay with the parent: helpers cannot spawn helpers, ask the
 /// user directly, edit the parent's task list, or own background jobs.
-const PARENT_ONLY_TOOLS: [&str; 10] = [
+const PARENT_ONLY_TOOLS: [&str; 11] = [
     SPAWN_AGENTS,
     // Helpers only get their own review-only version.
     PROPOSE_MEMORY,
@@ -58,6 +58,7 @@ const PARENT_ONLY_TOOLS: [&str; 10] = [
     "start_background",
     "check_background",
     "stop_background",
+    "send_background_input",
     "send_peer_message",
     "share_peer_file",
     "list_peer_agents",

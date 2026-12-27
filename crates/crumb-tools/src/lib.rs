@@ -7,10 +7,12 @@ mod clock;
 mod code_search;
 mod discord;
 mod disposable;
+mod documents;
 mod github;
 mod github_graphql;
 mod github_read;
 mod github_write;
+mod legacy;
 mod network_proxy;
 mod notebook;
 mod rewind;
@@ -26,8 +28,8 @@ pub use a2a::{
     SendPeerMessageTool, SharePeerFileTool, register_a2a_tools, short_peer_id,
 };
 pub use background::{
-    BackgroundJobs, CHECK_BACKGROUND, JobRecord, JobStatus, START_BACKGROUND, STOP_BACKGROUND,
-    register_background_tools,
+    BackgroundJobs, CHECK_BACKGROUND, JobRecord, JobStatus, SEND_BACKGROUND_INPUT,
+    START_BACKGROUND, STOP_BACKGROUND, register_background_tools,
 };
 pub use checkpoint::{
     CheckpointDecision, CheckpointFile, CheckpointStatus, CheckpointStore, WorkspaceCheckpoint,
@@ -45,6 +47,7 @@ pub use discord::{
     is_snowflake as is_discord_snowflake, register_discord_tools,
 };
 pub use disposable::{DisposableToolConfig, register_disposable_tool};
+pub use documents::{document_text, is_document};
 pub use github::{GitHubIssueLimits, register_github_issue_tool};
 pub use github_graphql::github_graphql;
 pub use github_read::{GITHUB, register_github_read_tool};

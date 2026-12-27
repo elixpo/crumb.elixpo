@@ -51,7 +51,7 @@ Priority: optional
 Architecture: $architecture
 Maintainer: Ayushman Bhattacharya <ayushman.elixpo@gmail.com>
 Homepage: https://crumb.elixpo.com
-Depends: ca-certificates, libc6 (>= 2.31), libgcc-s1, libseccomp2 (>= 2.5)
+Depends: ca-certificates, libc6 (>= 2.31), libgcc-s1, libseccomp2 (>= 2.5), poppler-utils
 Description: terminal with a built-in AI agent that asks before it acts
  Crumb combines a normal interactive terminal with an autonomous agent harness.
  Commands remain available without AI, while optional Pollinations-powered

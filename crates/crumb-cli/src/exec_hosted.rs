@@ -770,6 +770,7 @@ fn approval_detail(tool: &str, arguments: &Value) -> Option<String> {
         "write_file" | "edit_file" | "read_file" => "path",
         "web_search" => "query",
         "web_fetch" => "url",
+        "send_background_input" => "text",
         "github_write" | "github_issue" => "target",
         "github" => "repo",
         _ => return None,

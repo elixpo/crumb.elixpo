@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
 use anyhow::{Context, Result, bail};
-use crumb_agent::{AgentConfig, OutputKind, SessionAttachment};
+use crumb_agent::{AgentConfig, CancellationToken, OutputKind, SessionAttachment};
 use crumb_optimize::OptimizationPipeline;
 use sha2::{Digest, Sha256};
 
@@ -284,9 +284,21 @@ fn append_file(output: &mut String, path: &Path, workspace: &Path, budget: usize
     if remaining == 0 {
         return Ok(());
     }
-    let bytes = fs::read(&resolved)
-        .with_context(|| format!("failed to read attached file `{}`", path.display()))?;
-    match std::str::from_utf8(&bytes[..bytes.len().min(remaining)]) {
+    let bytes = if crumb_tools::is_document(&resolved) {
+        match crumb_tools::document_text(&resolved, &CancellationToken::default()) {
+            Ok(text) => text.into_bytes(),
+            Err(error) => format!("[document not read: {error}]").into_bytes(),
+        }
+    } else {
+        fs::read(&resolved)
+            .with_context(|| format!("failed to read attached file `{}`", path.display()))?
+    };
+    // A clip can split a character, which must not drop the whole text.
+    let end = (0..=bytes.len().min(remaining))
+        .rev()
+        .find(|end| *end == bytes.len() || bytes[*end] & 0xc0 != 0x80)
+        .unwrap_or(0);
+    match std::str::from_utf8(&bytes[..end]) {
         // Media is sent as its own input; a quiet WAV is also valid UTF-8.
         Ok(text) if crate::media::sniff(&bytes).is_none() => output.push_str(text),
         _ => output.push_str("[binary file omitted]"),

@@ -155,7 +155,10 @@ impl CommandCatalog {
         // example "add a function fn f() -> String to main.rs".
         if let Some(command) = command_word(trimmed)
             && !self.is_command(command)
-            && (looks_like_sentence(trimmed) || asks_for_help(trimmed) || asks_with_verb(trimmed))
+            && (looks_like_sentence(trimmed)
+                || asks_for_help(trimmed)
+                || asks_with_verb(trimmed)
+                || reads_like_prose(trimmed))
         {
             let route = route_for_unknown(policy.unknown_input);
             return decision(
@@ -361,6 +364,10 @@ fn asks_with_verb(input: &str) -> bool {
             | "copy"
             | "generate"
             | "launch"
+            | "send"
+            | "message"
+            | "reply"
+            | "share"
     );
     // Quoted text belongs to a command's argument, so it is not prose.
     let prose = !input.contains(['"', '\''])
@@ -371,6 +378,35 @@ fn asks_with_verb(input: &str) -> bool {
             )
         });
     verb && !rest.is_empty() && (prose || !looks_like_shell_arguments(rest))
+}
+
+/// Three or more words of plain English, so never a mistyped command.
+fn reads_like_prose(input: &str) -> bool {
+    let words = input.split_whitespace().collect::<Vec<_>>();
+    words.len() >= 3
+        && !has_unambiguous_shell_syntax(input)
+        && !looks_like_shell_arguments(&words[1..])
+        && words[1..].iter().any(|word| {
+            matches!(
+                bare_word(word).as_str(),
+                "a" | "an"
+                    | "the"
+                    | "me"
+                    | "my"
+                    | "this"
+                    | "that"
+                    | "these"
+                    | "those"
+                    | "please"
+                    | "you"
+                    | "your"
+                    | "our"
+                    | "with"
+                    | "from"
+                    | "about"
+                    | "to"
+            )
+        })
 }
 
 fn looks_like_sentence(input: &str) -> bool {
@@ -921,6 +957,25 @@ mod tests {
     fn edit_distance_is_deterministic() {
         assert_eq!(edit_distance("gti", "git"), 1);
         assert_eq!(edit_distance("hello", "help"), 2);
+    }
+
+    #[test]
+    fn peer_message_requests_are_not_read_as_typos() {
+        let catalog = CommandCatalog::with_commands(["sed".to_owned()]);
+        let policy = RoutePolicy::default();
+        for input in [
+            "send 7d29f9 a message from here with your pwd",
+            "send b hello",
+            "reply to b that the tests pass",
+            "greet the other terminal for me",
+            "sdn a note to b",
+        ] {
+            assert_eq!(
+                catalog.route(input, &policy).route,
+                InputRoute::Agent,
+                "{input}"
+            );
+        }
     }
 
     #[test]

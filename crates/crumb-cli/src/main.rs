@@ -5910,8 +5910,8 @@ fn record_agent_activity(event: &HarnessActivity) {
     }
 }
 
-const RUNNING_INPUT_HINT: &str =
-    "Type to add to this work · Enter send · Ctrl+Enter queue · Esc stop";
+/// Erases the inline running composer below the cursor's line and shows the cursor.
+const CLEAR_DOCK: &str = "\r\n\x1b[J\x1b[1A\r\x1b[?25h";
 
 #[allow(clippy::too_many_lines)]
 fn observe_agent_turn(
@@ -5927,9 +5927,6 @@ fn observe_agent_turn(
     let _agents = ActiveAgentsGuard::start();
     refresh_active_footer(renderer, terminal.fullscreen)?;
     sync_queue_stack(steering, renderer, terminal)?;
-    // Full screen keeps its own composer on screen.
-    let _hint = (terminal.interactive && !terminal.fullscreen)
-        .then(|| renderer.activity_hint(RUNNING_INPUT_HINT));
     let mut activity = Some(start_activity(
         renderer,
         initial_activity,
@@ -6224,6 +6221,10 @@ fn record_turn_line(
             position_after_transcript(&state, terminal.header_rows)?;
         }
     } else {
+        // A note can span rows the running composer occupies.
+        if terminal.interactive && crossterm::terminal::is_raw_mode_enabled().unwrap_or(false) {
+            write!(writer, "\r\x1b[J")?;
+        }
         turn_line!(writer, "{line}")?;
         writer.flush()?;
     }
@@ -6340,12 +6341,15 @@ fn handle_pending_terminal_events(
         {
             return Ok(true);
         }
-        // A key press removes the activity line; bring it back once nothing is typed.
-        if !terminal.fullscreen && activity.is_none() && !input.is_editing() {
+        // Some keys remove the activity line; the running composer keeps it while typing.
+        if !terminal.fullscreen && activity.is_none() && (input.docked() || !input.is_editing()) {
             let (label, elapsed) = shown.unwrap_or_else(|| ("Working".to_owned(), Duration::ZERO));
             let now = Instant::now();
             let since = now.checked_sub(elapsed).unwrap_or(now);
             *activity = Some(input.renderer.activity_since(&label, since));
+        }
+        if input.docked() {
+            input.redraw(writer)?;
         }
         if !poll_terminal_event(Duration::ZERO)? {
             return Ok(false);
@@ -6629,8 +6633,8 @@ fn flush_live_transcript(
             return Ok(());
         }
         let (columns, rows) = size().unwrap_or((80, 24));
-        // Leave room for the activity line and typed input below.
-        let height = rows.saturating_sub(4).min(folded_output::LIVE_LINES);
+        // Leave room for the activity line and running composer below.
+        let height = rows.saturating_sub(8).min(folded_output::LIVE_LINES);
         let lines = renderer.agent_live_preview(&state.live_text, columns, height);
         if lines.is_empty() {
             return Ok(());
@@ -6826,6 +6830,7 @@ fn restore_steering_input(
     writer: &mut dyn Write,
 ) -> Result<()> {
     if input.is_editing()
+        && !input.docked()
         && let Some(indicator) = activity.take()
     {
         indicator.finish();
@@ -6917,7 +6922,10 @@ fn handle_active_terminal_event(
         TerminalEvent::Key(key)
             if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
         {
-            if let Some(indicator) = activity.take() {
+            // Plain typing only redraws the composer, so the spinner keeps going.
+            if (!input.docked() || may_print_during_turn(event))
+                && let Some(indicator) = activity.take()
+            {
                 indicator.finish();
             }
             Ok(
@@ -7204,6 +7212,10 @@ fn resolve_tool_approval(
     }
     let choices = ApprovalChoiceBar::show(!one_shot_approval(pending.request().risk));
     refresh_active_footer(renderer, terminal.fullscreen)?;
+    // Keys typed before the prompt appeared must not answer it.
+    while poll_terminal_event(Duration::ZERO)? {
+        read_terminal_event()?;
+    }
     let mut pending = Some(pending);
     while let Some(waiting) = pending.take() {
         let event = read_terminal_event()?;
@@ -7502,6 +7514,7 @@ fn trusted_tool_detail(name: &str, arguments: &serde_json::Value) -> Option<Stri
         "web_search" => "query",
         "web_fetch" => "url",
         "search_code" => "pattern",
+        "send_background_input" => "text",
         "github_issue" => "target",
         "github" => "repo",
         _ => return None,
@@ -7514,6 +7527,7 @@ fn trusted_tool_detail(name: &str, arguments: &serde_json::Value) -> Option<Stri
     Some(match name {
         "run_shell" => format!("$ {detail}"),
         "run_shell_outside_sandbox" => format!("outside the sandbox: $ {detail}"),
+        "send_background_input" => format!("type into the job: {detail}"),
         "web_search" => format!("search: {detail}"),
         "web_fetch" => format!("fetch: {detail}"),
         "github_issue" | "github" => format!("GitHub: {detail}"),
@@ -7679,6 +7693,17 @@ fn is_background_key(code: TerminalKeyCode, modifiers: TerminalModifiers) -> boo
 /// How long a cancelled turn may take to stop before the prompt comes back
 /// without it.
 const CANCEL_GRACE: Duration = Duration::from_secs(5);
+
+/// An early error must not leave the box behind or the cursor hidden.
+impl Drop for SteeringInput {
+    fn drop(&mut self) {
+        if self.visible && self.docked() {
+            let mut terminal = io::stderr();
+            let _ = terminal.write_all(CLEAR_DOCK.as_bytes());
+            let _ = terminal.flush();
+        }
+    }
+}
 
 impl SteeringInput {
     fn new(renderer: Renderer, max_bytes: usize, terminal: &AgentTerminal) -> Self {
@@ -8120,6 +8145,9 @@ impl SteeringInput {
                 let mut terminal = io::stderr();
                 terminal.write_all(&frame)?;
                 terminal.flush()?;
+            } else if self.docked() {
+                write!(writer, "{CLEAR_DOCK}")?;
+                writer.flush()?;
             } else {
                 write!(writer, "\r\x1b[2K")?;
                 writer.flush()?;
@@ -8129,7 +8157,47 @@ impl SteeringInput {
         Ok(())
     }
 
+    /// Inline turns keep a composer box under the activity line.
+    fn docked(&self) -> bool {
+        !self.fullscreen && self.terminal.interactive && !self.renderer.is_plain_or_screen_reader()
+    }
+
+    /// Draws the box below the cursor's line and returns the cursor there.
+    fn draw_dock(&self, writer: &mut dyn Write) -> Result<()> {
+        let columns = size().map_or(80, |(columns, _)| columns);
+        let folder = composer_prompt();
+        let folder_width = folder.chars().count();
+        let room = usize::from(columns).saturating_sub(7 + folder_width).max(1);
+        let (shown, cursor) = self.line.view(room);
+        let placeholder =
+            composer_placeholder_hint("", false, folder_width, columns).unwrap_or_default();
+        let meter = footer_meter(columns).map(|(_, meter)| meter);
+        let lines = self.renderer.running_composer(
+            &folder,
+            &shown,
+            cursor,
+            &placeholder,
+            meter.as_deref(),
+            columns,
+        );
+        let mut frame = String::from("\x1b[?25l\x1b[?7l");
+        for line in &lines {
+            frame.push_str("\r\n\x1b[2K");
+            frame.push_str(line);
+        }
+        let _ = write!(frame, "\x1b[{}A\r\x1b[?7h", lines.len());
+        let _output = crumb_ui::lock_terminal_output();
+        writer.write_all(frame.as_bytes())?;
+        writer.flush()?;
+        Ok(())
+    }
+
     fn redraw(&mut self, writer: &mut dyn Write) -> Result<()> {
+        if self.docked() {
+            self.draw_dock(writer)?;
+            self.visible = true;
+            return Ok(());
+        }
         if self.line.is_empty() {
             self.clear_line(writer)?;
             return self.focus_placeholder();
@@ -8231,6 +8299,9 @@ fn wait_for_paused_turn(
     let action = loop {
         if !terminal.interactive {
             break PausedTurnAction::Cancel;
+        }
+        if input.docked() && !input.visible {
+            input.redraw(writer)?;
         }
         if !poll_terminal_event(Duration::from_millis(100))? {
             continue;
@@ -10873,6 +10944,7 @@ fn show_agent_tools(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
         ("run_shell", "workspace process", true),
         ("start_background", "background process", true),
         ("stop_background", "background process", true),
+        ("send_background_input", "background process", true),
         ("spawn_agents", "parallel analysis", true),
         ("web_fetch", "network", true),
         ("github_issue", "network", true),
@@ -17437,22 +17509,25 @@ static INLINE_FOOTER: Mutex<Option<(Renderer, Arc<Mutex<TranscriptState>>)>> = M
 
 /// Context meter and keys, on their own lines; empty outside inline mode.
 fn inline_footer(columns: u16) -> String {
+    footer_meter(columns).map_or_else(String::new, |(renderer, meter)| {
+        format!("\n{meter}\n{}", renderer.composer_inline_hotkeys(columns))
+    })
+}
+
+fn footer_meter(columns: u16) -> Option<(Renderer, String)> {
     let slot = INLINE_FOOTER
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some((renderer, transcript)) = slot.as_ref() else {
-        return String::new();
-    };
+    let (renderer, transcript) = slot.as_ref()?;
     let items = transcript
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .footer_items
         .clone();
-    format!(
-        "\n{}\n{}",
+    Some((
+        *renderer,
         renderer.render_footer_items(&live_footer_items(&items), columns),
-        renderer.composer_inline_hotkeys(columns)
-    )
+    ))
 }
 
 impl CrumbHinter {

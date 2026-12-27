@@ -1,10 +1,12 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use crumb_agent::{
     CancellationToken, RiskClass, ToolDescriptor, ToolHandler, ToolHost, ToolOutput, ToolTransport,
 };
@@ -12,7 +14,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::notebook::{self, is_notebook};
-use crate::{CheckpointStore, TurnCheckpoints, bounded_text};
+use crate::{CheckpointStore, TurnCheckpoints, bounded_text, documents};
 
 const READ_FILE: &str = "read_file";
 const LIST_DIRECTORY: &str = "list_directory";
@@ -397,6 +399,10 @@ fn read_file(
         bail!("path is not a regular file");
     }
     let raw = optional_bool(arguments, "raw")?.unwrap_or(false);
+    let page = optional_u64(arguments, "page")?;
+    if let Some(output) = picture_output(&resolved, path, page, cancellation)? {
+        return Ok(output);
+    }
     if offset == 0
         && !raw
         && is_notebook(path)
@@ -405,7 +411,17 @@ fn read_file(
         ensure_active(cancellation)?;
         return Ok(output);
     }
-    let mut file = File::open(&resolved).with_context(|| format!("failed to open `{path}`"))?;
+    let extracted = if !raw && documents::is_document(&resolved) {
+        Some(documents::document_text(&resolved, cancellation)?)
+    } else {
+        utf16_text(&resolved)?
+    };
+    let mut file: Box<dyn ReadSeek> = match extracted {
+        Some(text) => Box::new(Cursor::new(text.into_bytes())),
+        None => {
+            Box::new(File::open(&resolved).with_context(|| format!("failed to open `{path}`"))?)
+        }
+    };
     let first_line =
         line_number_at(&mut file, offset).with_context(|| format!("failed to read `{path}`"))?;
     file.seek(SeekFrom::Start(offset))
@@ -491,8 +507,97 @@ fn notebook_output(resolved: &Path, path: &str, limit: usize) -> Option<ToolOutp
     Some(ToolOutput::text(bounded_text(shortened, limit)))
 }
 
+trait ReadSeek: Read + Seek {}
+
+impl<T: Read + Seek> ReadSeek for T {}
+
+/// A picture, or PDF pages as pictures, for the model to look at.
+fn picture_output(
+    resolved: &Path,
+    path: &str,
+    page: Option<u64>,
+    cancellation: &CancellationToken,
+) -> Result<Option<ToolOutput>> {
+    let mut head = Vec::new();
+    File::open(resolved)
+        .with_context(|| format!("failed to open `{path}`"))?
+        .take(12)
+        .read_to_end(&mut head)?;
+    let is_pdf = head.starts_with(b"%PDF");
+    let image = documents::image_media_type(&head);
+    if image.is_none() && !is_pdf {
+        return Ok(None);
+    }
+    if fs::metadata(resolved)?.len() > documents::MAX_SOURCE_BYTES {
+        bail!(
+            "pictures and documents can be at most {} bytes",
+            documents::MAX_SOURCE_BYTES
+        );
+    }
+    let (media_type, pictures, note) = if let Some(media_type) = image {
+        (
+            media_type,
+            vec![fs::read(resolved)?],
+            "the picture".to_owned(),
+        )
+    } else {
+        // A scanned PDF has no text, so its pages are shown instead.
+        let first = match page {
+            Some(page) => page.max(1),
+            None if documents::document_text(resolved, cancellation)?
+                .trim()
+                .is_empty() =>
+            {
+                1
+            }
+            None => return Ok(None),
+        };
+        let pages = documents::pdf_pages(resolved, first, cancellation)?;
+        let note = format!(
+            "{} page(s) from page {first}; read on with page={}",
+            pages.len(),
+            first + documents::PAGES_PER_READ
+        );
+        ("image/png", pages, note)
+    };
+    let images = pictures
+        .iter()
+        .map(|data| json!({"media_type": media_type, "data": BASE64.encode(data)}))
+        .collect::<Vec<_>>();
+    Ok(Some(ToolOutput {
+        text: format!("path: {path}\nattached below: {note}"),
+        structured: Some(json!({ "images": images })),
+        is_error: false,
+    }))
+}
+
+/// The text of a UTF-16 file that starts with a byte order mark.
+fn utf16_text(resolved: &Path) -> Result<Option<String>> {
+    let mut file = File::open(resolved)?;
+    let mut mark = [0_u8; 2];
+    if file.read_exact(&mut mark).is_err() || !matches!(mark, [0xff, 0xfe] | [0xfe, 0xff]) {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    file.take(documents::MAX_SOURCE_BYTES)
+        .read_to_end(&mut bytes)?;
+    let units = bytes.as_chunks::<2>().0.iter().map(|pair| {
+        let pair = [pair[0], pair[1]];
+        if mark == [0xff, 0xfe] {
+            u16::from_le_bytes(pair)
+        } else {
+            u16::from_be_bytes(pair)
+        }
+    });
+    Ok(Some(
+        char::decode_utf16(units)
+            .map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect(),
+    ))
+}
+
 /// The 1-based number of the line containing byte `offset`.
-fn line_number_at(file: &mut File, offset: u64) -> std::io::Result<usize> {
+fn line_number_at(file: &mut impl Read, offset: u64) -> std::io::Result<usize> {
     let mut prefix = Vec::new();
     Read::by_ref(file).take(offset).read_to_end(&mut prefix)?;
     // Splitting at each newline yields one piece more than there are newlines.
@@ -1177,7 +1282,9 @@ fn read_descriptor() -> ToolDescriptor {
                       starts with its line number and a tab; that prefix is not part of the \
                       file, so leave it out of edits. A Jupyter notebook (.ipynb) is shown as \
                       numbered cells with shortened outputs unless raw is true or offset_bytes \
-                      is set."
+                      is set. Pictures (PNG, JPEG, GIF, WebP) are shown to you. PDF, DOC, XLS, PPT, DOCX, \
+                      XLSX, PPTX, ODT, ODS, ODP, EPUB and RTF files are returned as text; for \
+                      a PDF set page to see its pages as pictures, for layout or diagrams."
             .to_owned(),
         input_schema: json!({
             "type":"object",
@@ -1185,6 +1292,7 @@ fn read_descriptor() -> ToolDescriptor {
                 "path":{"type":"string"},
                 "offset_bytes":{"type":"integer","minimum":0},
                 "limit_bytes":{"type":"integer","minimum":1},
+                "page":{"type":"integer","minimum":1},
                 "raw":{"type":"boolean"}
             },
             "required":["path"],
