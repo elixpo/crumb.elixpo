@@ -54,6 +54,31 @@ pick a helper or background job and press Enter for its details, Esc to close.
 Multiline input is passed unchanged to deterministic routing. Native shell
 syntax remains owned by Bash, Zsh, or PowerShell.
 
+## Dictation
+
+Hold `Ctrl+Space`, speak, and let go: the recording is transcribed and the text
+lands at the cursor for review. It is never sent on its own. A tap keeps
+listening until the next press; `Enter` also stops, and `Esc` or `Ctrl+C`
+cancels. The footer shows when the microphone is open, for how long, and how
+loud the sound is. Anything that goes wrong is one short notice there.
+
+- `"dictation_key"` in `~/.crumb/settings.json` picks another key, such as
+  `"alt+k"` or `"f8"`, or turns dictation off with `"off"`. It applies from the
+  next start.
+- VS Code's terminal uses `Ctrl+Space` for its own suggestions, so the key never
+  reaches Crumb. Remove its `workbench.action.terminal.triggerSuggest` shortcut,
+  or set another `dictation_key`.
+- The microphone opens only on the key press. Recordings stay in memory, go
+  only to the transcription model, and are dropped afterwards.
+- The active pack's `transcription` model is used; `/pack set transcription`
+  changes it.
+- macOS and Windows record through the system's audio API. macOS asks for
+  microphone access for the terminal application, and without it recordings
+  are silent. Linux uses the first of `parecord`, `pw-record`, `arecord` and
+  SoX that works, because an audio library linked into Crumb would keep it from
+  starting where that library is missing.
+- Everything sits behind the `dictation` Cargo feature, which is on by default.
+
 ## Vim editing
 
 The composer uses Emacs-style keys by default. `/vim` toggles Vim editing

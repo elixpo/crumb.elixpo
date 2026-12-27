@@ -73,6 +73,7 @@ PR.
 | Expand tool output (Ctrl+O) | ✅ | ✅ | ✅ | |
 | Search the transcript | ✅ | ✅ | n/a | Ctrl+F |
 | Search input history | ✅ | ✅ | n/a | Ctrl+R, `/history search` |
+| Voice dictation | ✅ | ✅ | ❌ | hold Ctrl+Space |
 | Syntax highlighting in answers | ✅ | ✅ | n/a | |
 | Themes | ✅ | ✅ | n/a | `/theme` |
 | Copy an answer or code block | 🟡 | ✅ | n/a | `/copy` |
