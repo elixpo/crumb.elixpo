@@ -15,6 +15,9 @@ releases is described in [SUPPORT.md](SUPPORT.md#compatibility).
 - The agent can type into a background job it started, after asking.
 - `/agents` opens a live window of what is running, and terminal sessions can
   message each other.
+- A task that is still making progress continues past the step limits, up to
+  `limits.max_turn_tokens` (2,000,000 by default; 0 turns this off). It stops
+  when it keeps repeating itself, and then says what is left.
 - The input box stays in place while the agent works.
 - Plain sentences reach the agent without a leading `:`.
 

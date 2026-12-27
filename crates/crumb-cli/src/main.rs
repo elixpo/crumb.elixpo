@@ -1178,6 +1178,8 @@ fn apply_exec_overrides(
     }
     if let Some(steps) = exec.max_steps {
         config.limits.max_steps = steps;
+        // An explicit step count is a hard stop.
+        config.limits.max_turn_tokens = 0;
     }
     if let Some(tokens) = exec.hosting.max_output_tokens {
         exec_hosted::cap_output_tokens(config, tokens);

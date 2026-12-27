@@ -861,6 +861,7 @@ fn chat_tools_and_compaction_stay_on_the_local_server() {
         max_output_bytes: NonZeroUsize::new(65_536).expect("non-zero"),
         max_history_turns: NonZeroUsize::new(12).expect("non-zero"),
         turn_timeout: Duration::from_secs(30),
+        max_turn_tokens: 0,
     };
     let harness = NativeHarness::new(provider, tools, Arc::new(AllowAll), limits);
     let id = SessionId::new("local-offline").expect("id");

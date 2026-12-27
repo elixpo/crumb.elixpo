@@ -374,6 +374,7 @@ fn native_harness_limits(config: &AgentConfig) -> Result<HarnessLimits> {
         .context("max_output_bytes must be positive")?,
         max_history_turns: NonZeroUsize::new(12).expect("constant is non-zero"),
         turn_timeout: Duration::from_secs(config.limits.max_wall_time_seconds),
+        max_turn_tokens: config.limits.max_turn_tokens,
     })
 }
 
@@ -417,6 +418,7 @@ fn parallel_harness_limits(parent: HarnessLimits, limits: &AgentLimits) -> Harne
             .expect("parent limits are non-zero"),
         max_history_turns: NonZeroUsize::MIN,
         turn_timeout: parent.turn_timeout,
+        max_turn_tokens: 0,
     }
 }
 

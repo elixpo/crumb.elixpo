@@ -1,9 +1,10 @@
 //! Bounded, non-interactive agent harness for embedded Crumb consumers.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::error::Error;
 use std::fmt;
 use std::future::Future;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
@@ -47,7 +48,13 @@ pub struct HarnessLimits {
     pub max_output_bytes: NonZeroUsize,
     pub max_history_turns: NonZeroUsize,
     pub turn_timeout: Duration,
+    /// Above zero, a turn that is still making progress runs past the other
+    /// limits until it has spent this many tokens.
+    pub max_turn_tokens: u64,
 }
+
+/// Tool rounds in a row that may teach nothing new before the turn stops.
+const MAX_STALE_ROUNDS: usize = 3;
 
 impl Default for HarnessLimits {
     fn default() -> Self {
@@ -57,6 +64,7 @@ impl Default for HarnessLimits {
             max_output_bytes: NonZeroUsize::new(64 * 1024).expect("constant is non-zero"),
             max_history_turns: NonZeroUsize::new(12).expect("constant is non-zero"),
             turn_timeout: Duration::from_secs(90),
+            max_turn_tokens: 0,
         }
     }
 }
@@ -810,6 +818,8 @@ pub enum HarnessErrorKind {
     OutputLimit,
     ModelRoundLimit,
     ToolCallLimit,
+    TokenBudget,
+    Stalled,
     Persistence,
 }
 
@@ -847,11 +857,52 @@ struct TurnMetrics {
     workspace_changed: bool,
     verification_rounds: usize,
     boundary_refusals: usize,
+    /// Hashes of every distinct call and result so far.
+    seen: HashSet<u64>,
+    stale_rounds: usize,
+    /// Where the current stretch between limits began.
+    leg_rounds: usize,
+    leg_tools: usize,
+    leg_seen: usize,
     /// The composition of the latest model request this turn sent.
     last_request: RequestComposition,
 }
 
 impl TurnMetrics {
+    fn note_result(&mut self, call: &ToolCall, output: &str) {
+        let mut hasher = DefaultHasher::new();
+        (&call.name, call.arguments.to_string(), output).hash(&mut hasher);
+        self.seen.insert(hasher.finish());
+    }
+
+    /// Why tools must stop now. With a budget, a limit reached after learning
+    /// something new starts another stretch instead.
+    fn stop_reason(
+        &mut self,
+        max_rounds: usize,
+        budget: u64,
+        spent: u64,
+        reached: Option<HarnessErrorKind>,
+    ) -> Option<HarnessErrorKind> {
+        if self.stale_rounds >= MAX_STALE_ROUNDS {
+            return Some(HarnessErrorKind::Stalled);
+        }
+        if budget > 0 && spent >= budget {
+            return Some(HarnessErrorKind::TokenBudget);
+        }
+        let stop = reached.or_else(|| {
+            (self.model_rounds - self.leg_rounds >= max_rounds)
+                .then_some(HarnessErrorKind::ModelRoundLimit)
+        });
+        if budget > 0 && stop.is_some() && self.seen.len() > self.leg_seen {
+            self.leg_rounds = self.model_rounds;
+            self.leg_tools = self.tool_calls;
+            self.leg_seen = self.seen.len();
+            return None;
+        }
+        stop
+    }
+
     fn record_successful_tool(&mut self, call: &ToolCall, output: &str) {
         if let Some(fact) = safe_successful_action_fact(call)
             && !self.action_facts.contains(&fact)
@@ -1256,8 +1307,20 @@ impl NativeHarness {
         // Read mid-turn; added to the request that history records.
         let mut added = String::new();
         loop {
-            if wrap_up.is_none() && metrics.model_rounds == self.limits.max_model_rounds.get() {
-                wrap_up = Some(HarnessErrorKind::ModelRoundLimit);
+            // A remote peer never gets the longer budget.
+            let budget = match profile {
+                TurnProfile::Normal => self.limits.max_turn_tokens,
+                TurnProfile::IsolatedPeer => 0,
+            };
+            let leg = metrics.leg_rounds;
+            wrap_up = metrics.stop_reason(
+                self.limits.max_model_rounds.get(),
+                budget,
+                usage.input_tokens.saturating_add(usage.output_tokens),
+                wrap_up,
+            );
+            if metrics.leg_rounds != leg {
+                output_bytes = 0;
             }
             if let Some(limit) = wrap_up {
                 messages.push(wrap_up_instruction(limit));
@@ -1413,10 +1476,15 @@ impl NativeHarness {
         let mut failed_tools = Vec::new();
         let mut round_succeeded = false;
         let mut pictures = Vec::new();
+        let known = metrics.seen.len();
+        // Waiting on a background job repeats itself by design.
+        let polling = calls.iter().any(|call| call.name == "check_background");
         for call in calls {
             // Every requested call needs a tool result message, so calls past
             // a limit are answered as skipped rather than dropped.
-            if wrap_up.is_none() && metrics.tool_calls == self.limits.max_tool_calls.get() {
+            if wrap_up.is_none()
+                && metrics.tool_calls - metrics.leg_tools == self.limits.max_tool_calls.get()
+            {
                 *wrap_up = Some(HarnessErrorKind::ToolCallLimit);
             }
             if wrap_up.is_some() {
@@ -1433,6 +1501,7 @@ impl NativeHarness {
                 *wrap_up = Some(HarnessErrorKind::OutputLimit);
             }
             emit_tool_output(sink, &call, &result);
+            metrics.note_result(&call, &result.content);
             if result.success {
                 round_succeeded = true;
                 metrics.workspace_changed |= tools
@@ -1451,6 +1520,15 @@ impl NativeHarness {
             pictures.extend(tool_pictures(&call.name, &result));
             let shown = unless_repeated(messages, model_result(&call.name, &result.content));
             messages.push(ChatMessage::tool_result(call.id, shown));
+        }
+        if metrics.seen.len() > known {
+            metrics.stale_rounds = 0;
+            // Under a budget the time limit is for a stretch without progress.
+            if self.limits.max_turn_tokens > 0 {
+                *deadline = (*deadline).max(Instant::now() + self.limits.turn_timeout);
+            }
+        } else if !polling {
+            metrics.stale_rounds += 1;
         }
         // After every result: providers reject anything between tool results.
         if !pictures.is_empty() {
@@ -1777,6 +1855,8 @@ fn wrap_up_instruction(limit: HarnessErrorKind) -> ChatMessage {
     let reason = match limit {
         HarnessErrorKind::ToolCallLimit => "tool call limit",
         HarnessErrorKind::OutputLimit => "tool output limit",
+        HarnessErrorKind::TokenBudget => "token budget",
+        HarnessErrorKind::Stalled => "limit on repeating itself without learning anything new",
         _ => "step limit",
     };
     ChatMessage::text(
@@ -5517,6 +5597,31 @@ mod tests {
                 .iter()
                 .any(|message| message.content.contains("reached its step limit"))
         );
+    }
+
+    #[tokio::test]
+    async fn a_budget_carries_a_progressing_turn_past_the_round_limit() {
+        let limits = HarnessLimits {
+            max_model_rounds: NonZeroUsize::MIN,
+            max_turn_tokens: 1_000_000,
+            ..HarnessLimits::default()
+        };
+        let (outcome, _provider, executed) =
+            run_weather_turn(vec![tool_round(), answer_round()], limits).await;
+
+        assert_eq!(outcome.limit, None);
+        assert_eq!(executed, 1);
+    }
+
+    #[tokio::test]
+    async fn repeating_the_same_call_stops_the_turn() {
+        let mut rounds = vec![tool_round(), tool_round(), tool_round(), tool_round()];
+        rounds.push(answer_round());
+        let (outcome, _provider, executed) =
+            run_weather_turn(rounds, HarnessLimits::default()).await;
+
+        assert_eq!(outcome.limit, Some(HarnessErrorKind::Stalled));
+        assert_eq!(executed, 4);
     }
 
     #[tokio::test]
