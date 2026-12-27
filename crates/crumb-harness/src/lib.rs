@@ -4017,7 +4017,7 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        Conversation, HarnessErrorKind, HarnessEvent, HarnessLimits, HarnessTurn,
+        Conversation, EventSink, HarnessErrorKind, HarnessEvent, HarnessLimits, HarnessTurn,
         MAX_SUMMARY_BYTES, NativeHarness, SelectedSkill, ToolHooks, TurnVerifier,
     };
 
