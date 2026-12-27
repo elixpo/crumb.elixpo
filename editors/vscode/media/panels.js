@@ -155,7 +155,10 @@
       const node = button("tab" + (openName === name ? " on" : ""), label, () => openPanel(name));
       return node;
     };
-    head.append(tab("running", "Agents and tasks"), tab("memory", "Memory"), button("close", "×", closePanel));
+    const closer = button("close", "", closePanel);
+    closer.setAttribute("aria-label", "Close");
+    closer.appendChild(window.crumbIcon("close"));
+    head.append(tab("running", "Agents and tasks"), tab("memory", "Memory"), closer);
     const body = element("div", "panel-body");
     if (openName === "running") {
       if (!running.length) {
@@ -197,7 +200,7 @@
           badge("queued"),
           element("span", "text", item.text),
           button("small", "Send now", () => post({ type: "queue", action: "now", id: item.id })),
-          button("small", "×", () => post({ type: "queue", action: "remove", id: item.id })),
+          button("small", "Remove", () => post({ type: "queue", action: "remove", id: item.id })),
         );
         return row;
       }),

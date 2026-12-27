@@ -1,28 +1,40 @@
-// The customizations page behind the gear: the agents, skills, instructions,
-// commands, hooks, MCP servers and plugins Crumb reads for this project.
+// The customizations window behind the gear: what Crumb reads for this project
+// and the settings it is running with.
 
 import { randomBytes } from "crypto";
 import * as os from "os";
 import * as vscode from "vscode";
-import { crumbCommand } from "./chatView";
+import { ConfigRow, crumbCommand } from "./chatView";
 
 interface Item {
   name: string;
+  scope: "Project" | "Yours";
   uri: vscode.Uri;
 }
 
 interface Section {
   id: string;
   title: string;
+  icon: string;
   about: string;
+  where: string;
   action: "new" | "browse" | "open";
   items: Item[];
+}
+
+/** The chat's side of the configuration table. */
+export interface ConfigSource {
+  configuration(): ConfigRow[];
+  changeSetting(id: string): Promise<void>;
 }
 
 type FromPage =
   | { type: "open"; section: string; index: number }
   | { type: "action"; section: string }
-  | { type: "ask"; text: string };
+  | { type: "ask"; text: string }
+  | { type: "setting"; id: string }
+  | { type: "extensionSettings" }
+  | { type: "refresh" };
 
 const NAME = /^[a-z0-9][a-z0-9-]{0,63}$/;
 
@@ -34,39 +46,46 @@ export class Customizations {
     private readonly root: () => string,
     private readonly ask: (text: string) => void,
     private readonly extensionUri: vscode.Uri,
+    private readonly config: ConfigSource,
   ) {}
 
+  /** Opens in its own window, since an extension cannot draw a modal dialog. */
   async show(): Promise<void> {
-    if (!this.panel) {
-      const media = vscode.Uri.joinPath(this.extensionUri, "media");
-      this.panel = vscode.window.createWebviewPanel("crumb.customize", "Crumb Customizations", vscode.ViewColumn.Active, {
-        enableScripts: true,
-        localResourceRoots: [media],
-      });
-      this.panel.iconPath = vscode.Uri.joinPath(media, "icon.png");
-      this.panel.webview.onDidReceiveMessage((message: FromPage) => void this.receive(message));
-      this.panel.onDidDispose(() => (this.panel = undefined));
-      const webview = this.panel.webview;
-      const uri = (file: string) => webview.asWebviewUri(vscode.Uri.joinPath(media, file)).toString();
-      const nonce = randomBytes(24).toString("base64url");
-      webview.html = `<!DOCTYPE html>
+    if (this.panel) {
+      this.panel.reveal();
+      await this.refresh();
+      return;
+    }
+    const media = vscode.Uri.joinPath(this.extensionUri, "media");
+    const panel = vscode.window.createWebviewPanel("crumb.customize", "Crumb Customizations", vscode.ViewColumn.Active, {
+      enableScripts: true,
+      localResourceRoots: [media],
+      retainContextWhenHidden: true,
+    });
+    this.panel = panel;
+    panel.iconPath = vscode.Uri.joinPath(media, "icon.png");
+    panel.webview.onDidReceiveMessage((message: FromPage) => void this.receive(message));
+    panel.onDidDispose(() => (this.panel = undefined));
+    const webview = panel.webview;
+    const uri = (file: string) => webview.asWebviewUri(vscode.Uri.joinPath(media, file)).toString();
+    const nonce = randomBytes(24).toString("base64url");
+    webview.html = `<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource}; script-src 'nonce-${nonce}'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource}; img-src ${webview.cspSource}; script-src 'nonce-${nonce}'">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <link rel="stylesheet" href="${uri("customize.css")}">
 <title>Crumb Customizations</title>
 </head>
-<body>
-<nav id="nav"></nav>
+<body data-panda="${uri("icon.png")}">
+<nav id="nav" aria-label="Sections"></nav>
 <main id="page"></main>
+<script nonce="${nonce}" src="${uri("icons.js")}"></script>
 <script nonce="${nonce}" src="${uri("customize.js")}"></script>
 </body>
 </html>`;
-    }
-    this.panel.reveal();
-    await this.refresh();
+    await vscode.commands.executeCommand("workbench.action.moveEditorToNewWindow");
   }
 
   private async refresh(): Promise<void> {
@@ -74,12 +93,12 @@ export class Customizations {
     const home = vscode.Uri.file(os.homedir());
     const both = async (folder: string, entry: (name: string, type: vscode.FileType) => string | undefined) => {
       const found: Item[] = [];
-      for (const [base, scope] of [[project, ""], [home, " (yours)"]] as const) {
+      for (const [base, scope] of [[project, "Project"], [home, "Yours"]] as const) {
         const directory = vscode.Uri.joinPath(base, ".crumb", folder);
         for (const [name, type] of await list(directory)) {
           const file = entry(name, type);
           if (file) {
-            found.push({ name: name.replace(/\.md$/, "") + scope, uri: vscode.Uri.joinPath(directory, file) });
+            found.push({ name: name.replace(/\.md$/, ""), scope, uri: vscode.Uri.joinPath(directory, file) });
           }
         }
       }
@@ -87,52 +106,78 @@ export class Customizations {
     };
     const markdown = (name: string, type: vscode.FileType) =>
       type === vscode.FileType.File && name.endsWith(".md") ? name : undefined;
-    const folder = (name: string, type: vscode.FileType) => (type === vscode.FileType.Directory ? name : undefined);
     const instructions: Item[] = [];
     for (const name of ["AGENTS.md", "CLAUDE.md"]) {
       const uri = vscode.Uri.joinPath(project, name);
       if (await exists(uri)) {
-        instructions.push({ name, uri });
+        instructions.push({ name, scope: "Project", uri });
       }
     }
     const config = vscode.Uri.joinPath(project, ".crumb", "agent.json");
     const settings = await readJson(config);
-    const keys = (value: unknown): Item[] =>
-      value && typeof value === "object" ? Object.keys(value).map((name) => ({ name, uri: config })) : [];
-    const section = (id: string, title: string, about: string, action: Section["action"], items: Item[]): Section => ({
-      id,
-      title,
-      about,
-      action,
-      items,
-    });
+    const named = (name: string): Item => ({ name, scope: "Project", uri: config });
+    // Only names are read from agent.json; commands and keys stay in the file.
+    const servers = Array.isArray(settings?.mcp_servers)
+      ? settings.mcp_servers.map((server: { id?: unknown }) => named(String(server?.id ?? "server")))
+      : [];
+    const hooks = Object.entries((settings?.hooks as Record<string, unknown>) ?? {})
+      .filter(([, value]) => (Array.isArray(value) ? value.length > 0 : Boolean(value)))
+      .map(([name]) => named(name));
+    const section = (
+      id: string,
+      title: string,
+      icon: string,
+      about: string,
+      where: string,
+      action: Section["action"],
+      items: Item[],
+    ): Section => ({ id, title, icon, about, where, action, items });
     this.sections = [
-      section("agents", "Agents", "Specialist sub-agents with their own prompt and tools.", "new", await both("agents", markdown)),
+      section("agents", "Agents", "agent", "Specialists with their own prompt and tools, for Crumb to hand work to.", ".crumb/agents/<name>.md", "new", await both("agents", markdown)),
       section(
         "skills",
         "Skills",
-        "Instructions and scripts Crumb loads when a task calls for them.",
+        "spark",
+        "Know-how and scripts Crumb loads only when a task calls for them.",
+        ".crumb/skills/<name>/SKILL.md",
         "new",
         await both("skills", (name, type) => (type === vscode.FileType.Directory ? `${name}/SKILL.md` : undefined)),
       ),
-      section("instructions", "Instructions", "Standing guidance for every session in this project.", "new", instructions),
-      section("commands", "Prompts", "Your own / commands.", "new", await both("commands", markdown)),
-      section("hooks", "Hooks", "Your commands run at points in a turn.", "open", keys(settings?.hooks)),
-      section("mcp", "MCP Servers", "External tools and data over the Model Context Protocol.", "open", keys(settings?.mcp_servers)),
-      section("plugins", "Plugins", "Packages from the Crumb marketplace.", "browse", await both("packages", folder)),
+      section("instructions", "Instructions", "book", "Standing guidance every session in this project follows.", "AGENTS.md", "new", instructions),
+      section("commands", "Prompts", "terminal", "Your own / commands for requests you repeat.", ".crumb/commands/<name>.md", "new", await both("commands", markdown)),
+      section("hooks", "Hooks", "hook", "Your commands, run at set points in a turn.", ".crumb/agent.json", "open", hooks),
+      section("mcp", "MCP Servers", "plug", "External tools and data over the Model Context Protocol.", ".crumb/agent.json", "open", servers),
+      section("plugins", "Plugins", "box", "Packages installed from the Crumb marketplace.", ".crumb/packages/", "browse", await both("packages", (name, type) => (type === vscode.FileType.Directory ? name : undefined))),
     ];
     void this.panel?.webview.postMessage({
-      sections: this.sections.map((entry) => ({ ...entry, items: entry.items.map((item) => item.name) })),
+      folder: this.root(),
+      config: this.config.configuration(),
+      sections: this.sections.map((entry) => ({
+        ...entry,
+        items: entry.items.map(({ name, scope }) => ({ name, scope })),
+      })),
     });
   }
 
   private async receive(message: FromPage): Promise<void> {
-    if (message.type === "ask") {
-      const text = String(message.text).trim();
-      if (text) {
-        this.ask(`Help me customize Crumb for this project: ${text}`);
+    switch (message.type) {
+      case "refresh":
+        await this.refresh();
+        return;
+      case "ask": {
+        const text = String(message.text).trim();
+        if (text) {
+          this.ask(`Help me customize Crumb for this project: ${text}`);
+        }
+        return;
       }
-      return;
+      case "setting":
+        await this.config.changeSetting(String(message.id));
+        await this.refresh();
+        return;
+      case "extensionSettings":
+        await vscode.commands.executeCommand("crumb.openSettings");
+        return;
     }
     const section = this.sections.find((candidate) => candidate.id === message.section);
     if (!section) {

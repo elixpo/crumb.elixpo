@@ -6,7 +6,17 @@
 //!   dismiss;
 //! - `_crumb/mcp/resources {sessionId}` → `{resources: [{server, uri, name,
 //!   description, mimeType}], problems: [{server, message}]}`;
-//! - `_crumb/mcp/read {sessionId, server, uri}` → `{server, uri, text}`.
+//! - `_crumb/mcp/read {sessionId, server, uri}` → `{server, uri, text}`;
+//! - `_crumb/session/list {cwd}` → `{sessions: [{sessionId, title, updatedAt,
+//!   archived}]}`, archived ones included;
+//! - `_crumb/session/rename {cwd, sessionId, title}` and
+//!   `_crumb/session/archive {cwd, sessionId, archived}` → `{}`;
+//! - `_crumb/context {sessionId}` → `{used, size, reserved, rows, tokens,
+//!   cost}`;
+//! - `_crumb/conversation/rewind {sessionId, messages}` → `{}` drops the turns
+//!   from the first of those sent messages on; files are not touched;
+//! - `_crumb/tools/list {sessionId}` → `{tools: [{name, description,
+//!   enabled}]}` and `_crumb/tools/set {sessionId, disabled: [name]}` → `{}`.
 //!
 //! The MCP methods are requests from the editor's user, not agent tools. A
 //! server held back for a changed script is not started.
@@ -17,7 +27,9 @@ use crumb_agent::{QuestionAnswer, QuestionKind, UserQuestion};
 use crumb_mcp::StdioMcpLimits;
 use serde_json::{Value, json};
 
-use super::{INTERNAL_ERROR, INVALID_PARAMS, METHOD_NOT_FOUND, string_param};
+use super::{
+    INTERNAL_ERROR, INVALID_PARAMS, METHOD_NOT_FOUND, iso_timestamp, request_title, string_param,
+};
 
 pub(crate) const ASK_METHOD: &str = "_crumb/ask";
 pub(crate) const ASK_CAPABILITY: &str = "com.elixpo.crumb/ask";
@@ -25,6 +37,104 @@ pub(crate) const COMPACT_METHOD: &str = "_crumb/compact";
 pub(crate) const COMPACT_CAPABILITY: &str = "com.elixpo.crumb/compact";
 pub(crate) const MCP_PREFIX: &str = "_crumb/mcp/";
 pub(crate) const MCP_CAPABILITY: &str = "com.elixpo.crumb/mcp-resources";
+pub(crate) const SESSIONS_PREFIX: &str = "_crumb/session/";
+pub(crate) const SESSIONS_CAPABILITY: &str = "com.elixpo.crumb/sessions";
+pub(crate) const CONTEXT_METHOD: &str = "_crumb/context";
+pub(crate) const CONTEXT_CAPABILITY: &str = "com.elixpo.crumb/context";
+pub(crate) const TOOLS_LIST_METHOD: &str = "_crumb/tools/list";
+pub(crate) const TOOLS_SET_METHOD: &str = "_crumb/tools/set";
+pub(crate) const TOOLS_CAPABILITY: &str = "com.elixpo.crumb/tools";
+pub(crate) const EDIT_METHOD: &str = "_crumb/conversation/rewind";
+pub(crate) const EDIT_CAPABILITY: &str = "com.elixpo.crumb/edit-message";
+
+pub(crate) fn handles(method: &str) -> bool {
+    method == COMPACT_METHOD
+        || method == CONTEXT_METHOD
+        || method == TOOLS_LIST_METHOD
+        || method == TOOLS_SET_METHOD
+        || method == EDIT_METHOD
+        || method.starts_with(MCP_PREFIX)
+        || method.starts_with(SESSIONS_PREFIX)
+}
+
+/// The sent `messages` of `_crumb/conversation/rewind`, oldest first.
+pub(crate) fn sent_messages(params: &Value) -> Result<Vec<String>, (i64, String)> {
+    params
+        .get("messages")
+        .and_then(Value::as_array)
+        .and_then(|messages| {
+            messages
+                .iter()
+                .map(|message| message.as_str().map(str::to_owned))
+                .collect::<Option<Vec<_>>>()
+        })
+        .filter(|messages| !messages.is_empty())
+        .ok_or_else(|| (INVALID_PARAMS, "missing `messages`".to_owned()))
+}
+
+/// The `disabled` names of `_crumb/tools/set`.
+pub(crate) fn disabled_names(
+    params: &Value,
+) -> Result<std::collections::BTreeSet<String>, (i64, String)> {
+    params
+        .get("disabled")
+        .and_then(Value::as_array)
+        .and_then(|names| {
+            names
+                .iter()
+                .map(|name| name.as_str().map(str::to_owned))
+                .collect()
+        })
+        .ok_or_else(|| (INVALID_PARAMS, "missing `disabled` names".to_owned()))
+}
+
+/// Answers a `_crumb/session/*` request for the sessions saved under `cwd`.
+pub(crate) fn session_request(method: &str, params: &Value) -> Result<Value, (i64, String)> {
+    let cwd = string_param(params, "cwd")?;
+    let workspace = std::fs::canonicalize(cwd)
+        .map_err(|error| (INVALID_PARAMS, format!("unknown folder: {error}")))?;
+    let root = crate::agent_runtime::session_root(&workspace);
+    let failed = |error: anyhow::Error| (INTERNAL_ERROR, format!("{error:#}"));
+    match method {
+        "_crumb/session/list" => {
+            let sessions = crumb_agent::list_sessions(&root)
+                .map_err(failed)?
+                .into_iter()
+                .filter(|session| session.turns > 0)
+                .map(|session| {
+                    let id = session.id.as_str();
+                    let title = session.label.clone().or_else(|| {
+                        crate::session_resume::load_conversation(&root.join(id))
+                            .and_then(|saved| request_title(&saved.turns.first()?.user))
+                    });
+                    json!({
+                        "sessionId": id,
+                        "title": title,
+                        "updatedAt": iso_timestamp(session.last_event_at_ms),
+                        "archived": session.archived,
+                    })
+                })
+                .collect::<Vec<_>>();
+            Ok(json!({"sessions": sessions}))
+        }
+        "_crumb/session/rename" => {
+            let id = string_param(params, "sessionId")?;
+            let title = string_param(params, "title")?;
+            crumb_agent::set_session_label(&root, &id, &title).map_err(failed)?;
+            Ok(json!({}))
+        }
+        "_crumb/session/archive" => {
+            let id = string_param(params, "sessionId")?;
+            let archived = params
+                .get("archived")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| (INVALID_PARAMS, "missing `archived`".to_owned()))?;
+            crumb_agent::set_session_archived(&root, &id, archived).map_err(failed)?;
+            Ok(json!({}))
+        }
+        other => Err((METHOD_NOT_FOUND, format!("method not found: {other}"))),
+    }
+}
 
 /// Whether the editor can show the agent's questions.
 pub(crate) fn can_ask(params: &Value) -> bool {
@@ -36,8 +146,18 @@ pub(crate) fn can_ask(params: &Value) -> bool {
 }
 
 pub(crate) fn question_params(session: &str, question: &UserQuestion) -> Value {
+    let mut params = one_question(question);
+    params["sessionId"] = Value::from(session);
+    if !question.more.is_empty() {
+        params["questions"] = question.tabs().map(one_question).collect();
+    }
+    params
+}
+
+fn one_question(question: &UserQuestion) -> Value {
     json!({
-        "sessionId": session,
+        "header": question.header,
+        "placeholder": question.placeholder,
         "prompt": question.prompt,
         "kind": match question.kind {
             QuestionKind::Single => "single",
@@ -47,7 +167,13 @@ pub(crate) fn question_params(session: &str, question: &UserQuestion) -> Value {
         "options": question
             .options
             .iter()
-            .map(|option| json!({"label": option.label, "description": option.description}))
+            .map(|option| {
+                json!({
+                    "label": option.label,
+                    "description": option.description,
+                    "recommended": option.recommended,
+                })
+            })
             .collect::<Vec<_>>(),
         "allowOther": question.allow_other,
     })
@@ -55,12 +181,35 @@ pub(crate) fn question_params(session: &str, question: &UserQuestion) -> Value {
 
 /// The editor's answer; only offered labels count as a selection.
 pub(crate) fn question_answer(result: Option<&Value>, question: &UserQuestion) -> QuestionAnswer {
+    if question.more.is_empty() {
+        return one_answer(result, question);
+    }
+    let Some(listed) = result
+        .and_then(|result| result.get("answers"))
+        .and_then(Value::as_array)
+    else {
+        return QuestionAnswer::Dismissed;
+    };
+    QuestionAnswer::Each(
+        question
+            .tabs()
+            .enumerate()
+            .map(|(index, tab)| one_answer(listed.get(index), tab))
+            .collect(),
+    )
+}
+
+fn one_answer(result: Option<&Value>, question: &UserQuestion) -> QuestionAnswer {
     let Some(result) = result else {
         return QuestionAnswer::Dismissed;
     };
-    if let Some(text) = result.get("text").and_then(Value::as_str)
-        && !text.trim().is_empty()
-        && (question.kind == QuestionKind::Text || question.allow_other)
+    let text = result
+        .get("text")
+        .and_then(Value::as_str)
+        .filter(|text| !text.trim().is_empty())
+        .filter(|_| question.kind == QuestionKind::Text || question.allow_other);
+    if let Some(text) = text
+        && question.kind != QuestionKind::Multiple
     {
         return QuestionAnswer::Text(text.to_owned());
     }
@@ -75,6 +224,12 @@ pub(crate) fn question_answer(result: Option<&Value>, question: &UserQuestion) -
         .collect::<Vec<_>>();
     if question.kind == QuestionKind::Single {
         selected.truncate(1);
+    }
+    if let Some(text) = text {
+        if selected.is_empty() {
+            return QuestionAnswer::Text(text.to_owned());
+        }
+        selected.push(text.to_owned());
     }
     if selected.is_empty() {
         QuestionAnswer::Dismissed
@@ -146,8 +301,12 @@ mod tests {
             options: vec![QuestionOption {
                 label: "a".to_owned(),
                 description: None,
+                recommended: false,
             }],
             allow_other: false,
+            header: None,
+            placeholder: None,
+            more: Vec::new(),
         };
         let answer = |result| question_answer(Some(&result), &question);
         assert_eq!(

@@ -789,6 +789,9 @@ pub(crate) fn question_event(id: &str, question: &UserQuestion) -> Option<Value>
         .filter_map(|option| {
             let label = stream_safe_text(&option.label, MAX_STREAM_DETAIL_CHARS)?;
             let mut shown = json!({"label": label});
+            if option.recommended {
+                shown["recommended"] = Value::from(true);
+            }
             if let Some(description) = option
                 .description
                 .as_deref()
@@ -814,6 +817,22 @@ pub(crate) fn question_event(id: &str, question: &UserQuestion) -> Option<Value>
     if !options.is_empty() {
         event["options"] = Value::from(options);
     }
+    if let Some(placeholder) = question
+        .placeholder
+        .as_deref()
+        .and_then(|text| stream_safe_text(text, MAX_STREAM_DETAIL_CHARS))
+    {
+        event["placeholder"] = Value::from(placeholder);
+    }
+    if !question.more.is_empty() {
+        // Every tab must be showable, or none of them is shown.
+        let more = question
+            .more
+            .iter()
+            .map(|tab| question_event(id, tab))
+            .collect::<Option<Vec<_>>>()?;
+        event["more"] = Value::from(more);
+    }
     Some(event)
 }
 
@@ -821,6 +840,23 @@ pub(crate) fn question_event(id: &str, question: &UserQuestion) -> Option<Value>
 /// that names an option selects it, another string is a typed answer, an
 /// array of strings selects several, and anything else dismisses.
 pub(crate) fn question_answer(question: &UserQuestion, answer: &Value) -> QuestionAnswer {
+    if question.more.is_empty() {
+        return one_answer(question, answer);
+    }
+    // Tabbed questions take an array with one answer per question.
+    let Some(listed) = answer.as_array() else {
+        return QuestionAnswer::Dismissed;
+    };
+    QuestionAnswer::Each(
+        question
+            .tabs()
+            .enumerate()
+            .map(|(index, tab)| one_answer(tab, listed.get(index).unwrap_or(&Value::Null)))
+            .collect(),
+    )
+}
+
+fn one_answer(question: &UserQuestion, answer: &Value) -> QuestionAnswer {
     match answer {
         Value::String(text) => {
             let text = bounded(text);

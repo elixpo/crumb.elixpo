@@ -17,8 +17,10 @@ export function activate(context: vscode.ExtensionContext): void {
     () => chat.root,
     (text) => chat.send(text),
     context.extensionUri,
+    chat,
   );
   context.subscriptions.push(
+    vscode.commands.registerCommand("crumb.history", () => chat.openHistory()),
     log,
     inlineAsk,
     chat,

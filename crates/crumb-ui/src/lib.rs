@@ -548,6 +548,7 @@ impl Renderer {
         &self,
         title: &str,
         value: &str,
+        placeholder: &str,
         hint: &str,
         terminal_width: u16,
     ) -> String {
@@ -558,7 +559,11 @@ impl Renderer {
             self.paint(&format!("╭{}╮", "─".repeat(width - 2)), Role::Muted),
             self.paint(&row(title), Role::Strong),
             self.paint(&row(""), Role::Muted),
-            self.paint(&row(&format!("› {value}▏")), Role::Strong),
+            if value.is_empty() && !placeholder.is_empty() {
+                self.paint(&row(&format!("› ▏{placeholder}")), Role::Muted)
+            } else {
+                self.paint(&row(&format!("› {value}▏")), Role::Strong)
+            },
             self.paint(&row(""), Role::Muted),
             self.paint(&row(hint), Role::Muted),
             self.paint(&format!("╰{}╯", "─".repeat(width - 2)), Role::Muted),

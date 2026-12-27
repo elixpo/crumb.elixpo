@@ -49,12 +49,23 @@ pub(crate) fn run_choice_dialog(
     rows: &mut [DialogRow],
     fullscreen: bool,
 ) -> Result<DialogOutcome> {
+    run_choice_dialog_at(renderer, dialog, rows, 0, fullscreen)
+}
+
+/// [`run_choice_dialog`] with the cursor starting on row `start`.
+pub(crate) fn run_choice_dialog_at(
+    renderer: Renderer,
+    dialog: &ChoiceDialog<'_>,
+    rows: &mut [DialogRow],
+    start: usize,
+    fullscreen: bool,
+) -> Result<DialogOutcome> {
     if rows.is_empty() {
         return Ok(DialogOutcome::Cancelled);
     }
     let _raw_mode = RawModeGuard::enable()?;
     let mut painter = BlockPainter::new(fullscreen);
-    let mut selected = 0;
+    let mut selected = start.min(rows.len() - 1);
     loop {
         let views = rows
             .iter()
@@ -102,6 +113,12 @@ pub(crate) fn run_choice_dialog(
                 }
                 None
             }
+            KeyCode::Left if dialog.actions.contains(&'←') => {
+                Some(DialogOutcome::Action('←', selected))
+            }
+            KeyCode::Right if dialog.actions.contains(&'→') => {
+                Some(DialogOutcome::Action('→', selected))
+            }
             KeyCode::Enter => Some(DialogOutcome::Chosen(selected)),
             KeyCode::Esc => Some(DialogOutcome::Cancelled),
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -133,6 +150,17 @@ pub(crate) fn run_text_prompt(
     initial: &str,
     fullscreen: bool,
 ) -> Result<Option<String>> {
+    run_placeholder_prompt(renderer, title, initial, "", fullscreen)
+}
+
+/// [`run_text_prompt`] with a grey example that Tab takes.
+pub(crate) fn run_placeholder_prompt(
+    renderer: Renderer,
+    title: &str,
+    initial: &str,
+    placeholder: &str,
+    fullscreen: bool,
+) -> Result<Option<String>> {
     let _raw_mode = RawModeGuard::enable()?;
     let mut painter = BlockPainter::new(fullscreen);
     let mut value = initial.to_owned();
@@ -140,7 +168,12 @@ pub(crate) fn run_text_prompt(
         painter.paint(&renderer.text_prompt_dialog(
             title,
             &value,
-            "Enter save · Esc cancel",
+            placeholder,
+            if placeholder.is_empty() {
+                "Enter save · Esc cancel"
+            } else {
+                "Tab use example · Enter save · Esc cancel"
+            },
             dialog_width()?,
         ))?;
         let Event::Key(key) = read()? else {
@@ -163,6 +196,7 @@ pub(crate) fn run_text_prompt(
                 painter.clear()?;
                 return Ok(None);
             }
+            KeyCode::Tab if value.is_empty() => placeholder.clone_into(&mut value),
             KeyCode::Backspace => {
                 value.pop();
             }

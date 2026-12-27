@@ -17,8 +17,13 @@
 
   /** Attached context, shown as chips above the message box. */
   const chips = element("div", "chips");
-  chips.hidden = true;
+  const addContext = element("button", "context-add");
+  addContext.type = "button";
+  addContext.append(window.crumbIcon("paperclip"), element("span", "", "Add context"));
+  addContext.addEventListener("click", () => vscode.postMessage({ type: "attach" }));
+  chips.appendChild(addContext);
   form.insertBefore(chips, input);
+  let firstTime = false;
   let chipCount = 0;
   /** Where the `@` that opened the picker was typed. */
   let atPosition = -1;
@@ -53,14 +58,32 @@
     return node;
   }
 
+  const STARTERS = [
+    ["book", "Give me a tour of this project", "Give me a short tour of this project."],
+    ["check", "Review my uncommitted changes", "/review"],
+    ["spark", "Set up AGENTS.md for this project", "/init"],
+    ["tools", "Customize how I work", "/customize"],
+  ];
+
   function welcome() {
     const node = element("div", "welcome");
     const panda = element("img");
     panda.src = document.body.dataset.panda;
     panda.alt = "";
-    node.appendChild(panda);
-    node.appendChild(element("p", "", "Ask Crumb to explain, change or run something in this workspace."));
-    node.appendChild(element("p", "hint", "@ attaches a file, / runs a command, + adds more context."));
+    const title = firstTime ? "Hi, I'm Crumb!" : "What shall we bake today?";
+    const text = firstTime
+      ? "Nice to meet you. I'm the little panda who reads, edits and runs code with you. The mode picker below sets how much I may do on my own."
+      : "Ask me to explain, change or run something in this workspace.";
+    const starters = element("div", "starters");
+    for (const [name, label, prompt] of STARTERS) {
+      const starter = element("button", "starter");
+      starter.type = "button";
+      starter.append(window.crumbIcon(name), element("span", "", label));
+      starter.addEventListener("click", () => vscode.postMessage({ type: "prompt", text: prompt }));
+      starters.appendChild(starter);
+    }
+    node.append(panda, element("h1", "", title), element("p", "", text), starters);
+    node.appendChild(element("p", "hint", "@ attaches a file · / runs a command"));
     log.appendChild(node);
   }
 
@@ -92,13 +115,14 @@
 
   function setChips(items) {
     chipCount = items.length;
-    chips.hidden = !items.length;
     chips.replaceChildren(
+      addContext,
       ...items.map((item) => {
         const chip = element("span", "chip " + item.kind, item.label);
         chip.title = item.detail;
-        const remove = element("button", "chip-remove", "×");
+        const remove = element("button", "chip-remove");
         remove.type = "button";
+        remove.appendChild(window.crumbIcon("close"));
         remove.dataset.remove = item.id;
         remove.setAttribute("aria-label", "Remove " + item.label);
         chip.appendChild(remove);
@@ -274,6 +298,7 @@
     tools.clear();
     dirty.clear();
     log.replaceChildren();
+    firstTime = false;
     welcome();
   }
 
@@ -324,6 +349,14 @@
   });
   stop.addEventListener("click", () => vscode.postMessage({ type: "cancel" }));
   input.addEventListener("input", grow);
+  document.getElementById("slash").addEventListener("click", () => {
+    input.focus();
+    if (!input.value.startsWith("/")) {
+      input.value = "/" + input.value;
+    }
+    input.setSelectionRange(1, 1);
+    input.dispatchEvent(new Event("input"));
+  });
   document.getElementById("attach").addEventListener("click", () => vscode.postMessage({ type: "attach" }));
   sendMore.addEventListener("click", () => {
     window.crumbMenu(
@@ -399,6 +432,13 @@
   window.addEventListener("message", (event) => {
     const message = event.data;
     switch (message.type) {
+      case "welcome":
+        firstTime = message.firstTime;
+        if (log.querySelector(".welcome")) {
+          log.replaceChildren();
+          welcome();
+        }
+        break;
       case "user":
         addUser(message.text, message.attachments);
         break;

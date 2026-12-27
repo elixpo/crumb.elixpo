@@ -11,6 +11,15 @@
   const form = document.getElementById("composer");
   const input = document.getElementById("input");
   const MAX_SHOWN = 50;
+  const ICONS = {
+    new: "plus", clear: "plus", resume: "restore", compact: "archive", context: "context", status: "help",
+    model: "model", effort: "effort", mode: "agent", plan: "book", permissions: "shield", tools: "tools",
+    agents: "agent", tasks: "check", memory: "book", mcp: "plug", screenshot: "paperclip", customize: "tools",
+    skills: "spark", hooks: "hook", plugins: "box", rewind: "restore", undo: "restore", copy: "paperclip",
+    export: "book", terminal: "terminal", doctor: "terminal", cost: "terminal", logout: "terminal", help: "help",
+    explain: "help", fix: "tools", tests: "check", docs: "book", review: "search", "security-review": "shield",
+    commit: "check", init: "spark",
+  };
 
   /** The commands of the current session. */
   let commands = [];
@@ -96,7 +105,7 @@
         const name = document.createElement("span");
         name.className = "slash-name";
         name.textContent = "/" + command.name;
-        item.appendChild(name);
+        item.append(window.crumbIcon(Object.hasOwn(ICONS, command.name) ? ICONS[command.name] : "code"), name);
         if (command.description) {
           const description = document.createElement("span");
           description.className = "slash-description";

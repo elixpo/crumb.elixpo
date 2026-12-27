@@ -28,6 +28,7 @@ import { linkTarget, openLink } from "./links";
 import { PickerView, SessionPickers } from "./pickers";
 import { CommandLists, PlanEntry, SlashCommand, planEntries, slashCommands } from "./plan";
 import { announceTurnEnd, openSession, pickSession } from "./sessions";
+import { canEditHistory, HistoryFolder, loadHistory, workspacePaths } from "./history";
 
 /** Messages the extension posts to the webview. */
 type ToWebview =
@@ -49,6 +50,9 @@ type ToWebview =
   | { type: "running"; items: RunningCard[] }
   | { type: "memory"; proposals: unknown[]; entries: unknown[] }
   | { type: "openPanel"; name: "running" | "memory" }
+  | { type: "history"; folders: HistoryFolder[]; canEdit: boolean }
+  | { type: "openHistory" }
+  | { type: "welcome"; firstTime: boolean }
   | { type: "turnEnd"; stopReason: string }
   | { type: "notice"; level: "info" | "error"; text: string }
   | { type: "busy"; busy: boolean }
@@ -81,7 +85,19 @@ type FromWebview =
   | { type: "auth"; action: "browser" | "terminal" | "skip" | "check" | "install" | "path" }
   | { type: "panel"; name: "running" | "memory" }
   | { type: "stopItem"; id: string }
-  | { type: "memory"; action: "accept" | "reject" | "forget"; id: string };
+  | { type: "memory"; action: "accept" | "reject" | "forget"; id: string }
+  | { type: "history"; action: HistoryAction; folder?: string; id?: string; title?: string };
+
+type HistoryAction = "list" | "open" | "rename" | "archive" | "restore";
+
+/** One configuration value shown on the customizations page. */
+export interface ConfigRow {
+  group: string;
+  name: string;
+  value: string;
+  /** A session setting that can be changed from the page. */
+  setting?: string;
+}
 
 /** One running item, as the webview draws it. */
 interface RunningCard {
@@ -95,6 +111,7 @@ interface RunningCard {
 }
 
 const SKIP_SIGN_IN = "crumb.skipSignIn";
+const WELCOMED = "crumb.welcomed";
 const MAX_IMAGE_BASE64 = 14_000_000;
 const IN_EDITOR = "<p>The chat is open in an editor tab. Close that tab to bring it back.</p>";
 
@@ -193,6 +210,84 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   ) {
     this.folders = new FolderChoice(context.workspaceState);
     this.attachments.onDidChange(() => this.post({ type: "context", items: this.attachments.chips() }));
+    context.subscriptions.push(
+      vscode.workspace.onDidChangeWorkspaceFolders(() => {
+        if (this.connection && !this.connection.isClosed) {
+          void this.sendHistory();
+        }
+      }),
+    );
+  }
+
+  openHistory(): void {
+    void this.show().then(() => this.post({ type: "openHistory" }));
+  }
+
+  private async sendHistory(): Promise<void> {
+    try {
+      const agent = await this.agent();
+      const folders = await loadHistory(agent, this.agentMeta, this.sessionId);
+      this.post({ type: "history", folders, canEdit: canEditHistory(this.agentMeta) });
+    } catch (error) {
+      this.notice(withHint(describe(error)), "error");
+    }
+  }
+
+  private async history(message: Extract<FromWebview, { type: "history" }>): Promise<void> {
+    const { action, folder, id, title } = message;
+    if (action === "list") {
+      await this.sendHistory();
+      return;
+    }
+    // The webview may only name a folder that is open in this window.
+    if (!id || !workspacePaths().some((candidate) => candidate.path === folder) || !folder) {
+      return;
+    }
+    if (action === "open") {
+      await this.openSessionById(id, folder);
+      return;
+    }
+    try {
+      const agent = await this.agent();
+      if (action === "rename") {
+        const name = await vscode.window.showInputBox({ title: "Rename session", value: title });
+        if (!name?.trim()) {
+          return;
+        }
+        await agent.extension("_crumb/session/rename", { cwd: folder, sessionId: id, title: name.trim() });
+      } else {
+        const archived = action === "archive";
+        await agent.extension("_crumb/session/archive", { cwd: folder, sessionId: id, archived });
+      }
+    } catch (error) {
+      this.notice(describe(error), "error");
+    }
+    await this.sendHistory();
+  }
+
+  /** What the customizations page shows about this setup. */
+  configuration(): ConfigRow[] {
+    const session = this.pickers.view().map((view) => ({
+      group: "Current session",
+      name: view.name,
+      value: view.choices.find((choice) => choice.value === view.value)?.name ?? view.value,
+      setting: view.id,
+    }));
+    const usage = this.usage
+      ? `${this.usage.used.toLocaleString()} of ${this.usage.size.toLocaleString()} tokens`
+      : "Not measured yet";
+    const settings = vscode.workspace.getConfiguration("crumb");
+    return [
+      ...session,
+      { group: "Current session", name: "Context used", value: usage },
+      { group: "Extension", name: "Crumb executable", value: crumbCommand() },
+      { group: "Extension", name: "Open on startup", value: settings.get<boolean>("openOnStartup") ? "On" : "Off" },
+      { group: "Extension", name: "Workspace folder", value: this.root },
+    ];
+  }
+
+  changeSetting(id: string): Promise<void> {
+    return this.choose(id, "");
   }
 
   /** Shows the view and puts the cursor in the message box. */
@@ -443,7 +538,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     const commands: Record<string, () => unknown> = {
       new: () => this.newSession(),
       clear: () => this.newSession(),
-      resume: () => this.resumeSession(),
+      resume: () => this.openHistory(),
       compact: () => this.compact(args),
       context: () => this.showContext(),
       status: () => this.showStatus(),
@@ -1055,6 +1150,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     switch (message.type) {
       case "ready":
         this.ready = true;
+        void this.webview?.postMessage({ type: "welcome", firstTime: !this.context.globalState.get(WELCOMED) });
+        void this.context.globalState.update(WELCOMED, true);
         for (const past of [...this.transcript, ...this.queued.splice(0).filter((late) => !this.transcript.includes(late))]) {
           void this.webview?.postMessage(past);
         }
@@ -1074,6 +1171,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         break;
       case "prompt":
         void this.prompt(message.text);
+        break;
+      case "history":
+        void this.history(message);
         break;
       case "followUp":
         void this.followUp(message.text, message.how);
@@ -1390,10 +1490,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   private html(webview: vscode.Webview, media: vscode.Uri): string {
     const nonce = makeNonce();
     const uri = (file: string) => webview.asWebviewUri(vscode.Uri.joinPath(media, file)).toString();
-    const styles = ["chat.css", "approvals.css", "plan.css", "ui.css"]
+    const styles = ["chat.css", "approvals.css", "plan.css", "ui.css", "theme.css"]
       .map((file) => `<link rel="stylesheet" href="${uri(file)}">`)
       .join("\n");
-    const scripts = ["links.js", "markdown.js", "highlight.js", "pickers.js", "chat.js", "approvals.js", "plan.js", "commands.js", "panels.js"]
+    const scripts = ["icons.js", "links.js", "markdown.js", "highlight.js", "pickers.js", "chat.js", "approvals.js", "plan.js", "commands.js", "panels.js", "history.js"]
       .map((file) => `<script nonce="${nonce}" src="${uri(file)}"></script>`)
       .join("\n");
     const csp = [
@@ -1416,9 +1516,10 @@ ${styles}
 <body data-panda="${uri("icon.png")}">
 <main id="log" aria-live="polite"></main>
 <form id="composer">
-<textarea id="input" rows="2" placeholder="Ask Crumb… (@ files, / commands)" aria-label="Message"></textarea>
+<textarea id="input" rows="3" placeholder="Ask Crumb anything, @ for files, / for commands" aria-label="Message"></textarea>
 <div class="actions">
 <button type="button" class="icon" id="attach" title="Add context" aria-label="Add context">${icon('<path d="M8 3v10M3 8h10"/>')}</button>
+<button type="button" class="icon" id="slash" title="Commands" aria-label="Commands">${icon('<path d="M10.5 3 5.500 13"/>')}</button>
 <div id="pickers" hidden></div>
 <span class="spacer"></span>
 <span id="usage" hidden><svg viewBox="0 0 36 36" aria-hidden="true"><circle cx="18" cy="18" r="15.9"/><circle class="ring-fill" cx="18" cy="18" r="15.9" pathLength="100"/></svg><span></span></span>

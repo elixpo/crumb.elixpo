@@ -215,6 +215,7 @@ const MODEL_SETTING: &str = "model";
 const EFFORT_SETTING: &str = "effort";
 const CONTEXT_SETTING: &str = "context";
 const TOOLS_SETTING: &str = "tools";
+const SANDBOX_SETTING: &str = "sandbox";
 
 /// Adds a message to the running turn.
 const STEER_METHOD: &str = "_crumb/steer";
@@ -226,6 +227,8 @@ pub(crate) struct SettingChoice {
     pub id: String,
     pub name: String,
     pub description: Option<String>,
+    /// Extra display data, sent as the choice's `_meta`.
+    pub meta: Option<Value>,
 }
 
 /// A session setting the editor can change, sent as an ACP `select` config
@@ -260,6 +263,21 @@ pub(crate) trait AcpBackend {
     /// Changes one setting to one of the choices it offers. The server checks
     /// that the value was offered before calling this.
     fn set_session_setting(&mut self, session: &str, setting: &str, value: &str) -> Result<()>;
+    /// What fills the context, and what the session has used.
+    fn context_report(&self, _session: &str) -> Result<Value> {
+        bail!("this agent cannot describe its context")
+    }
+    /// The tools a session can be offered, as `[{name, description, enabled}]`.
+    fn session_tools(&self, _session: &str) -> Result<Value> {
+        bail!("this agent cannot list its tools")
+    }
+    fn set_disabled_tools(
+        &mut self,
+        _session: &str,
+        _names: std::collections::BTreeSet<String>,
+    ) -> Result<()> {
+        bail!("this agent cannot switch tools off")
+    }
     fn start_turn(&mut self, session: &str, prompt: String) -> Result<Self::Turn>;
     /// Whether a prompt may carry images and audio.
     fn prompt_inputs(&self) -> (bool, bool) {
@@ -274,6 +292,10 @@ pub(crate) trait AcpBackend {
     /// done.
     fn compact(&mut self, _session: &str, _focus: Option<&str>) -> Result<String> {
         bail!("this agent cannot compact a conversation")
+    }
+    /// Drops the turns from the first of these sent messages on.
+    fn drop_messages(&mut self, _session: &str, _sent: &[String]) -> Result<()> {
+        bail!("this agent cannot edit a sent message")
     }
     /// Context used and available, in estimated tokens, between turns.
     fn context_usage(&self, _session: &str) -> Option<(u64, u64)> {
@@ -359,6 +381,10 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
         result["agentCapabilities"]["_meta"][STEER_CAPABILITY] = Value::Bool(true);
         result["agentCapabilities"]["_meta"][extras::COMPACT_CAPABILITY] = Value::Bool(true);
         result["agentCapabilities"]["_meta"][extras::MCP_CAPABILITY] = Value::Bool(true);
+        result["agentCapabilities"]["_meta"][extras::SESSIONS_CAPABILITY] = Value::Bool(true);
+        result["agentCapabilities"]["_meta"][extras::CONTEXT_CAPABILITY] = Value::Bool(true);
+        result["agentCapabilities"]["_meta"][extras::TOOLS_CAPABILITY] = Value::Bool(true);
+        result["agentCapabilities"]["_meta"][extras::EDIT_CAPABILITY] = Value::Bool(true);
         self.can_ask = extras::can_ask(params);
         result
     }
@@ -452,17 +478,15 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
             extension if extension.starts_with(memory::METHOD_PREFIX) => {
                 self.memory_request(extension, params)
             }
-            extension if extension == extras::COMPACT_METHOD => {
-                self.extras_request(extension, params)
-            }
-            extension if extension.starts_with(extras::MCP_PREFIX) => {
-                self.extras_request(extension, params)
-            }
+            extension if extras::handles(extension) => self.extras_request(extension, params),
             other => Err((METHOD_NOT_FOUND, format!("method not found: {other}"))),
         }
     }
 
     fn extras_request(&mut self, method: &str, params: &Value) -> Result<Value, (i64, String)> {
+        if method.starts_with(extras::SESSIONS_PREFIX) {
+            return extras::session_request(method, params);
+        }
         let session = session_param(params)?;
         if method == extras::COMPACT_METHOD {
             let focus = params
@@ -475,6 +499,33 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
                 .compact(&session, focus)
                 .map_err(|error| internal(&error))?;
             return Ok(json!({"message": message}));
+        }
+        if method == extras::EDIT_METHOD {
+            let sent = extras::sent_messages(params)?;
+            self.backend
+                .drop_messages(&session, &sent)
+                .map_err(|error| internal(&error))?;
+            return Ok(json!({}));
+        }
+        if method == extras::CONTEXT_METHOD {
+            return self
+                .backend
+                .context_report(&session)
+                .map_err(|error| internal(&error));
+        }
+        if method == extras::TOOLS_LIST_METHOD {
+            let tools = self
+                .backend
+                .session_tools(&session)
+                .map_err(|error| internal(&error))?;
+            return Ok(json!({"tools": tools}));
+        }
+        if method == extras::TOOLS_SET_METHOD {
+            let names = extras::disabled_names(params)?;
+            self.backend
+                .set_disabled_tools(&session, names)
+                .map_err(|error| internal(&error))?;
+            return Ok(json!({}));
         }
         let cwd = self
             .backend
@@ -963,6 +1014,9 @@ fn choice_json(choice: &SettingChoice, id_key: &str) -> Value {
     if let Some(description) = &choice.description {
         entry.insert("description".to_owned(), Value::from(description.as_str()));
     }
+    if let Some(meta) = &choice.meta {
+        entry.insert("_meta".to_owned(), meta.clone());
+    }
     Value::Object(entry)
 }
 
@@ -1433,6 +1487,12 @@ impl ToolCalls {
             HarnessActivity::Notice { text } => {
                 vec![chunk("agent_message_chunk", &format!("{text}\n\n"))]
             }
+            HarnessActivity::ResponseRevised => {
+                // The break separates the drafts in clients that ignore `_meta`.
+                let mut update = chunk("agent_message_chunk", "\n\n");
+                update["_meta"] = json!({"crumb": {"revised": true}});
+                vec![update]
+            }
             HarnessActivity::ResponseCorrected { text } => {
                 vec![chunk(
                     "agent_message_chunk",
@@ -1477,17 +1537,29 @@ impl ToolCalls {
                     })]
                 })
                 .unwrap_or_default(),
-            HarnessActivity::ToolFinished { name, success, .. } => Self::take(&mut self.open, name)
+            HarnessActivity::ToolFinished {
+                name,
+                success,
+                detail,
+                ..
+            } => Self::take(&mut self.open, name)
                 .map(|id| {
                     if self.finished.len() == FINISHED_CALLS {
                         self.finished.pop_front();
                     }
                     self.finished.push_back((name.clone(), id.clone()));
-                    vec![json!({
+                    let mut update = json!({
                         "sessionUpdate": "tool_call_update",
                         "toolCallId": id,
                         "status": if *success { "completed" } else { "failed" },
-                    })]
+                    });
+                    if name == "read_file"
+                        && *success
+                        && let Some(detail) = detail
+                    {
+                        update["_meta"] = json!({"crumb": {"detail": detail}});
+                    }
+                    vec![update]
                 })
                 .unwrap_or_default(),
             _ => Vec::new(),
@@ -1569,6 +1641,10 @@ struct Session {
     context: Option<u64>,
     /// The tools the editor's user left on for this session; never saved.
     tools: ToolSet,
+    /// Tools the editor's user switched off by name; never saved.
+    disabled_tools: std::collections::BTreeSet<String>,
+    /// The editor's user turned command confinement on or off; never saved.
+    sandbox: Option<bool>,
     /// The runtime's helpers and commands, readable while a turn has it.
     map: crate::agent_runtime::AgentMapSource,
 }
@@ -1638,6 +1714,8 @@ impl AcpBackend for RuntimeBackend {
                 ask_every_time: false,
                 context: None,
                 tools: ToolSet::default(),
+                disabled_tools: std::collections::BTreeSet::new(),
+                sandbox: None,
             },
         );
         Ok(session)
@@ -1668,6 +1746,8 @@ impl AcpBackend for RuntimeBackend {
                 ask_every_time: false,
                 context: None,
                 tools: ToolSet::default(),
+                disabled_tools: std::collections::BTreeSet::new(),
+                sandbox: None,
             },
         );
         Ok(())
@@ -1727,6 +1807,44 @@ impl AcpBackend for RuntimeBackend {
         self.sessions.get(session).map(|open| open.cwd.clone())
     }
 
+    fn session_tools(&self, session: &str) -> Result<Value> {
+        let open = self
+            .sessions
+            .get(session)
+            .ok_or_else(|| anyhow!("unknown session `{session}`"))?;
+        let runtime = open
+            .runtime
+            .as_ref()
+            .ok_or_else(|| anyhow!("wait for the current turn to finish"))?;
+        let mut config = crate::read_agent_config(&open.cwd)?;
+        if let Some(models) = runtime.session_models(&open.cwd) {
+            let _ = models.apply(&mut config);
+        }
+        if !matches!(config.harness, Some(crumb_agent::HarnessConfig::Native)) {
+            bail!("choosing tools needs the native harness");
+        }
+        Ok(runtime
+            .offered_tools(&open.cwd, &config)?
+            .into_iter()
+            .map(|(name, description)| {
+                let enabled = !open.disabled_tools.contains(&name);
+                json!({"name": name, "description": description, "enabled": enabled})
+            })
+            .collect())
+    }
+
+    fn set_disabled_tools(
+        &mut self,
+        session: &str,
+        names: std::collections::BTreeSet<String>,
+    ) -> Result<()> {
+        self.sessions
+            .get_mut(session)
+            .ok_or_else(|| anyhow!("unknown session `{session}`"))?
+            .disabled_tools = names;
+        Ok(())
+    }
+
     fn session_settings(&self, session: &str) -> Result<Vec<SessionSetting>> {
         let open = self
             .sessions
@@ -1749,9 +1867,13 @@ impl AcpBackend for RuntimeBackend {
             // A level fixed by the launcher or a limited session is not offered.
             if self.approvals.is_none() && !open.ask_every_time {
                 let current = open.approvals.unwrap_or(config.permissions.mode);
+                config.permissions.sandbox = open.sandbox.unwrap_or(config.permissions.sandbox);
                 config.permissions.mode = ApprovalMode::SensitiveOnly;
                 let unconfined = crate::unconfined_auto_warning(&config).is_some();
                 settings.push(approvals_setting(current, unconfined));
+                if crumb_tools::sandbox_available() {
+                    settings.push(sandbox_setting(config.permissions.sandbox));
+                }
             }
             if matches!(config.harness, Some(crumb_agent::HarnessConfig::Native)) {
                 settings.push(tools_setting(open.tools));
@@ -1792,6 +1914,9 @@ impl AcpBackend for RuntimeBackend {
             CONTEXT_SETTING => {
                 open.context = value.parse().ok();
             }
+            SANDBOX_SETTING => {
+                open.sandbox = Some(value == "on");
+            }
             TOOLS_SETTING => {
                 open.tools =
                     ToolSet::parse(value).ok_or_else(|| anyhow!("unknown tool set `{value}`"))?;
@@ -1822,6 +1947,9 @@ impl AcpBackend for RuntimeBackend {
         if let Ok(mut config) = crate::read_agent_config(&open.cwd) {
             if let Some(mode) = approvals.or(open.approvals) {
                 config.permissions.mode = mode;
+            }
+            if let Some(sandbox) = open.sandbox.filter(|_| approvals.is_none()) {
+                config.permissions.sandbox = sandbox;
             }
             open.config = config;
         }
@@ -1859,6 +1987,7 @@ impl AcpBackend for RuntimeBackend {
         // One turn runs at a time, so the process-wide mode is this session's.
         crate::permission_mode::set(open.mode);
         runtime.set_tool_set(open.tools);
+        runtime.set_disabled_tools(open.disabled_tools.clone());
         let mut config = open.config.clone();
         if let Some(limit) = open.context {
             config.limits.max_context_tokens = config.limits.max_context_tokens.min(limit);
@@ -1886,6 +2015,22 @@ impl AcpBackend for RuntimeBackend {
             open.runtime = Some(runtime);
         }
         turn_end(result.map(|result| result.finish_reason), cancelled)
+    }
+
+    fn drop_messages(&mut self, session: &str, sent: &[String]) -> Result<()> {
+        let open = self
+            .sessions
+            .get_mut(session)
+            .ok_or_else(|| anyhow!("unknown session `{session}`"))?;
+        let runtime = open
+            .runtime
+            .as_mut()
+            .ok_or_else(|| anyhow!("wait for the current turn to finish before editing"))?;
+        let saved = runtime.rewind_messages(&open.cwd);
+        let back = crate::rewind::turns_since(&saved, sent)
+            .ok_or_else(|| anyhow!("Crumb no longer holds that message, so it cannot be edited"))?;
+        runtime.rewind_conversation(&open.cwd, back)?;
+        Ok(())
     }
 
     fn compact(&mut self, session: &str, focus: Option<&str>) -> Result<String> {
@@ -1920,6 +2065,63 @@ impl AcpBackend for RuntimeBackend {
         let window = context_window(&config)?;
         let size = open.context.map_or(window, |limit| window.min(limit));
         Some((runtime.token_usage().0, size))
+    }
+
+    fn context_report(&self, session: &str) -> Result<Value> {
+        let (used, size) = self
+            .context_usage(session)
+            .ok_or_else(|| anyhow!("context use is not known yet"))?;
+        let open = self
+            .sessions
+            .get(session)
+            .ok_or_else(|| anyhow!("unknown session `{session}`"))?;
+        let runtime = open
+            .runtime
+            .as_ref()
+            .ok_or_else(|| anyhow!("wait for the current turn to finish"))?;
+        let mut config = crate::read_agent_config(&open.cwd)?;
+        if let Some(models) = runtime.session_models(&open.cwd) {
+            let _ = models.apply(&mut config);
+        }
+        let rows = runtime
+            .last_request()
+            .map_or_else(Vec::new, |last| crate::context_breakdown::rows(last, used));
+        let rows = rows
+            .into_iter()
+            .map(|(source, tokens)| {
+                json!({"label": source.label(), "system": source.is_system(), "tokens": tokens})
+            })
+            .collect::<Vec<_>>();
+        let (input, cached, output) = runtime.provider_token_usage();
+        let route = crate::selected_text_route(&config);
+        let model = route.map(|route| format!("{}/{}", route.provider, route.model));
+        let cost = route
+            .and_then(|route| config.providers.get(&route.provider))
+            .and_then(|provider| crate::usage_cost::split(&provider.pricing, input, cached, output))
+            .map(crate::usage_cost::CostSplit::total);
+        let last = runtime.last_request();
+        let counts = last.map(|last| {
+            let (tools, calls, references) = last.counts();
+            json!({"tools": tools, "calls": calls, "references": references})
+        });
+        let largest = last
+            .map(crate::context_breakdown::largest_items)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(label, tokens)| json!({"label": label, "tokens": tokens}))
+            .collect::<Vec<_>>();
+        Ok(json!({
+            "used": used,
+            "size": size,
+            "reserved": AgentRuntime::reserved_output_tokens(&config),
+            "rows": rows,
+            "tokens": {"input": input, "cached": cached, "output": output},
+            "cost": cost,
+            "model": model,
+            "compactions": runtime.token_usage().2,
+            "counts": counts,
+            "largest": largest,
+        }))
     }
 
     fn running(&self) -> crate::running::RunningBoard {
@@ -1960,6 +2162,7 @@ fn choice(id: &str, name: &str, description: Option<&str>) -> SettingChoice {
         id: id.to_owned(),
         name: name.to_owned(),
         description: description.map(str::to_owned),
+        meta: None,
     }
 }
 
@@ -2022,6 +2225,28 @@ fn approvals_setting(current: ApprovalMode, unconfined: bool) -> SessionSetting 
     }
 }
 
+/// Whether agent commands are confined, outside Unrestricted.
+fn sandbox_setting(on: bool) -> SessionSetting {
+    SessionSetting {
+        id: SANDBOX_SETTING,
+        name: "Sandbox",
+        category: "_sandbox",
+        current: if on { "on" } else { "off" }.to_owned(),
+        choices: vec![
+            choice(
+                "on",
+                "Sandbox on",
+                Some("Commands write only in the workspace and cannot read credential folders"),
+            ),
+            choice(
+                "off",
+                "Sandbox off",
+                Some("Commands can read and write what you can"),
+            ),
+        ],
+    }
+}
+
 /// The text model: the configured model packs, then each configured model
 /// that can call tools, as `pack:<id>` and `<provider>/<model>`. The current
 /// selection is always offered.
@@ -2031,11 +2256,15 @@ fn model_setting(config: &AgentConfig) -> Option<SessionSetting> {
         Some(pack) if config.model_packs.contains_key(pack) => format!("{PACK_PREFIX}{pack}"),
         _ => format!("{}/{}", route.provider, route.model),
     };
+    let builtin = crate::default_config();
+    let default_pack = builtin.active_model_pack.as_deref();
+    let default_route = crate::selected_text_route(&builtin);
     let mut choices: Vec<SettingChoice> = config
         .model_packs
         .iter()
-        .map(|(id, pack)| {
-            choice(
+        .map(|(id, pack)| SettingChoice {
+            meta: Some(json!({"pack": true, "default": default_pack == Some(id.as_str())})),
+            ..choice(
                 &format!("{PACK_PREFIX}{id}"),
                 &format!("{} pack", pack.label),
                 Some(crate::model_pack_summary(id)),
@@ -2047,7 +2276,19 @@ fn model_setting(config: &AgentConfig) -> Option<SessionSetting> {
             let id = format!("{provider_id}/{}", model.id);
             if model.tool_calling || id == current {
                 let name = model.display_name.as_deref().unwrap_or(&model.id);
-                choices.push(choice(&id, name, Some(provider.display_name.as_str())));
+                let default = default_pack.is_none()
+                    && default_route.is_some_and(|route| {
+                        route.provider == *provider_id && route.model == model.id
+                    });
+                choices.push(SettingChoice {
+                    meta: Some(crate::model_catalog::model_meta(
+                        config,
+                        provider_id,
+                        model,
+                        default,
+                    )),
+                    ..choice(&id, name, Some(provider.display_name.as_str()))
+                });
             }
         }
     }
@@ -2333,6 +2574,7 @@ mod tests {
                     id: (*value).to_owned(),
                     name: (*value).to_owned(),
                     description: None,
+                    meta: None,
                 })
                 .collect(),
         }

@@ -422,29 +422,10 @@ fn read_file(
             Box::new(File::open(&resolved).with_context(|| format!("failed to open `{path}`"))?)
         }
     };
-    let first_line =
-        line_number_at(&mut file, offset).with_context(|| format!("failed to read `{path}`"))?;
-    file.seek(SeekFrom::Start(offset))
-        .with_context(|| format!("failed to seek `{path}`"))?;
-    let read_limit = u64::try_from(limit)
-        .context("file read limit is too large")?
-        .saturating_add(1);
-    let mut bytes = Vec::with_capacity(limit.saturating_add(1));
-    file.take(read_limit)
-        .read_to_end(&mut bytes)
+    let (first_line, total_lines) = line_position(&mut file, offset, cancellation)
         .with_context(|| format!("failed to read `{path}`"))?;
+    let (content, truncated) = read_range(file, offset, limit, path)?;
     ensure_active(cancellation)?;
-    let truncated = bytes.len() > limit;
-    bytes.truncate(limit);
-    let content = match String::from_utf8(bytes) {
-        Ok(content) => content,
-        Err(error) if error.utf8_error().error_len().is_none() => {
-            let valid = error.utf8_error().valid_up_to();
-            String::from_utf8(error.into_bytes()[..valid].to_vec())
-                .context("valid UTF-8 prefix could not be decoded")?
-        }
-        Err(_) => bail!("file is not valid UTF-8"),
-    };
     let suffix = if truncated {
         "\n[output truncated]"
     } else {
@@ -457,11 +438,18 @@ fn read_file(
     } else {
         ""
     };
-    let head = format!(
-        "path: {path}\noffset_bytes: {offset}\nlines: {}{range}",
-        content.lines().count(),
-    );
     let body = format!("\n{numbered}{suffix}");
+    let count = content.lines().count();
+    let span = if range.is_empty() || count == 0 {
+        String::new()
+    } else {
+        let room = boundary
+            .limits
+            .max_output_bytes
+            .saturating_sub(path.len() + 100);
+        range_line(&numbered, room, first_line, total_lines)
+    };
+    let head = format!("path: {path}\noffset_bytes: {offset}{span}\nlines: {count}{range}");
     // Models read a bare count as the file's length, so say there is more.
     let next = offset.saturating_add(u64::try_from(content.len()).unwrap_or(u64::MAX));
     let more = if !truncated {
@@ -483,6 +471,36 @@ fn read_file(
         format!("{head}{more}{body}"),
         boundary.limits.max_output_bytes,
     )))
+}
+
+/// Up to `limit` bytes of text from `offset`, and whether more follows.
+fn read_range(
+    mut file: Box<dyn ReadSeek>,
+    offset: u64,
+    limit: usize,
+    path: &str,
+) -> Result<(String, bool)> {
+    file.seek(SeekFrom::Start(offset))
+        .with_context(|| format!("failed to seek `{path}`"))?;
+    let read_limit = u64::try_from(limit)
+        .context("file read limit is too large")?
+        .saturating_add(1);
+    let mut bytes = Vec::with_capacity(limit.saturating_add(1));
+    file.take(read_limit)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("failed to read `{path}`"))?;
+    let truncated = bytes.len() > limit;
+    bytes.truncate(limit);
+    let content = match String::from_utf8(bytes) {
+        Ok(content) => content,
+        Err(error) if error.utf8_error().error_len().is_none() => {
+            let valid = error.utf8_error().valid_up_to();
+            String::from_utf8(error.into_bytes()[..valid].to_vec())
+                .context("valid UTF-8 prefix could not be decoded")?
+        }
+        Err(_) => bail!("file is not valid UTF-8"),
+    };
+    Ok((content, truncated))
 }
 
 /// A notebook shown cell by cell within `limit` bytes, or `None` to read it
@@ -596,12 +614,40 @@ fn utf16_text(resolved: &Path) -> Result<Option<String>> {
     ))
 }
 
-/// The 1-based number of the line containing byte `offset`.
-fn line_number_at(file: &mut impl Read, offset: u64) -> std::io::Result<usize> {
-    let mut prefix = Vec::new();
-    Read::by_ref(file).take(offset).read_to_end(&mut prefix)?;
-    // Splitting at each newline yields one piece more than there are newlines.
-    Ok(prefix.split(|&byte| byte == b'\n').count())
+/// The `range:` header, counting only lines that fit in `room` bytes of output.
+fn range_line(numbered: &str, room: usize, first_line: usize, total_lines: usize) -> String {
+    let shown = numbered.as_bytes()[..numbered.len().min(room)]
+        .split_inclusive(|&byte| byte == b'\n')
+        .count()
+        .max(1);
+    let last_line = first_line + shown - 1;
+    format!("\nrange: {first_line}-{last_line} of {total_lines}")
+}
+
+/// The 1-based line holding byte `offset`, and the file's line count.
+fn line_position(
+    file: &mut impl Read,
+    offset: u64,
+    cancellation: &CancellationToken,
+) -> Result<(usize, usize)> {
+    let mut chunk = vec![0_u8; 64 * 1024];
+    let (mut position, mut first, mut newlines, mut last) = (0_u64, 1, 0, b'\n');
+    loop {
+        ensure_active(cancellation)?;
+        let read = file.read(&mut chunk)?;
+        if read == 0 {
+            break;
+        }
+        for &byte in &chunk[..read] {
+            if byte == b'\n' {
+                newlines += 1;
+                first += usize::from(position < offset);
+            }
+            position += 1;
+        }
+        last = chunk[read - 1];
+    }
+    Ok((first, newlines + usize::from(last != b'\n')))
 }
 
 /// Prefixes each line with its number and a tab, as `cat -n` does.
@@ -1539,6 +1585,11 @@ mod tests {
             .expect("read-only call is authorized");
         assert!(
             partial.text.contains("(this range only)"),
+            "{}",
+            partial.text
+        );
+        assert!(
+            partial.text.contains("\nrange: 2-25 of 25\n"),
             "{}",
             partial.text
         );

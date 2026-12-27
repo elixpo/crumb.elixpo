@@ -732,6 +732,8 @@ pub struct AgentRuntime {
     peer: Option<PeerRuntimeState>,
     /// Background jobs of the active session, kept across its turns.
     background: Option<(SessionId, crumb_tools::BackgroundJobs)>,
+    /// Whether `background` was started confined.
+    background_confined: bool,
     /// Interrupted request, open tasks, and jobs for the first turn after a resume.
     resume_brief: Option<String>,
     /// The session whose `session_start` hooks have run.
@@ -758,6 +760,8 @@ pub struct AgentRuntime {
     unattended: Option<UnattendedTurn>,
     /// The tools the owner left on; a set only ever takes tools away.
     tool_set: ToolSet,
+    /// Tools the owner switched off by name.
+    disabled_tools: BTreeSet<String>,
 }
 
 /// Which of a turn's tools stay available.
@@ -1299,6 +1303,7 @@ impl AgentRuntime {
             review_note_bytes: 0,
             peer: None,
             background: None,
+            background_confined: false,
             resume_brief: None,
             hooked_session: None,
             pending_brief: None,
@@ -1311,6 +1316,7 @@ impl AgentRuntime {
             research: None,
             unattended: None,
             tool_set: ToolSet::default(),
+            disabled_tools: BTreeSet::new(),
         })
     }
 
@@ -2270,6 +2276,12 @@ impl AgentRuntime {
     }
 
     /// What the last native request carried, until compaction changes it.
+    /// Tokens held back for a reply, when the configuration limits it.
+    pub(crate) fn reserved_output_tokens(config: &AgentConfig) -> Option<u32> {
+        crate::selected_text_route(config)
+            .and_then(|route| configured_max_output_tokens(config, route))
+    }
+
     pub(crate) const fn last_request(&self) -> Option<&LastRequest> {
         self.last_request.as_ref()
     }
@@ -2527,19 +2539,23 @@ impl AgentRuntime {
             .context("agent session is unavailable")?
             .id()
             .clone();
+        let max_output_bytes =
+            usize::try_from(config.limits.max_output_bytes).unwrap_or(usize::MAX);
+        let shell = crate::shell_tool_config(config, max_output_bytes);
+        let confined = shell.sandbox.is_some();
+        // Jobs keep the confinement they started with, so a change replaces them.
         if let Some((id, jobs)) = &self.background
             && *id == session_id
+            && self.background_confined == confined
         {
             jobs.set_additional_directories(crate::add_dir::effective(config));
             return Ok(jobs.clone());
         }
-        let max_output_bytes =
-            usize::try_from(config.limits.max_output_bytes).unwrap_or(usize::MAX);
         let jobs = crumb_tools::BackgroundJobs::new(
             workspace,
             crumb_tools::AgentShellConfig {
                 additional_directories: crate::add_dir::effective(config),
-                ..crate::shell_tool_config(config, max_output_bytes)
+                ..shell
             },
             session_root(workspace)
                 .join(session_id.as_str())
@@ -2551,6 +2567,7 @@ impl AgentRuntime {
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
             Some((session_id.as_str().to_owned(), jobs.clone()));
         self.background = Some((session_id, jobs.clone()));
+        self.background_confined = confined;
         Ok(jobs)
     }
 
@@ -2564,16 +2581,62 @@ impl AgentRuntime {
     }
 
     fn restrict_tools(&self, tools: &mut ToolHost) {
-        self.tool_set.apply(tools);
+        self.apply_tool_choices(tools);
         if let Some(unattended) = &self.unattended {
             *tools = (unattended.filter)(tools);
         }
+    }
+
+    /// Takes away what the owner switched off.
+    fn apply_tool_choices(&self, tools: &mut ToolHost) {
+        self.tool_set.apply(tools);
+        if !self.disabled_tools.is_empty() {
+            *tools = tools.narrowed(|descriptor, handler| {
+                (!self.disabled_tools.contains(&descriptor.name)).then(|| Arc::clone(handler))
+            });
+        }
+    }
+
+    fn tools_limited(&self) -> bool {
+        self.tool_set != ToolSet::All || !self.disabled_tools.is_empty()
     }
 
     /// Narrows later turns' tools to `tools`. Only the native harness can run
     /// a narrowed turn.
     pub(crate) fn set_tool_set(&mut self, tools: ToolSet) {
         self.tool_set = tools;
+    }
+
+    pub(crate) fn set_disabled_tools(&mut self, names: BTreeSet<String>) {
+        self.disabled_tools = names;
+    }
+
+    /// Name and description of each tool a turn in `workspace` can be offered.
+    pub(crate) fn offered_tools(
+        &self,
+        workspace: &Path,
+        config: &AgentConfig,
+    ) -> Result<Vec<(String, String)>> {
+        const LATER: [(&str, &str); 8] = [
+            ("update_tasks", "Keep the task list for the current work"),
+            ("spawn_agents", "Delegate work to parallel helper agents"),
+            ("start_background", "Start a command in the background"),
+            ("check_background", "Read background command output"),
+            ("stop_background", "Stop a background command"),
+            (
+                "send_background_input",
+                "Send input to a background command",
+            ),
+            ("recall_memory", "Read approved memory entries"),
+            ("load_skill", "Load a skill's instructions"),
+        ];
+        let mut offered: Vec<(String, String)> = self
+            .turn_tool_host(workspace, config, None)?
+            .tools()
+            .map(|tool| (tool.name.clone(), tool.description.clone()))
+            .collect();
+        offered.extend(LATER.map(|(name, about)| (name.to_owned(), about.to_owned())));
+        Ok(offered)
     }
 
     /// Whether the owner's memory, persona and skills belong in this turn.
@@ -3188,9 +3251,7 @@ impl AgentRuntime {
         {
             bail!("restricted background turns need the native harness");
         }
-        if self.tool_set != ToolSet::All
-            && !matches!(turn.config.harness, Some(HarnessConfig::Native))
-        {
+        if self.tools_limited() && !matches!(turn.config.harness, Some(HarnessConfig::Native)) {
             bail!("a limited tool set needs the native harness");
         }
         // An external agent's tools cannot be classified by name.
@@ -3361,8 +3422,8 @@ impl AgentRuntime {
         crumb_agent::register_update_tasks_tool(&mut tools, tasks.clone())?;
         let harness_limits = native_harness_limits(config)?;
         let project_instructions = crate::project_instructions::load(&workspace);
-        // Helpers copy these tools, so the session's tool set applies first.
-        self.tool_set.apply(&mut tools);
+        // Helpers copy these tools, so the session's tool choices apply first.
+        self.apply_tool_choices(&mut tools);
         register_parallel_agent_tool_with_context(
             &mut tools,
             Arc::clone(&provider),
@@ -3383,7 +3444,7 @@ impl AgentRuntime {
                 approvals: Some(Arc::clone(&approvals)),
                 registry: Some(self.team.clone()),
                 project_instructions: project_instructions.clone(),
-                write_tools_for: (self.tool_set == ToolSet::All)
+                write_tools_for: (!self.tools_limited())
                     .then(|| helper_tool_factory(config, helper_recall)),
                 custom_agents: crate::custom_agents::load(&workspace),
                 hooks: crate::hooks::tool_hooks(config, &workspace),
@@ -5460,6 +5521,8 @@ mod tests {
             research: None,
             unattended: None,
             tool_set: ToolSet::default(),
+            disabled_tools: std::collections::BTreeSet::new(),
+            background_confined: false,
         }
     }
 
@@ -5472,6 +5535,16 @@ mod tests {
         runtime.restrict_tools(&mut tools);
         assert_eq!(tools.tools().count(), 1);
         assert_eq!(super::ToolSet::parse("everything"), None);
+    }
+
+    #[test]
+    fn a_disabled_tool_is_not_offered() {
+        let mut runtime = isolated_runtime();
+        let mut tools = ToolHost::default();
+        crumb_tools::register_current_time_tool(&mut tools).expect("clock tool");
+        runtime.set_disabled_tools(["current_time".to_owned()].into());
+        runtime.restrict_tools(&mut tools);
+        assert_eq!(tools.tools().count(), 0);
     }
 
     #[test]

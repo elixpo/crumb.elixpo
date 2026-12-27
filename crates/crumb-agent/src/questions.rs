@@ -18,6 +18,7 @@ use crate::{
 
 const CANCELLATION_POLL: Duration = Duration::from_millis(10);
 const MAX_OPTIONS: usize = 12;
+const MAX_TABS: usize = 4;
 const MAX_TEXT_BYTES: usize = 2_000;
 
 /// How the user answers a question.
@@ -36,6 +37,7 @@ pub enum QuestionKind {
 pub struct QuestionOption {
     pub label: String,
     pub description: Option<String>,
+    pub recommended: bool,
 }
 
 /// A question shown to the user.
@@ -46,6 +48,19 @@ pub struct UserQuestion {
     pub options: Vec<QuestionOption>,
     /// Offer an "Other" row that takes a typed answer.
     pub allow_other: bool,
+    /// Short tab title.
+    pub header: Option<String>,
+    /// Example shown in an empty text field.
+    pub placeholder: Option<String>,
+    /// Further questions asked together, one tab each.
+    pub more: Vec<UserQuestion>,
+}
+
+impl UserQuestion {
+    /// This question followed by the ones asked with it.
+    pub fn tabs(&self) -> impl Iterator<Item = &Self> {
+        std::iter::once(self).chain(&self.more)
+    }
 }
 
 /// The user's reply.
@@ -53,6 +68,8 @@ pub struct UserQuestion {
 pub enum QuestionAnswer {
     Selected(Vec<String>),
     Text(String),
+    /// One answer per tab, in order.
+    Each(Vec<QuestionAnswer>),
     Dismissed,
 }
 
@@ -149,35 +166,77 @@ pub fn register_ask_user_tool(host: &mut ToolHost, asker: QuestionAsker) -> Resu
     host.register(
         ToolDescriptor {
             name: "ask_user".to_owned(),
-            description: "Ask the user a question and wait for the answer. Use it when a decision is genuinely the user's (a preference, a trade-off, missing information you cannot find with other tools), not to confirm routine steps; tool approvals are requested automatically. Offer 2-6 concrete options when you can; use kind \"multiple\" when several may apply and \"text\" for free-form input.".to_owned(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "question": {"type": "string", "description": "The question, phrased for the user."},
-                    "kind": {"type": "string", "enum": ["single", "multiple", "text"]},
-                    "options": {
-                        "type": "array",
-                        "maxItems": MAX_OPTIONS,
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "label": {"type": "string"},
-                                "description": {"type": "string"}
-                            },
-                            "required": ["label"],
-                            "additionalProperties": false
-                        }
-                    },
-                    "allow_other": {"type": "boolean", "description": "Offer an Other choice with a typed answer."}
-                },
-                "required": ["question", "kind"],
-                "additionalProperties": false
-            }),
+            description: "Ask the user a question and wait for the answer. Use it when a decision is genuinely the user's (a preference, a trade-off, missing information you cannot find with other tools), not to confirm routine steps; tool approvals are requested automatically. Offer 2-6 concrete options when you can, each with a short description of what choosing it means, and mark the one you advise as recommended. Use kind \"multiple\" when several may apply and \"text\" for free-form input. Put related decisions in one call (up to 4 questions, shown as tabs).".to_owned(),
+            input_schema: input_schema(),
             risk: RiskClass::ReadOnly,
             transport: ToolTransport::Native,
         },
         Arc::new(AskUser { asker }),
     )
+}
+
+fn input_schema() -> Value {
+    let question = json!({
+        "type": "object",
+        "properties": {
+            "header": {"type": "string", "description": "Tab title, one or two words."},
+            "question": {"type": "string", "description": "The question, phrased for the user."},
+            "kind": {"type": "string", "enum": ["single", "multiple", "text"]},
+            "options": {
+                "type": "array",
+                "maxItems": MAX_OPTIONS,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "label": {"type": "string"},
+                        "description": {"type": "string"},
+                        "recommended": {"type": "boolean"}
+                    },
+                    "required": ["label"],
+                    "additionalProperties": false
+                }
+            },
+            "allow_other": {"type": "boolean", "description": "Offer an Other choice with a typed answer."},
+            "placeholder": {"type": "string", "description": "Example answer shown in an empty text field."}
+        },
+        "required": ["question", "kind"],
+        "additionalProperties": false
+    });
+    json!({
+        "type": "object",
+        "properties": {
+            "questions": {"type": "array", "minItems": 1, "maxItems": MAX_TABS, "items": question}
+        },
+        "required": ["questions"],
+        "additionalProperties": false
+    })
+}
+
+fn answer_text(answer: &QuestionAnswer) -> String {
+    match answer {
+        QuestionAnswer::Selected(choices) => format!("The user chose: {}", choices.join("; ")),
+        QuestionAnswer::Text(text) => format!("The user answered: {text}"),
+        QuestionAnswer::Each(answers) => answers
+            .iter()
+            .enumerate()
+            .map(|(index, answer)| format!("{}. {}", index + 1, answer_text(answer)))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        QuestionAnswer::Dismissed => {
+            "The user dismissed the question without answering. Do not ask again; continue with your best judgment and state the assumption you made.".to_owned()
+        }
+    }
+}
+
+fn answer_json(answer: QuestionAnswer) -> Value {
+    match answer {
+        QuestionAnswer::Selected(choices) => json!({"selected": choices}),
+        QuestionAnswer::Text(text) => json!({"text": text}),
+        QuestionAnswer::Each(answers) => {
+            json!({"answers": answers.into_iter().map(answer_json).collect::<Vec<_>>()})
+        }
+        QuestionAnswer::Dismissed => json!({"dismissed": true}),
+    }
 }
 
 struct AskUser {
@@ -193,26 +252,26 @@ impl ToolHandler for AskUser {
         let Some(answer) = self.asker.ask(question, cancellation) else {
             anyhow::bail!("tool call cancelled");
         };
-        let text = match &answer {
-            QuestionAnswer::Selected(choices) => format!("The user chose: {}", choices.join("; ")),
-            QuestionAnswer::Text(text) => format!("The user answered: {text}"),
-            QuestionAnswer::Dismissed => {
-                "The user dismissed the question without answering. Do not ask again; continue with your best judgment and state the assumption you made.".to_owned()
-            }
-        };
         Ok(ToolOutput {
-            text,
-            structured: Some(match answer {
-                QuestionAnswer::Selected(choices) => json!({"selected": choices}),
-                QuestionAnswer::Text(text) => json!({"text": text}),
-                QuestionAnswer::Dismissed => json!({"dismissed": true}),
-            }),
+            text: answer_text(&answer),
+            structured: Some(answer_json(answer)),
             is_error: false,
         })
     }
 }
 
+/// Takes a `questions` list, or one question's fields at the top level.
 fn parse_question(arguments: &Value) -> Result<UserQuestion> {
+    let Some(listed) = arguments.get("questions").and_then(Value::as_array) else {
+        return parse_one(arguments);
+    };
+    let mut tabs = listed.iter().take(MAX_TABS).map(parse_one);
+    let mut first = tabs.next().context("questions must not be empty")??;
+    first.more = tabs.collect::<Result<_>>()?;
+    Ok(first)
+}
+
+fn parse_one(arguments: &Value) -> Result<UserQuestion> {
     let prompt = arguments
         .get("question")
         .and_then(Value::as_str)
@@ -240,6 +299,10 @@ fn parse_question(arguments: &Value) -> Result<UserQuestion> {
                             .get("description")
                             .and_then(Value::as_str)
                             .map(truncate),
+                        recommended: option
+                            .get("recommended")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
                     })
                 })
                 .collect::<Vec<_>>()
@@ -256,6 +319,15 @@ fn parse_question(arguments: &Value) -> Result<UserQuestion> {
             .get("allow_other")
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        header: arguments
+            .get("header")
+            .and_then(Value::as_str)
+            .map(truncate),
+        placeholder: arguments
+            .get("placeholder")
+            .and_then(Value::as_str)
+            .map(truncate),
+        more: Vec::new(),
     })
 }
 
@@ -292,6 +364,16 @@ mod tests {
         assert!(parse_question(&json!({"question": "Pick", "kind": "multiple"})).is_err());
         assert!(parse_question(&json!({"question": "Name?", "kind": "text"})).is_ok());
         assert!(parse_question(&json!({"question": " ", "kind": "text"})).is_err());
+
+        let tabbed = parse_question(&json!({"questions": [
+            {"header": "DB", "question": "Which?", "kind": "single",
+             "options": [{"label": "SQLite", "recommended": true}]},
+            {"question": "Name?", "kind": "text", "placeholder": "crumb"}
+        ]}))
+        .expect("two tabs");
+        assert!(tabbed.options[0].recommended);
+        assert_eq!(tabbed.tabs().count(), 2);
+        assert_eq!(tabbed.more[0].placeholder.as_deref(), Some("crumb"));
     }
 
     #[test]

@@ -101,6 +101,7 @@ mod add_dir;
 mod agent_runtime;
 mod agent_tool;
 mod agent_window;
+mod ask_dialog;
 mod bundled_skills;
 mod cache_command;
 mod cache_timer;
@@ -141,6 +142,7 @@ mod memory_proposals;
 mod memory_recall;
 mod memory_review;
 mod memory_serve;
+mod model_catalog;
 mod model_policy;
 mod network_permissions;
 mod next_reply;
@@ -1507,8 +1509,19 @@ impl ExecProgress {
                 self.end_line(writer)?;
                 eprintln!("  → {}", visible_tool_activity(name, detail.as_deref()));
             }
-            HarnessActivity::ToolFinished { name, success, .. } if self.targets.show_steps => {
-                eprintln!("  {} {name}", if *success { "✓" } else { "✗" });
+            HarnessActivity::ToolFinished {
+                name,
+                success,
+                detail,
+                ..
+            } if self.targets.show_steps => {
+                let mark = if *success { "✓" } else { "✗" };
+                match detail {
+                    Some(range) if name == "read_file" && *success => {
+                        eprintln!("  {mark} {name} · {range}");
+                    }
+                    _ => eprintln!("  {mark} {name}"),
+                }
             }
             HarnessActivity::ResponseRevised if self.targets.show_steps => {
                 self.end_line(writer)?;
@@ -5166,6 +5179,7 @@ fn with_defaults(mut config: AgentConfig) -> AgentConfig {
     bundled_skills::apply_defaults(&mut config);
     apply_builtin_model_packs(&mut config);
     chat_elixpo::apply_provider(&mut config);
+    model_catalog::apply_efforts(&mut config);
     config
 }
 
@@ -6089,105 +6103,14 @@ fn answer_agent_question(
     let asked = renderer.agent_activity(&format!("? {}", question.prompt));
     record_turn_line(&asked, renderer, writer, terminal)?;
     let answer = if terminal.interactive {
-        ask_question(&question, renderer, terminal.fullscreen)?
+        ask_dialog::ask(&question, renderer, terminal.fullscreen)?
     } else {
         crumb_agent::QuestionAnswer::Dismissed
     };
-    let summary = match &answer {
-        crumb_agent::QuestionAnswer::Selected(choices) => {
-            format!("You chose: {}", choices.join(", "))
-        }
-        crumb_agent::QuestionAnswer::Text(text) => format!("You answered: {text}"),
-        crumb_agent::QuestionAnswer::Dismissed => "You skipped this question".to_owned(),
-    };
-    let answered = renderer.agent_activity(&summary);
+    let answered = renderer.agent_activity(&ask_dialog::summary(&answer));
     record_turn_line(&answered, renderer, writer, terminal)?;
     pending.answer(answer);
     Ok(())
-}
-
-fn ask_question(
-    question: &crumb_agent::UserQuestion,
-    renderer: Renderer,
-    fullscreen: bool,
-) -> Result<crumb_agent::QuestionAnswer> {
-    use crumb_agent::{QuestionAnswer, QuestionKind};
-    if question.kind == QuestionKind::Text {
-        return Ok(
-            choice_dialog::run_text_prompt(renderer, &question.prompt, "", fullscreen)?
-                .map_or(QuestionAnswer::Dismissed, QuestionAnswer::Text),
-        );
-    }
-    let multiple = question.kind == QuestionKind::Multiple;
-    let mut rows = question
-        .options
-        .iter()
-        .map(|option| choice_dialog::DialogRow {
-            label: option.label.clone(),
-            detail: option.description.clone().unwrap_or_default(),
-            checked: multiple.then_some(false),
-        })
-        .collect::<Vec<_>>();
-    if question.allow_other {
-        rows.push(choice_dialog::DialogRow {
-            label: "Other…".to_owned(),
-            detail: "type your own answer".to_owned(),
-            checked: multiple.then_some(false),
-        });
-    }
-    let dialog = choice_dialog::ChoiceDialog {
-        title: &question.prompt,
-        notes: &[],
-        hint: if multiple {
-            "↑/↓ move · Space toggle · Enter confirm · Esc skip"
-        } else {
-            "↑/↓ choose · Enter select · Esc skip"
-        },
-        actions: &[],
-    };
-    let choice_dialog::DialogOutcome::Chosen(highlighted) =
-        choice_dialog::run_choice_dialog(renderer, &dialog, &mut rows, fullscreen)?
-    else {
-        return Ok(QuestionAnswer::Dismissed);
-    };
-    let other = question.allow_other.then(|| rows.len() - 1);
-    let mut picked = if multiple {
-        let ticked = rows
-            .iter()
-            .enumerate()
-            .filter(|(_, row)| row.checked == Some(true))
-            .map(|(index, _)| index)
-            .collect::<Vec<_>>();
-        if ticked.is_empty() {
-            vec![highlighted]
-        } else {
-            ticked
-        }
-    } else {
-        vec![highlighted]
-    };
-    let mut choices = Vec::new();
-    if other.is_some_and(|other| picked.contains(&other)) {
-        picked.retain(|index| Some(*index) != other);
-        if let Some(text) =
-            choice_dialog::run_text_prompt(renderer, &question.prompt, "", fullscreen)?
-        {
-            if picked.is_empty() {
-                return Ok(QuestionAnswer::Text(text));
-            }
-            choices.push(text);
-        }
-    }
-    let mut selected = picked
-        .into_iter()
-        .map(|index| rows[index].label.clone())
-        .collect::<Vec<_>>();
-    selected.extend(choices);
-    Ok(if selected.is_empty() {
-        QuestionAnswer::Dismissed
-    } else {
-        QuestionAnswer::Selected(selected)
-    })
 }
 
 /// Adds a line to the turn's output: the transcript in fullscreen (repainted,
@@ -6437,6 +6360,7 @@ fn render_observed_activity(
     } else if terminal.fullscreen
         && let HarnessActivity::ToolFinished { name, success, .. } = event
     {
+        add_read_range(render_state, event);
         render_fullscreen_finished_tool(
             (name, *success),
             activity,
@@ -8593,6 +8517,7 @@ fn render_harness_activity(
             fullscreen,
         )?,
         HarnessActivity::ToolFinished { name, success, .. } => {
+            add_read_range(state, activity);
             render_finished_tool(
                 name, *success, indicator, state, renderer, writer, fullscreen,
             )?;
@@ -8786,6 +8711,23 @@ fn render_tool_output_activity(
     Ok(())
 }
 
+/// Puts the lines a `read_file` call covered beside its path.
+fn add_read_range(state: &mut HarnessRenderState, activity: &HarnessActivity) {
+    if let HarnessActivity::ToolFinished {
+        name,
+        success: true,
+        detail: Some(range),
+        ..
+    } = activity
+        && name == "read_file"
+        && let Some((active, Some(path))) = state.active_tool.as_mut()
+        && active == name
+    {
+        path.push_str(" · ");
+        path.push_str(range);
+    }
+}
+
 fn render_finished_tool(
     name: &str,
     success: bool,
@@ -8859,6 +8801,8 @@ fn finished_tool_activity(
     let verb = match (name, success) {
         ("run_shell", true) => "Ran command",
         ("run_shell", false) => "Command failed",
+        ("read_file", true) => "Read file",
+        ("read_file", false) => "File read failed",
         ("run_shell_outside_sandbox", true) => "Ran outside the sandbox",
         ("run_shell_outside_sandbox", false) => "Command outside the sandbox failed",
         ("web_search", true) => "Searched the web",

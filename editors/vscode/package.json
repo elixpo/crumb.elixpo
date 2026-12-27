@@ -72,8 +72,8 @@
     "submenus": [
       {
         "id": "crumb.new",
-        "label": "New Chat",
-        "icon": "$(add)"
+        "label": "New Chat Options",
+        "icon": "$(chevron-down)"
       },
       {
         "id": "crumb.editor",
@@ -112,6 +112,7 @@
       ]
     },
     "commands": [
+      { "command": "crumb.history", "title": "Session History", "category": "Crumb", "icon": "$(history)" },
       { "command": "crumb.newChatEditor", "title": "New Chat Editor", "category": "Crumb" },
       { "command": "crumb.newChatWindow", "title": "New Chat Window", "category": "Crumb" },
       { "command": "crumb.newTerminalSession", "title": "New Crumb Terminal Session", "category": "Crumb" },
@@ -333,6 +334,9 @@
         { "command": "crumb.newTerminalSession", "group": "terminal@1" }
       ],
       "editor/title": [
+        { "command": "crumb.newSession", "when": "activeWebviewPanelId == crumb.chatPanel", "group": "navigation@1" },
+        { "submenu": "crumb.new", "when": "activeWebviewPanelId == crumb.chatPanel", "group": "navigation@2" },
+        { "command": "crumb.history", "when": "activeWebviewPanelId == crumb.chatPanel", "group": "navigation@3" },
         {
           "command": "crumb.acceptEdit",
           "when": "resourceScheme == crumb-review",
@@ -441,14 +445,24 @@
           "group": "folder"
         },
         {
-          "submenu": "crumb.new",
+          "command": "crumb.newSession",
           "when": "view == crumb.chat",
           "group": "navigation@1"
         },
         {
-          "command": "crumb.openCustomizations",
+          "submenu": "crumb.new",
           "when": "view == crumb.chat",
           "group": "navigation@2"
+        },
+        {
+          "command": "crumb.history",
+          "when": "view == crumb.chat",
+          "group": "navigation@3"
+        },
+        {
+          "command": "crumb.openCustomizations",
+          "when": "view == crumb.chat",
+          "group": "navigation@4"
         },
         { "command": "crumb.undoLastEdit", "when": "view == crumb.chat", "group": "1_edit@1" },
         { "command": "crumb.redoLastEdit", "when": "view == crumb.chat", "group": "1_edit@2" },

@@ -17,6 +17,7 @@
   /** Crumb's mode names, shown as agent, edit and plan. */
   const MODE_NAMES = { Default: "Agent", "Accept edits": "Edit", Plan: "Plan" };
   const composer = document.getElementById("composer");
+  const ICONS = { mode: "agent", model: "model", effort: "effort", context: "context", permissions: "shield", tools: "tools" };
   let openMenu = null;
 
   function closeMenu() {
@@ -86,10 +87,12 @@
       : view.choices;
     const selected = choices.find((choice) => choice.value === view.value);
     const wrapper = node("span", "drop");
-    const button = node("button", "", selected ? selected.name : view.name);
+    const label = selected ? selected.name : view.name;
+    const button = node("button", "");
     button.type = "button";
-    button.title = view.name;
-    button.setAttribute("aria-label", `${view.name}: ${button.textContent}`);
+    button.title = `${view.name}: ${label}`;
+    button.setAttribute("aria-label", button.title);
+    button.append(window.crumbIcon(ICONS[view.id]), node("span", "", label), window.crumbIcon("chevron"));
     button.setAttribute("aria-haspopup", "menu");
     button.addEventListener("click", () => {
       showMenu(view.id, view.name, choices, view.value, (value) => post({ type: "pick", id: view.id, value }));
