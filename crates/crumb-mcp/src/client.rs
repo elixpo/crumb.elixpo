@@ -66,12 +66,122 @@ pub fn register_stdio_servers(
     diagnostics
 }
 
-fn register_server(
-    host: &mut ToolHost,
+/// The most resources listed from one server.
+const MAX_RESOURCES: usize = 200;
+
+/// A resource a local MCP server offers. Its text comes from the server and
+/// is untrusted.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct McpResource {
+    pub server_id: String,
+    pub uri: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub mime_type: Option<String>,
+}
+
+/// Lists the resources of the enabled local MCP servers. A server without
+/// resources, or one that fails, is reported as a diagnostic.
+#[must_use]
+pub fn list_stdio_resources(
+    servers: &[McpServer],
+    workspace: &std::path::Path,
+    limits: StdioMcpLimits,
+) -> (Vec<McpResource>, Vec<McpDiagnostic>) {
+    let mut resources = Vec::new();
+    let mut diagnostics = Vec::new();
+    for server in servers
+        .iter()
+        .filter(|server| server.enabled && server.transport == McpTransport::Stdio)
+    {
+        match server_resources(server, workspace, limits) {
+            Ok(found) => resources.extend(found),
+            Err(error) => diagnostics.push(McpDiagnostic {
+                server_id: server.id.clone(),
+                message: redacted_error(&error),
+            }),
+        }
+    }
+    (resources, diagnostics)
+}
+
+fn server_resources(
     server: &McpServer,
     workspace: &std::path::Path,
     limits: StdioMcpLimits,
-) -> Result<()> {
+) -> Result<Vec<McpResource>> {
+    check_server(server)?;
+    let client = StdioMcpClient::start(server, workspace, limits)?;
+    let result = client.request_with_timeout(
+        "resources/list",
+        &json!({}),
+        limits.startup_timeout,
+        &CancellationToken::default(),
+    )?;
+    let listed = result
+        .get("resources")
+        .and_then(Value::as_array)
+        .context("external MCP resource list is malformed")?;
+    let text = |resource: &Value, key: &str| {
+        resource
+            .get(key)
+            .and_then(Value::as_str)
+            .map(|value| value.chars().take(500).collect::<String>())
+    };
+    Ok(listed
+        .iter()
+        .take(MAX_RESOURCES)
+        .filter_map(|resource| {
+            let uri = resource.get("uri")?.as_str()?.to_owned();
+            Some(McpResource {
+                server_id: server.id.clone(),
+                name: text(resource, "name").unwrap_or_else(|| uri.clone()),
+                description: text(resource, "description"),
+                mime_type: text(resource, "mimeType"),
+                uri,
+            })
+        })
+        .collect())
+}
+
+/// Reads one resource's text. Binary contents are left out.
+///
+/// # Errors
+///
+/// Returns an error when the server cannot be started or has no text for
+/// `uri`.
+pub fn read_stdio_resource(
+    server: &McpServer,
+    workspace: &std::path::Path,
+    uri: &str,
+    limits: StdioMcpLimits,
+) -> Result<String> {
+    if !server.enabled || server.transport != McpTransport::Stdio {
+        bail!("that MCP server is not an enabled local server");
+    }
+    check_server(server)?;
+    let client = StdioMcpClient::start(server, workspace, limits)?;
+    let result = client.request_with_timeout(
+        "resources/read",
+        &json!({"uri": uri}),
+        limits.request_timeout,
+        &CancellationToken::default(),
+    )?;
+    let text = result
+        .get("contents")
+        .and_then(Value::as_array)
+        .context("external MCP resource is malformed")?
+        .iter()
+        .filter_map(|content| content.get("text").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if text.is_empty() {
+        bail!("the resource holds no text");
+    }
+    Ok(text)
+}
+
+fn check_server(server: &McpServer) -> Result<()> {
     validate_component(&server.id, "server ID")?;
     if server.arguments.as_slice() == ["mcp", "serve"]
         && std::env::current_exe()
@@ -81,6 +191,16 @@ fn register_server(
     {
         bail!("external MCP recursive launch is invalid");
     }
+    Ok(())
+}
+
+fn register_server(
+    host: &mut ToolHost,
+    server: &McpServer,
+    workspace: &std::path::Path,
+    limits: StdioMcpLimits,
+) -> Result<()> {
+    check_server(server)?;
     let client = Arc::new(StdioMcpClient::start(server, workspace, limits)?);
     let tools = client.discover()?;
     let mut names = BTreeSet::new();

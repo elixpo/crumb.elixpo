@@ -61,7 +61,7 @@ pub use rewind::{
     BeforeState, FileCheckpoint, FilePreview, PreviewAction, REWIND_MAX_FILE_BYTES, RestoreReport,
     RewindPreview, TurnCheckpoints, TurnManifest, checkpoint_id, detach_conversation,
     files_to_restore, first_affected_turn, list_turns, parse_checkpoint_id, preview_rewind,
-    restore_code, rewind_to,
+    redo_rewind, restore_code, rewind_to,
 };
 pub use sandbox::{
     NetworkAccess, NetworkEnforcement, ReadGrants, Restriction, SANDBOX_EXEC_ARG, SEATBELT_EXEC,

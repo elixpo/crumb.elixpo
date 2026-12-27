@@ -756,6 +756,47 @@ pub struct AgentRuntime {
     /// context. Such a runtime keeps its own interrupt slot, so Ctrl-C in the
     /// terminal never cancels it.
     unattended: Option<UnattendedTurn>,
+    /// The tools the owner left on; a set only ever takes tools away.
+    tool_set: ToolSet,
+}
+
+/// Which of a turn's tools stay available.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum ToolSet {
+    #[default]
+    All,
+    /// No commands or other programs, MCP tools included.
+    NoShell,
+    ReadOnly,
+}
+
+impl ToolSet {
+    pub(crate) fn id(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::NoShell => "no-shell",
+            Self::ReadOnly => "read-only",
+        }
+    }
+
+    pub(crate) fn parse(id: &str) -> Option<Self> {
+        [Self::All, Self::NoShell, Self::ReadOnly]
+            .into_iter()
+            .find(|set| set.id() == id)
+    }
+
+    fn apply(self, tools: &mut ToolHost) {
+        match self {
+            Self::All => {}
+            Self::NoShell => {
+                *tools = tools.narrowed(|descriptor, handler| {
+                    (descriptor.risk != crumb_agent::RiskClass::ProcessExecution)
+                        .then(|| Arc::clone(handler))
+                });
+            }
+            Self::ReadOnly => *tools = tools.read_only(),
+        }
+    }
 }
 
 /// Narrows a turn's final tool set after every registration.
@@ -1269,6 +1310,7 @@ impl AgentRuntime {
             memory: crate::memory_proposals::SessionMemory::default(),
             research: None,
             unattended: None,
+            tool_set: ToolSet::default(),
         })
     }
 
@@ -2522,9 +2564,16 @@ impl AgentRuntime {
     }
 
     fn restrict_tools(&self, tools: &mut ToolHost) {
+        self.tool_set.apply(tools);
         if let Some(unattended) = &self.unattended {
             *tools = (unattended.filter)(tools);
         }
+    }
+
+    /// Narrows later turns' tools to `tools`. Only the native harness can run
+    /// a narrowed turn.
+    pub(crate) fn set_tool_set(&mut self, tools: ToolSet) {
+        self.tool_set = tools;
     }
 
     /// Whether the owner's memory, persona and skills belong in this turn.
@@ -3139,6 +3188,11 @@ impl AgentRuntime {
         {
             bail!("restricted background turns need the native harness");
         }
+        if self.tool_set != ToolSet::All
+            && !matches!(turn.config.harness, Some(HarnessConfig::Native))
+        {
+            bail!("a limited tool set needs the native harness");
+        }
         // An external agent's tools cannot be classified by name.
         if !matches!(turn.config.harness, Some(HarnessConfig::Native)) {
             self.memory.mark_tainted();
@@ -3307,6 +3361,8 @@ impl AgentRuntime {
         crumb_agent::register_update_tasks_tool(&mut tools, tasks.clone())?;
         let harness_limits = native_harness_limits(config)?;
         let project_instructions = crate::project_instructions::load(&workspace);
+        // Helpers copy these tools, so the session's tool set applies first.
+        self.tool_set.apply(&mut tools);
         register_parallel_agent_tool_with_context(
             &mut tools,
             Arc::clone(&provider),
@@ -3327,7 +3383,8 @@ impl AgentRuntime {
                 approvals: Some(Arc::clone(&approvals)),
                 registry: Some(self.team.clone()),
                 project_instructions: project_instructions.clone(),
-                write_tools_for: Some(helper_tool_factory(config, helper_recall)),
+                write_tools_for: (self.tool_set == ToolSet::All)
+                    .then(|| helper_tool_factory(config, helper_recall)),
                 custom_agents: crate::custom_agents::load(&workspace),
                 hooks: crate::hooks::tool_hooks(config, &workspace),
                 record_usage: Some(usage_recorder(
@@ -5402,7 +5459,19 @@ mod tests {
             memory: crate::memory_proposals::SessionMemory::default(),
             research: None,
             unattended: None,
+            tool_set: ToolSet::default(),
         }
+    }
+
+    #[test]
+    fn a_tool_set_only_takes_tools_away() {
+        let mut runtime = isolated_runtime();
+        let mut tools = ToolHost::default();
+        crumb_tools::register_current_time_tool(&mut tools).expect("clock tool");
+        runtime.set_tool_set(super::ToolSet::ReadOnly);
+        runtime.restrict_tools(&mut tools);
+        assert_eq!(tools.tools().count(), 1);
+        assert_eq!(super::ToolSet::parse("everything"), None);
     }
 
     #[test]

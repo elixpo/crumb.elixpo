@@ -34,13 +34,15 @@ pub(crate) const CAPABILITY: &str = "com.elixpo.crumb/rewind";
 pub(crate) const CHECKPOINTS: &str = "_crumb/checkpoints";
 pub(crate) const PREVIEW: &str = "_crumb/rewind/preview";
 pub(crate) const REWIND: &str = "_crumb/rewind";
+/// `{sessionId}`: undoes the newest rewind.
+pub(crate) const REDO: &str = "_crumb/rewind/redo";
 /// The error code of a rewind refused because files changed after Crumb
 /// edited them (JSON-RPC's range for server errors).
 pub(crate) const CONFLICT: i64 = -32010;
 
 /// Whether `method` is one of these extension methods.
 pub(crate) fn handles(method: &str) -> bool {
-    matches!(method, CHECKPOINTS | PREVIEW | REWIND)
+    matches!(method, CHECKPOINTS | PREVIEW | REWIND | REDO)
 }
 
 /// Adds the capability to an `initialize` result.
@@ -66,6 +68,7 @@ pub(crate) fn request(
     let answer = match method {
         CHECKPOINTS => api::list(&cwd, &session),
         PREVIEW => api::preview(&cwd, &session, &string_param(params, "checkpointId")?),
+        REDO => api::redo(&cwd, &session),
         _ => {
             let checkpoint = string_param(params, "checkpointId")?;
             let force = match params.get("force") {

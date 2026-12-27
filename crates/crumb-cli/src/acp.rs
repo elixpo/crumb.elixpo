@@ -18,6 +18,7 @@
 
 pub(crate) mod diff;
 pub(crate) mod discord;
+mod extras;
 pub(crate) mod memory;
 pub(crate) mod running;
 
@@ -30,14 +31,14 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
 use crumb_agent::{
-    AgentConfig, ApprovalMode, ApprovalRequest, Modality, PendingApproval, PermissionMode,
-    QuestionAnswer, RiskClass,
+    AgentConfig, ApprovalMode, ApprovalRequest, Modality, PendingApproval, PendingQuestion,
+    PermissionMode, QuestionAnswer, RiskClass,
 };
 use crumb_harness::ConversationSnapshot;
 use crumb_harness_dsh::HarnessActivity;
 use serde_json::{Map, Value, json};
 
-use crate::agent_runtime::{AgentRuntime, AgentTurnTask};
+use crate::agent_runtime::{AgentRuntime, AgentTurnTask, ToolSet};
 
 mod rewind;
 
@@ -172,6 +173,7 @@ impl Drop for ApprovalPrompt {
 pub(crate) enum TurnSignal {
     Activity(HarnessActivity),
     Approval(ApprovalPrompt),
+    Question(PendingQuestion),
     Idle,
     Finished,
 }
@@ -212,6 +214,7 @@ const APPROVALS_SETTING: &str = "permissions";
 const MODEL_SETTING: &str = "model";
 const EFFORT_SETTING: &str = "effort";
 const CONTEXT_SETTING: &str = "context";
+const TOOLS_SETTING: &str = "tools";
 
 /// Adds a message to the running turn.
 const STEER_METHOD: &str = "_crumb/steer";
@@ -267,6 +270,11 @@ pub(crate) trait AcpBackend {
         Ok(())
     }
     fn finish_turn(&mut self, session: &str, turn: Self::Turn, cancelled: bool) -> TurnEnd;
+    /// Summarises earlier turns now, as `/compact` does, and says what was
+    /// done.
+    fn compact(&mut self, _session: &str, _focus: Option<&str>) -> Result<String> {
+        bail!("this agent cannot compact a conversation")
+    }
     /// Context used and available, in estimated tokens, between turns.
     fn context_usage(&self, _session: &str) -> Option<(u64, u64)> {
         None
@@ -293,6 +301,8 @@ pub(crate) struct AcpServer<B: AcpBackend, W: Write> {
     running: running::RunningWatch,
     /// Whether `initialize` advertised Discord drafts, so changes are sent.
     discord_notify: bool,
+    /// Whether the editor can show the agent's questions.
+    can_ask: bool,
 }
 
 impl<B: AcpBackend, W: Write> AcpServer<B, W> {
@@ -303,6 +313,7 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
             next_request: 0,
             running: running::RunningWatch::default(),
             discord_notify: false,
+            can_ask: false,
         }
     }
 
@@ -346,6 +357,9 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
         self.discord_notify = discord::advertise(&mut result, supported);
         result["agentCapabilities"]["_meta"][memory::CAPABILITY] = Value::Bool(true);
         result["agentCapabilities"]["_meta"][STEER_CAPABILITY] = Value::Bool(true);
+        result["agentCapabilities"]["_meta"][extras::COMPACT_CAPABILITY] = Value::Bool(true);
+        result["agentCapabilities"]["_meta"][extras::MCP_CAPABILITY] = Value::Bool(true);
+        self.can_ask = extras::can_ask(params);
         result
     }
 
@@ -438,6 +452,27 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
             extension if extension.starts_with(memory::METHOD_PREFIX) => {
                 self.memory_request(extension, params)
             }
+            extras::COMPACT_METHOD => {
+                let session = session_param(params)?;
+                let focus = params
+                    .get("focus")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|focus| !focus.is_empty());
+                let message = self
+                    .backend
+                    .compact(&session, focus)
+                    .map_err(|error| internal(&error))?;
+                Ok(json!({"message": message}))
+            }
+            extension if extension.starts_with(extras::MCP_PREFIX) => {
+                let session = session_param(params)?;
+                let cwd = self
+                    .backend
+                    .session_cwd(&session)
+                    .ok_or_else(|| (INVALID_PARAMS, "unknown session".to_owned()))?;
+                extras::mcp_request(extension, params, &cwd)
+            }
             other => Err((METHOD_NOT_FOUND, format!("method not found: {other}"))),
         }
     }
@@ -504,6 +539,11 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
             _ => None,
         };
         self.reply(id, reply)?;
+        if method == extras::COMPACT_METHOD
+            && let Ok(session) = session_param(params)
+        {
+            self.notify_context(&session)?;
+        }
         if let Some(session) = opened {
             self.announce_commands(&session)?;
             self.notify_context(&session)?;
@@ -609,6 +649,7 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
         };
         let mut tools = ToolCalls::new(self.backend.session_cwd(&session));
         let mut approvals: BTreeMap<u64, ApprovalPrompt> = BTreeMap::new();
+        let mut questions: BTreeMap<u64, PendingQuestion> = BTreeMap::new();
         let mut cancelled = false;
         loop {
             loop {
@@ -621,6 +662,7 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
                             cancelled = true;
                             turn.cancel();
                             approvals.clear();
+                            questions.clear();
                         }
                         break;
                     }
@@ -634,11 +676,18 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
                         cancelled = true;
                         turn.cancel();
                         approvals.clear();
+                        questions.clear();
                     }
                     Incoming::Response { id, result } => {
                         if let Some(prompt) = id.as_u64().and_then(|id| approvals.remove(&id)) {
                             let choice = permission_choice(result.as_ref(), prompt.always);
                             prompt.resolve(choice);
+                        } else if let Some(pending) =
+                            id.as_u64().and_then(|id| questions.remove(&id))
+                        {
+                            let answer =
+                                extras::question_answer(result.as_ref(), &pending.question);
+                            pending.answer(answer);
                         }
                     }
                     Incoming::Request { id, method, .. } if method == "session/prompt" => {
@@ -686,11 +735,27 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
                     let request = self.ask_permission(&session, &mut tools, &prompt)?;
                     approvals.insert(request, prompt);
                 }
+                TurnSignal::Question(pending) => {
+                    if cancelled || !self.can_ask {
+                        pending.answer(QuestionAnswer::Dismissed);
+                        continue;
+                    }
+                    let request = self.next_request;
+                    self.next_request += 1;
+                    self.send(&json!({
+                        "jsonrpc": "2.0",
+                        "id": request,
+                        "method": extras::ASK_METHOD,
+                        "params": extras::question_params(&session, &pending.question),
+                    }))?;
+                    questions.insert(request, pending);
+                }
                 TurnSignal::Idle => {}
                 TurnSignal::Finished => break,
             }
         }
         drop(approvals);
+        drop(questions);
         let reply = match self.backend.finish_turn(&session, turn, cancelled) {
             TurnEnd::Stop(reason) => Ok(json!({"stopReason": reason})),
             TurnEnd::Error(message) => Err((INTERNAL_ERROR, message)),
@@ -1486,6 +1551,8 @@ struct Session {
     ask_every_time: bool,
     /// A smaller context limit the editor's user picked; never saved.
     context: Option<u64>,
+    /// The tools the editor's user left on for this session; never saved.
+    tools: ToolSet,
     /// The runtime's helpers and commands, readable while a turn has it.
     map: crate::agent_runtime::AgentMapSource,
 }
@@ -1554,6 +1621,7 @@ impl AcpBackend for RuntimeBackend {
                 approvals: None,
                 ask_every_time: false,
                 context: None,
+                tools: ToolSet::default(),
             },
         );
         Ok(session)
@@ -1583,6 +1651,7 @@ impl AcpBackend for RuntimeBackend {
                 approvals: None,
                 ask_every_time: false,
                 context: None,
+                tools: ToolSet::default(),
             },
         );
         Ok(())
@@ -1668,6 +1737,9 @@ impl AcpBackend for RuntimeBackend {
                 let unconfined = crate::unconfined_auto_warning(&config).is_some();
                 settings.push(approvals_setting(current, unconfined));
             }
+            if matches!(config.harness, Some(crumb_agent::HarnessConfig::Native)) {
+                settings.push(tools_setting(open.tools));
+            }
         }
         Ok(settings)
     }
@@ -1703,6 +1775,10 @@ impl AcpBackend for RuntimeBackend {
             }
             CONTEXT_SETTING => {
                 open.context = value.parse().ok();
+            }
+            TOOLS_SETTING => {
+                open.tools =
+                    ToolSet::parse(value).ok_or_else(|| anyhow!("unknown tool set `{value}`"))?;
             }
             EFFORT_SETTING => {
                 let effort = (value != DEFAULT_EFFORT).then_some(value);
@@ -1766,6 +1842,7 @@ impl AcpBackend for RuntimeBackend {
         }
         // One turn runs at a time, so the process-wide mode is this session's.
         crate::permission_mode::set(open.mode);
+        runtime.set_tool_set(open.tools);
         let mut config = open.config.clone();
         if let Some(limit) = open.context {
             config.limits.max_context_tokens = config.limits.max_context_tokens.min(limit);
@@ -1793,6 +1870,28 @@ impl AcpBackend for RuntimeBackend {
             open.runtime = Some(runtime);
         }
         turn_end(result.map(|result| result.finish_reason), cancelled)
+    }
+
+    fn compact(&mut self, session: &str, focus: Option<&str>) -> Result<String> {
+        let open = self
+            .sessions
+            .get_mut(session)
+            .ok_or_else(|| anyhow!("unknown session `{session}`"))?;
+        let runtime = open
+            .runtime
+            .as_mut()
+            .ok_or_else(|| anyhow!("wait for the current turn to finish before compacting"))?;
+        let mut config = crate::read_agent_config(&open.cwd)?;
+        if let Some(models) = runtime.session_models(&open.cwd) {
+            let _ = models.apply(&mut config);
+        }
+        if let Some(reason) = runtime.run_pre_compact_hooks(&config, &open.cwd, focus, false) {
+            bail!("compaction cancelled by a pre_compact hook: {reason}");
+        }
+        Ok(runtime.compact_now(&config, &open.cwd, focus).map_or_else(
+            || "Nothing was compacted.".to_owned(),
+            crate::compaction::CompactionNotice::text,
+        ))
     }
 
     fn context_usage(&self, session: &str) -> Option<(u64, u64)> {
@@ -1948,6 +2047,33 @@ fn model_setting(config: &AgentConfig) -> Option<SessionSetting> {
     })
 }
 
+/// Which of the model's tools stay on; choosing only ever takes tools away.
+fn tools_setting(current: ToolSet) -> SessionSetting {
+    SessionSetting {
+        id: TOOLS_SETTING,
+        name: "Tools",
+        category: "_tools",
+        current: current.id().to_owned(),
+        choices: vec![
+            choice(
+                "all",
+                "All tools",
+                Some("Everything your permissions allow"),
+            ),
+            choice(
+                "no-shell",
+                "No shell",
+                Some("No commands or programs, local MCP servers included"),
+            ),
+            choice(
+                "read-only",
+                "Read only",
+                Some("Only reads the workspace: no edits, commands or network"),
+            ),
+        ],
+    }
+}
+
 /// The reasoning effort, offered only when the selected model has levels.
 fn effort_setting(config: &AgentConfig) -> Option<SessionSetting> {
     let route = crate::selected_text_route(config)?;
@@ -2055,9 +2181,7 @@ impl AcpTurn for RuntimeTurn {
             return TurnSignal::Approval(approval_prompt(pending, self.cwd.clone()));
         }
         if let Ok(question) = self.task.recv_question_timeout(Duration::ZERO) {
-            // ACP v1 has no baseline way to ask the user a question; the
-            // agent continues without an answer.
-            question.answer(QuestionAnswer::Dismissed);
+            return TurnSignal::Question(question);
         }
         match self.task.recv_timeout(timeout) {
             Ok(activity) => TurnSignal::Activity(activity),
