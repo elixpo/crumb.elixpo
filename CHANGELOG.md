@@ -5,6 +5,17 @@ releases is described in [SUPPORT.md](SUPPORT.md#compatibility).
 
 ## Unreleased
 
+## 2.9.0 - 2026-12-27
+
+Includes the 2.8.0 changes below, which were not released separately.
+
+### Added
+
+- `crumb trust` adds, lists and removes trusted folders.
+- A compatibility promise for 2.x in SUPPORT.md, and a threat model and
+  compromised-release plan in SECURITY.md.
+- Install, upgrade, rollback and uninstall tests on five platforms.
+
 ### Changed
 
 - **Breaking:** `crumb exec`, `acp`, `mcp serve`, `skill run` and piped input
