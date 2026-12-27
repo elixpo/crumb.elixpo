@@ -13,9 +13,10 @@ name = "crumb"
 path = "src/main.rs"
 
 [features]
-default = ["bundled-sqlite", "native-keyring", "sigstore-verification"]
+default = ["bundled-sqlite", "dictation", "native-keyring", "sigstore-verification"]
 bundled-sqlite = ["crumb-history/bundled-sqlite"]
 debian = []
+dictation = ["dep:cpal"]
 native-keyring = ["crumb-auth/native-keyring", "crumb-mcp/native-keyring"]
 sigstore-verification = ["crumb-marketplace/sigstore-verification"]
 
@@ -78,3 +79,6 @@ tempfile.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix.workspace = true
+
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+cpal = { workspace = true, optional = true }
