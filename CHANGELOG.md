@@ -1,9 +1,33 @@
 # Changelog
 
-This file records notable public changes to Crumb. Until the first stable
-release, behavior and interfaces may change without compatibility guarantees.
+This file records notable public changes to Crumb. What stays compatible between
+releases is described in [SUPPORT.md](SUPPORT.md#compatibility).
 
 ## Unreleased
+
+## 2.9.0 - 2026-12-27
+
+Includes the 2.8.0 changes below, which were not released separately.
+
+### Added
+
+- `crumb trust` adds, lists and removes trusted folders.
+- A compatibility promise for 2.x in SUPPORT.md, and a threat model and
+  compromised-release plan in SECURITY.md.
+- Install, upgrade, rollback and uninstall tests on five platforms.
+
+### Changed
+
+- **Breaking:** `crumb exec`, `acp`, `mcp serve`, `skill run` and piped input
+  no longer use a project's hooks, checks, MCP servers, harness, optimizers,
+  permissions, added directories, providers or models until the folder is
+  trusted. `crumb jobs tick` and `run`, `crumb research run` and
+  `crumb discord serve` refuse to run in an untrusted folder. Run
+  `crumb trust` once in each project that needs them, or pass `--trust-workspace-config` to
+  `crumb exec`. Scripts and CI can set `CRUMB_TRUSTED_WORKSPACE` to the
+  project folder. In a folder without its own config, the detected post-edit
+  check is also off until the folder is trusted. The interactive terminal is
+  unchanged.
 
 ## 2.8.0 - 2026-12-26
 
