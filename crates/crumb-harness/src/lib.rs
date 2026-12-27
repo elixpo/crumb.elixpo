@@ -256,6 +256,17 @@ const MAX_DIAGNOSTIC_BYTES: usize = 2 * 1024;
 const DIAGNOSTIC_HEADER: &str = "\n[problem lines from the cut part]\n";
 const DIAGNOSTIC_WORDS: [&str; 5] = ["error", "failed", "panicked", "fatal", "exception"];
 
+/// Shorter results cost less than the note that would replace them.
+const MIN_REPEATED_BYTES: usize = 512;
+const REPEATED_RESULT: &str = "Same output as an earlier call in this conversation, shown above; nothing changed. Do not repeat it: use that output to finish, or try something different.";
+
+fn unless_repeated(messages: &[ChatMessage], shown: String) -> String {
+    if shown.len() > MIN_REPEATED_BYTES && messages.iter().any(|sent| sent.content == shown) {
+        return REPEATED_RESULT.to_owned();
+    }
+    shown
+}
+
 /// One tool result as the model is sent it.
 fn model_result(tool: &str, content: &str) -> String {
     let shell = matches!(
@@ -1438,7 +1449,7 @@ impl NativeHarness {
                 failed_tools.push(call.name.clone());
             }
             pictures.extend(tool_pictures(&call.name, &result));
-            let shown = model_result(&call.name, &result.content);
+            let shown = unless_repeated(messages, model_result(&call.name, &result.content));
             messages.push(ChatMessage::tool_result(call.id, shown));
         }
         // After every result: providers reject anything between tool results.
@@ -5586,6 +5597,18 @@ mod tests {
                 self.0.cancel();
             }
         }
+    }
+
+    #[test]
+    fn a_repeated_result_is_sent_once() {
+        let output = "line\n".repeat(200);
+        let messages = [super::ChatMessage::tool_result("1", output.clone())];
+        assert_eq!(
+            super::unless_repeated(&messages, output.clone()),
+            super::REPEATED_RESULT
+        );
+        let changed = format!("{output}new");
+        assert_eq!(super::unless_repeated(&messages, changed.clone()), changed);
     }
 
     #[test]
