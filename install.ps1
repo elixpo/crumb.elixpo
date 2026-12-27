@@ -43,6 +43,16 @@ try {
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
     Copy-Item $Binary (Join-Path $InstallDir "crumb.exe") -Force
 
+    # PDF reading uses poppler. A failure here leaves Crumb installed.
+    if (-not $env:CRUMB_SKIP_DEPS -and -not (Get-Command pdftotext -ErrorAction SilentlyContinue)) {
+        if (Get-Command winget -ErrorAction SilentlyContinue) {
+            Write-Host "Installing poppler for PDF reading (set CRUMB_SKIP_DEPS=1 to skip)..."
+            winget install --exact --id oschwartz10612.Poppler
+        } else {
+            Write-Warning "Install poppler to let Crumb read PDFs"
+        }
+    }
+
     $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
     $PathParts = @($UserPath -split ";" | Where-Object { $_ })
     if ($PathParts -notcontains $InstallDir) {

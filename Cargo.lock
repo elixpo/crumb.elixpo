@@ -70,7 +70,7 @@ dependencies = [
  "objc2-foundation",
  "parking_lot",
  "percent-encoding",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
  "wl-clipboard-rs",
  "x11rb",
 ]
@@ -593,7 +593,7 @@ dependencies = [
 
 [[package]]
 name = "crumb-a2a"
-version = "2.9.0"
+version = "2.9.2"
 dependencies = [
  "chrono",
  "serde",
@@ -603,7 +603,7 @@ dependencies = [
 
 [[package]]
 name = "crumb-a2a-exchanges"
-version = "2.9.0"
+version = "2.9.2"
 dependencies = [
  "anyhow",
  "serde",
@@ -614,7 +614,7 @@ dependencies = [
 
 [[package]]
 name = "crumb-a2a-inbound"
-version = "2.9.0"
+version = "2.9.2"
 dependencies = [
  "anyhow",
  "crumb-a2a",
@@ -630,7 +630,7 @@ dependencies = [
 
 [[package]]
 name = "crumb-a2a-local"
-version = "2.9.0"
+version = "2.9.2"
 dependencies = [
  "anyhow",
  "crumb-a2a",
@@ -644,7 +644,7 @@ dependencies = [
 
 [[package]]
 name = "crumb-a2a-runtime"
-version = "2.9.0"
+version = "2.9.2"
 dependencies = [
  "anyhow",
  "crumb-a2a",
@@ -659,7 +659,7 @@ dependencies = [
 
 [[package]]
 name = "crumb-a2a-tasks"
-version = "2.9.0"
+version = "2.9.2"
 dependencies = [
  "anyhow",
  "serde",
@@ -670,7 +670,7 @@ dependencies = [
 
 [[package]]
 name = "crumb-agent"
-version = "2.9.0"
+version = "2.9.2"
 dependencies = [
  "anyhow",
  "serde",
@@ -682,7 +682,7 @@ dependencies = [
 
 [[package]]
 name = "crumb-auth"
-version = "2.9.0"
+version = "2.9.2"
 dependencies = [
  "keyring",
  "zeroize",
@@ -690,7 +690,7 @@ dependencies = [
 
 [[package]]
 name = "crumb-cli"
-version = "2.9.0"
+version = "2.9.2"
 dependencies = [
  "anyhow",
  "arboard",
@@ -740,17 +740,18 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-tungstenite",
+ "unicode-width",
  "url",
  "zeroize",
 ]
 
 [[package]]
 name = "crumb-core"
-version = "2.9.0"
+version = "2.9.2"
 
 [[package]]
 name = "crumb-graph"
-version = "2.9.0"
+version = "2.9.2"
 dependencies = [
  "anyhow",
  "serde",
@@ -760,9 +761,10 @@ dependencies = [
 
 [[package]]
 name = "crumb-harness"
-version = "2.9.0"
+version = "2.9.2"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "crumb-agent",
  "crumb-llm",
  "dunce",
@@ -774,7 +776,7 @@ dependencies = [
 
 [[package]]
 name = "crumb-harness-cli"
-version = "2.9.0"
+version = "2.9.2"
 dependencies = [
  "anyhow",
  "crumb-agent",
@@ -786,7 +788,7 @@ dependencies = [
 
 [[package]]
 name = "crumb-harness-dsh"
-version = "2.9.0"
+version = "2.9.2"
 dependencies = [
  "anyhow",
  "crumb-agent",
@@ -798,7 +800,7 @@ dependencies = [
 
 [[package]]
 name = "crumb-history"
-version = "2.9.0"
+version = "2.9.2"
 dependencies = [
  "anyhow",
  "crumb-platform",
@@ -808,7 +810,7 @@ dependencies = [
 
 [[package]]
 name = "crumb-instance"
-version = "2.9.0"
+version = "2.9.2"
 dependencies = [
  "anyhow",
  "getrandom 0.4.4",
@@ -819,14 +821,14 @@ dependencies = [
 
 [[package]]
 name = "crumb-llm"
-version = "2.9.0"
+version = "2.9.2"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "crumb-marketplace"
-version = "2.9.0"
+version = "2.9.2"
 dependencies = [
  "anyhow",
  "chrono",
@@ -843,7 +845,7 @@ dependencies = [
 
 [[package]]
 name = "crumb-mcp"
-version = "2.9.0"
+version = "2.9.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -860,7 +862,7 @@ dependencies = [
 
 [[package]]
 name = "crumb-memory"
-version = "2.9.0"
+version = "2.9.2"
 dependencies = [
  "anyhow",
  "chrono",
@@ -874,7 +876,7 @@ dependencies = [
 
 [[package]]
 name = "crumb-native"
-version = "2.9.0"
+version = "2.9.2"
 dependencies = [
  "anyhow",
  "crumb-platform",
@@ -883,7 +885,7 @@ dependencies = [
 
 [[package]]
 name = "crumb-optimize"
-version = "2.9.0"
+version = "2.9.2"
 dependencies = [
  "anyhow",
  "crumb-agent",
@@ -892,11 +894,11 @@ dependencies = [
 
 [[package]]
 name = "crumb-platform"
-version = "2.9.0"
+version = "2.9.2"
 
 [[package]]
 name = "crumb-pollinations"
-version = "2.9.0"
+version = "2.9.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -912,7 +914,7 @@ dependencies = [
 
 [[package]]
 name = "crumb-profile"
-version = "2.9.0"
+version = "2.9.2"
 dependencies = [
  "anyhow",
  "directories",
@@ -923,7 +925,7 @@ dependencies = [
 
 [[package]]
 name = "crumb-pty"
-version = "2.9.0"
+version = "2.9.2"
 dependencies = [
  "anyhow",
  "portable-pty",
@@ -931,7 +933,7 @@ dependencies = [
 
 [[package]]
 name = "crumb-repl"
-version = "2.9.0"
+version = "2.9.2"
 dependencies = [
  "crumb-core",
  "crumb-platform",
@@ -939,9 +941,10 @@ dependencies = [
 
 [[package]]
 name = "crumb-tools"
-version = "2.9.0"
+version = "2.9.2"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "chrono",
  "crumb-a2a",
  "crumb-a2a-runtime",
@@ -949,8 +952,10 @@ dependencies = [
  "crumb-core",
  "crumb-instance",
  "crumb-optimize",
+ "flate2",
  "getrandom 0.4.4",
  "landlock",
+ "libseccomp",
  "regex",
  "reqwest",
  "rustix",
@@ -965,7 +970,7 @@ dependencies = [
 
 [[package]]
 name = "crumb-ui"
-version = "2.9.0"
+version = "2.9.2"
 dependencies = [
  "crumb-platform",
 ]
@@ -1219,7 +1224,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2084,6 +2089,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "libseccomp"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0e5310a2c5b6ffbc094b5f70a2ca7b79ed36ad90e6f90994b166489a1bce3fcc"
+dependencies = [
+ "bitflags 2.13.1",
+ "libc",
+ "libseccomp-sys",
+ "pkg-config",
+]
+
+[[package]]
+name = "libseccomp-sys"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "60276e2d41bbb68b323e566047a1bfbf952050b157d8b5cdc74c07c1bf4ca3b6"
+
+[[package]]
 name = "libsqlite3-sys"
 version = "0.38.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2418,7 +2441,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d8fae84b431384b68627d0f9b3b1245fcf9f46f6c0e3dc902e9dce64edd1967"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2674,7 +2697,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2893,7 +2916,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2950,7 +2973,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3562,7 +3585,7 @@ dependencies = [
  "getrandom 0.4.4",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4189,7 +4212,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

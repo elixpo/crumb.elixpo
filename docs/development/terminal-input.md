@@ -4,11 +4,11 @@ Crumb keeps native shell programs in their PTY and uses Reedline only for its
 own top-level input. Full-screen applications therefore retain their native key
 handling, alternate-screen behavior, and resize events.
 
-Interactive Crumb sessions run full screen, in the alternate screen, where
-Crumb owns the whole viewport and restores the caller's scrollback on exit.
-Set `CRUMB_INLINE=1` (or `CRUMB_FULLSCREEN=0`) to run inline instead, in the
-terminal's normal scrollback, so the terminal's own scrolling, search and text
-selection work as usual. Screen-reader mode always runs inline.
+Interactive Crumb sessions run inline, in the terminal's normal scrollback, so
+the terminal's own scrolling, search and text selection work as usual. The
+context use, pack, mode, effort and key hints show below the input. Set `CRUMB_FULLSCREEN=1` for the
+full-screen view in the alternate screen, with a pinned footer. Screen-reader
+mode always runs inline.
 
 `/agents` opens the agent map as a dialog, idle or while helpers are working:
 pick a helper or background job and press Enter for its details, Esc to close.

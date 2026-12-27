@@ -139,6 +139,25 @@ fn redact(text: &str) -> String {
     redacted
 }
 
+/// How many saved turns to drop so none of the `sent` messages (oldest first)
+/// remains; `None` when the oldest of them is not among the saved turns.
+pub(crate) fn turns_since(saved: &[String], sent: &[String]) -> Option<usize> {
+    let saved: Vec<String> = saved.iter().map(|turn| redact(turn)).collect();
+    let mut keep = saved.len();
+    let mut oldest_found = false;
+    for message in sent.iter().rev() {
+        let message = redact(message);
+        // A saved turn may carry attached context after the typed text.
+        let found = saved[..keep].iter().rposition(|turn| {
+            turn.strip_prefix(&message)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('\n'))
+        });
+        oldest_found = found.is_some();
+        keep = found.unwrap_or(keep);
+    }
+    oldest_found.then(|| saved.len() - keep)
+}
+
 /// Drops the newest `back` turns (all of them when there are fewer), and the
 /// action facts they added, returning the user message of the oldest dropped
 /// turn when there were enough.
@@ -353,7 +372,7 @@ mod tests {
 
     use crumb_harness::{ConversationSnapshot, SavedTurn};
 
-    use super::{register_escape_at, truncate_snapshot};
+    use super::{register_escape_at, truncate_snapshot, turns_since};
 
     #[test]
     fn two_escapes_within_the_window_on_an_empty_composer_open_rewind() {
@@ -388,6 +407,20 @@ mod tests {
             start + Duration::from_millis(1_200),
             true
         ));
+    }
+
+    #[test]
+    fn an_edited_message_drops_its_turn_and_the_later_ones() {
+        let saved = ["hi", "read it\n\n<context>", "hi"].map(str::to_owned);
+        let sent = |texts: &[&str]| {
+            texts
+                .iter()
+                .map(|&text| text.to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(turns_since(&saved, &sent(&["hi"])), Some(1));
+        assert_eq!(turns_since(&saved, &sent(&["read it", "hi"])), Some(2));
+        assert_eq!(turns_since(&saved, &sent(&["gone", "hi"])), None);
     }
 
     #[test]

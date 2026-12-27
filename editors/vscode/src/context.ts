@@ -21,8 +21,10 @@ const BINARY_SNIFF_BYTES = 8_000;
 
 export interface ContextItem {
   id: string;
-  kind: "selection" | "file";
+  kind: "selection" | "file" | "text" | "image";
   uri: vscode.Uri;
+  /** For images: the type of the base64 data in `text`. */
+  mimeType?: string;
   /** Short chip text, such as `main.rs:10-20`. */
   label: string;
   /** Longer text for the chip's tooltip, such as the relative path. */
@@ -39,6 +41,8 @@ export interface ContextChip {
   kind: string;
   label: string;
   detail: string;
+  /** For images: a `data:` URL the webview can show. */
+  preview?: string;
 }
 
 /** The items attached to the next prompt. */
@@ -53,7 +57,13 @@ export class ContextStore implements vscode.Disposable {
   }
 
   chips(): ContextChip[] {
-    return this.items.map(({ id, kind, label, detail }) => ({ id, kind, label, detail }));
+    return this.items.map((item) => ({
+      id: item.id,
+      kind: item.kind,
+      label: item.label,
+      detail: item.detail,
+      preview: imagePreview(item),
+    }));
   }
 
   /** Adds an item unless the same file or range is already attached. */
@@ -95,6 +105,10 @@ export class ContextStore implements vscode.Disposable {
   dispose(): void {
     this.changed.dispose();
   }
+}
+
+export function imagePreview(item: Omit<ContextItem, "id">): string | undefined {
+  return item.kind === "image" && item.text ? `data:${item.mimeType ?? "image/png"};base64,${item.text}` : undefined;
 }
 
 function itemKey(item: Omit<ContextItem, "id">): string {
@@ -240,7 +254,11 @@ function excludeGlob(): string {
 export async function contextBlocks(items: ContextItem[]): Promise<ContentBlock[]> {
   const blocks: ContentBlock[] = [];
   for (const item of items) {
-    if (item.kind === "selection") {
+    if (item.kind === "text") {
+      blocks.push({ type: "resource", resource: { uri: item.uri.toString(), text: item.text ?? "" } });
+    } else if (item.kind === "image") {
+      blocks.push({ type: "image", data: item.text ?? "", mimeType: item.mimeType ?? "image/png" });
+    } else if (item.kind === "selection") {
       const fragment = item.startLine === item.endLine ? `L${item.startLine}` : `L${item.startLine}-${item.endLine}`;
       blocks.push({
         type: "resource",

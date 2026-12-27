@@ -4,6 +4,18 @@ All notable changes to the Crumb extension for VS Code. Its major and minor
 version match the Crumb release it is built for; each entry states the minimum
 Crumb version it needs.
 
+## 2.9.2 - 2026-12-28
+
+Needs Crumb 2.9.2 or later.
+
+- Redesigned chat with sign-in, a side bar, a new composer and
+  customizations.
+- Slash commands, redo, screenshots, question cards, MCP resources, a model
+  catalog, a context report and message rewind.
+- White icons on dark themes, larger controls and text, roomier lines and
+  commands in orange.
+- The task list starts minimized.
+
 ## 2.9.0 - 2026-12-27
 
 - Tells Crumb that the open folder is trusted, so Crumb 2.9 keeps using the

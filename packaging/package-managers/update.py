@@ -60,6 +60,8 @@ class Crumb < Formula
   version "{version}"
   license "MIT"
 
+  depends_on "poppler"
+
   on_macos do
     on_arm do
 {block("macos_arm")}
@@ -96,6 +98,7 @@ def scoop(version: str, digest: str) -> str:
         "description": DESCRIPTION,
         "homepage": "https://crumb.elixpo.com",
         "license": "MIT",
+        "depends": "poppler",
         "architecture": {
             "64bit": {
                 "url": download_url(version, ASSETS["windows"]),
@@ -139,6 +142,9 @@ def winget(version: str, digest: str) -> dict[str, str]:
         + "NestedInstallerFiles:\n"
         + "  - RelativeFilePath: crumb.exe\n"
         + "    PortableCommandAlias: crumb\n"
+        + "Dependencies:\n"
+        + "  PackageDependencies:\n"
+        + "    - PackageIdentifier: oschwartz10612.Poppler\n"
         + "Installers:\n"
         + "  - Architecture: x64\n"
         + f"    InstallerUrl: {download_url(version, ASSETS['windows'])}\n"

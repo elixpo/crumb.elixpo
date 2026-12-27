@@ -155,7 +155,10 @@ impl CommandCatalog {
         // example "add a function fn f() -> String to main.rs".
         if let Some(command) = command_word(trimmed)
             && !self.is_command(command)
-            && looks_like_sentence(trimmed)
+            && (looks_like_sentence(trimmed)
+                || asks_for_help(trimmed)
+                || asks_with_verb(trimmed)
+                || reads_like_prose(trimmed))
         {
             let route = route_for_unknown(policy.unknown_input);
             return decision(
@@ -262,8 +265,155 @@ const fn route_for_unknown(policy: UnknownInputPolicy) -> InputRoute {
     }
 }
 
+fn bare_word(word: &str) -> String {
+    word.trim_matches(sentence_punctuation)
+        .replace('’', "'")
+        .to_ascii_lowercase()
+}
+
+/// Chat openers such as "nice, can you ..." that may collide with a command name.
+fn looks_conversational(words: &[&str]) -> bool {
+    let comma_lead = words.first().is_some_and(|word| {
+        word.strip_suffix(',')
+            .is_some_and(|lead| !lead.is_empty() && lead.chars().all(char::is_alphabetic))
+    });
+    if words.len() >= 3 && comma_lead {
+        return true;
+    }
+    let filler = words
+        .iter()
+        .take_while(|word| {
+            matches!(
+                bare_word(word).as_str(),
+                "nice"
+                    | "ok"
+                    | "okay"
+                    | "hey"
+                    | "hi"
+                    | "hello"
+                    | "thanks"
+                    | "cool"
+                    | "great"
+                    | "good"
+                    | "awesome"
+                    | "perfect"
+                    | "alright"
+                    | "sure"
+                    | "yes"
+                    | "no"
+                    | "well"
+                    | "so"
+                    | "now"
+                    | "also"
+                    | "and"
+                    | "then"
+            )
+        })
+        .count();
+    let rest = &words[filler..];
+    let Some(first) = rest.first().map(|word| bare_word(word)) else {
+        return false;
+    };
+    let second = rest.get(1).map(|word| bare_word(word)).unwrap_or_default();
+    let opener = matches!(first.as_str(), "please" | "pls" | "let's" | "lets")
+        || matches!(
+            (first.as_str(), second.as_str()),
+            ("can" | "could" | "would" | "will", "you" | "we") | ("i", "want" | "need")
+        );
+    (opener && rest.len() >= 2) || (filler > 0 && looks_like_agent_imperative(&first, rest))
+}
+
+/// A polite request anywhere in a line that does not start with a command.
+fn asks_for_help(input: &str) -> bool {
+    let words = input.split_whitespace().collect::<Vec<_>>();
+    if words.len() < 4 || words.iter().any(|word| is_flag(word)) {
+        return false;
+    }
+    let words = words.iter().map(|word| bare_word(word)).collect::<Vec<_>>();
+    words.iter().any(|word| word == "please")
+        || words
+            .windows(2)
+            .any(|pair| matches!(pair[0].as_str(), "can" | "could" | "would") && pair[1] == "you")
+}
+
+/// A request verb that is not installed, followed by plain words or prose.
+fn asks_with_verb(input: &str) -> bool {
+    let words = input.split_whitespace().collect::<Vec<_>>();
+    let Some((first, rest)) = words.split_first() else {
+        return false;
+    };
+    let verb = matches!(
+        bare_word(first).as_str(),
+        "run"
+            | "execute"
+            | "open"
+            | "read"
+            | "find"
+            | "make"
+            | "build"
+            | "use"
+            | "get"
+            | "give"
+            | "list"
+            | "count"
+            | "print"
+            | "start"
+            | "stop"
+            | "delete"
+            | "move"
+            | "copy"
+            | "generate"
+            | "launch"
+            | "send"
+            | "message"
+            | "reply"
+            | "share"
+    );
+    // Quoted text belongs to a command's argument, so it is not prose.
+    let prose = !input.contains(['"', '\''])
+        && rest.iter().any(|word| {
+            matches!(
+                bare_word(word).as_str(),
+                "a" | "an" | "the" | "me" | "my" | "this" | "these" | "then" | "please"
+            )
+        });
+    verb && !rest.is_empty() && (prose || !looks_like_shell_arguments(rest))
+}
+
+/// Three or more words of plain English, so never a mistyped command.
+fn reads_like_prose(input: &str) -> bool {
+    let words = input.split_whitespace().collect::<Vec<_>>();
+    words.len() >= 3
+        && !has_unambiguous_shell_syntax(input)
+        && !looks_like_shell_arguments(&words[1..])
+        && words[1..].iter().any(|word| {
+            matches!(
+                bare_word(word).as_str(),
+                "a" | "an"
+                    | "the"
+                    | "me"
+                    | "my"
+                    | "this"
+                    | "that"
+                    | "these"
+                    | "those"
+                    | "please"
+                    | "you"
+                    | "your"
+                    | "our"
+                    | "with"
+                    | "from"
+                    | "about"
+                    | "to"
+            )
+        })
+}
+
 fn looks_like_sentence(input: &str) -> bool {
     let words = input.split_whitespace().collect::<Vec<_>>();
+    if looks_conversational(&words) {
+        return true;
+    }
     let first = words
         .first()
         .map_or("", |word| word.trim_matches(sentence_punctuation));
@@ -360,7 +510,28 @@ fn looks_like_agent_imperative(first: &str, words: &[&str]) -> bool {
     }
     let ambiguous_lead = matches!(
         first,
-        "find" | "make" | "open" | "read" | "get" | "run" | "build" | "use"
+        "find"
+            | "make"
+            | "open"
+            | "read"
+            | "get"
+            | "run"
+            | "build"
+            | "use"
+            | "test"
+            | "which"
+            | "list"
+            | "count"
+            | "sort"
+            | "split"
+            | "kill"
+            | "start"
+            | "stop"
+            | "install"
+            | "print"
+            | "time"
+            | "help"
+            | "look"
     );
     let conversational_glue = words.iter().skip(1).any(|word| {
         matches!(
@@ -632,6 +803,31 @@ mod tests {
     }
 
     #[test]
+    fn chat_openers_reach_the_agent_even_when_they_name_a_command() {
+        let catalog =
+            CommandCatalog::with_commands(["nice", "yes", "make", "echo"].map(str::to_owned));
+        for request in [
+            "nice, can you create a file .md with my name \"ayushman bhattacharya\" in it and then commit",
+            "nice can you commit it",
+            "ok now commit the changes",
+            "great, add a README",
+            "the tests in test_calc.py fail, can you fix them",
+        ] {
+            let decision = catalog.route(request, &RoutePolicy::default());
+            assert_eq!(decision.route, InputRoute::Agent, "{request}");
+        }
+        for command in [
+            "nice -n 5 make",
+            "yes | head",
+            "echo can you hear me",
+            "nice make",
+        ] {
+            let decision = catalog.route(command, &RoutePolicy::default());
+            assert_eq!(decision.route, InputRoute::Native, "{command}");
+        }
+    }
+
+    #[test]
     fn natural_language_routes_without_a_prefix() {
         let decision = catalog().route("explain this error", &RoutePolicy::default());
         assert_eq!(decision.route, InputRoute::Agent);
@@ -761,5 +957,57 @@ mod tests {
     fn edit_distance_is_deterministic() {
         assert_eq!(edit_distance("gti", "git"), 1);
         assert_eq!(edit_distance("hello", "help"), 2);
+    }
+
+    #[test]
+    fn peer_message_requests_are_not_read_as_typos() {
+        let catalog = CommandCatalog::with_commands(["sed".to_owned()]);
+        let policy = RoutePolicy::default();
+        for input in [
+            "send 7d29f9 a message from here with your pwd",
+            "send b hello",
+            "reply to b that the tests pass",
+            "greet the other terminal for me",
+            "sdn a note to b",
+        ] {
+            assert_eq!(
+                catalog.route(input, &policy).route,
+                InputRoute::Agent,
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn english_requests_are_not_run_as_commands() {
+        let catalog = CommandCatalog::with_commands(
+            ["run0", "which", "test", "time", "make", "open"].map(str::to_owned),
+        );
+        let policy = RoutePolicy::default();
+        for input in [
+            "run ls -R and seq 1 100, then describe the results",
+            "run the tests",
+            "execute all checks",
+            "which is the largest file",
+            "test the terminal",
+        ] {
+            assert_eq!(
+                catalog.route(input, &policy).route,
+                InputRoute::Agent,
+                "{input}"
+            );
+        }
+        for input in [
+            "which make",
+            "time make test",
+            "test -f notes",
+            "open notes.txt",
+        ] {
+            assert_eq!(
+                catalog.route(input, &policy).route,
+                InputRoute::Native,
+                "{input}"
+            );
+        }
     }
 }

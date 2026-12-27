@@ -20,6 +20,36 @@ export interface PickerChoice {
   name: string;
   description?: string;
   group?: string;
+  /** What Crumb says about a model, shown in the picker. */
+  meta?: ModelMeta;
+}
+
+export interface ModelMeta {
+  pack?: boolean;
+  id?: string;
+  title?: string | null;
+  about?: string | null;
+  provider?: string | null;
+  context?: number | null;
+  maxOutput?: number | null;
+  input?: string[];
+  efforts?: string[];
+  tools?: boolean;
+  vision?: boolean;
+  reasoning?: boolean;
+  local?: boolean;
+  default?: boolean;
+  recommended?: boolean;
+  price?: ModelPrice | null;
+  longPrice?: ModelPrice | null;
+  longContext?: string;
+}
+
+export interface ModelPrice {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite?: number | null;
 }
 
 /** One picker, as the webview shows it. */
@@ -166,6 +196,10 @@ function optionValue(entry: unknown): entry is ConfigOptionValue {
   return isText(value?.value) && isText(value?.name);
 }
 
+function metaOf(value: ConfigOptionValue): ModelMeta | undefined {
+  return value._meta && typeof value._meta === "object" ? (value._meta as ModelMeta) : undefined;
+}
+
 /** A select option's values, flattening named groups. */
 function optionChoices(option: ConfigOption): PickerChoice[] {
   if (!Array.isArray(option.options)) {
@@ -173,13 +207,13 @@ function optionChoices(option: ConfigOption): PickerChoice[] {
   }
   return option.options.flatMap((entry): PickerChoice[] => {
     if (optionValue(entry)) {
-      return [{ value: entry.value, name: entry.name, description: entry.description }];
+      return [{ value: entry.value, name: entry.name, description: entry.description, meta: metaOf(entry) }];
     }
     if (entry && typeof entry === "object" && Array.isArray(entry.options)) {
       const group = isText(entry.name) ? entry.name : undefined;
       return entry.options
         .filter(optionValue)
-        .map((value) => ({ value: value.value, name: value.name, description: value.description, group }));
+        .map((value) => ({ value: value.value, name: value.name, description: value.description, group, meta: metaOf(value) }));
     }
     return [];
   });

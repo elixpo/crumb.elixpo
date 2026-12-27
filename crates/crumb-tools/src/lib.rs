@@ -7,12 +7,15 @@ mod clock;
 mod code_search;
 mod discord;
 mod disposable;
+mod documents;
 mod github;
 mod github_graphql;
 mod github_read;
 mod github_write;
+mod legacy;
 mod network_proxy;
 mod notebook;
+mod outside;
 mod rewind;
 mod sandbox;
 mod shell;
@@ -23,11 +26,11 @@ mod workspace;
 
 pub use a2a::{
     LIST_PEER_AGENTS_TOOL, ListPeerAgentsTool, SEND_PEER_MESSAGE_TOOL, SHARE_PEER_FILE_TOOL,
-    SendPeerMessageTool, SharePeerFileTool, register_a2a_tools,
+    SendPeerMessageTool, SharePeerFileTool, register_a2a_tools, short_peer_id,
 };
 pub use background::{
-    BackgroundJobs, CHECK_BACKGROUND, JobRecord, JobStatus, START_BACKGROUND, STOP_BACKGROUND,
-    register_background_tools,
+    BackgroundJobs, CHECK_BACKGROUND, JobRecord, JobStatus, SEND_BACKGROUND_INPUT,
+    START_BACKGROUND, STOP_BACKGROUND, register_background_tools,
 };
 pub use checkpoint::{
     CheckpointDecision, CheckpointFile, CheckpointStatus, CheckpointStore, WorkspaceCheckpoint,
@@ -45,6 +48,7 @@ pub use discord::{
     is_snowflake as is_discord_snowflake, register_discord_tools,
 };
 pub use disposable::{DisposableToolConfig, register_disposable_tool};
+pub use documents::{document_text, is_document};
 pub use github::{GitHubIssueLimits, register_github_issue_tool};
 pub use github_graphql::github_graphql;
 pub use github_read::{GITHUB, register_github_read_tool};
@@ -54,11 +58,12 @@ pub use network_proxy::{
     session_refusals,
 };
 pub use notebook::{NotebookEdit, edit_notebook, notebook_view};
+pub use outside::{OutsideAccess, ask_before_outside_access};
 pub use rewind::{
     BeforeState, FileCheckpoint, FilePreview, PreviewAction, REWIND_MAX_FILE_BYTES, RestoreReport,
     RewindPreview, TurnCheckpoints, TurnManifest, checkpoint_id, detach_conversation,
     files_to_restore, first_affected_turn, list_turns, parse_checkpoint_id, preview_rewind,
-    restore_code, rewind_to,
+    redo_rewind, restore_code, rewind_to,
 };
 pub use sandbox::{
     NetworkAccess, NetworkEnforcement, ReadGrants, Restriction, SANDBOX_EXEC_ARG, SEATBELT_EXEC,

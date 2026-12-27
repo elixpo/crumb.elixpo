@@ -336,6 +336,9 @@ pub struct AgentLimits {
     pub max_subagent_steps: u32,
     pub max_subagent_tool_calls: u32,
     pub max_wall_time_seconds: u64,
+    /// Tokens one request may spend while it keeps making progress; 0 stops
+    /// at the step limits instead.
+    pub max_turn_tokens: u64,
     pub max_context_tokens: u64,
     pub max_output_bytes: u64,
     pub max_directory_entries: u64,
@@ -356,6 +359,7 @@ impl Default for AgentLimits {
             max_subagent_steps: 24,
             max_subagent_tool_calls: 48,
             max_wall_time_seconds: 900,
+            max_turn_tokens: 2_000_000,
             max_context_tokens: 256_000,
             max_output_bytes: 1_048_576,
             max_directory_entries: 4_096,

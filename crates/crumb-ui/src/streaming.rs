@@ -20,6 +20,8 @@ pub struct StreamingResponse {
     frozen: Vec<String>,
     /// How many of `frozen` the caller already has.
     emitted: usize,
+    /// Lines already printed by `settled_lines`.
+    printed: usize,
 }
 
 /// How to bring the caller's copy of the answer up to date: keep its first
@@ -41,6 +43,7 @@ impl StreamingResponse {
         if restart {
             *self = Self {
                 width: Some(terminal_width),
+                printed: self.printed,
                 ..Self::default()
             };
         }
@@ -98,6 +101,28 @@ impl StreamingResponse {
         }
         self.emitted = self.frozen.len();
         LiveUpdate { keep, lines }
+    }
+
+    /// The new lines that can no longer change, for scrollback that cannot be
+    /// repainted. `finished` also returns the last, unterminated lines.
+    pub fn settled_lines(
+        &mut self,
+        renderer: Renderer,
+        visible: &str,
+        terminal_width: u16,
+        finished: bool,
+    ) -> Vec<String> {
+        let update = self.update(renderer, visible, terminal_width);
+        let framed = usize::from(renderer.settings.output != OutputMode::ScreenReader);
+        let ready = if finished {
+            update.keep + update.lines.len()
+        } else {
+            framed + self.emitted
+        };
+        let skip = self.printed.saturating_sub(update.keep);
+        let take = ready.saturating_sub(self.printed.max(update.keep));
+        self.printed = self.printed.max(ready);
+        update.lines.into_iter().skip(skip).take(take).collect()
     }
 }
 
@@ -177,6 +202,21 @@ mod tests {
                 assert_streams_like_a_full_render(renderer(output), sample, 60);
             }
         }
+    }
+
+    #[test]
+    fn settled_lines_add_up_to_the_full_render() {
+        let renderer = renderer(OutputMode::Rich);
+        let text = "# Title\n\nA **bold** line.\n```\ncode\n```\nend";
+        let mut stream = StreamingResponse::default();
+        let mut printed = Vec::new();
+        for (end, _) in text.char_indices().skip(1) {
+            let visible = visible_agent_text(&text[..end]);
+            printed.extend(stream.settled_lines(renderer, &visible, 60, false));
+        }
+        printed.extend(stream.settled_lines(renderer, text, 60, true));
+        let expected = renderer.agent_response_for_width(text, 60);
+        assert_eq!(printed.join("\n"), expected);
     }
 
     #[test]

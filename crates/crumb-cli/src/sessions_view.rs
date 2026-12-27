@@ -15,6 +15,7 @@ use crate::agent_runtime::{AgentRuntime, ResumeContinuity};
 use crate::choice_dialog::{
     ChoiceDialog, DialogOutcome, DialogRow, run_choice_dialog, run_text_prompt,
 };
+use crate::table;
 
 /// Folders remembered in the index; the least recently used are dropped.
 const MAX_INDEXED_FOLDERS: usize = 200;
@@ -161,6 +162,61 @@ pub(crate) fn show_folder_groups(cwd: &Path, writer: &mut dyn Write) -> Result<(
         writer,
         "  Open a folder and run /sessions to resume one there."
     )?;
+    Ok(())
+}
+
+/// The sessions `/memory` lists: recent ones here, and other folders.
+pub(crate) fn show_known_sessions(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
+    let now = now_ms();
+    let sessions = used_sessions(&session_root(cwd));
+    writeln!(writer, "\n  Sessions in this folder · {}", sessions.len())?;
+    let rows = sessions
+        .iter()
+        .take(8)
+        .map(|session| {
+            vec![
+                session_row(session, now).label,
+                relative_time(now, session.last_event_at_ms),
+                session.turns.to_string(),
+            ]
+        })
+        .collect::<Vec<_>>();
+    if !rows.is_empty() {
+        let table = table::render(
+            &["Session", "Last used", "Turns"],
+            &rows,
+            table::terminal_width(),
+        );
+        writeln!(writer, "{table}")?;
+    }
+    if sessions.len() > 8 {
+        writeln!(writer, "  … /sessions shows all")?;
+    }
+    let current = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let others = folder_groups()
+        .into_iter()
+        .filter(|group| group.path != current)
+        .collect::<Vec<_>>();
+    if !others.is_empty() {
+        writeln!(writer, "\n  Other folders with sessions · {}", others.len())?;
+        let rows = others
+            .iter()
+            .take(5)
+            .map(|group| {
+                vec![
+                    group.path.display().to_string(),
+                    group.sessions.to_string(),
+                    relative_time(now, group.last_event_ms),
+                ]
+            })
+            .collect::<Vec<_>>();
+        let table = table::render(
+            &["Folder", "Sessions", "Last used"],
+            &rows,
+            table::terminal_width(),
+        );
+        writeln!(writer, "{table}")?;
+    }
     Ok(())
 }
 

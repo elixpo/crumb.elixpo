@@ -72,6 +72,30 @@ tar -xzf "$temporary/$asset" -C "$temporary"
 mkdir -p "$install_dir"
 install -m 0755 "$temporary/crumb" "$install_dir/crumb"
 
+as_root() {
+  if [ "$(id -u)" -eq 0 ]; then "$@"; else sudo "$@"; fi
+}
+
+# PDF reading uses poppler. A failure here leaves Crumb installed.
+if [ -z "${CRUMB_SKIP_DEPS:-}" ] && ! command -v pdftotext >/dev/null 2>&1; then
+  echo "Installing poppler for PDF reading (set CRUMB_SKIP_DEPS=1 to skip)..."
+  if command -v brew >/dev/null 2>&1; then
+    brew install poppler || true
+  elif command -v apt-get >/dev/null 2>&1; then
+    as_root apt-get install -y poppler-utils || true
+  elif command -v dnf >/dev/null 2>&1; then
+    as_root dnf install -y poppler-utils || true
+  elif command -v pacman >/dev/null 2>&1; then
+    as_root pacman -S --needed --noconfirm poppler || true
+  elif command -v zypper >/dev/null 2>&1; then
+    as_root zypper --non-interactive install poppler-tools || true
+  elif command -v apk >/dev/null 2>&1; then
+    as_root apk add poppler-utils || true
+  fi
+  command -v pdftotext >/dev/null 2>&1 ||
+    echo "warning: install poppler-utils yourself to let Crumb read PDFs" >&2
+fi
+
 echo
 echo "  ◆ Crumb is installed and ready to crunch."
 echo "    $install_dir/crumb"

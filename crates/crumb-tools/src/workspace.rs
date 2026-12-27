@@ -1,10 +1,12 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use crumb_agent::{
     CancellationToken, RiskClass, ToolDescriptor, ToolHandler, ToolHost, ToolOutput, ToolTransport,
 };
@@ -12,7 +14,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::notebook::{self, is_notebook};
-use crate::{CheckpointStore, TurnCheckpoints, bounded_text};
+use crate::{CheckpointStore, TurnCheckpoints, bounded_text, documents};
 
 const READ_FILE: &str = "read_file";
 const LIST_DIRECTORY: &str = "list_directory";
@@ -358,7 +360,10 @@ impl WorkspaceBoundary {
                 .iter()
                 .any(|directory| resolved.starts_with(directory))
         {
-            bail!("path escapes the workspace");
+            bail!(
+                "path escapes the workspace: only `{}` and added folders can be read here. Ask the user to open that folder or add it with /add-dir.",
+                self.root.display()
+            );
         }
         Ok(resolved)
     }
@@ -397,6 +402,10 @@ fn read_file(
         bail!("path is not a regular file");
     }
     let raw = optional_bool(arguments, "raw")?.unwrap_or(false);
+    let page = optional_u64(arguments, "page")?;
+    if let Some(output) = picture_output(&resolved, path, page, cancellation)? {
+        return Ok(output);
+    }
     if offset == 0
         && !raw
         && is_notebook(path)
@@ -405,30 +414,21 @@ fn read_file(
         ensure_active(cancellation)?;
         return Ok(output);
     }
-    let mut file = File::open(&resolved).with_context(|| format!("failed to open `{path}`"))?;
-    let first_line =
-        line_number_at(&mut file, offset).with_context(|| format!("failed to read `{path}`"))?;
-    file.seek(SeekFrom::Start(offset))
-        .with_context(|| format!("failed to seek `{path}`"))?;
-    let read_limit = u64::try_from(limit)
-        .context("file read limit is too large")?
-        .saturating_add(1);
-    let mut bytes = Vec::with_capacity(limit.saturating_add(1));
-    file.take(read_limit)
-        .read_to_end(&mut bytes)
-        .with_context(|| format!("failed to read `{path}`"))?;
-    ensure_active(cancellation)?;
-    let truncated = bytes.len() > limit;
-    bytes.truncate(limit);
-    let content = match String::from_utf8(bytes) {
-        Ok(content) => content,
-        Err(error) if error.utf8_error().error_len().is_none() => {
-            let valid = error.utf8_error().valid_up_to();
-            String::from_utf8(error.into_bytes()[..valid].to_vec())
-                .context("valid UTF-8 prefix could not be decoded")?
-        }
-        Err(_) => bail!("file is not valid UTF-8"),
+    let extracted = if !raw && documents::is_document(&resolved) {
+        Some(documents::document_text(&resolved, cancellation)?)
+    } else {
+        utf16_text(&resolved)?
     };
+    let mut file: Box<dyn ReadSeek> = match extracted {
+        Some(text) => Box::new(Cursor::new(text.into_bytes())),
+        None => {
+            Box::new(File::open(&resolved).with_context(|| format!("failed to open `{path}`"))?)
+        }
+    };
+    let (first_line, total_lines) = line_position(&mut file, offset, cancellation)
+        .with_context(|| format!("failed to read `{path}`"))?;
+    let (content, truncated) = read_range(file, offset, limit, path)?;
+    ensure_active(cancellation)?;
     let suffix = if truncated {
         "\n[output truncated]"
     } else {
@@ -441,11 +441,18 @@ fn read_file(
     } else {
         ""
     };
-    let head = format!(
-        "path: {path}\noffset_bytes: {offset}\nlines: {}{range}",
-        content.lines().count(),
-    );
     let body = format!("\n{numbered}{suffix}");
+    let count = content.lines().count();
+    let span = if range.is_empty() || count == 0 {
+        String::new()
+    } else {
+        let room = boundary
+            .limits
+            .max_output_bytes
+            .saturating_sub(path.len() + 100);
+        range_line(&numbered, room, first_line, total_lines)
+    };
+    let head = format!("path: {path}\noffset_bytes: {offset}{span}\nlines: {count}{range}");
     // Models read a bare count as the file's length, so say there is more.
     let next = offset.saturating_add(u64::try_from(content.len()).unwrap_or(u64::MAX));
     let more = if !truncated {
@@ -467,6 +474,36 @@ fn read_file(
         format!("{head}{more}{body}"),
         boundary.limits.max_output_bytes,
     )))
+}
+
+/// Up to `limit` bytes of text from `offset`, and whether more follows.
+fn read_range(
+    mut file: Box<dyn ReadSeek>,
+    offset: u64,
+    limit: usize,
+    path: &str,
+) -> Result<(String, bool)> {
+    file.seek(SeekFrom::Start(offset))
+        .with_context(|| format!("failed to seek `{path}`"))?;
+    let read_limit = u64::try_from(limit)
+        .context("file read limit is too large")?
+        .saturating_add(1);
+    let mut bytes = Vec::with_capacity(limit.saturating_add(1));
+    file.take(read_limit)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("failed to read `{path}`"))?;
+    let truncated = bytes.len() > limit;
+    bytes.truncate(limit);
+    let content = match String::from_utf8(bytes) {
+        Ok(content) => content,
+        Err(error) if error.utf8_error().error_len().is_none() => {
+            let valid = error.utf8_error().valid_up_to();
+            String::from_utf8(error.into_bytes()[..valid].to_vec())
+                .context("valid UTF-8 prefix could not be decoded")?
+        }
+        Err(_) => bail!("file is not valid UTF-8"),
+    };
+    Ok((content, truncated))
 }
 
 /// A notebook shown cell by cell within `limit` bytes, or `None` to read it
@@ -491,12 +528,129 @@ fn notebook_output(resolved: &Path, path: &str, limit: usize) -> Option<ToolOutp
     Some(ToolOutput::text(bounded_text(shortened, limit)))
 }
 
-/// The 1-based number of the line containing byte `offset`.
-fn line_number_at(file: &mut File, offset: u64) -> std::io::Result<usize> {
-    let mut prefix = Vec::new();
-    Read::by_ref(file).take(offset).read_to_end(&mut prefix)?;
-    // Splitting at each newline yields one piece more than there are newlines.
-    Ok(prefix.split(|&byte| byte == b'\n').count())
+trait ReadSeek: Read + Seek {}
+
+impl<T: Read + Seek> ReadSeek for T {}
+
+/// A picture, or PDF pages as pictures, for the model to look at.
+fn picture_output(
+    resolved: &Path,
+    path: &str,
+    page: Option<u64>,
+    cancellation: &CancellationToken,
+) -> Result<Option<ToolOutput>> {
+    let mut head = Vec::new();
+    File::open(resolved)
+        .with_context(|| format!("failed to open `{path}`"))?
+        .take(12)
+        .read_to_end(&mut head)?;
+    let is_pdf = head.starts_with(b"%PDF");
+    let image = documents::image_media_type(&head);
+    if image.is_none() && !is_pdf {
+        return Ok(None);
+    }
+    if fs::metadata(resolved)?.len() > documents::MAX_SOURCE_BYTES {
+        bail!(
+            "pictures and documents can be at most {} bytes",
+            documents::MAX_SOURCE_BYTES
+        );
+    }
+    let (media_type, pictures, note) = if let Some(media_type) = image {
+        (
+            media_type,
+            vec![fs::read(resolved)?],
+            "the picture".to_owned(),
+        )
+    } else {
+        // A scanned PDF has no text, so its pages are shown instead.
+        let first = match page {
+            Some(page) => page.max(1),
+            None if documents::document_text(resolved, cancellation)?
+                .trim()
+                .is_empty() =>
+            {
+                1
+            }
+            None => return Ok(None),
+        };
+        let pages = documents::pdf_pages(resolved, first, cancellation)?;
+        let note = format!(
+            "{} page(s) from page {first}; read on with page={}",
+            pages.len(),
+            first + documents::PAGES_PER_READ
+        );
+        ("image/png", pages, note)
+    };
+    let images = pictures
+        .iter()
+        .map(|data| json!({"media_type": media_type, "data": BASE64.encode(data)}))
+        .collect::<Vec<_>>();
+    Ok(Some(ToolOutput {
+        text: format!("path: {path}\nattached below: {note}"),
+        structured: Some(json!({ "images": images })),
+        is_error: false,
+    }))
+}
+
+/// The text of a UTF-16 file that starts with a byte order mark.
+fn utf16_text(resolved: &Path) -> Result<Option<String>> {
+    let mut file = File::open(resolved)?;
+    let mut mark = [0_u8; 2];
+    if file.read_exact(&mut mark).is_err() || !matches!(mark, [0xff, 0xfe] | [0xfe, 0xff]) {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    file.take(documents::MAX_SOURCE_BYTES)
+        .read_to_end(&mut bytes)?;
+    let units = bytes.as_chunks::<2>().0.iter().map(|pair| {
+        let pair = [pair[0], pair[1]];
+        if mark == [0xff, 0xfe] {
+            u16::from_le_bytes(pair)
+        } else {
+            u16::from_be_bytes(pair)
+        }
+    });
+    Ok(Some(
+        char::decode_utf16(units)
+            .map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect(),
+    ))
+}
+
+/// The `range:` header, counting only lines that fit in `room` bytes of output.
+fn range_line(numbered: &str, room: usize, first_line: usize, total_lines: usize) -> String {
+    let shown = numbered.as_bytes()[..numbered.len().min(room)]
+        .split_inclusive(|&byte| byte == b'\n')
+        .count()
+        .max(1);
+    let last_line = first_line + shown - 1;
+    format!("\nrange: {first_line}-{last_line} of {total_lines}")
+}
+
+/// The 1-based line holding byte `offset`, and the file's line count.
+fn line_position(
+    file: &mut impl Read,
+    offset: u64,
+    cancellation: &CancellationToken,
+) -> Result<(usize, usize)> {
+    let mut chunk = vec![0_u8; 64 * 1024];
+    let (mut position, mut first, mut newlines, mut last) = (0_u64, 1, 0, b'\n');
+    loop {
+        ensure_active(cancellation)?;
+        let read = file.read(&mut chunk)?;
+        if read == 0 {
+            break;
+        }
+        for &byte in &chunk[..read] {
+            if byte == b'\n' {
+                newlines += 1;
+                first += usize::from(position < offset);
+            }
+            position += 1;
+        }
+        last = chunk[read - 1];
+    }
+    Ok((first, newlines + usize::from(last != b'\n')))
 }
 
 /// Prefixes each line with its number and a tab, as `cat -n` does.
@@ -1177,7 +1331,9 @@ fn read_descriptor() -> ToolDescriptor {
                       starts with its line number and a tab; that prefix is not part of the \
                       file, so leave it out of edits. A Jupyter notebook (.ipynb) is shown as \
                       numbered cells with shortened outputs unless raw is true or offset_bytes \
-                      is set."
+                      is set. Pictures (PNG, JPEG, GIF, WebP) are shown to you. PDF, DOC, XLS, PPT, DOCX, \
+                      XLSX, PPTX, ODT, ODS, ODP, EPUB and RTF files are returned as text; for \
+                      a PDF set page to see its pages as pictures, for layout or diagrams."
             .to_owned(),
         input_schema: json!({
             "type":"object",
@@ -1185,6 +1341,7 @@ fn read_descriptor() -> ToolDescriptor {
                 "path":{"type":"string"},
                 "offset_bytes":{"type":"integer","minimum":0},
                 "limit_bytes":{"type":"integer","minimum":1},
+                "page":{"type":"integer","minimum":1},
                 "raw":{"type":"boolean"}
             },
             "required":["path"],
@@ -1434,6 +1591,11 @@ mod tests {
             "{}",
             partial.text
         );
+        assert!(
+            partial.text.contains("\nrange: 2-25 of 25\n"),
+            "{}",
+            partial.text
+        );
         // Byte 3 is the start of "b1", the second line.
         assert!(
             partial.text.contains("\n2\tb1\n3\tb2\n"),
@@ -1489,7 +1651,7 @@ mod tests {
             .expect("expected path errors are tool output");
         fs::remove_file(outside).expect("outside fixture is removed");
         assert!(output.is_error);
-        assert_eq!(output.text, "path escapes the workspace");
+        assert!(output.text.starts_with("path escapes the workspace"));
     }
 
     #[cfg(unix)]
@@ -1510,7 +1672,7 @@ mod tests {
             )
             .expect("expected path errors are tool output");
         assert!(output.is_error);
-        assert_eq!(output.text, "path escapes the workspace");
+        assert!(output.text.starts_with("path escapes the workspace"));
     }
 
     #[test]
@@ -2041,7 +2203,7 @@ mod tests {
         ] {
             let output = call(&host, "read_file", &json!({ "path": escape }));
             assert!(output.is_error, "{escape} must be refused");
-            assert_eq!(output.text, "path escapes the workspace");
+            assert!(output.text.starts_with("path escapes the workspace"));
         }
     }
 
@@ -2080,7 +2242,7 @@ mod tests {
             &json!({ "path": library.join("escape") }),
         );
         assert!(read.is_error);
-        assert_eq!(read.text, "path escapes the workspace");
+        assert!(read.text.starts_with("path escapes the workspace"));
         let write = call(
             &host,
             "write_file",

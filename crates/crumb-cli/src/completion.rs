@@ -42,8 +42,8 @@ impl Completer for CrumbCompleter {
         let Some(prefix) = line.get(..pos) else {
             return CompletionResult::fresh(Vec::new());
         };
-        let (_, token) = current_token(prefix);
-        let suggestions = if let Some(argument) = prefix.strip_prefix(ADD_DIR_PREFIX) {
+        let (_, token) = reference_token(prefix);
+        let mut suggestions = if let Some(argument) = prefix.strip_prefix(ADD_DIR_PREFIX) {
             add_dir_suggestions(argument, pos, &self.workspace.get())
         } else if prefix.starts_with('/') && !prefix.contains('\n') {
             slash_suggestions(prefix, pos, &self.workspace.get())
@@ -54,8 +54,31 @@ impl Completer for CrumbCompleter {
         } else {
             native_path_suggestions(prefix, pos, &self.workspace.get())
         };
+        if !suggestions.is_empty()
+            && let Some(command) = bare_command(prefix)
+        {
+            suggestions.insert(
+                0,
+                Suggestion {
+                    value: command.to_owned(),
+                    display_override: Some(palette_row(command, "Enter runs it as is")),
+                    span: Span::new(0, pos),
+                    append_whitespace: false,
+                    ..Suggestion::default()
+                },
+            );
+        }
         CompletionResult::fresh(suggestions)
     }
+}
+
+/// The command in `/command ` when it can also run without arguments.
+pub(crate) fn bare_command(line: &str) -> Option<&str> {
+    let command = line.strip_suffix(' ')?;
+    crumb_repl::SLASH_COMMANDS
+        .iter()
+        .any(|known| known.usage == command && command.starts_with('/'))
+        .then_some(command)
 }
 
 const ADD_DIR_PREFIX: &str = "/add-dir ";
@@ -258,11 +281,24 @@ fn current_token(line: &str) -> (usize, &str) {
     (start, &line[start..])
 }
 
+/// Like `current_token`, but an unclosed quoted reference keeps its spaces.
+fn reference_token(line: &str) -> (usize, &str) {
+    ["@file:\"", "@folder:\""]
+        .into_iter()
+        .filter_map(|marker| {
+            let start = line.rfind(marker)?;
+            (!line[start + marker.len()..].contains('"')).then_some((start, &line[start..]))
+        })
+        .max_by_key(|(start, _)| *start)
+        .unwrap_or_else(|| current_token(line))
+}
+
 fn slash_suggestions(prefix: &str, pos: usize, workspace: &Path) -> Vec<Suggestion> {
     let mut commands = crumb_repl::SLASH_COMMANDS
         .iter()
         .filter(|command| {
-            !is_setting_command(command.usage)
+            prefix.len() > 1
+                || !is_setting_command(command.usage)
                 || command.usage.starts_with("/auth")
                 || command.usage.starts_with("/permissions")
                 || command.usage == "/skill"
@@ -277,6 +313,21 @@ fn slash_suggestions(prefix: &str, pos: usize, workspace: &Path) -> Vec<Suggesti
     commands.extend(configured_pack_actions(workspace));
     commands.extend(configured_skill_actions(workspace));
     commands.extend(crate::custom_commands::completion_entries(workspace));
+    if prefix.starts_with("/permissions session ") {
+        commands.extend(["default", "accept-edits", "plan"].map(|mode| {
+            (
+                format!("/permissions session {mode}"),
+                "permission mode for this session".to_owned(),
+            )
+        }));
+    }
+    if prefix.starts_with("/mode") || prefix.starts_with("/effort") {
+        commands.extend(
+            configured_runtime_actions(workspace)
+                .into_iter()
+                .map(|(_, command, description)| (command, description)),
+        );
+    }
     if prefix.starts_with("/style") {
         commands.extend(crate::output_styles::completion_entries(workspace));
     }
@@ -285,7 +336,9 @@ fn slash_suggestions(prefix: &str, pos: usize, workspace: &Path) -> Vec<Suggesti
     }
     commands
         .into_iter()
-        .filter(|(usage, _)| usage.starts_with(prefix))
+        .filter(|(usage, _)| {
+            usage.starts_with(prefix) && !(usage.ends_with(' ') && usage == prefix)
+        })
         .map(|(usage, description)| suggestion(&usage, &description, Span::new(0, pos)))
         .collect()
 }
@@ -400,26 +453,23 @@ fn configured_skill_actions(workspace: &Path) -> Vec<(String, String)> {
 }
 
 fn reference_suggestions(line: &str, pos: usize, workspace: &Path) -> Vec<Suggestion> {
-    let (start, token) = current_token(line);
+    let (start, token) = reference_token(line);
     if !token.starts_with('@') {
         return Vec::new();
     }
     let span = Span::new(start, pos);
     if let Some(path) = token.strip_prefix("@file:") {
-        return path_suggestions(workspace, path, false, span);
+        return path_suggestions(workspace, path, Listing::Files, span);
     }
     if let Some(path) = token.strip_prefix("@folder:") {
-        return path_suggestions(workspace, path, true, span);
+        return path_suggestions(workspace, path, Listing::Folders, span);
     }
-    path_suggestions(workspace, token.trim_start_matches('@'), false, span)
-        .into_iter()
-        .chain(path_suggestions(
-            workspace,
-            token.trim_start_matches('@'),
-            true,
-            span,
-        ))
-        .collect()
+    path_suggestions(
+        workspace,
+        token.trim_start_matches('@'),
+        Listing::Both,
+        span,
+    )
 }
 
 fn native_path_suggestions(line: &str, pos: usize, workspace: &Path) -> Vec<Suggestion> {
@@ -498,60 +548,98 @@ fn config_path(workspace: &Path) -> Option<PathBuf> {
     })
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Listing {
+    Files,
+    Folders,
+    Both,
+}
+
+const MAX_SCANNED_ENTRIES: usize = 20_000;
+
+/// Entries of the typed folder. Inside the workspace a name also matches at
+/// any depth; elsewhere only the typed folder is listed.
+#[allow(clippy::too_many_lines)]
 fn path_suggestions(
     workspace: &Path,
     typed: &str,
-    directories_only: bool,
+    listing: Listing,
     span: Span,
 ) -> Vec<Suggestion> {
-    let typed_path = Path::new(typed);
-    let parent = typed_path.parent().unwrap_or_else(|| Path::new(""));
-    let fragment = typed_path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("");
-    let directory = workspace.join(parent);
-    let Ok(canonical_workspace) = std::fs::canonicalize(workspace) else {
-        return Vec::new();
-    };
-    let Ok(canonical_directory) = std::fs::canonicalize(&directory) else {
-        return Vec::new();
-    };
-    if !canonical_directory.starts_with(&canonical_workspace) {
-        return Vec::new();
-    }
-    let Ok(entries) = std::fs::read_dir(canonical_directory) else {
-        return Vec::new();
-    };
-    let marker = if directories_only {
-        "@folder:"
-    } else {
-        "@file:"
-    };
-    let mut suggestions = entries
-        .flatten()
-        .filter_map(|entry| {
-            let file_type = entry.file_type().ok()?;
-            if (directories_only && !file_type.is_dir())
-                || (!directories_only && !file_type.is_file())
+    let typed = typed.trim_start_matches(['"', '\'']);
+    let (parent, fragment) = typed.split_at(typed.rfind('/').map_or(0, |slash| slash + 1));
+    let directory = workspace.join(crate::context::expand_home(parent));
+    let nested = !fragment.is_empty()
+        && std::fs::canonicalize(workspace)
+            .and_then(|root| Ok(std::fs::canonicalize(&directory)?.starts_with(root)))
+            .unwrap_or(false);
+    let needle = fragment.to_lowercase();
+    let show_hidden = fragment.starts_with('.');
+    let mut pending = std::collections::VecDeque::from([(directory, String::new(), 0_usize)]);
+    let mut scanned = 0_usize;
+    let mut found = Vec::new();
+    while let Some((directory, prefix, depth)) = pending.pop_front() {
+        let Ok(entries) = std::fs::read_dir(directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            scanned += 1;
+            let (Ok(name), Ok(file_type)) = (entry.file_name().into_string(), entry.file_type())
+            else {
+                continue;
+            };
+            if name.starts_with('.') && !show_hidden {
+                continue;
+            }
+            let is_directory = if file_type.is_symlink() {
+                entry.path().is_dir()
+            } else {
+                file_type.is_dir()
+            };
+            let relative = format!("{prefix}{name}");
+            // Links are listed but never followed.
+            if nested
+                && file_type.is_dir()
+                && !name.starts_with('.')
+                && !matches!(name.as_str(), "target" | "node_modules")
             {
-                return None;
+                pending.push_back((entry.path(), format!("{relative}/"), depth + 1));
             }
-            let name = entry.file_name().into_string().ok()?;
-            if !name.starts_with(fragment) {
-                return None;
+            let lower = name.to_lowercase();
+            let starts = lower.starts_with(&needle);
+            if !(starts || nested && lower.contains(&needle))
+                || (listing == Listing::Folders && !is_directory)
+            {
+                continue;
             }
-            let path = parent.join(name);
-            Some(suggestion(
-                &format!("{marker}{}", path.display()),
-                if directories_only { "folder" } else { "file" },
-                span,
-            ))
-        })
+            let (marker, suffix, description) = match (is_directory, listing) {
+                (false, _) => ("@file:", "", "file"),
+                (true, Listing::Files) => ("@file:", "/", "open folder"),
+                (true, _) => ("@folder:", "", "folder"),
+            };
+            let path = format!("{parent}{relative}{suffix}");
+            let value = if path.contains(char::is_whitespace) {
+                let close = if suffix.is_empty() { "\"" } else { "" };
+                format!("{marker}\"{path}{close}")
+            } else {
+                format!("{marker}{path}")
+            };
+            let mut candidate = suggestion(&value, description, span);
+            if !suffix.is_empty() {
+                candidate.append_whitespace = false;
+            }
+            found.push(((!starts, depth, is_directory, value), candidate));
+        }
+        if scanned >= MAX_SCANNED_ENTRIES {
+            break;
+        }
+    }
+    found.sort_by(|left, right| left.0.cmp(&right.0));
+    found
+        .into_iter()
         .take(100)
-        .collect::<Vec<_>>();
-    suggestions.sort_by(|left, right| left.value.cmp(&right.value));
-    suggestions
+        .map(|(_, candidate)| candidate)
+        .collect()
 }
 
 fn suggestion(value: &str, description: &str, span: Span) -> Suggestion {
@@ -774,6 +862,15 @@ mod tests {
     }
 
     #[test]
+    fn a_command_with_arguments_offers_itself_first() {
+        let mut completer = CrumbCompleter::new(CompletionWorkspace::new(PathBuf::from(".")));
+
+        let nested = completer.complete("/permissions ", 13);
+        assert_eq!(nested.suggestions()[0].value, "/permissions");
+        assert_eq!(completer.complete("/help ", 6).suggestions().len(), 0);
+    }
+
+    #[test]
     fn permissions_completion_exposes_root_and_nested_actions() {
         let mut completer = CrumbCompleter::new(CompletionWorkspace::new(PathBuf::from(".")));
 
@@ -786,9 +883,9 @@ mod tests {
 
         let nested = completer.complete("/permissions ", 13);
         for action in [
-            "always-ask",
-            "sensitive",
-            "full-access",
+            "ask",
+            "auto",
+            "unrestricted",
             "allow-all",
             "allow-network ",
             "deny-network ",
@@ -953,6 +1050,26 @@ mod tests {
     }
 
     #[test]
+    fn file_references_find_nested_and_outside_files() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        std::fs::create_dir_all(workspace.path().join("src/deep")).expect("folders");
+        std::fs::write(workspace.path().join("src/deep/notes.txt"), "").expect("fixture");
+        let outside = tempfile::tempdir().expect("outside");
+        std::fs::write(outside.path().join("other.txt"), "").expect("fixture");
+        let mut completer =
+            CrumbCompleter::new(CompletionWorkspace::new(workspace.path().to_path_buf()));
+
+        let nested = completer.complete("@notes", 6);
+        assert_eq!(nested.suggestions()[0].value, "@file:src/deep/notes.txt");
+        let line = format!("@{}/oth", outside.path().display());
+        let absolute = completer.complete(&line, line.len());
+        assert_eq!(
+            absolute.suggestions()[0].value,
+            format!("@file:{}/other.txt", outside.path().display())
+        );
+    }
+
+    #[test]
     fn completion_after_multibyte_whitespace_does_not_panic() {
         let workspace = tempfile::tempdir().expect("workspace");
         std::fs::write(workspace.path().join("Cargo.lock"), "").expect("fixture");
@@ -1008,6 +1125,21 @@ mod tests {
                 .iter()
                 .all(|suggestion| suggestion.value != "/config")
         );
+    }
+
+    #[test]
+    fn typing_a_setting_command_suggests_it() {
+        let mut completer = CrumbCompleter::new(CompletionWorkspace::new(PathBuf::from(".")));
+        for line in ["/model", "/model use "] {
+            let result = completer.complete(line, line.len());
+            assert!(
+                result
+                    .suggestions()
+                    .iter()
+                    .any(|suggestion| suggestion.value.starts_with(line)),
+                "{line}"
+            );
+        }
     }
 
     #[test]
