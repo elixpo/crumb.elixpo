@@ -16,12 +16,12 @@ import {
   ToolCallContent,
 } from "./acpClient";
 import { ApprovalFromWebview, ApprovalToWebview, Approvals, CHAT_GROUP } from "./approvals";
-import { ContextChip, ContextItem, ContextStore, contextBlocks, pickContext, selectionItem, activeEditor } from "./context";
+import { ContextChip, ContextItem, ContextStore, contextBlocks, imagePreview, pickContext, selectionItem, activeEditor } from "./context";
 import { attachMenu, mcpResources } from "./attach";
-import { askQuestion, QuestionRequest } from "./ask";
+import { Answer, Question as AskedQuestion, QuestionRequest, toReply } from "./ask";
 import { screenshot } from "./capture";
 import { ACTIONS, expandPrompt, parseSlash, PROMPTS } from "./slash";
-import { AuthState, authState } from "./auth";
+import { AuthState, authState, runAuth } from "./auth";
 import { CHANGED, RUNNING, STOP, describeItem, isActive, parseSnapshot, runningMethods } from "./running";
 import { FolderChoice, folderOf } from "./folder";
 import { linkTarget, openLink } from "./links";
@@ -29,17 +29,20 @@ import { PickerView, SessionPickers } from "./pickers";
 import { CommandLists, PlanEntry, SlashCommand, planEntries, slashCommands } from "./plan";
 import { announceTurnEnd, openSession, pickSession } from "./sessions";
 import { canEditHistory, HistoryFolder, loadHistory, workspacePaths } from "./history";
+import { loadTranscript, Saved, saveFeedback, saveTranscript, stillCurrent, suggestNext } from "./transcripts";
 
 /** Messages the extension posts to the webview. */
 type ToWebview =
-  | { type: "user"; text: string; attachments?: string[] }
-  | { type: "chunk"; kind: "message" | "thought" | "user"; text: string }
+  | { type: "user"; text: string; id?: number; at?: number; attachments?: { label: string; preview?: string }[] }
+  | { type: "truncate"; id: number }
+  | { type: "chunk"; kind: "message" | "thought" | "user"; text: string; id?: number }
   | {
       type: "tool";
       id: string;
       title?: string;
       kind?: string;
       status?: string;
+      detail?: string;
       output?: string;
       files?: string[];
       diffs?: { path: string; oldText?: string; newText: string }[];
@@ -50,13 +53,23 @@ type ToWebview =
   | { type: "running"; items: RunningCard[] }
   | { type: "memory"; proposals: unknown[]; entries: unknown[] }
   | { type: "openPanel"; name: "running" | "memory" }
+  | ({ type: "confirm" } & Question)
   | { type: "history"; folders: HistoryFolder[]; canEdit: boolean }
   | { type: "openHistory" }
+  | { type: "title"; text: string }
+  | { type: "ask"; askId: number; tabs: AskedQuestion[] }
+  | { type: "askClose"; askId: number }
   | { type: "welcome"; firstTime: boolean }
-  | { type: "turnEnd"; stopReason: string }
+  | { type: "contextInfo"; info: object }
+  | { type: "tools"; tools: ToolChoice[]; note?: string }
+  | { type: "revised" }
+  | { type: "suggest"; text: string }
+  | { type: "vote"; id: number; rating: Rating }
+  | { type: "turnEnd"; stopReason: string; at?: number }
+  | { type: "turnMeta"; id: number; model?: string; cost?: number; unit: string }
   | { type: "notice"; level: "info" | "error"; text: string }
   | { type: "busy"; busy: boolean }
-  | { type: "pickers"; pickers: PickerView[] }
+  | { type: "pickers"; pickers: PickerView[]; hidden: string[] }
   | { type: "reset" }
   | ApprovalToWebview
   | { type: "context"; items: ContextChip[] }
@@ -71,6 +84,11 @@ type FromWebview =
   | { type: "ready" }
   | { type: "prompt"; text: string }
   | { type: "cancel" }
+  | { type: "leave" }
+  | { type: "back" }
+  | { type: "answered"; askId: number; answers: Answer[] | null }
+  | { type: "renameChat"; title: string }
+  | { type: "manageModels" }
   | { type: "newSession" }
   | ApprovalFromWebview
   | { type: "pickContext" }
@@ -79,6 +97,9 @@ type FromWebview =
   | { type: "pick"; id: string; value: string }
   | { type: "cycleMode" }
   | { type: "followUp"; text: string; how: "steer" | "queue" | "now" }
+  | { type: "retry"; id: number; text: string }
+  | { type: "vote"; id: number; rating: Rating }
+  | { type: "edit"; id: number; text: string }
   | { type: "queue"; action: "now" | "remove"; id: number }
   | { type: "attach" }
   | { type: "image"; data: string; mimeType: string }
@@ -86,7 +107,18 @@ type FromWebview =
   | { type: "panel"; name: "running" | "memory" }
   | { type: "stopItem"; id: string }
   | { type: "memory"; action: "accept" | "reject" | "forget"; id: string }
+  | { type: "contextInfo" }
+  | { type: "compact" }
+  | { type: "openImage"; src: string }
+  | { type: "confirmed"; allow: boolean }
+  | { type: "tools"; disabled?: string[] }
   | { type: "history"; action: HistoryAction; folder?: string; id?: string; title?: string };
+
+interface ToolChoice {
+  name: string;
+  description: string;
+  enabled: boolean;
+}
 
 type HistoryAction = "list" | "open" | "rename" | "archive" | "restore";
 
@@ -112,6 +144,11 @@ interface RunningCard {
 
 const SKIP_SIGN_IN = "crumb.skipSignIn";
 const WELCOMED = "crumb.welcomed";
+/** Tools the user switched off in this workspace. */
+const DISABLED_TOOLS = "crumb.disabledTools";
+/** Models the user keeps out of the picker. */
+const HIDDEN_MODELS = "crumb.hiddenModels";
+const TOOLS_CAPABILITY = "com.elixpo.crumb/tools";
 const MAX_IMAGE_BASE64 = 14_000_000;
 const IN_EDITOR = "<p>The chat is open in an editor tab. Close that tab to bring it back.</p>";
 
@@ -152,15 +189,69 @@ const MAX_TOOL_OUTPUT = 20_000;
 /** Messages held while the view is not showing yet. */
 const MAX_QUEUED = 5_000;
 
+type Rating = "up" | "down" | "none";
+
+interface SessionReport {
+  model?: string | null;
+  cost?: number | null;
+}
+
+/** What the user confirms before Crumb may do more without asking. */
+interface Question {
+  title: string;
+  body: string;
+  points: string[];
+  action: string;
+  danger: boolean;
+}
+
+const THIS_SESSION = "Applies to this session only.";
+const UNRESTRICTED: Question = {
+  title: "Turn on Unrestricted?",
+  body: "Crumb will run commands and change files without asking, with the sandbox off.",
+  points: [
+    "It can read and write everything your account can.",
+    "Risky or destructive commands are not held for approval.",
+    "Posting for you, such as a pull request or comment, still asks.",
+    THIS_SESSION,
+  ],
+  action: "Turn On Unrestricted",
+  danger: true,
+};
+const AUTO: Question = {
+  title: "Switch to Auto?",
+  body: "Crumb will write files and run commands on its own.",
+  points: ["It asks only before risky actions.", THIS_SESSION],
+  action: "Switch to Auto",
+  danger: false,
+};
+const SANDBOX_OFF: Question = {
+  title: "Turn the sandbox off?",
+  body: "Commands will no longer be confined to the workspace.",
+  points: ["They can read and write everything your account can.", THIS_SESSION],
+  action: "Turn Sandbox Off",
+  danger: true,
+};
+
 export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disposable, SessionSource {
   static readonly viewType = "crumb.chat";
 
   private view?: vscode.WebviewView;
   /** The chat moved into an editor tab; it wins over the side bar. */
   private panel?: vscode.WebviewPanel;
+  private confirming?: (allow: boolean) => void;
   /** The conversation so far, replayed when the chat moves. */
   private transcript: ToWebview[] = [];
-  private followUps: { id: number; text: string }[] = [];
+  private nextMessage = 1;
+  private asked = 0;
+  private openAsk?: { askId: number; tabs: AskedQuestion[]; resolve: (answers: Answer[] | null) => void };
+  private chatName?: { id: string; text: string };
+  /** Transcript writes run one after another. */
+  private saving: Promise<void> = Promise.resolve();
+  /** What Crumb kept of each sent message, and what was attached to it. */
+  private readonly sentTexts = new Map<number, string>();
+  private readonly sentItems = new Map<number, ContextItem[]>();
+  private followUps: { id: number; text: string; attached?: ContextItem[] }[] = [];
   private nextFollowUp = 1;
   private creating?: Promise<void>;
   /** Bumped when the session is dropped, so a late `session/new` is discarded. */
@@ -255,6 +346,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
           return;
         }
         await agent.extension("_crumb/session/rename", { cwd: folder, sessionId: id, title: name.trim() });
+        this.setName(id, name.trim());
       } else {
         const archived = action === "archive";
         await agent.extension("_crumb/session/archive", { cwd: folder, sessionId: id, archived });
@@ -263,6 +355,58 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       this.notice(describe(error), "error");
     }
     await this.sendHistory();
+  }
+
+  private setName(id: string, text: string): void {
+    this.chatName = { id, text };
+    this.showName();
+  }
+
+  /** A renamed chat's header; otherwise the webview uses the first message. */
+  private showName(): void {
+    if (this.chatName && this.chatName.id === this.sessionId) {
+      this.post({ type: "title", text: this.chatName.text });
+    }
+  }
+
+  private async loadName(agent: Awaited<ReturnType<ChatViewProvider["agent"]>>, id: string, cwd: string) {
+    if (!canEditHistory(this.agentMeta)) {
+      return;
+    }
+    try {
+      const listed = (await agent.extension("_crumb/session/list", { cwd })) as {
+        sessions?: { sessionId: string; title?: string | null }[];
+      };
+      const title = listed.sessions?.find((session) => session.sessionId === id)?.title?.trim();
+      if (title) {
+        this.setName(id, title);
+      }
+    } catch (error) {
+      this.log.appendLine(describe(error));
+    }
+  }
+
+  private async renameChat(current: string): Promise<void> {
+    const sessionId = this.sessionId;
+    const cwd = this.root;
+    if (!sessionId) {
+      return;
+    }
+    if (!canEditHistory(this.agentMeta)) {
+      this.notice("Update Crumb to rename chats.", "error");
+      return;
+    }
+    const name = await vscode.window.showInputBox({ title: "Rename chat", value: current });
+    if (!name?.trim()) {
+      return;
+    }
+    try {
+      const agent = await this.agent();
+      await agent.extension("_crumb/session/rename", { cwd, sessionId, title: name.trim() });
+      this.setName(sessionId, name.trim());
+    } catch (error) {
+      this.notice(describe(error), "error");
+    }
   }
 
   /** What the customizations page shows about this setup. */
@@ -280,20 +424,98 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     return [
       ...session,
       { group: "Current session", name: "Context used", value: usage },
-      { group: "Extension", name: "Crumb executable", value: crumbCommand() },
-      { group: "Extension", name: "Open on startup", value: settings.get<boolean>("openOnStartup") ? "On" : "Off" },
-      { group: "Extension", name: "Workspace folder", value: this.root },
+      { group: "Extension", name: "Crumb executable", value: crumbCommand(), setting: "ext:path" },
+      {
+        group: "Extension",
+        name: "Open on startup",
+        value: settings.get<boolean>("openOnStartup") ? "On" : "Off",
+        setting: "ext:startup",
+      },
+      {
+        group: "Extension",
+        name: "Workspace folder",
+        value: this.root,
+        setting: (vscode.workspace.workspaceFolders?.length ?? 0) > 1 ? "ext:folder" : undefined,
+      },
     ];
   }
 
-  changeSetting(id: string): Promise<void> {
-    return this.choose(id, "");
+  async changeSetting(id: string): Promise<void> {
+    const settings = vscode.workspace.getConfiguration("crumb");
+    if (id === "ext:path") {
+      await vscode.commands.executeCommand("workbench.action.openSettings", "crumb.path");
+    } else if (id === "ext:startup") {
+      await settings.update("openOnStartup", !settings.get<boolean>("openOnStartup"), vscode.ConfigurationTarget.Global);
+    } else if (id === "ext:folder") {
+      await this.selectFolder();
+    } else {
+      await this.choose(id, "");
+    }
+  }
+
+  /** Opens the session early, so its settings can be listed. */
+  prepare(): Promise<void> {
+    return this.ensureSession();
+  }
+
+  signInWithBrowser(): Promise<void> {
+    return this.signInWith("browser");
+  }
+
+  async signOut(): Promise<void> {
+    if (this.busy || this.sideBusy) {
+      void vscode.window.showInformationMessage("Crumb is running a turn. Stop it or wait for it to end first.");
+      return;
+    }
+    const picked = await vscode.window.showWarningMessage(
+      "Sign out of Crumb on this computer? The terminal is signed out too.",
+      { modal: true },
+      "Sign Out",
+    );
+    if (picked !== "Sign Out") {
+      return;
+    }
+    try {
+      const result = await runAuth(crumbCommand(), "logout");
+      void vscode.window.showInformationMessage(result);
+    } catch (error) {
+      void vscode.window.showErrorMessage(describe(error));
+      return;
+    }
+    await this.context.globalState.update(SKIP_SIGN_IN, undefined);
+    // The running agent still holds the old credentials.
+    const connection = this.connection;
+    this.connection = undefined;
+    connection?.dispose();
+    this.generation++;
+    this.sessionId = undefined;
+    this.sessionCwd = undefined;
+    this.followUps = [];
+    this.approvals.cancelAll();
+    this.commandLists.clear();
+    this.showQueue();
+    this.post({ type: "reset" });
+    this.resetPickers();
+    this.sessionChanged.fire();
+    this.agentChanged.fire(undefined);
+    await this.checkAuth();
   }
 
   /** Shows the view and puts the cursor in the message box. */
   async reveal(): Promise<void> {
     await this.show();
     this.post({ type: "focusInput" });
+  }
+
+  /** Moves focus from the chat back to the editor. */
+  private leave(): void {
+    const editor = vscode.window.activeTextEditor ?? vscode.window.visibleTextEditors[0];
+    if (this.panel && editor) {
+      void vscode.window.showTextDocument(editor.document, editor.viewColumn);
+      return;
+    }
+    const command = this.panel ? "focusPreviousGroup" : "focusActiveEditorGroup";
+    void vscode.commands.executeCommand(`workbench.action.${command}`);
   }
 
   private async show(): Promise<void> {
@@ -322,6 +544,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       panel.onDidDispose(() => {
         this.panel = undefined;
         this.ready = false;
+        this.answerConfirm(false);
         this.approvals.cancelAll(CHAT_GROUP);
         if (this.view) {
           this.attach(this.view.webview);
@@ -409,6 +632,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       this.view = undefined;
       if (!this.panel) {
         this.ready = false;
+        this.answerConfirm(false);
         this.approvals.cancelAll(CHAT_GROUP);
       }
     });
@@ -421,6 +645,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
 
   private attach(webview: vscode.Webview): void {
     this.ready = false;
+    this.answerConfirm(false);
     this.queued = [];
     webview.html = this.html(webview, vscode.Uri.joinPath(this.context.extensionUri, "media"));
     webview.onDidReceiveMessage((message: FromWebview) => this.receive(message));
@@ -493,6 +718,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     }
     this.sessionId = created.sessionId;
     this.sessionCwd = cwd;
+    await this.restoreTools(agent, created.sessionId);
     this.resetPickers(created);
     this.post({ type: "plan", entries: [] });
     this.postCommands();
@@ -565,7 +791,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       settings: () => run("crumb.openSettings"),
       config: () => run("crumb.openSettings"),
       login: () => this.signIn(),
-      logout: () => this.inTerminal("/auth logout"),
+      logout: () => this.signOut(),
       doctor: () => this.inTerminal("/doctor"),
       cost: () => this.inTerminal("/cost"),
       terminal: () => this.continueInTerminal(),
@@ -674,6 +900,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     return this.attachFrom(screenshot);
   }
 
+  /** Removes a reply that Crumb is about to write again. */
+  private dropDraft(): void {
+    const isDraft = (message?: ToWebview) => message?.type === "chunk" && message.kind === "message";
+    while (isDraft(this.transcript[this.transcript.length - 1])) {
+      this.transcript.pop();
+    }
+    this.post({ type: "revised" });
+  }
+
   /** The newest answer's text. */
   private lastAnswer(): string {
     let answer = "";
@@ -731,23 +966,45 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     await this.show();
     const source = new vscode.CancellationTokenSource();
     this.asking = source;
+    const askId = ++this.asked;
     try {
-      return await askQuestion(request, source.token);
+      const answers = await new Promise<Answer[] | null>((resolve) => {
+        this.openAsk = { askId, tabs: request.questions ?? [request], resolve };
+        source.token.onCancellationRequested(() => resolve(null));
+        this.post({ type: "ask", askId, tabs: this.openAsk.tabs });
+      });
+      return toReply(request, answers);
     } finally {
       source.dispose();
+      if (this.openAsk?.askId === askId) {
+        this.openAsk = undefined;
+        this.post({ type: "askClose", askId });
+      }
       if (this.asking === source) {
         this.asking = undefined;
       }
     }
   }
 
-  private enqueue(text: string): void {
-    this.followUps.push({ id: this.nextFollowUp++, text });
+  private enqueue(text: string, attached?: ContextItem[]): void {
+    this.followUps.push({ id: this.nextFollowUp++, text, attached });
     this.showQueue();
   }
 
   private showQueue(): void {
-    this.post({ type: "queue", items: this.followUps });
+    this.post({ type: "queue", items: this.followUps.map(({ id, text }) => ({ id, text })) });
+  }
+
+  /** Replaces the old reply when nothing is running or waiting; else it takes its turn. */
+  private async retry(id: number, text: string): Promise<void> {
+    if (!this.busy && !this.followUps.length) {
+      await this.editMessage(id, text);
+      return;
+    }
+    this.enqueue(text, this.sentItems.get(id) ?? []);
+    if (!this.busy) {
+      this.sendQueued();
+    }
   }
 
   /** A message sent while a turn runs. */
@@ -780,6 +1037,46 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     }
   }
 
+  /** Takes the conversation back to before message `id` and sends `raw` in its place. */
+  private async editMessage(id: number, raw: string): Promise<void> {
+    const at = this.transcript.findIndex(
+      (past) => (past.type === "user" || (past.type === "chunk" && past.kind === "user")) && past.id === id,
+    );
+    if (this.busy || this.sideBusy || at < 0 || !raw.trim()) {
+      return;
+    }
+    // Failed and stopped turns were never kept, so they are not listed.
+    const later = [...this.sentTexts].filter(([key]) => key >= id).sort(([a], [b]) => a - b);
+    if (later.length && this.connection && this.sessionId) {
+      if (this.agentMeta["com.elixpo.crumb/edit-message"] !== true) {
+        this.notice("Update Crumb to edit sent messages.");
+        return;
+      }
+      this.setBusy(true);
+      try {
+        await this.connection.extension("_crumb/conversation/rewind", {
+          sessionId: this.sessionId,
+          messages: later.map(([, text]) => text),
+        });
+      } catch (error) {
+        this.notice(describe(error));
+        return;
+      } finally {
+        this.setBusy(false);
+      }
+    }
+    const items = this.sentItems.get(id) ?? [];
+    for (const key of [...this.sentTexts.keys(), ...this.sentItems.keys()]) {
+      if (key >= id) {
+        this.sentTexts.delete(key);
+        this.sentItems.delete(key);
+      }
+    }
+    this.transcript.length = at;
+    this.post({ type: "truncate", id });
+    await this.prompt(raw, items);
+  }
+
   private queueAction(action: "now" | "remove", id: number): void {
     const item = this.followUps.find((candidate) => candidate.id === id);
     if (!item) {
@@ -802,7 +1099,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     const next = this.followUps.shift();
     if (next) {
       this.showQueue();
-      void this.prompt(next.text);
+      void this.prompt(next.text, next.attached);
     }
   }
 
@@ -837,9 +1134,21 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       void vscode.window.showWarningMessage("Crumb attaches PNG, JPEG, GIF and WebP images up to 10 MB.");
       return;
     }
-    const label = `pasted image ${this.nextFollowUp++}`;
-    const uri = vscode.Uri.from({ scheme: "crumb-context", path: `/${label}` });
-    this.attachments.add({ kind: "image", uri, label, detail: mimeType, text: data, mimeType });
+    const uri = vscode.Uri.from({ scheme: "crumb-context", path: `/pasted-image-${this.nextFollowUp++}` });
+    this.attachments.add({ kind: "image", uri, label: "Pasted Image", detail: mimeType, text: data, mimeType });
+  }
+
+  /** Saves a previewed image in extension storage and opens it. */
+  private async openImage(src: unknown): Promise<void> {
+    const match = typeof src === "string" ? /^data:image\/(png|jpeg|gif|webp);base64,([A-Za-z0-9+/=]+)$/.exec(src) : null;
+    if (!match || match[2].length > MAX_IMAGE_BASE64) {
+      return;
+    }
+    const folder = vscode.Uri.joinPath(this.context.globalStorageUri, "previews");
+    const file = vscode.Uri.joinPath(folder, `image.${match[1]}`);
+    await vscode.workspace.fs.createDirectory(folder);
+    await vscode.workspace.fs.writeFile(file, Buffer.from(match[2], "base64"));
+    await vscode.commands.executeCommand("vscode.open", file);
   }
 
   private async showRunning(connection: AgentConnection): Promise<void> {
@@ -862,6 +1171,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       activity: item.approval ? `Waiting for approval: ${item.approval}` : item.activity,
       meta: describeItem({ ...item, activity: "", approval: undefined }),
       active: isActive(item.status),
+      elapsedMs: item.elapsedMs,
+      tokens: item.tokens,
     }));
     this.post({ type: "running", items });
   }
@@ -973,6 +1284,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         await agent.closeSession(previous).catch((error: unknown) => this.log.appendLine(describe(error)));
       }
       const opened = await openSession(agent, sessionId, cwd);
+      await this.restoreTranscript(sessionId, opened.replayed);
+      await this.loadName(agent, sessionId, cwd);
+      await this.restoreTools(agent, sessionId);
       // The resumed session's own mode, model and effort, and its checkpoints.
       this.resetPickers(opened.setup);
       this.sessionChanged.fire();
@@ -986,6 +1300,70 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       this.post({ type: "notice", level: "error", text: withHint(describe(error)) });
     } finally {
       this.setBusy(false);
+    }
+  }
+
+  private get transcripts(): string {
+    return vscode.Uri.joinPath(this.context.globalStorageUri, "transcripts").fsPath;
+  }
+
+  /** Replaces the agent's replay, which has only questions and answers, with what was shown. */
+  private async restoreTranscript(sessionId: string, replayed: boolean): Promise<void> {
+    const saved = await loadTranscript(this.transcripts, sessionId);
+    if (!saved || sessionId !== this.sessionId || (replayed && !stillCurrent(saved, [...this.sentTexts.values()]))) {
+      return;
+    }
+    const usage = this.usage;
+    this.post({ type: "reset" });
+    this.usage = usage;
+    for (const message of saved.messages) {
+      this.post(message as unknown as ToWebview);
+      if (typeof message.id === "number") {
+        this.nextMessage = Math.max(this.nextMessage, message.id + 1);
+      }
+    }
+    for (const [id, text] of saved.sent) {
+      this.sentTexts.set(id, text);
+    }
+  }
+
+  private keepTranscript(): void {
+    const sessionId = this.sessionId;
+    if (!sessionId) {
+      return;
+    }
+    const transcript = { sent: [...this.sentTexts], messages: this.transcript.map((message) => ({ ...message }) as Saved) };
+    this.saving = this.saving
+      .then(() => saveTranscript(this.transcripts, sessionId, transcript))
+      .catch((error: unknown) => this.log.appendLine(`Could not save the chat: ${describe(error)}`));
+  }
+
+  private vote(id: number, rating: Rating): void {
+    if (!this.sentItems.has(id) && !this.sentTexts.has(id)) {
+      return;
+    }
+    this.transcript = this.transcript.filter((past) => past.type !== "vote" || past.id !== id);
+    this.post({ type: "vote", id, rating });
+    this.keepTranscript();
+    const meta = this.transcript.find((past) => past.type === "turnMeta" && past.id === id);
+    const model = meta?.type === "turnMeta" ? meta.model : undefined;
+    const entry = { at: new Date().toISOString(), rating, model, sessionId: this.sessionId, turn: id };
+    void saveFeedback(os.homedir(), entry).catch((error: unknown) =>
+      this.log.appendLine(`Could not save the rating: ${describe(error)}`),
+    );
+  }
+
+  private async suggest(id: number): Promise<void> {
+    if (["off", "0", "false"].includes(process.env.CRUMB_SUGGESTIONS ?? "")) {
+      return;
+    }
+    const start = this.transcript.findIndex((past) => past.type === "user" && past.id === id);
+    if (start < 0) {
+      return;
+    }
+    const text = await suggestNext(this.transcript.slice(start) as Saved[], this.root);
+    if (text && !this.busy) {
+      this.post({ type: "suggest", text });
     }
   }
 
@@ -1089,16 +1467,17 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
 
   /** Sends a picker choice to Crumb, then shows what Crumb answered. */
   private async pick(id: string, value: string): Promise<void> {
-    if (value === "full-access") {
-      const picked = await vscode.window.showWarningMessage(
-        "Let Crumb run without asking, with the sandbox off?",
-        { modal: true },
-        "Allow",
-      );
-      if (picked !== "Allow") {
-        this.showPickers();
-        return;
-      }
+    const warning =
+      value === "full-access"
+        ? UNRESTRICTED
+        : value === "sensitive-only"
+          ? AUTO
+          : id === "sandbox" && value === "off"
+            ? SANDBOX_OFF
+            : undefined;
+    if (warning && !(await this.confirm(warning))) {
+      this.showPickers();
+      return;
     }
     const sessionId = this.sessionId;
     const connection = this.connection;
@@ -1114,6 +1493,26 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     }
   }
 
+  /** Asks in the chat, or with VS Code's dialog when the chat cannot draw it. */
+  private async confirm(question: Question): Promise<boolean> {
+    this.answerConfirm(false);
+    await this.show();
+    if (!this.webview || !this.ready) {
+      const detail = [question.body, ...question.points].join("\n");
+      const picked = await vscode.window.showWarningMessage(question.title, { modal: true, detail }, question.action);
+      return picked === question.action;
+    }
+    return new Promise((resolve) => {
+      this.confirming = resolve;
+      this.post({ type: "confirm", ...question });
+    });
+  }
+
+  private answerConfirm(allow: boolean): void {
+    this.confirming?.(allow);
+    this.confirming = undefined;
+  }
+
   /** Takes a new session's pickers, or clears them without one. */
   private resetPickers(setup?: SessionSetup): void {
     this.pickers.reset(setup);
@@ -1121,7 +1520,22 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   }
 
   private showPickers(): void {
-    this.post({ type: "pickers", pickers: this.pickers.view() });
+    this.post({ type: "pickers", pickers: this.pickers.view(), hidden: this.hiddenModels() });
+  }
+
+  /** The models Crumb offers, for the language models page. */
+  models(): PickerView | undefined {
+    return this.pickers.view().find((picker) => picker.id === "model");
+  }
+
+  hiddenModels(): string[] {
+    return this.context.globalState.get<string[]>(HIDDEN_MODELS, []);
+  }
+
+  async setModelHidden(value: string, hidden: boolean): Promise<void> {
+    const others = this.hiddenModels().filter((id) => id !== value);
+    await this.context.globalState.update(HIDDEN_MODELS, hidden ? [...others, value] : others);
+    this.showPickers();
   }
 
   /** Starts `crumb acp` if it is not running. */
@@ -1146,8 +1560,78 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     return { agent: this.connection, sessionId: this.sessionId, meta: this.agentMeta, busy: this.busy };
   }
 
+  private async restoreTools(
+    agent: { extension(method: string, params: object): Promise<unknown> },
+    sessionId: string,
+  ): Promise<void> {
+    const disabled = this.context.workspaceState.get<string[]>(DISABLED_TOOLS, []);
+    if (disabled.length && this.agentMeta[TOOLS_CAPABILITY] === true) {
+      await agent.extension("_crumb/tools/set", { sessionId, disabled });
+    }
+  }
+
+  private lastContext?: { sessionId: string; info: object };
+
+  /** What fills the context; the totals alone when the agent cannot say. */
+  private async showContextInfo(): Promise<void> {
+    if (!this.usage) {
+      return;
+    }
+    const totals = { ...this.usage };
+    const connection = this.connection;
+    const sessionId = this.sessionId;
+    if (!connection || !sessionId || this.busy) {
+      const last = this.lastContext?.sessionId === sessionId ? this.lastContext?.info : undefined;
+      const note = last ? "Details are from before this turn." : "The breakdown is shown between turns.";
+      this.post({ type: "contextInfo", info: { ...last, ...totals, note } });
+      return;
+    }
+    if (this.agentMeta["com.elixpo.crumb/context"] !== true) {
+      this.post({ type: "contextInfo", info: { ...totals, note: "Update Crumb to see the breakdown." } });
+      return;
+    }
+    try {
+      const info = (await connection.extension("_crumb/context", { sessionId })) as object;
+      this.lastContext = { sessionId, info };
+      this.post({ type: "contextInfo", info });
+    } catch (error) {
+      this.post({ type: "contextInfo", info: { ...totals, note: describe(error) } });
+    }
+  }
+
+  /** Lists the session's tools, after switching off `disabled` if given. */
+  private async configureTools(disabled?: unknown): Promise<void> {
+    const note = (text: string) => this.post({ type: "tools", tools: [], note: text });
+    try {
+      await this.ensureSession();
+      const connection = this.connection;
+      const sessionId = this.sessionId;
+      if (!connection || !sessionId || this.busy) {
+        note("Tools can be changed once Crumb is connected and idle.");
+        return;
+      }
+      if (this.agentMeta[TOOLS_CAPABILITY] !== true) {
+        note("Update Crumb to choose individual tools.");
+        return;
+      }
+      if (Array.isArray(disabled)) {
+        const names = disabled.filter((name): name is string => typeof name === "string");
+        await connection.extension("_crumb/tools/set", { sessionId, disabled: names });
+        await this.context.workspaceState.update(DISABLED_TOOLS, names);
+        return;
+      }
+      const listed = (await connection.extension("_crumb/tools/list", { sessionId })) as { tools?: ToolChoice[] };
+      this.post({ type: "tools", tools: listed.tools ?? [] });
+    } catch (error) {
+      note(describe(error));
+    }
+  }
+
   private receive(message: FromWebview): void {
     switch (message.type) {
+      case "tools":
+        void this.configureTools(message.disabled);
+        break;
       case "ready":
         this.ready = true;
         void this.webview?.postMessage({ type: "welcome", firstTime: !this.context.globalState.get(WELCOMED) });
@@ -1155,7 +1639,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         for (const past of [...this.transcript, ...this.queued.splice(0).filter((late) => !this.transcript.includes(late))]) {
           void this.webview?.postMessage(past);
         }
-        this.post({ type: "busy", busy: this.busy });
+        this.showName();
+        if (this.openAsk) {
+          this.post({ type: "ask", askId: this.openAsk.askId, tabs: this.openAsk.tabs });
+        }
         this.post({ type: "context", items: this.attachments.chips() });
         this.showPickers();
         this.showQueue();
@@ -1180,6 +1667,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         break;
       case "queue":
         this.queueAction(message.action, message.id);
+        break;
+      case "vote":
+        this.vote(message.id, message.rating === "up" || message.rating === "down" ? message.rating : "none");
+        break;
+      case "retry":
+        void this.retry(message.id, message.text);
+        break;
+      case "edit":
+        void this.editMessage(message.id, message.text);
         break;
       case "attach":
         void this.attachMore();
@@ -1207,11 +1703,29 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       case "memory":
         void this.memory(message.action, message.id);
         break;
+      case "leave":
+        this.leave();
+        break;
       case "cancel":
         this.cancel();
         break;
       case "newSession":
         this.newSession();
+        break;
+      case "answered":
+        if (this.openAsk?.askId === message.askId) {
+          this.openAsk.resolve(message.answers);
+        }
+        break;
+      case "back":
+        if (this.busy) {
+          this.notice("Stop the turn or wait for it to end before going back.", "info");
+        } else {
+          this.newSession();
+        }
+        break;
+      case "renameChat":
+        void this.renameChat(message.title);
         break;
       case "approve":
       case "reviewDiff":
@@ -1224,6 +1738,20 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       case "removeContext":
         this.attachments.remove(String(message.id));
         break;
+      case "contextInfo":
+        void this.showContextInfo();
+        break;
+      case "compact":
+        if (!this.busy) {
+          void this.compact("");
+        }
+        break;
+      case "manageModels":
+        void vscode.commands.executeCommand("crumb.manageModels");
+        break;
+      case "openImage":
+        this.openImage(message.src).catch((error: unknown) => this.log.appendLine(describe(error)));
+        break;
       case "openFile": {
         const target = linkTarget(message);
         if (target) {
@@ -1231,6 +1759,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         }
         break;
       }
+      case "confirmed":
+        this.answerConfirm(message.allow === true);
+        break;
       case "pick":
         void this.pick(message.id, message.value);
         break;
@@ -1253,7 +1784,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     if (message.type === "reset") {
       this.transcript = [];
       this.usage = undefined;
-    } else if (["user", "chunk", "tool", "turnEnd", "notice", "plan"].includes(message.type)) {
+      this.sentTexts.clear();
+      this.sentItems.clear();
+    } else if (["user", "chunk", "tool", "turnEnd", "turnMeta", "vote", "notice", "plan"].includes(message.type)) {
       this.transcript.push(message);
       if (this.transcript.length > MAX_QUEUED) {
         this.transcript.shift();
@@ -1277,7 +1810,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     await this.reveal();
   }
 
-  private async prompt(raw: string): Promise<void> {
+  private async prompt(raw: string, attached?: ContextItem[]): Promise<void> {
     const typed = raw.trim();
     const command = this.slash(typed);
     if (command === true) {
@@ -1298,8 +1831,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     }
     this.setBusy(true);
     let stopped = false;
-    const items: ContextItem[] = this.attachments.take();
-    this.post({ type: "user", text: typed, attachments: items.length ? items.map((item) => item.label) : undefined });
+    const items: ContextItem[] = attached ?? this.attachments.take();
+    const id = this.nextMessage++;
+    this.sentItems.set(id, items);
+    this.post({
+      type: "user",
+      id,
+      at: Date.now(),
+      text: typed,
+      attachments: items.length ? items.map((item) => ({ label: item.label, preview: imagePreview(item) })) : undefined,
+    });
     let sent = false;
     try {
       const blocks = [...(text ? [{ type: "text" as const, text }] : []), ...(await contextBlocks(items))];
@@ -1313,9 +1854,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         throw new Error("No session could be opened. Send the message again.");
       }
       sent = true;
+      // Both requests go out around the prompt, so neither delays it.
+      const before = this.sessionReport(agent, this.sessionId);
       const stopReason = await agent.prompt(this.sessionId, blocks);
       stopped = stopReason === "cancelled";
-      this.post({ type: "turnEnd", stopReason });
+      if (!stopped && text) {
+        this.sentTexts.set(id, text);
+      }
+      this.post({ type: "turnEnd", stopReason, at: Date.now() });
+      void this.postTurnMeta(id, before, this.sessionReport(agent, this.sessionId));
       announceTurnEnd(this.view?.visible === true, stopReason);
     } catch (error) {
       if (!sent) {
@@ -1327,6 +1874,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       this.asking?.cancel();
       this.approvals.cancelAll(CHAT_GROUP);
       this.setBusy(false);
+      this.keepTranscript();
+      if (sent && !stopped) {
+        void this.suggest(id);
+      }
       this.sessionChanged.fire();
       // Stop holds the queue; "send now" stops in order to send.
       if (this.sendNext || (sent && !stopped)) {
@@ -1334,6 +1885,35 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         this.sendQueued();
       }
     }
+  }
+
+  /** The session's model and total cost, if the agent can say. */
+  private async sessionReport(agent: AgentConnection, sessionId: string): Promise<SessionReport | undefined> {
+    try {
+      return (await agent.extension("_crumb/context", { sessionId })) as SessionReport;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async postTurnMeta(
+    id: number,
+    before: Promise<SessionReport | undefined>,
+    after: Promise<SessionReport | undefined>,
+  ): Promise<void> {
+    const [start, end] = await Promise.all([before, after]);
+    if (!end || !this.sentItems.has(id)) {
+      return;
+    }
+    const spent = typeof end.cost === "number" ? end.cost - (start?.cost ?? 0) : -1;
+    this.post({
+      type: "turnMeta",
+      id,
+      model: end.model ?? undefined,
+      cost: spent >= 0 ? spent : undefined,
+      unit: end.model?.startsWith("pollinations/") ? "pollen" : "cost",
+    });
+    this.keepTranscript();
   }
 
   /** The running agent, started on first use. */
@@ -1449,10 +2029,20 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       case "user_message_chunk":
       case "agent_message_chunk":
       case "agent_thought_chunk": {
+        if (update._meta?.crumb?.revised) {
+          this.dropDraft();
+          break;
+        }
         const text = (update.content as TextContent | undefined)?.text;
         if (text) {
           const kind = CHUNK_KINDS[update.sessionUpdate as keyof typeof CHUNK_KINDS];
-          this.post({ type: "chunk", kind, text });
+          let id: number | undefined;
+          if (kind === "user") {
+            const last = this.transcript[this.transcript.length - 1];
+            id = last?.type === "chunk" && last.kind === "user" ? last.id! : this.nextMessage++;
+            this.sentTexts.set(id, (this.sentTexts.get(id) ?? "") + text);
+          }
+          this.post({ type: "chunk", kind, text, id });
         }
         break;
       }
@@ -1472,6 +2062,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
           title: update.title,
           kind: update.kind,
           status: update.status,
+          detail: update._meta?.crumb?.detail,
           output: content ? toolOutput(content) : undefined,
           files: files.length ? [...new Set(files)] : undefined,
           diffs: content && toolDiffs(content),
@@ -1493,7 +2084,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     const styles = ["chat.css", "approvals.css", "plan.css", "ui.css", "theme.css"]
       .map((file) => `<link rel="stylesheet" href="${uri(file)}">`)
       .join("\n");
-    const scripts = ["icons.js", "links.js", "markdown.js", "highlight.js", "pickers.js", "chat.js", "approvals.js", "plan.js", "commands.js", "panels.js", "history.js"]
+    const scripts = ["icons.js", "keys.js", "links.js", "markdown.js", "highlight.js", "pickers.js", "tools.js", "preview.js", "confirm.js", "context.js", "chat.js", "title.js", "ask.js", "approvals.js", "plan.js", "commands.js", "panels.js", "agents.js", "memorymap.js", "history.js"]
       .map((file) => `<script nonce="${nonce}" src="${uri(file)}"></script>`)
       .join("\n");
     const csp = [
@@ -1514,18 +2105,29 @@ ${styles}
 <title>Crumb</title>
 </head>
 <body data-panda="${uri("icon.png")}">
+<header id="chatHeader" hidden>
+<button type="button" class="icon" id="back" title="Back to start" aria-label="Back to start">${icon('<path d="M13 8H3M7 4 3 8l4 4"/>')}</button>
+<button type="button" id="chatName" title="Rename chat"></button>
+</header>
 <main id="log" aria-live="polite"></main>
 <form id="composer">
-<textarea id="input" rows="3" placeholder="Ask Crumb anything, @ for files, / for commands" aria-label="Message"></textarea>
+<textarea id="input" rows="2" placeholder="Ask Crumb anything, @ for files, / for commands" aria-label="Message"></textarea>
 <div class="actions">
 <button type="button" class="icon" id="attach" title="Add context" aria-label="Add context">${icon('<path d="M8 3v10M3 8h10"/>')}</button>
-<button type="button" class="icon" id="slash" title="Commands" aria-label="Commands">${icon('<path d="M10.5 3 5.500 13"/>')}</button>
-<div id="pickers" hidden></div>
 <span class="spacer"></span>
 <span id="usage" hidden><svg viewBox="0 0 36 36" aria-hidden="true"><circle cx="18" cy="18" r="15.9"/><circle class="ring-fill" cx="18" cy="18" r="15.9" pathLength="100"/></svg><span></span></span>
+<button type="button" class="icon" id="configure" title="Configure tools" aria-label="Configure tools">${icon('<path d="M2 5h7m3 0h2M2 11h2m3 0h7M10.500 3.500v3M5.500 9.500v3"/>')}</button>
+<button type="button" class="icon" id="memoryMap" title="Memory map" aria-label="Memory map">${icon('<path d="M8 3.500C6.500 1.500 3.500 2.500 4 5c-2.500.5-2.500 4 0 4.500-.5 3 2.500 4.500 4 3 1.500 1.500 4.500 0 4-3 2.500-.5 2.500-4 0-4.500.5-2.500-2.500-3.500-4-1.500ZM8 3.500v9"/>')}</button>
+</div>
+<div class="actions">
+<div id="permission"></div>
+<div id="pickers" hidden></div>
+<span class="spacer"></span>
 <button type="button" class="icon" id="stop" title="Stop (Esc)" aria-label="Stop" hidden>${icon('<rect x="5" y="5" width="6" height="6" fill="currentColor"/>')}</button>
-<button type="submit" class="icon" id="send" title="Send (Enter)" aria-label="Send">${icon('<path d="M13 3v5H4M7 5 4 8l3 3"/>')}</button>
-<button type="button" class="icon" id="sendMore" title="Send options" aria-label="Send options" hidden>${icon('<path d="m4 6 4 4 4-4"/>')}</button>
+<span class="send-split">
+<button type="submit" class="icon" id="send" title="Send (Enter)&#10;While Crumb works: Enter steers, Alt+Enter queues" aria-label="Send">${icon('<path d="M2.500 2.500 14 8 2.500 13.500 4.500 8ZM4.500 8H9"/>')}</button>
+<button type="button" class="icon" id="sendMore" title="Send options" aria-label="Send options">${icon('<path d="m4 6 4 4 4-4"/>')}</button>
+</span>
 </div>
 </form>
 ${scripts}

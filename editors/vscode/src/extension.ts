@@ -1,6 +1,7 @@
 import * as vscode from "vscode";
 import { ChatViewProvider, crumbCommand } from "./chatView";
 import { Customizations } from "./customize";
+import { LanguageModels } from "./models";
 import { activeEditor, fileItem, selectionItem } from "./context";
 import { CheckpointsView } from "./checkpointsView";
 import { RunningView } from "./runningView";
@@ -19,6 +20,7 @@ export function activate(context: vscode.ExtensionContext): void {
     context.extensionUri,
     chat,
   );
+  const models = new LanguageModels(() => chat.root, context.extensionUri, chat);
   context.subscriptions.push(
     vscode.commands.registerCommand("crumb.history", () => chat.openHistory()),
     log,
@@ -28,6 +30,7 @@ export function activate(context: vscode.ExtensionContext): void {
       webviewOptions: { retainContextWhenHidden: true },
     }),
     vscode.commands.registerCommand("crumb.newSession", () => chat.newSession()),
+    vscode.commands.registerCommand("crumb.focusChat", () => chat.reveal()),
     vscode.commands.registerCommand("crumb.resumeSession", () => chat.resumeSession()),
     vscode.commands.registerCommand("crumb.cancel", () => chat.cancel()),
     vscode.commands.registerCommand("crumb.cycleMode", () => chat.cycleMode()),
@@ -51,6 +54,8 @@ export function activate(context: vscode.ExtensionContext): void {
       vscode.window.createTerminal({ name: "Crumb", shellPath: crumbCommand() }).show(),
     ),
     vscode.commands.registerCommand("crumb.openCustomizations", () => customizations.show()),
+    vscode.commands.registerCommand("crumb.account", () => customizations.show("account")),
+    vscode.commands.registerCommand("crumb.manageModels", () => models.show()),
     vscode.commands.registerCommand("crumb.openSettings", () =>
       vscode.commands.executeCommand("workbench.action.openSettings", "@ext:elixpo.crumb-agent"),
     ),

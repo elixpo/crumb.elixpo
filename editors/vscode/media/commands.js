@@ -161,6 +161,13 @@
     ghost.hidden = false;
   }
 
+  window.crumbPopups.push(() => {
+    if (menu.hidden) {
+      return false;
+    }
+    close();
+    return true;
+  });
   form.addEventListener(
     "keydown",
     (event) => {
@@ -174,8 +181,6 @@
         select(selected - 1);
       } else if ((event.key === "Enter" && !event.shiftKey) || (event.key === "Tab" && !event.shiftKey)) {
         complete(shown[selected]);
-      } else if (event.key === "Escape") {
-        close();
       } else {
         handled = false;
       }

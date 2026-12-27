@@ -188,19 +188,12 @@ pre:hover .copy,
   width: 16px;
   height: 16px;
 }
-#send {
-  background: var(--accent);
-  color: var(--vscode-button-foreground);
-}
 #send:disabled {
   opacity: 0.4;
 }
 #stop {
   border: 1px solid var(--line);
   border-radius: 50%;
-}
-#sendMore {
-  min-width: 16px;
 }
 #pickers {
   display: flex;
@@ -210,16 +203,6 @@ pre:hover .copy,
 }
 .drop {
   min-width: 3.5em;
-}
-@media (max-width: 420px) {
-  /* The pickers take their own row, so their names stay readable. */
-  #composer .actions {
-    flex-wrap: wrap;
-  }
-  #pickers {
-    order: -1;
-    flex-basis: 100%;
-  }
 }
 .icon,
 #usage {

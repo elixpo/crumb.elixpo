@@ -153,10 +153,12 @@
     archived.setAttribute("aria-pressed", String(showArchived));
     draw();
   });
-  document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape" && !view.hidden) {
-      close();
+  window.crumbPopups.push(() => {
+    if (view.hidden) {
+      return false;
     }
+    close();
+    return true;
   });
   // Capture, so a row redrawn by its own click still counts as inside.
   document.addEventListener(

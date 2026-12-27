@@ -41,6 +41,8 @@ export interface ContextChip {
   kind: string;
   label: string;
   detail: string;
+  /** For images: a `data:` URL the webview can show. */
+  preview?: string;
 }
 
 /** The items attached to the next prompt. */
@@ -55,7 +57,13 @@ export class ContextStore implements vscode.Disposable {
   }
 
   chips(): ContextChip[] {
-    return this.items.map(({ id, kind, label, detail }) => ({ id, kind, label, detail }));
+    return this.items.map((item) => ({
+      id: item.id,
+      kind: item.kind,
+      label: item.label,
+      detail: item.detail,
+      preview: imagePreview(item),
+    }));
   }
 
   /** Adds an item unless the same file or range is already attached. */
@@ -97,6 +105,10 @@ export class ContextStore implements vscode.Disposable {
   dispose(): void {
     this.changed.dispose();
   }
+}
+
+export function imagePreview(item: Omit<ContextItem, "id">): string | undefined {
+  return item.kind === "image" && item.text ? `data:${item.mimeType ?? "image/png"};base64,${item.text}` : undefined;
 }
 
 function itemKey(item: Omit<ContextItem, "id">): string {

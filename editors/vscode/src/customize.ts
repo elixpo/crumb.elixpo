@@ -4,7 +4,8 @@
 import { randomBytes } from "crypto";
 import * as os from "os";
 import * as vscode from "vscode";
-import { ConfigRow, crumbCommand } from "./chatView";
+import { runAuth } from "./auth";
+import { ConfigRow, crumbCommand, describe } from "./chatView";
 
 interface Item {
   name: string;
@@ -22,11 +23,24 @@ interface Section {
   items: Item[];
 }
 
-/** The chat's side of the configuration table. */
+/** The chat's side of the configuration table and the account page. */
 export interface ConfigSource {
   configuration(): ConfigRow[];
   changeSetting(id: string): Promise<void>;
+  prepare(): Promise<void>;
+  signInWithBrowser(): Promise<void>;
+  signOut(): Promise<void>;
 }
+
+/** The page only names a link; the address stays here. */
+const LINKS: Record<string, string> = {
+  connect: "https://crumb.elixpo.com/connect",
+  chatConnectors: "https://chat.elixpo.com/settings?section=connectors",
+  pollinations: "https://enter.pollinations.ai/account",
+  sessions: "https://crumb.elixpo.com/profile/sessions",
+  plugins: "https://crumb.elixpo.com/plugins",
+  docs: "https://crumb.elixpo.com/docs",
+};
 
 type FromPage =
   | { type: "open"; section: string; index: number }
@@ -34,13 +48,20 @@ type FromPage =
   | { type: "ask"; text: string }
   | { type: "setting"; id: string }
   | { type: "extensionSettings" }
-  | { type: "refresh" };
+  | { type: "signIn" }
+  | { type: "signOut" }
+  | { type: "link"; id: string }
+  | { type: "connectors"; on: boolean }
+  | { type: "refresh" }
+  | { type: "close" };
 
 const NAME = /^[a-z0-9][a-z0-9-]{0,63}$/;
 
 export class Customizations {
   private panel?: vscode.WebviewPanel;
   private sections: Section[] = [];
+  /** A page to switch to with the next refresh. */
+  private wanted?: string;
 
   constructor(
     private readonly root: () => string,
@@ -50,7 +71,8 @@ export class Customizations {
   ) {}
 
   /** Opens in its own window, since an extension cannot draw a modal dialog. */
-  async show(): Promise<void> {
+  async show(page?: string): Promise<void> {
+    this.wanted = page;
     if (this.panel) {
       this.panel.reveal();
       await this.refresh();
@@ -64,7 +86,9 @@ export class Customizations {
     });
     this.panel = panel;
     panel.iconPath = vscode.Uri.joinPath(media, "icon.png");
-    panel.webview.onDidReceiveMessage((message: FromPage) => void this.receive(message));
+    panel.webview.onDidReceiveMessage((message: FromPage) =>
+      this.receive(message).catch((error: unknown) => void vscode.window.showErrorMessage(describe(error))),
+    );
     panel.onDidDispose(() => (this.panel = undefined));
     const webview = panel.webview;
     const uri = (file: string) => webview.asWebviewUri(vscode.Uri.joinPath(media, file)).toString();
@@ -149,7 +173,25 @@ export class Customizations {
       section("mcp", "MCP Servers", "plug", "External tools and data over the Model Context Protocol.", ".crumb/agent.json", "open", servers),
       section("plugins", "Plugins", "box", "Packages installed from the Crumb marketplace.", ".crumb/packages/", "browse", await both("packages", (name, type) => (type === vscode.FileType.Directory ? name : undefined))),
     ];
+    let status = "";
+    try {
+      status = await runAuth(crumbCommand(), "status");
+    } catch (error) {
+      status = describe(error);
+    }
+    const account = {
+      signedIn: /Signed in to crumb/i.test(status),
+      pollinations: /Pollinations (connected|is set)/i.test(status),
+      detail: status.replace(/[✓`]/g, "").trim(),
+    };
+    if (account.signedIn || account.pollinations) {
+      await this.config.prepare();
+    }
+    const open = this.wanted;
+    this.wanted = undefined;
     void this.panel?.webview.postMessage({
+      open,
+      account,
       folder: this.root(),
       config: this.config.configuration(),
       sections: this.sections.map((entry) => ({
@@ -161,6 +203,9 @@ export class Customizations {
 
   private async receive(message: FromPage): Promise<void> {
     switch (message.type) {
+      case "close":
+        this.panel?.dispose();
+        return;
       case "refresh":
         await this.refresh();
         return;
@@ -168,6 +213,7 @@ export class Customizations {
         const text = String(message.text).trim();
         if (text) {
           this.ask(`Help me customize Crumb for this project: ${text}`);
+          void vscode.window.showInformationMessage("Sent to the Crumb chat in your main window.");
         }
         return;
       }
@@ -178,6 +224,22 @@ export class Customizations {
       case "extensionSettings":
         await vscode.commands.executeCommand("crumb.openSettings");
         return;
+      case "signIn":
+        await this.config.signInWithBrowser();
+        await this.refresh();
+        return;
+      case "signOut":
+        await this.config.signOut();
+        await this.refresh();
+        return;
+      case "link":
+        if (Object.hasOwn(LINKS, message.id)) {
+          await vscode.env.openExternal(vscode.Uri.parse(LINKS[message.id]));
+        }
+        return;
+      case "connectors":
+        this.terminal("Crumb connectors", `/connectors ${message.on === true ? "on" : "off"}`);
+        return;
     }
     const section = this.sections.find((candidate) => candidate.id === message.section);
     if (!section) {
@@ -185,16 +247,25 @@ export class Customizations {
     }
     if (message.type === "open") {
       const item = section.items[message.index];
-      if (item) {
+      if (!item) {
+        return;
+      }
+      // A plugin is a folder, so open a file in it.
+      if (section.id === "plugins") {
+        const file = (await list(item.uri)).find(([, type]) => type === vscode.FileType.File);
+        if (file) {
+          await vscode.window.showTextDocument(vscode.Uri.joinPath(item.uri, file[0]));
+        } else {
+          await vscode.commands.executeCommand("revealInExplorer", item.uri);
+        }
+      } else {
         await vscode.window.showTextDocument(item.uri);
       }
     } else if (section.action === "new") {
       await this.create(section.id);
       await this.refresh();
     } else if (section.action === "browse") {
-      const terminal = vscode.window.createTerminal({ name: "Crumb marketplace", shellPath: crumbCommand(), cwd: this.root() });
-      terminal.show();
-      terminal.sendText("/marketplace");
+      await vscode.env.openExternal(vscode.Uri.parse(LINKS.plugins));
     } else {
       const config = vscode.Uri.joinPath(vscode.Uri.file(this.root()), ".crumb", "agent.json");
       if (await exists(config)) {
@@ -203,6 +274,18 @@ export class Customizations {
         void vscode.window.showInformationMessage("This project has no .crumb/agent.json yet. Run crumb here to set it up.");
       }
     }
+  }
+
+  /** Opens beside the page, so it shows in this window. */
+  private terminal(name: string, command: string): void {
+    const terminal = vscode.window.createTerminal({
+      name,
+      shellPath: crumbCommand(),
+      cwd: this.root(),
+      location: vscode.TerminalLocation.Editor,
+    });
+    terminal.show();
+    terminal.sendText(command);
   }
 
   private async create(kind: string): Promise<void> {

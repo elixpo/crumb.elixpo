@@ -112,6 +112,8 @@
       ]
     },
     "commands": [
+      { "command": "crumb.focusChat", "title": "Focus Chat", "category": "Crumb" },
+      { "command": "crumb.manageModels", "title": "Manage Language Models", "category": "Crumb" },
       { "command": "crumb.history", "title": "Session History", "category": "Crumb", "icon": "$(history)" },
       { "command": "crumb.newChatEditor", "title": "New Chat Editor", "category": "Crumb" },
       { "command": "crumb.newChatWindow", "title": "New Chat Window", "category": "Crumb" },
@@ -122,6 +124,7 @@
       { "command": "crumb.moveToEditor", "title": "Move Chat into Editor Area", "category": "Crumb" },
       { "command": "crumb.moveToWindow", "title": "Move Chat into New Window", "category": "Crumb" },
       { "command": "crumb.openSettings", "title": "Chat Settings", "category": "Crumb" },
+      { "command": "crumb.account", "title": "Account and Connectors", "category": "Crumb", "icon": "$(account)" },
       { "command": "crumb.showRunning", "title": "Show Agents and Tasks", "category": "Crumb" },
       { "command": "crumb.showMemory", "title": "Show Memory", "category": "Crumb" },
       {
@@ -308,6 +311,11 @@
     ],
     "keybindings": [
       {
+        "command": "crumb.focusChat",
+        "key": "shift+escape",
+        "when": "focusedView != crumb.chat && (activeWebviewPanelId != crumb.chatPanel || terminalFocus || sideBarFocus) && !inQuickOpen && !findWidgetVisible && !suggestWidgetVisible && !parameterHintsVisible && !renameInputVisible && !notificationFocus"
+      },
+      {
         "command": "crumb.newSession",
         "key": "ctrl+n",
         "mac": "cmd+n",
@@ -472,6 +480,7 @@
         { "command": "crumb.continueInTerminal", "when": "view == crumb.chat", "group": "2_move@3" },
         { "command": "crumb.showRunning", "when": "view == crumb.chat", "group": "3_show@1" },
         { "command": "crumb.showMemory", "when": "view == crumb.chat", "group": "3_show@2" },
+        { "command": "crumb.account", "when": "view == crumb.chat", "group": "4_settings@0" },
         { "command": "crumb.openSettings", "when": "view == crumb.chat", "group": "4_settings@1" },
         { "command": "crumb.showLog", "when": "view == crumb.chat", "group": "4_settings@2" },
         {

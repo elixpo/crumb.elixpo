@@ -37,6 +37,7 @@ export interface ConfigOptionValue {
   value: string;
   name: string;
   description?: string;
+  _meta?: unknown;
 }
 
 /** A named group of values of a `select` session config option. */
@@ -91,6 +92,7 @@ export interface SessionUpdate {
   status?: string;
   rawInput?: unknown;
   locations?: ToolCallLocation[];
+  _meta?: { crumb?: { detail?: string; revised?: boolean } };
 }
 
 export interface PermissionOption {

@@ -9,6 +9,7 @@
   let sections = [];
   let config = [];
   let folder = "";
+  let account = { signedIn: false, pollinations: false, detail: "" };
   let open = "overview";
   let draft = "";
 
@@ -18,6 +19,18 @@
     "Write instructions from how this project is built and tested",
     "Make a /release command for my release steps",
   ];
+
+  // Esc leaves a field first, then closes the window.
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape" || event.isComposing) {
+      return;
+    }
+    if (document.activeElement?.matches("input, textarea, select")) {
+      document.activeElement.blur();
+    } else {
+      vscode.postMessage({ type: "close" });
+    }
+  });
 
   function element(tag, className, text) {
     const node = document.createElement(tag);
@@ -148,6 +161,49 @@
     page.append(button("primary", "Open extension settings", () => vscode.postMessage({ type: "extensionSettings" })));
   }
 
+  const PORTALS = [
+    ["connect", "plug", "Connections", "Connect or disconnect Pollinations and see what Crumb may use."],
+    ["chatConnectors", "box", "App connectors", "Gmail, Slack, Notion and more."],
+    ["pollinations", "spark", "Pollinations account", "Balance, usage and API keys."],
+    ["sessions", "shield", "Website sessions", "Browsers signed in to crumb.elixpo.com."],
+    ["docs", "book", "Documentation", "Guides and reference."],
+  ];
+
+  function accountPage() {
+    page.append(header("Account", "Your sign-in, connections and connectors."));
+    const status = element("section", "card status-card");
+    const badges = element("div", "badges");
+    badges.append(
+      element("span", account.signedIn ? "badge ok" : "badge", account.signedIn ? "Signed in" : "Not signed in"),
+      element("span", account.pollinations ? "badge ok" : "badge", account.pollinations ? "Pollinations connected" : "Pollinations not connected"),
+    );
+    const actions = element("div", "row");
+    if (!account.signedIn) {
+      actions.append(button("primary", "Sign in with browser", () => vscode.postMessage({ type: "signIn" }), "user"));
+    }
+    if (account.signedIn || account.pollinations) {
+      actions.append(button("secondary", "Sign out", () => vscode.postMessage({ type: "signOut" }), "logout"));
+    }
+    actions.append(button("secondary", "Refresh", () => vscode.postMessage({ type: "refresh" }), "restore"));
+    status.append(badges, element("p", "about", account.detail), actions);
+    const connectors = element("div", "row");
+    connectors.append(
+      button("secondary", "Turn connectors on", () => vscode.postMessage({ type: "connectors", on: true }), "plug"),
+      button("secondary", "Turn connectors off", () => vscode.postMessage({ type: "connectors", on: false }), "close"),
+    );
+    const grid = element("div", "grid");
+    for (const [id, name, title, about] of PORTALS) {
+      const card = element("article", "card");
+      card.append(
+        button("title", title, () => vscode.postMessage({ type: "link", id }), name),
+        element("p", "about", about),
+        button("link", "Open on the web", () => vscode.postMessage({ type: "link", id }), "external"),
+      );
+      grid.append(card);
+    }
+    page.append(status, element("h2", "", "Connectors in this project"), connectors, element("h2", "", "Manage on the web"), grid);
+  }
+
   function draw() {
     const entry = (id, title, name, count) => {
       const node = button(id === open ? "on" : "", title, () => go(id), name);
@@ -160,6 +216,7 @@
       entry("overview", "Overview", "spark"),
       ...sections.map((section) => entry(section.id, section.title, section.icon, section.items.length)),
       entry("config", "Configuration", "tools"),
+      entry("account", "Account", "user"),
     );
     page.replaceChildren();
     const section = sections.find((candidate) => candidate.id === open);
@@ -167,13 +224,16 @@
       detail(section);
     } else if (open === "config") {
       configuration();
+    } else if (open === "account") {
+      accountPage();
     } else {
       overview();
     }
   }
 
   window.addEventListener("message", (event) => {
-    ({ sections, config, folder } = event.data);
+    ({ sections, config, folder, account } = event.data);
+    open = event.data.open || open;
     draw();
   });
   // Files change outside this window, so reload when it gets the focus again.

@@ -75,10 +75,6 @@
 
   // ---- Running agents and memory -----------------------------------------------
 
-  const strip = button("running-strip", "", () => openPanel("running"));
-  strip.hidden = true;
-  form.parentNode.insertBefore(strip, form);
-
   const panel = element("section", "panel");
   panel.hidden = true;
   document.body.appendChild(panel);
@@ -179,10 +175,12 @@
     panel.replaceChildren(head, body);
   }
 
-  panel.addEventListener("keydown", (event) => {
-    if (event.key === "Escape") {
-      closePanel();
+  window.crumbPopups.push(() => {
+    if (!openName) {
+      return false;
     }
+    closePanel();
+    return true;
   });
 
   // ---- Queue and context meter ---------------------------------------------------
@@ -217,7 +215,6 @@
     const percent = Math.min(100, Math.round((used / size) * 100));
     const short = (tokens) => (tokens >= 1000 ? `${Math.round(tokens / 1000)}K` : String(tokens));
     const label = `Context window: about ${short(used)} of ${short(size)} tokens (${percent}%)`;
-    usage.title = label;
     usage.setAttribute("aria-label", label);
     usage.querySelector(".ring-fill").setAttribute("stroke-dasharray", `${percent} 100`);
     usage.querySelector("span").textContent = percent + "%";
@@ -230,16 +227,10 @@
       case "auth":
         showAuth(message.state, message.detail);
         break;
-      case "running": {
+      case "running":
         running = message.items;
-        const active = running.filter((item) => item.active);
-        strip.hidden = !active.length;
-        strip.textContent = active.length
-          ? `${active.length} running · ${active.map((item) => item.name).join(", ")}`
-          : "";
         drawPanel();
         break;
-      }
       case "memory":
         memory = { proposals: message.proposals, entries: message.entries };
         drawPanel();

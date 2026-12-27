@@ -1,49 +1,28 @@
 // The agent's `ask_user` questions, sent by Crumb as `_crumb/ask`.
 
-import * as vscode from "vscode";
-
-export interface QuestionRequest {
-  sessionId: string;
+export interface Question {
+  header?: string | null;
+  placeholder?: string | null;
   prompt: string;
   kind: "single" | "multiple" | "text";
-  options: { label: string; description?: string | null }[];
+  options: { label: string; description?: string | null; recommended?: boolean }[];
   allowOther: boolean;
 }
 
-export type QuestionReply = { selected: string[] } | { text: string } | undefined;
-
-interface Item extends vscode.QuickPickItem {
-  other?: boolean;
+export interface QuestionRequest extends Question {
+  sessionId: string;
+  /** Every tab, when several are asked at once. */
+  questions?: Question[];
 }
 
-/** Asks the user; `undefined` when the question is dismissed. */
-export async function askQuestion(request: QuestionRequest, token: vscode.CancellationToken): Promise<QuestionReply> {
-  const title = "Crumb asks";
-  const typed = async (): Promise<QuestionReply> => {
-    const text = await vscode.window.showInputBox({ title, prompt: request.prompt, ignoreFocusOut: true }, token);
-    return text?.trim() ? { text } : undefined;
-  };
-  if (request.kind === "text" || !request.options.length) {
-    return typed();
-  }
-  const items: Item[] = request.options.map((option) => ({
-    label: option.label,
-    detail: option.description ?? undefined,
-  }));
-  if (request.allowOther) {
-    items.push({ label: "Other…", other: true, alwaysShow: true });
-  }
-  const options = { title, placeHolder: request.prompt, ignoreFocusOut: true };
-  if (request.kind === "multiple") {
-    const picked = await vscode.window.showQuickPick(items, { ...options, canPickMany: true }, token);
-    if (picked?.some((item) => item.other)) {
-      return typed();
-    }
-    return picked?.length ? { selected: picked.map((item) => item.label) } : undefined;
-  }
-  const picked = await vscode.window.showQuickPick(items, options, token);
-  if (!picked) {
+export type Answer = { selected: string[]; text?: string } | { text: string };
+
+export type QuestionReply = Answer | { answers: Answer[] } | undefined;
+
+/** The card's per-tab answers in the shape Crumb expects. */
+export function toReply(request: QuestionRequest, answers: Answer[] | null): QuestionReply {
+  if (!answers?.length) {
     return undefined;
   }
-  return picked.other ? typed() : { selected: [picked.label] };
+  return request.questions ? { answers } : answers[0];
 }
