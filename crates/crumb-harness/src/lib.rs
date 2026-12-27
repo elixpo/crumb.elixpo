@@ -256,6 +256,7 @@ pub struct Conversation {
     selected_skills: VecDeque<SelectedSkill>,
     summary: Option<String>,
     history_bytes: usize,
+    commits: u64,
 }
 
 impl Conversation {
@@ -269,7 +270,14 @@ impl Conversation {
             selected_skills: VecDeque::new(),
             summary: None,
             history_bytes: MAX_HISTORY_BYTES,
+            commits: 0,
         }
+    }
+
+    /// Turns recorded since this value was created, evicted ones included.
+    #[must_use]
+    pub fn committed(&self) -> u64 {
+        self.commits
     }
 
     #[must_use]
@@ -488,6 +496,7 @@ impl Conversation {
             self.turns.pop_front();
         }
         self.turns.push_back(ConversationTurn { user, assistant });
+        self.commits += 1;
         for fact in action_facts {
             self.retain_action_fact(fact);
         }
@@ -1111,6 +1120,7 @@ impl NativeHarness {
             .map_err(persistence_error)?;
         sink.emit(HarnessEvent::TurnStarted);
         let mut metrics = TurnMetrics::default();
+        let user_message = turn.user_message.clone();
         let result = self
             .run_inner(
                 session,
@@ -1135,6 +1145,14 @@ impl NativeHarness {
             ) => TurnStatus::LimitReached,
             Err(_) => TurnStatus::Failed,
         };
+        // Work already done must not be forgotten when a turn stops early.
+        if result.is_err() && metrics.tool_calls > 0 {
+            conversation.commit(
+                user_message,
+                interrupted_reply(status, metrics.tool_calls),
+                std::mem::take(&mut metrics.action_facts),
+            );
+        }
         session
             .record_turn_end(
                 status,
@@ -2283,6 +2301,18 @@ fn retry_status(definitions: &[ToolDefinition], name: &str) -> RetryStatus {
     } else {
         RetryStatus::Unavailable
     }
+}
+
+/// History's stand-in for the answer a stopped turn never gave.
+fn interrupted_reply(status: TurnStatus, tool_calls: usize) -> String {
+    let why = match status {
+        TurnStatus::Cancelled => "the user stopped it",
+        TurnStatus::LimitReached => "it reached a limit",
+        _ => "it failed",
+    };
+    format!(
+        "[This turn ended before an answer because {why}, after {tool_calls} tool calls. Their output is not retained; check the current state and continue from it.]"
+    )
 }
 
 fn finish_turn(
@@ -5486,6 +5516,49 @@ mod tests {
             }),
             ChatEvent::Finished(FinishReason::ToolCall),
         ]
+    }
+
+    struct CancelAfterTool(CancellationToken);
+
+    impl EventSink for CancelAfterTool {
+        fn emit(&mut self, event: HarnessEvent) {
+            if matches!(event, HarnessEvent::ToolFinished { .. }) {
+                self.0.cancel();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stopped_turn_stays_in_history() {
+        let provider = Arc::new(ScriptedProvider::new(vec![tool_round(), answer_round()]));
+        let harness = NativeHarness::new(
+            provider,
+            tools(Arc::new(AtomicUsize::new(0))),
+            Arc::new(DenyAllApprovals),
+            HarnessLimits::default(),
+        );
+        let (_root, mut session) = session(AgentMode::Auto);
+        let mut conversation = harness.conversation();
+        let cancellation = CancellationToken::default();
+
+        let error = harness
+            .run_turn(
+                &mut session,
+                &mut conversation,
+                turn(),
+                &cancellation,
+                &mut CancelAfterTool(cancellation.clone()),
+            )
+            .await
+            .expect_err("turn is cancelled");
+
+        assert_eq!(error.kind, HarnessErrorKind::Cancelled);
+        assert_eq!(conversation.committed(), 1);
+        assert!(
+            conversation.snapshot().turns[0]
+                .assistant
+                .contains("stopped")
+        );
     }
 
     #[tokio::test]

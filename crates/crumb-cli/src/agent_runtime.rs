@@ -3489,7 +3489,19 @@ impl AgentRuntime {
                 crate::media::check_model(config, route, kind)?;
             }
         }
-        let mut events = NativeEventBridge::new(on_activity);
+        // A stopped turn reports no result, so note its context size as it runs.
+        let mut peak_context = 0_u64;
+        let mut watch = |activity: HarnessActivity| {
+            if let HarnessActivity::Usage {
+                input_tokens,
+                output_tokens,
+            } = &activity
+            {
+                peak_context = peak_context.max(input_tokens.saturating_add(*output_tokens));
+            }
+            on_activity(activity)
+        };
+        let mut events = NativeEventBridge::new(&mut watch);
         let runtime = native_turn_runtime()?;
         // Saved state lets an interrupted session resume where it stopped.
         let save = config.sessions.save_conversation;
@@ -3499,6 +3511,7 @@ impl AgentRuntime {
         }
         let rewind =
             crate::rewind::begin_turn(&self.turn_checkpoints, &workspace, &folder, conversation);
+        let committed = conversation.committed();
         let outcome = runtime.block_on(
             harness.run_turn(
                 self.session
@@ -3511,11 +3524,20 @@ impl AgentRuntime {
             ),
         );
         crate::session_resume::mark_turn_finished(&folder);
-        rewind.finish(outcome.is_ok(), conversation);
-        if save && outcome.is_ok() {
-            crate::session_resume::save_conversation(&folder, &conversation.snapshot())?;
+        let recorded = conversation.committed() > committed;
+        rewind.finish(recorded, conversation);
+        if save && recorded {
+            let saved = crate::session_resume::save_conversation(&folder, &conversation.snapshot());
+            // A save failure must not hide why the turn stopped.
+            if outcome.is_ok() {
+                saved?;
+            }
         }
-        events.finish()?;
+        let finished = events.finish();
+        if outcome.is_err() {
+            self.context_tokens_estimate = self.context_tokens_estimate.max(peak_context);
+        }
+        finished?;
         let outcome = outcome.map_err(anyhow::Error::new)?;
         self.last_request = Some(LastRequest::of(&outcome, request));
         Ok(RunResult {

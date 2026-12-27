@@ -565,6 +565,11 @@
     if (update.output !== undefined) {
       tool.output.innerHTML = links.linkify(escapeHtml(update.output));
     }
+    if (tool.details.dataset.status === "failed" && tool.kind !== "execute") {
+      const reason = tool.output.textContent.trim().split("\n")[0];
+      tool.status.textContent = reason ? `Failed: ${reason.slice(0, 80)}` : STATUS_LABEL.failed;
+      tool.status.title = reason;
+    }
     if (update.diffs) {
       const blocks = update.diffs.map(diffBlock);
       tool.diffs.replaceChildren(...blocks.map((block) => block.node));

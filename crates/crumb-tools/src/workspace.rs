@@ -360,7 +360,10 @@ impl WorkspaceBoundary {
                 .iter()
                 .any(|directory| resolved.starts_with(directory))
         {
-            bail!("path escapes the workspace");
+            bail!(
+                "path escapes the workspace: only `{}` and added folders can be read here. Ask the user to open that folder or add it with /add-dir.",
+                self.root.display()
+            );
         }
         Ok(resolved)
     }
@@ -1648,7 +1651,7 @@ mod tests {
             .expect("expected path errors are tool output");
         fs::remove_file(outside).expect("outside fixture is removed");
         assert!(output.is_error);
-        assert_eq!(output.text, "path escapes the workspace");
+        assert!(output.text.starts_with("path escapes the workspace"));
     }
 
     #[cfg(unix)]
@@ -1669,7 +1672,7 @@ mod tests {
             )
             .expect("expected path errors are tool output");
         assert!(output.is_error);
-        assert_eq!(output.text, "path escapes the workspace");
+        assert!(output.text.starts_with("path escapes the workspace"));
     }
 
     #[test]
@@ -2200,7 +2203,7 @@ mod tests {
         ] {
             let output = call(&host, "read_file", &json!({ "path": escape }));
             assert!(output.is_error, "{escape} must be refused");
-            assert_eq!(output.text, "path escapes the workspace");
+            assert!(output.text.starts_with("path escapes the workspace"));
         }
     }
 
@@ -2239,7 +2242,7 @@ mod tests {
             &json!({ "path": library.join("escape") }),
         );
         assert!(read.is_error);
-        assert_eq!(read.text, "path escapes the workspace");
+        assert!(read.text.starts_with("path escapes the workspace"));
         let write = call(
             &host,
             "write_file",

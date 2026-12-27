@@ -1255,6 +1255,9 @@ summary.live .ico {
 }
 .tool .status {
   min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
   font-weight: 400;
   font-size: 0.85em;
 }

@@ -1275,7 +1275,7 @@ fn publish_activity(activity: &SyncSender<String>, label: String) {
 }
 
 fn descriptor(limits: ParallelAgentLimits, custom: &[CustomAgent]) -> ToolDescriptor {
-    let mut description = "Run two to ten named agents toward one objective and get a bounded team report. Four run at once and the rest queue. access read (default) is for parallel investigation; write lets each agent edit files and run commands in its own non-overlapping scope, with every action approved by the user.".to_owned();
+    let mut description = "Run two to ten named agents toward one objective and get a bounded team report. Four run at once and the rest queue. access read (default) is for parallel investigation; write lets each agent edit files and run commands in its own non-overlapping scope, with every action approved by the user. Read agents have no shell and can only read inside this workspace and folders added with /add-dir, so never delegate files outside it to them.".to_owned();
     let mut agent_object = json!({
         "type": "object",
         "properties": {
