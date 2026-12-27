@@ -130,6 +130,7 @@ mod folded_output;
 mod hooks;
 mod hosted;
 mod init_command;
+mod live_picks;
 mod local_models;
 mod mcp_command;
 mod mcp_panel;
@@ -5577,7 +5578,10 @@ fn execute_agent_sequence(
     let mut request = initial_request;
     let mut active_runtime = runtime.take().context("agent runtime is unavailable")?;
     let mut live_context_tokens = active_runtime.token_usage().0;
+    let mut picks = live_picks::LivePicks::new(workspace, config.clone());
     loop {
+        // A model picked during the last turn holds for the next one.
+        let config = &picks.config.clone();
         let session_id = active_runtime.prepare_local_job(config.mode, workspace)?;
         let persisted_request = request.clone();
         let initial_activity = initial_agent_activity(&persisted_request, config);
@@ -5593,6 +5597,7 @@ fn execute_agent_sequence(
                 terminal,
                 workspace,
                 live_context_tokens: &mut live_context_tokens,
+                picks: &mut picks,
             };
             match observe_agent_turn(
                 task,
@@ -5631,6 +5636,10 @@ fn execute_agent_sequence(
             }
         };
         active_runtime = returned_runtime;
+        if let Err(error) = picks.save(&mut active_runtime) {
+            let note = format!("The model choice was not saved · {error}");
+            record_turn_notice(&note, renderer, writer, terminal)?;
+        }
         live_context_tokens = active_runtime.token_usage().0;
         // Messages the turn never read run next, ahead of queued ones.
         for message in active_runtime.take_unread_messages().iter().rev() {
@@ -5799,6 +5808,7 @@ struct ActiveTurnContext<'a> {
     terminal: &'a AgentTerminal,
     workspace: &'a Path,
     live_context_tokens: &'a mut u64,
+    picks: &'a mut live_picks::LivePicks,
 }
 
 #[derive(Default)]
@@ -5990,6 +6000,7 @@ fn observe_agent_turn(
     ));
     let mut render_state = HarnessRenderState::default();
     let mut input = SteeringInput::new(renderer, steering_bytes, terminal);
+    input.picks = Some(context.picks.clone());
     let (raw_mode, enhanced_keys) = enable_active_terminal_input(terminal.interactive)?;
     if terminal.interactive {
         input.redraw(writer)?;
@@ -6059,6 +6070,9 @@ fn observe_agent_turn(
         terminal,
     )?;
     let interruption = input.interruption;
+    if let Some(picks) = input.picks.take() {
+        *context.picks = picks;
+    }
     input.clear_line(writer)?;
     drop((enhanced_keys, raw_mode));
     if let Some(indicator) = activity.take() {
@@ -7655,6 +7669,8 @@ struct SteeringInput {
     /// The queued message loaded into the line by `/queued edit N`;
     /// submitting the line replaces it in place.
     editing: Option<usize>,
+    /// Lets model and effort commands reach the running turn.
+    picks: Option<live_picks::LivePicks>,
 }
 
 fn is_background_key(code: TerminalKeyCode, modifiers: TerminalModifiers) -> bool {
@@ -7689,6 +7705,7 @@ impl SteeringInput {
             cancel_requested: None,
             abandon: false,
             editing: None,
+            picks: None,
         }
     }
 
@@ -7981,6 +7998,33 @@ impl SteeringInput {
         Ok(())
     }
 
+    /// Applies a model or effort command to the running turn. Returns whether
+    /// `input` was one.
+    fn take_pick(
+        &mut self,
+        input: &str,
+        task: &agent_runtime::AgentTurnTask,
+        writer: &mut dyn Write,
+    ) -> Result<bool> {
+        let Some(picked) = self
+            .picks
+            .as_mut()
+            .and_then(|picks| picks.apply(input, task))
+        else {
+            return Ok(false);
+        };
+        self.line.clear();
+        self.clear_line(writer)?;
+        match picked {
+            Ok(note) => self.note(writer, format_args!("{note}"))?,
+            Err(error) => self.note(writer, format_args!("Not changed · {error:#}"))?,
+        }
+        writer.flush()?;
+        self.redraw(writer)?;
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_lines)]
     fn submit(
         &mut self,
         requested_action: SteeringAction,
@@ -8027,6 +8071,9 @@ impl SteeringInput {
         }
         if input == "/background" {
             return self.request_background(writer);
+        }
+        if self.take_pick(&input, task, writer)? {
+            return Ok(SteeringInputAction::Continue);
         }
         if input == "/pause" {
             task.cancel();

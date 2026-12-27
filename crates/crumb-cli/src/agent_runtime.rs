@@ -22,8 +22,8 @@ use crumb_agent::{
 };
 use crumb_harness::{
     ContextBudget, Conversation, DEFAULT_RUNNING_AGENTS, EventSink, HarnessEvent, HarnessLimits,
-    HarnessTurn, NativeHarness, ParallelAgentConfig, ParallelAgentLimits, SelectedSkill,
-    UsageRecorder, register_parallel_agent_tool_with_context,
+    HarnessTurn, LiveSettings, NativeHarness, ParallelAgentConfig, ParallelAgentLimits,
+    SelectedSkill, UsageRecorder, register_parallel_agent_tool_with_context,
 };
 use crumb_harness_cli::{CodingCliLaunch, run_text as run_coding_cli_text};
 use crumb_harness_dsh::{
@@ -241,6 +241,22 @@ fn native_route_provider(
 ) -> Result<Arc<dyn crumb_llm::LlmProvider>> {
     let effort = wire_reasoning_effort(config, route);
     chat_provider_with_effort(&route.provider, provider_config, effort)
+}
+
+/// Moves a running turn to `config`'s text model, effort and context limit.
+pub(crate) fn change_live_route(live: &LiveSettings, config: &AgentConfig) -> Result<()> {
+    let route = crate::selected_text_route(config).context("no text model is selected")?;
+    let provider_config = config
+        .providers
+        .get(&route.provider)
+        .with_context(|| crate::chat_elixpo::missing_provider(&route.provider))?;
+    let provider = native_route_provider(config, route, provider_config)?;
+    live.change(
+        provider,
+        route.model.clone(),
+        native_context_budget(config, route),
+    );
+    Ok(())
 }
 
 /// A model may rename an effort on the wire, or map it to nothing.
@@ -561,6 +577,7 @@ pub struct AgentTurnTask {
     map: Arc<AgentMapSource>,
     tasks_file: Option<PathBuf>,
     inbox: crumb_agent::TurnInbox,
+    live: LiveSettings,
 }
 
 /// Background, explicitly accepted inbound A2A turn.
@@ -687,6 +704,12 @@ impl AgentTurnTask {
         self.inbox.push(message, max_messages, max_bytes)
     }
 
+    /// Where model changes reach this turn.
+    #[must_use]
+    pub fn live_settings(&self) -> LiveSettings {
+        self.live.clone()
+    }
+
     pub fn cancel(&self) {
         self.cancellation.cancel();
     }
@@ -757,6 +780,8 @@ pub struct AgentRuntime {
     team: crumb_harness::TeamRegistry,
     /// Messages for the running turn.
     inbox: crumb_agent::TurnInbox,
+    /// Model changes for the running turn.
+    live: LiveSettings,
     /// The active session's id and background jobs, readable while a turn runs.
     jobs_slot: crate::running::SessionJobsSlot,
     /// Saves files' previous content per turn so `/rewind` can restore them.
@@ -1323,6 +1348,7 @@ impl AgentRuntime {
             pending_brief: None,
             team: crumb_harness::TeamRegistry::default(),
             inbox: crumb_agent::TurnInbox::default(),
+            live: LiveSettings::default(),
             jobs_slot: std::sync::Arc::default(),
             turn_checkpoints: crumb_tools::TurnCheckpoints::default(),
             outside_access: crumb_tools::OutsideAccess::default(),
@@ -2410,6 +2436,8 @@ impl AgentRuntime {
         }
         let inbox = crumb_agent::TurnInbox::default();
         self.inbox = inbox.clone();
+        let live = LiveSettings::default();
+        self.live = live.clone();
         let tasks_file = self.session.as_ref().map(|session| {
             session_root(session.workspace())
                 .join(session.id().as_str())
@@ -2465,6 +2493,7 @@ impl AgentRuntime {
             map: Arc::new(map),
             tasks_file,
             inbox,
+            live,
         })
     }
 
@@ -3510,6 +3539,7 @@ impl AgentRuntime {
         let harness = with_turn_checks(
             NativeHarness::new(provider, tools, approvals, harness_limits)
                 .with_inbox(self.inbox.clone())
+                .with_live_settings(self.live.clone())
                 .with_context_budget(native_context_budget(config, route))
                 .with_task_board(tasks),
             config,
@@ -3710,6 +3740,10 @@ impl AgentRuntime {
         }
         if self.session.is_none() {
             let id = new_session_id()?;
+            if !session_root(workspace).exists() {
+                // Best effort: an ignore file must not stop a session.
+                let _ = ignore_crumb_folder(workspace);
+            }
             let journal = SessionJournal::open(&session_root(workspace), &id)?;
             self.session = Some(AgentSession::start(
                 id,
@@ -4833,6 +4867,25 @@ pub(crate) fn session_root(workspace: &Path) -> PathBuf {
     workspace.join(".crumb").join("sessions").join("crumb")
 }
 
+/// Keeps `.crumb` out of Git from a workspace's first session, without
+/// touching the project's own ignore file. An existing one is left alone.
+fn ignore_crumb_folder(workspace: &Path) -> std::io::Result<()> {
+    let folder = workspace.join(".crumb");
+    std::fs::create_dir_all(&folder)?;
+    // Never write through a link the repository supplied.
+    if std::fs::symlink_metadata(&folder)?.is_symlink() {
+        return Ok(());
+    }
+    match std::fs::File::create_new(folder.join(".gitignore")) {
+        Ok(mut file) => std::io::Write::write_all(
+            &mut file,
+            b"# Crumb's local state. Delete this file to commit project settings.\n*\n",
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 /// Records the tokens of requests made beside the main turn in `session`.
 pub(crate) fn usage_recorder(workspace: &Path, session: &str, provider: &str) -> UsageRecorder {
     let root = session_root(workspace);
@@ -5189,7 +5242,7 @@ mod tests {
         AgentConfig, AgentMode, AgentSession, Modality, ModelPack, ModelRoute, SessionId,
         SessionJournal, SkillConfig, ToolHost,
     };
-    use crumb_harness::{Conversation, EventSink, HarnessEvent};
+    use crumb_harness::{Conversation, EventSink, HarnessEvent, LiveSettings};
     use crumb_harness_dsh::HarnessActivity;
     use crumb_llm::TokenUsage;
     use crumb_profile::{ProfileDocument, ProfileReference, ProfileSelectionStore, ProfileStore};
@@ -5198,9 +5251,9 @@ mod tests {
         AgentRuntime, NativeEventBridge, PeerEventBridge, PeerInspectionKind, PeerInspectionPart,
         ResumeContinuity, SessionRuntimeKey, SessionRuntimeState, ToolSet, UnattendedTurn,
         apply_profile_effort, apply_profile_model, apply_profile_selection, apply_profile_skills,
-        attach_profile_context, attach_skill_context, load_enabled_skill_context,
-        load_request_images, peer_task_state_label, request_needs_coder, select_request_route,
-        short_peer_digest, validate_skill_path,
+        attach_profile_context, attach_skill_context, ignore_crumb_folder,
+        load_enabled_skill_context, load_request_images, peer_task_state_label,
+        request_needs_coder, select_request_route, short_peer_digest, validate_skill_path,
     };
 
     #[test]
@@ -5600,6 +5653,7 @@ mod tests {
             pending_brief: None,
             team: crumb_harness::TeamRegistry::default(),
             inbox: crumb_agent::TurnInbox::default(),
+            live: LiveSettings::default(),
             jobs_slot: std::sync::Arc::default(),
             turn_checkpoints: crumb_tools::TurnCheckpoints::default(),
             outside_access: crumb_tools::OutsideAccess::default(),
@@ -5736,6 +5790,23 @@ mod tests {
             "vision"
         );
         assert!(request_needs_coder("implement the parser"));
+    }
+
+    #[test]
+    fn a_first_session_hides_the_crumb_folder_from_git() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let ignore = workspace.path().join(".crumb/.gitignore");
+
+        ignore_crumb_folder(workspace.path()).expect("written");
+        assert!(
+            std::fs::read_to_string(&ignore)
+                .expect("ignore file")
+                .ends_with("\n*\n")
+        );
+
+        std::fs::write(&ignore, "mine").expect("user edit");
+        ignore_crumb_folder(workspace.path()).expect("kept");
+        assert_eq!(std::fs::read_to_string(&ignore).expect("kept"), "mine");
     }
 
     #[test]

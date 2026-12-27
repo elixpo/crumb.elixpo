@@ -5,7 +5,7 @@ releases is described in [SUPPORT.md](SUPPORT.md#compatibility).
 
 ## Unreleased
 
-## 2.9.2 - 2026-12-27
+## 2.9.2 - 2026-12-28
 
 ### Added
 
@@ -24,6 +24,13 @@ releases is described in [SUPPORT.md](SUPPORT.md#compatibility).
 ### Fixed
 
 - Keys typed before an approval prompt appears no longer answer it.
+- The automatic check after edits is skipped when its tool cannot start, such
+  as `tsc` without `node`, instead of sending the agent to fix it.
+- An empty final reply no longer prints every tool result of the turn.
+- Model, pack and effort changes made while the agent works apply from its
+  next model request, in the terminal and the editor, without a reload.
+- A workspace's first session adds `.crumb/.gitignore`, so Crumb's local
+  files are not committed.
 
 ### Changed
 
@@ -38,6 +45,17 @@ releases is described in [SUPPORT.md](SUPPORT.md#compatibility).
 - Editors can choose the permission level for a session, unless `crumb acp`
   was started with `--approvals`.
 - Auto now says so when there is no sandbox and commands run unconfined.
+- A command you approve to run outside the sandbox now gets your environment
+  (token variables still removed), so `git push` and `gh` find your sign-in.
+  Crumb asks for it when they cannot sign in inside the sandbox.
+- Crumb no longer narrates each tool round.
+- Later turns remember the folders Crumb ran commands in, the branches it
+  pushed or switched, the build and test commands that passed and what needed
+  to run outside the sandbox, so it does not work them out again.
+- VS Code: chat icons are white on dark themes (the theme's text colour on
+  light ones) and sized to the text, and chat text shares one left margin.
+- VS Code: larger composer controls and reply buttons, roomier lines, commands
+  in orange, and the context ring shows before the first reply.
 
 ## 2.9.1 - 2026-12-27
 

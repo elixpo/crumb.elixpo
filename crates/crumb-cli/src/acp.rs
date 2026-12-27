@@ -25,11 +25,14 @@ pub(crate) mod running;
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
+use crumb_agent::session_models::SessionModels;
 use crumb_agent::{
     AgentConfig, ApprovalMode, ApprovalRequest, Modality, PendingApproval, PendingQuestion,
     PermissionMode, QuestionAnswer, RiskClass,
@@ -596,7 +599,7 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
             _ => None,
         };
         self.reply(id, reply)?;
-        if method == extras::COMPACT_METHOD
+        if (method == extras::COMPACT_METHOD || method == "session/set_config_option")
             && let Ok(session) = session_param(params)
         {
             self.notify_context(&session)?;
@@ -1652,13 +1655,51 @@ struct Session {
     sandbox: Option<bool>,
     /// The runtime's helpers and commands, readable while a turn has it.
     map: crate::agent_runtime::AgentMapSource,
+    /// Where model changes reach the running turn.
+    live: crumb_harness::LiveSettings,
+    /// A model or effort picked mid-turn, saved when the turn ends.
+    picked: Option<SessionModels>,
+    /// The running turn's context window, for the editor's meter.
+    window: Arc<AtomicU64>,
+}
+
+impl Session {
+    /// Takes a model or effort pick. While a turn has the runtime, the pick
+    /// reaches that turn and is saved when it ends.
+    fn pick_model(&mut self, mutate: impl FnOnce(&mut AgentConfig) -> Result<()>) -> Result<()> {
+        if let Some(runtime) = self.runtime.as_mut() {
+            crate::change_session_models(&self.cwd, runtime, mutate)?;
+            return Ok(());
+        }
+        let mut config = self.config.clone();
+        mutate(&mut config)?;
+        config.validate()?;
+        self.apply_live(&config)?;
+        self.picked = Some(SessionModels::of(&config));
+        self.config = config;
+        Ok(())
+    }
+
+    /// Moves the running turn to `config`'s model, under the picked limit.
+    fn apply_live(&self, config: &AgentConfig) -> Result<()> {
+        let mut config = config.clone();
+        if let Some(limit) = self.context {
+            config.limits.max_context_tokens = config.limits.max_context_tokens.min(limit);
+        }
+        crate::agent_runtime::change_live_route(&self.live, &config)?;
+        self.window.store(
+            context_window(&config).unwrap_or_default(),
+            Ordering::Relaxed,
+        );
+        Ok(())
+    }
 }
 
 pub(crate) struct RuntimeTurn {
     task: AgentTurnTask,
     cwd: PathBuf,
     steering: (usize, usize),
-    window: Option<u64>,
+    window: Arc<AtomicU64>,
 }
 
 impl RuntimeBackend {
@@ -1721,6 +1762,9 @@ impl AcpBackend for RuntimeBackend {
                 tools: ToolSet::default(),
                 disabled_tools: std::collections::BTreeSet::new(),
                 sandbox: None,
+                live: crumb_harness::LiveSettings::default(),
+                picked: None,
+                window: Arc::default(),
             },
         );
         Ok(session)
@@ -1753,6 +1797,9 @@ impl AcpBackend for RuntimeBackend {
                 tools: ToolSet::default(),
                 disabled_tools: std::collections::BTreeSet::new(),
                 sandbox: None,
+                live: crumb_harness::LiveSettings::default(),
+                picked: None,
+                window: Arc::default(),
             },
         );
         Ok(())
@@ -1859,11 +1906,10 @@ impl AcpBackend for RuntimeBackend {
         // The model and effort belong to this session; without a readable
         // config only the mode is offered.
         if let Ok(mut config) = crate::read_agent_config(&open.cwd) {
-            if let Some(models) = open
-                .runtime
-                .as_ref()
-                .and_then(|runtime| runtime.session_models(&open.cwd))
-            {
+            if let Some(models) = open.runtime.as_ref().map_or_else(
+                || Some(SessionModels::of(&open.config)),
+                |runtime| runtime.session_models(&open.cwd).cloned(),
+            ) {
                 let _ = models.apply(&mut config);
             }
             settings.extend(model_setting(&config));
@@ -1909,15 +1955,12 @@ impl AcpBackend for RuntimeBackend {
                         .ok_or_else(|| anyhow!("unknown permission level `{value}`"))?,
                 );
             }
-            MODEL_SETTING => {
-                let runtime = open
-                    .runtime
-                    .as_mut()
-                    .ok_or_else(|| anyhow!("session `{session}` is running a turn"))?;
-                select_model(&open.cwd, runtime, value)?;
-            }
+            MODEL_SETTING => open.pick_model(|config| select_model(config, value))?,
             CONTEXT_SETTING => {
                 open.context = value.parse().ok();
+                if open.runtime.is_none() {
+                    open.apply_live(&open.config)?;
+                }
             }
             SANDBOX_SETTING => {
                 open.sandbox = Some(value == "on");
@@ -1928,13 +1971,7 @@ impl AcpBackend for RuntimeBackend {
             }
             EFFORT_SETTING => {
                 let effort = (value != DEFAULT_EFFORT).then_some(value);
-                let runtime = open
-                    .runtime
-                    .as_mut()
-                    .ok_or_else(|| anyhow!("session `{session}` is running a turn"))?;
-                crate::change_session_models(&open.cwd, runtime, |config| {
-                    crate::apply_reasoning_effort(config, effort)
-                })?;
+                open.pick_model(|config| crate::apply_reasoning_effort(config, effort))?;
             }
             other => bail!("unknown setting `{other}`"),
         }
@@ -2001,8 +2038,11 @@ impl AcpBackend for RuntimeBackend {
             usize::try_from(config.limits.max_steering_messages).unwrap_or(usize::MAX),
             usize::try_from(config.limits.max_steering_bytes).unwrap_or(usize::MAX),
         );
-        let window = context_window(&config);
+        let window = Arc::new(AtomicU64::new(context_window(&config).unwrap_or_default()));
         let task = runtime.spawn_turn(prompt, config, open.cwd.clone(), capacity)?;
+        open.live = task.live_settings();
+        open.window = Arc::clone(&window);
+        open.picked = None;
         Ok(RuntimeTurn {
             task,
             cwd: open.cwd.clone(),
@@ -2012,11 +2052,16 @@ impl AcpBackend for RuntimeBackend {
     }
 
     fn finish_turn(&mut self, session: &str, turn: RuntimeTurn, cancelled: bool) -> TurnEnd {
-        let (runtime, result) = match turn.task.finish() {
+        let (mut runtime, result) = match turn.task.finish() {
             Ok(finished) => finished,
             Err(error) => return TurnEnd::Error(format!("{error:#}")),
         };
         if let Some(open) = self.sessions.get_mut(session) {
+            if let Some(models) = open.picked.take()
+                && let Err(error) = runtime.set_session_models(&open.cwd, models)
+            {
+                eprintln!("crumb acp: the model choice was not saved: {error:#}");
+            }
             open.runtime = Some(runtime);
         }
         turn_end(result.map(|result| result.finish_reason), cancelled)
@@ -2406,18 +2451,15 @@ fn context_setting(config: &AgentConfig, picked: Option<u64>) -> Option<SessionS
 
 /// Selects a model pack or one model, through the same config update as
 /// `/pack use` and `/model use`, so the terminal sees the same choice.
-fn select_model(cwd: &Path, runtime: &mut AgentRuntime, value: &str) -> Result<()> {
+fn select_model(config: &mut AgentConfig, value: &str) -> Result<()> {
     if let Some(pack) = value.strip_prefix(PACK_PREFIX) {
-        crate::change_session_models(cwd, runtime, |config| crate::apply_model_pack(config, pack))?;
+        crate::apply_model_pack(config, pack)
     } else {
         let (provider, model) = value
             .split_once('/')
             .ok_or_else(|| anyhow!("model `{value}` is not `<provider>/<model>`"))?;
-        crate::change_session_models(cwd, runtime, |config| {
-            crate::select_text_model(config, provider, model)
-        })?;
+        crate::select_text_model(config, provider, model)
     }
-    Ok(())
 }
 
 /// The ACP stop reason for a finished Crumb turn.
@@ -2462,7 +2504,7 @@ impl AcpTurn for RuntimeTurn {
     }
 
     fn context_window(&self) -> Option<u64> {
-        self.window
+        Some(self.window.load(Ordering::Relaxed)).filter(|window| *window > 0)
     }
 }
 

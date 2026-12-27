@@ -491,6 +491,19 @@ pub fn looks_blocked(stderr: &str) -> bool {
     .any(|message| stderr.contains(message))
 }
 
+/// Whether git or gh failed for lack of a sign-in the sandbox hides.
+pub(crate) fn looks_signed_out(stderr: &str) -> bool {
+    let stderr = stderr.to_ascii_lowercase();
+    [
+        "could not read username",
+        "authentication failed",
+        "not logged into any",
+        "gh auth login",
+    ]
+    .iter()
+    .any(|message| stderr.contains(message))
+}
+
 /// Folder names that mark a dependency cache in an error message, for when
 /// the tool names a cache Crumb did not derive from the environment (for
 /// example one set with `go env -w`).

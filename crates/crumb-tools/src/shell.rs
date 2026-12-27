@@ -130,6 +130,8 @@ fn register_shell_tool_inner(
                 workspace: workspace.clone(),
                 config: AgentShellConfig {
                     sandbox: None,
+                    // Sign-ins need HOME and the session bus; token variables are still removed.
+                    inherit_environment: true,
                     ..config.clone()
                 },
                 optimizer: optimizer.clone(),
@@ -562,7 +564,9 @@ fn append_sandbox_notes(
     stderr: &str,
     refusals: Option<(&NetworkProxy, usize)>,
 ) {
-    if output.is_error && crate::sandbox::looks_blocked(stderr) {
+    if output.is_error
+        && (crate::sandbox::looks_blocked(stderr) || crate::sandbox::looks_signed_out(stderr))
+    {
         output.text.push('\n');
         output.text.push_str(crate::sandbox::SANDBOX_HINT);
         if let Some(hint) = crate::sandbox::dependency_cache_hint(stderr) {
@@ -1008,7 +1012,7 @@ fn descriptor() -> ToolDescriptor {
 fn outside_sandbox_descriptor() -> ToolDescriptor {
     ToolDescriptor {
         name: RUN_SHELL_OUTSIDE_SANDBOX.to_owned(),
-        description: "Run one Bash command WITHOUT the sandbox, so it can write outside the workspace. Use it only after run_shell failed because the sandbox refused a write the user asked for. The user must approve every call; explain why the command needs it."
+        description: "Run one Bash command WITHOUT the sandbox, so it can write outside the workspace and use the user's sign-ins (git push, gh). Use it only after run_shell failed for one of those reasons. The user must approve every call; explain why the command needs it."
             .to_owned(),
         input_schema: json!({
             "type":"object",
@@ -1292,6 +1296,27 @@ mod tests {
             &CancellationToken::default(),
         );
         assert_eq!(decision, crumb_agent::ApprovalDecision::Deny);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_approved_command_outside_the_sandbox_can_find_the_users_sign_ins() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let mut host = ToolHost::default();
+        let mut sandboxed = config(Duration::from_secs(5));
+        sandboxed.sandbox = Some(PathBuf::from("/usr/bin/crumb"));
+        super::register_shell_tool(&mut host, workspace.path(), sandboxed)
+            .expect("shell registers");
+        let output = host
+            .call(
+                super::RUN_SHELL_OUTSIDE_SANDBOX,
+                &json!({"command":"printf %s \"${HOME:+home}\""}),
+                AgentMode::Auto,
+                &AllowOnce,
+                &CancellationToken::default(),
+            )
+            .expect("approved call succeeds");
+        assert!(output.text.contains("home"), "{}", output.text);
     }
 
     #[test]
