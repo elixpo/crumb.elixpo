@@ -1598,7 +1598,9 @@ impl AcpBackend for RuntimeBackend {
             // A level fixed by the launcher or a limited session is not offered.
             if self.approvals.is_none() && !open.ask_every_time {
                 let current = open.approvals.unwrap_or(config.permissions.mode);
-                settings.push(approvals_setting(current));
+                config.permissions.mode = ApprovalMode::SensitiveOnly;
+                let unconfined = crate::unconfined_auto_warning(&config).is_some();
+                settings.push(approvals_setting(current, unconfined));
             }
         }
         Ok(settings)
@@ -1773,7 +1775,12 @@ fn mode_setting(current: PermissionMode) -> SessionSetting {
 }
 
 /// The permission level, under the names the terminal uses.
-fn approvals_setting(current: ApprovalMode) -> SessionSetting {
+fn approvals_setting(current: ApprovalMode, unconfined: bool) -> SessionSetting {
+    let auto = if unconfined {
+        "Asks only before risky actions; no sandbox here, commands run unconfined"
+    } else {
+        "Works on its own and asks only before risky actions"
+    };
     let levels = [
         (
             ApprovalMode::AlwaysAsk,
@@ -1781,12 +1788,7 @@ fn approvals_setting(current: ApprovalMode) -> SessionSetting {
             "Ask first",
             "Asks before every write, command and network call",
         ),
-        (
-            ApprovalMode::SensitiveOnly,
-            "sensitive-only",
-            "Auto",
-            "Works on its own and asks only before risky actions",
-        ),
+        (ApprovalMode::SensitiveOnly, "sensitive-only", "Auto", auto),
         (
             ApprovalMode::FullAccess,
             "full-access",

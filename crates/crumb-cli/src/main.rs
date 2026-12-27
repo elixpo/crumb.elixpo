@@ -3985,6 +3985,9 @@ fn initialize_transcript(
     if fullscreen {
         status_line::enable();
     }
+    let warning = read_agent_config(cwd)
+        .ok()
+        .and_then(|config| unconfined_auto_warning(&config));
     let (header_rows, startup_transcript) = if fullscreen {
         let mut startup = Vec::new();
         let header_rows = render_startup(
@@ -3995,6 +3998,9 @@ fn initialize_transcript(
             context_tokens,
             &mut startup,
         )?;
+        if let Some(warning) = &warning {
+            writeln!(startup, "  {warning}")?;
+        }
         writer.write_all(&startup)?;
         (
             header_rows,
@@ -4013,6 +4019,9 @@ fn initialize_transcript(
             None,
         )
     };
+    if !fullscreen && let Some(warning) = &warning {
+        writeln!(writer, "  {warning}")?;
+    }
     let footer_items =
         context_footer_items(platform, cwd, FooterUsage::context_only(context_tokens));
     let mut state = TranscriptState {
@@ -10697,6 +10706,9 @@ fn select_permission_mode(arguments: &[&str], cwd: &Path, writer: &mut dyn Write
             }
         }
     )?;
+    if let Some(warning) = unconfined_auto_warning(&read_agent_config(cwd)?) {
+        writeln!(writer, "  {warning}")?;
+    }
     Ok(true)
 }
 
@@ -10804,6 +10816,13 @@ fn sandbox_status(config: &AgentConfig) -> &'static str {
     } else {
         "on · writes stay in the workspace, temp and toolchain caches; credential folders (~/.ssh, ~/.gnupg, ~/.config/gh, …) cannot be read"
     }
+}
+
+/// Set when Auto would run commands with nothing confining them.
+fn unconfined_auto_warning(config: &AgentConfig) -> Option<String> {
+    let status = sandbox_status(config);
+    (config.permissions.mode == ApprovalMode::SensitiveOnly && status.ends_with("run unconfined"))
+        .then(|| format!("! Auto without a sandbox: {status}. Only risky commands ask."))
 }
 
 const fn approval_mode_name(mode: ApprovalMode) -> &'static str {
@@ -18274,9 +18293,10 @@ mod tests {
         set_skill_enabled, shell_blast_radius, shell_tool_config, should_auto_enable_rtk,
         show_graph, show_instance, show_marketplace, show_profile_with_stores,
         status_tone_for_output, stream_event, strip_ansi_sequences, suggestion_width,
-        transcript_activity_row, unregister_local_skill, validate_marketplace_path,
-        validate_marketplace_response, visible_tool_activity, workspace_read_host,
-        write_block_with_line_break, write_bounded_response_delta_for_width, write_stream_event,
+        transcript_activity_row, unconfined_auto_warning, unregister_local_skill,
+        validate_marketplace_path, validate_marketplace_response, visible_tool_activity,
+        workspace_read_host, write_block_with_line_break, write_bounded_response_delta_for_width,
+        write_stream_event,
     };
     use super::{
         POLLINATIONS_CONNECTORS_ID, POLLINATIONS_CONNECTORS_SETUP, POLLINATIONS_CONNECTORS_URL,
@@ -21044,6 +21064,10 @@ mod tests {
         }
         config.permissions.sandbox = false;
         assert!(sandbox_status(&config).starts_with(&expected("off (permissions.sandbox")));
+        config.permissions.mode = ApprovalMode::SensitiveOnly;
+        assert!(unconfined_auto_warning(&config).is_some());
+        config.permissions.mode = ApprovalMode::AlwaysAsk;
+        assert!(unconfined_auto_warning(&config).is_none());
         config.permissions.mode = ApprovalMode::FullAccess;
         assert!(sandbox_status(&config).starts_with(&expected("off in Unrestricted")));
     }

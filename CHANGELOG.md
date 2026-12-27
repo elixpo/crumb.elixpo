@@ -17,6 +17,7 @@ releases is described in [SUPPORT.md](SUPPORT.md#compatibility).
   Unrestricted. The old setting values still work.
 - Editors can choose the permission level for a session, unless `crumb acp`
   was started with `--approvals`.
+- Auto now says so when there is no sandbox and commands run unconfined.
 
 ## 2.9.1 - 2026-12-27
 
