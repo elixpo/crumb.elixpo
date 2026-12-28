@@ -27,7 +27,7 @@
   }
 
   function renderMarkdown(source) {
-    const lines = source.split("\n");
+    const lines = source.split(/\r\n?|\n/);
     const html = [];
     let paragraph = [];
     let list = null;
