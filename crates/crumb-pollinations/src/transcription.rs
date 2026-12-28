@@ -1,4 +1,4 @@
-//! The multipart form of an OpenAI-compactible speech to text request.
+//! The multipart form of an OpenAI-compatible speech to text request.
 
 use bytes::Bytes;
 use crumb_llm::TranscriptionRequest;
@@ -46,7 +46,7 @@ pub(crate) fn form(request: &TranscriptionRequest) -> Form {
 }
 
 /// Returns a boundary that doesn't occur in the audio payload
-pub fn unused_boundary(wav: &[u8]) -> String {
+fn unused_boundary(wav: &[u8]) -> String {
     let mut suffix = 0_u32; // counter
     loop {
         // write the boundary and and keep updating until it doesn't occur in audio binary payload

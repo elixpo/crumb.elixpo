@@ -193,7 +193,7 @@ pub struct TranscriptionRequest {
     pub wav: Vec<u8>,
 }
 
-/// Leaves the recording out, so speech never reach logs.
+/// Leaves the recording out, so speech never reaches logs.
 impl fmt::Debug for TranscriptionRequest {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
