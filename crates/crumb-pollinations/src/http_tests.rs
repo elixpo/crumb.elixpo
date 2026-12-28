@@ -211,7 +211,7 @@ fn recordings_are_transcribed_and_a_busy_server_is_retried() {
         path: "/v1/audio/transcriptions",
         authenticated: true,
         status,
-        content_type: "application/type",
+        content_type: "application/json",
         body,
     };
 
