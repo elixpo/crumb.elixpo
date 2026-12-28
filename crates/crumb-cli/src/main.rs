@@ -18823,7 +18823,9 @@ struct RawModeGuard {
     restore: bool,
 }
 
-struct KeyboardEnhancementGuard;
+struct KeyboardEnhancementGuard {
+    enabled: bool,
+}
 
 struct MouseCapturePause {
     restore: bool,
@@ -18892,17 +18894,26 @@ impl KeyboardEnhancementGuard {
     /// Also turns on bracketed paste, so text pasted during a turn arrives
     /// whole instead of as keys whose new lines would send it early.
     fn enable() -> io::Result<Self> {
-        crossterm::execute!(
+        let result = crossterm::execute!(
             io::stdout(),
             PushKeyboardEnhancementFlags(
                 KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
                     | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
             )
-        )?;
+        );
+        let enabled = keyboard_enhancement_available(result)?;
         if cfg!(not(windows)) {
             let _ = crossterm::execute!(io::stdout(), EnableBracketedPaste);
         }
-        Ok(Self)
+        Ok(Self { enabled })
+    }
+}
+
+fn keyboard_enhancement_available(result: io::Result<()>) -> io::Result<bool> {
+    match result {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::Unsupported => Ok(false),
+        Err(error) => Err(error),
     }
 }
 
@@ -18911,7 +18922,9 @@ impl Drop for KeyboardEnhancementGuard {
         if cfg!(not(windows)) {
             let _ = crossterm::execute!(io::stdout(), DisableBracketedPaste);
         }
-        let _ = crossterm::execute!(io::stdout(), PopKeyboardEnhancementFlags);
+        if self.enabled {
+            let _ = crossterm::execute!(io::stdout(), PopKeyboardEnhancementFlags);
+        }
     }
 }
 
@@ -18925,6 +18938,22 @@ impl Drop for RawModeGuard {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn keyboard_enhancement_falls_back_only_when_unsupported() {
+        use std::io::{Error, ErrorKind};
+
+        assert!(super::keyboard_enhancement_available(Ok(())).unwrap());
+        assert!(
+            !super::keyboard_enhancement_available(Err(Error::from(ErrorKind::Unsupported)))
+                .unwrap()
+        );
+        assert_eq!(
+            super::keyboard_enhancement_available(Err(Error::from(ErrorKind::BrokenPipe)))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::BrokenPipe
+        );
+    }
     #[test]
     fn help_groups_cover_every_slash_command() {
         let uncovered = crumb_repl::SLASH_COMMANDS
