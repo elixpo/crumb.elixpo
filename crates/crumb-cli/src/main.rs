@@ -3998,10 +3998,7 @@ fn read_repl_submission(
             ReplSubmission::Retry
         }
         #[cfg(feature = "dictation")]
-        Signal::HostCommand(command) if command == dictation::HOST_COMMAND => {
-            editor.dictate(cwd);
-            ReplSubmission::Retry
-        }
+        Signal::HostCommand(command) if command == dictation::HOST_COMMAND => editor.dictate(cwd),
         Signal::HostCommand(command) if command.starts_with("crumb:toggle-tool-output:") => command
             .rsplit(':')
             .next()
@@ -15940,7 +15937,7 @@ struct InteractiveLineEditor {
 impl InteractiveLineEditor {
     /// Records one dictation and puts its text at the cursor, for review.
     #[cfg(feature = "dictation")]
-    fn dictate(&mut self, cwd: &Path) {
+    fn dictate(&mut self, cwd: &Path) -> ReplSubmission {
         let renderer = self.dock.as_ref().map(|dock| dock.renderer);
         if let Some(transcript) = dictation::run(cwd, renderer) {
             let text = dictation::spaced(
@@ -15951,6 +15948,7 @@ impl InteractiveLineEditor {
             self.editor
                 .run_edit_commands(&[EditCommand::InsertString(text)]);
         }
+        ReplSubmission::Retry
     }
 
     fn materialize_pastes(&mut self, command: &str, workspace: &Path) -> Result<(String, String)> {
@@ -16736,13 +16734,7 @@ fn crumb_keybindings() -> reedline::Keybindings {
         );
     }
     #[cfg(feature = "dictation")]
-    if let Some(key) = dictation::key() {
-        keybindings.add_binding(
-            key.modifiers,
-            key.code,
-            ReedlineEvent::ExecuteHostCommand(dictation::HOST_COMMAND.to_owned()),
-        );
-    }
+    dictation::bind_key(&mut keybindings);
     keybindings
 }
 

@@ -158,6 +158,17 @@ pub(crate) fn key() -> Option<DictationKey> {
     })
 }
 
+/// Binds the dictation key in the composer, unless it is turned off.
+pub(crate) fn bind_key(keybindings: &mut reedline::Keybindings) {
+    if let Some(key) = key() {
+        keybindings.add_binding(
+            key.modifiers,
+            key.code,
+            reedline::ReedlineEvent::ExecuteHostCommand(HOST_COMMAND.to_owned()),
+        );
+    }
+}
+
 /// What the footer says after a dictation that produced no text.
 static NOTICE: Mutex<Option<(String, Instant)>> = Mutex::new(None);
 
