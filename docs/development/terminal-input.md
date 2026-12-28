@@ -62,9 +62,15 @@ listening until the next press; `Enter` also stops, and `Esc` or `Ctrl+C`
 cancels. The footer shows when the microphone is open, for how long, and how
 loud the sound is. Anything that goes wrong is one short notice there.
 
+A request that takes longer than about 30 seconds, or a little more for a long
+recording, ends with a notice; cancelling stops it at once.
+
 - `"dictation_key"` in `~/.crumb/settings.json` picks another key, such as
   `"alt+k"` or `"f8"`, or turns dictation off with `"off"`. It applies from the
   next start.
+- Speech is transcribed as English. `"dictation_language"` in the same file
+  names another language by its two-letter code, such as `"hi"` or `"es"`, or
+  lets the model guess with `"auto"`. It applies from the next dictation.
 - VS Code's terminal uses `Ctrl+Space` for its own suggestions, so the key never
   reaches Crumb. Remove its `workbench.action.terminal.triggerSuggest` shortcut,
   or set another `dictation_key`.
