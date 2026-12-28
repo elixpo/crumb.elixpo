@@ -33,6 +33,9 @@ jobs:
       - name: Check Rust formatting
         run: cargo fmt --all --check
 
+      - name: Install libseccomp headers
+        run: sudo apt-get update && sudo apt-get install -y libseccomp-dev
+
       - name: Lint Rust workspace
         run: cargo clippy --workspace --all-targets -- -D warnings
 

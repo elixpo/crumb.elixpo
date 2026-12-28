@@ -146,7 +146,7 @@ jobs:
           docker run --rm \
             -v "$PWD:/src" -v "$HOME/.cargo/registry:/usr/local/cargo/registry" \
             -w /src -e CARGO_TERM_COLOR=always rust:bullseye \
-            bash -c 'cargo build --locked --release -p crumb-cli --target "$1" && chown -R "$2" target /usr/local/cargo/registry' \
+            bash -c 'apt-get update && apt-get install -y libseccomp-dev && cargo build --locked --release -p crumb-cli --target "$1" && chown -R "$2" target /usr/local/cargo/registry' \
             build "${{ matrix.target }}" "$(id -u):$(id -g)"
       - name: Check the glibc floor
         if: runner.os == 'Linux'

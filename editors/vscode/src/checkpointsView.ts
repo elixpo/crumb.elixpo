@@ -104,8 +104,44 @@ export class CheckpointsView implements vscode.TreeDataProvider<Node>, vscode.Di
       source.onDidChangeSession(() => void this.refresh()),
       vscode.commands.registerCommand("crumb.refreshCheckpoints", () => this.refresh()),
       vscode.commands.registerCommand("crumb.rewindToCheckpoint", (node?: Node) => this.rewindTo(node)),
+      vscode.commands.registerCommand("crumb.undoLastEdit", () => this.undoLast()),
+      vscode.commands.registerCommand("crumb.redoLastEdit", () => this.redo()),
     );
     void this.refresh();
+  }
+
+  /** Brings back the files of the last rewind, when they have not changed since. */
+  private async redo(): Promise<void> {
+    const session = this.source.currentSession();
+    if (!session || !supportsRewind(session.meta) || session.busy) {
+      void vscode.window.showInformationMessage("Redo needs an idle Crumb session with an edit that was undone.");
+      return;
+    }
+    try {
+      const result = (await session.agent.extension("_crumb/rewind/redo", {
+        sessionId: session.sessionId,
+      })) as RewindResult;
+      const count = (result.restored?.length ?? 0) + (result.removed?.length ?? 0);
+      const skipped = result.skipped?.length
+        ? ` Skipped: ${result.skipped.map((file) => `${file.path} (${file.reason})`).join(", ")}.`
+        : "";
+      void vscode.window.showInformationMessage(`Redid ${count} file${count === 1 ? "" : "s"}.${skipped}`);
+    } catch (error) {
+      void vscode.window.showInformationMessage(`Redo failed: ${describe(error)}`);
+    } finally {
+      await this.refresh();
+    }
+  }
+
+  /** Rewinds the newest turn that edited files, after the usual confirmation. */
+  private async undoLast(): Promise<void> {
+    await this.refresh();
+    const checkpoint = [...this.checkpoints].reverse().find((candidate) => !candidate.rewound);
+    if (!checkpoint) {
+      void vscode.window.showInformationMessage("There is no edit by Crumb to undo in this session.");
+      return;
+    }
+    await this.rewindTo({ kind: "checkpoint", checkpoint });
   }
 
   dispose(): void {

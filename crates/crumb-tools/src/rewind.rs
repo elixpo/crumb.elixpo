@@ -28,6 +28,7 @@ const MAX_TURNS: usize = 200;
 const MAX_MANIFEST_BYTES: u64 = 512 * 1024;
 const REWIND_DIR: &str = "rewind";
 const MANIFEST: &str = "manifest.json";
+const REDO_DIR: &str = "redo";
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
 /// What a file held before the turn first changed it.
@@ -513,6 +514,9 @@ fn restore_from(
     force: bool,
 ) -> Result<RestoreReport> {
     let mut report = RestoreReport::default();
+    // What each file held before this rewind, for `redo_rewind`.
+    let mut before_rewind: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::new();
+    let mut flagged: Vec<(u64, PathBuf)> = Vec::new();
     // With force, a file whose newer change could not be undone is left as
     // it is, so an older checkpoint does not overwrite that change.
     let mut blocked: Vec<PathBuf> = Vec::new();
@@ -526,6 +530,12 @@ fn restore_from(
             }
             if force && blocked.contains(&file.path) {
                 continue;
+            }
+            if !before_rewind.iter().any(|(path, _)| *path == file.path)
+                && let Ok(content) =
+                    resolve_target(workspace, &file.path).and_then(|target| read_current(&target))
+            {
+                before_rewind.push((file.path.clone(), content));
             }
             match restore_file(workspace, directory, file, force) {
                 Ok((restored, forced)) => {
@@ -546,6 +556,7 @@ fn restore_from(
                 }
             }
             file.restored = true;
+            flagged.push((history.directories[index].0, file.path.clone()));
             changed = true;
         }
         if changed {
@@ -559,7 +570,150 @@ fn restore_from(
     report.skipped.dedup_by(|left, right| left.0 == right.0);
     report.overwritten.sort();
     report.overwritten.dedup();
+    if let Some((_, directory)) = history.directories.first()
+        && let Some(root) = directory.parent()
+        && !flagged.is_empty()
+    {
+        // A redo record that cannot be saved only loses the redo.
+        let _ = save_redo(workspace, root, &before_rewind, flagged);
+    }
     Ok(report)
+}
+
+/// The newest rewind, kept so it can be undone once.
+#[derive(Deserialize, Serialize)]
+struct RedoRecord {
+    files: Vec<RedoFile>,
+    /// The `restored` flags the rewind set, as turn number and path.
+    flagged: Vec<(u64, PathBuf)>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct RedoFile {
+    path: PathBuf,
+    /// The copy of the content the rewind replaced; `None` when there was no file.
+    before: Option<String>,
+    /// Digest of what the rewind left; `None` when it left no file.
+    after: Option<String>,
+}
+
+fn save_redo(
+    workspace: &Path,
+    root: &Path,
+    before_rewind: &[(PathBuf, Option<Vec<u8>>)],
+    flagged: Vec<(u64, PathBuf)>,
+) -> Result<()> {
+    let folder = root.join(REDO_DIR);
+    if folder.is_dir() {
+        fs::remove_dir_all(&folder).context("failed to replace the redo record")?;
+    }
+    let folder = ensure_private_dir(&folder)?;
+    let mut files = Vec::new();
+    for (index, (path, content)) in before_rewind.iter().enumerate() {
+        if !flagged.iter().any(|(_, flag)| flag == path) {
+            continue;
+        }
+        let after = read_current(&resolve_target(workspace, path)?)?;
+        let before = match content {
+            None => None,
+            // Secrets and large files are never copied, so they have no redo.
+            Some(content) if not_restorable_reason(path, content).is_some() => continue,
+            Some(content) => {
+                let blob = format!("r{index:05}.bin");
+                write_private_new(&folder.join(&blob), content)?;
+                Some(blob)
+            }
+        };
+        files.push(RedoFile {
+            path: path.clone(),
+            before,
+            after: after.as_deref().map(digest),
+        });
+    }
+    let bytes = serde_json::to_vec_pretty(&RedoRecord { files, flagged })
+        .context("failed to encode the redo record")?;
+    write_private_new(&folder.join(MANIFEST), &bytes)
+}
+
+/// Undoes the newest rewind. A file changed since that rewind is left alone.
+///
+/// # Errors
+///
+/// Returns an error when there is no rewind to redo or the session's
+/// checkpoints cannot be read.
+pub fn redo_rewind(workspace: &Path, session_folder: &Path) -> Result<RestoreReport> {
+    let workspace = fs::canonicalize(workspace)
+        .with_context(|| format!("failed to resolve workspace `{}`", workspace.display()))?;
+    let folder = session_folder.join(REWIND_DIR).join(REDO_DIR);
+    let manifest = folder.join(MANIFEST);
+    if !fs::symlink_metadata(&manifest).is_ok_and(|found| found.is_file()) {
+        bail!("there is no rewind to redo");
+    }
+    let limit = usize::try_from(MAX_MANIFEST_BYTES).unwrap_or(usize::MAX);
+    let record: RedoRecord =
+        serde_json::from_slice(&read_bounded(&manifest, limit)?).context("invalid redo record")?;
+    let mut report = RestoreReport::default();
+    for file in &record.files {
+        match redo_file(&workspace, &folder, file) {
+            Ok(Restored::Written) => report.restored.push(file.path.clone()),
+            Ok(Restored::MovedAside) => report.moved_aside.push(file.path.clone()),
+            Err(error) => report
+                .skipped
+                .push((file.path.clone(), format!("{error:#}"))),
+        }
+    }
+    let redone =
+        |path: &PathBuf| report.restored.contains(path) || report.moved_aside.contains(path);
+    if report.restored.is_empty() && report.moved_aside.is_empty() {
+        return Ok(report);
+    }
+    let history = History::load(session_folder)?;
+    for ((seq, directory), turn) in history.directories.iter().zip(&history.turns) {
+        let mut turn = turn.clone();
+        let mut changed = false;
+        for file in &mut turn.files {
+            if redone(&file.path)
+                && record
+                    .flagged
+                    .iter()
+                    .any(|(flag, path)| flag == seq && *path == file.path)
+            {
+                file.restored = false;
+                changed = true;
+            }
+        }
+        if changed {
+            write_manifest(directory, &turn)?;
+        }
+    }
+    fs::remove_dir_all(&folder).context("failed to clear the redo record")?;
+    Ok(report)
+}
+
+fn redo_file(workspace: &Path, folder: &Path, file: &RedoFile) -> Result<Restored> {
+    let target = resolve_target(workspace, &file.path)?;
+    let current = read_current(&target)?;
+    if current.as_deref().map(digest) != file.after {
+        bail!("changed since the rewind");
+    }
+    let Some(blob) = &file.before else {
+        if current.is_some() {
+            let aside = folder
+                .parent()
+                .context("redo folder has no parent")?
+                .join(format!("redo-removed-{}.bin", now_ms()));
+            fs::rename(&target, aside).context("could not be moved aside")?;
+        }
+        return Ok(Restored::MovedAside);
+    };
+    validate_blob_name(blob)?;
+    let content = read_bounded(&folder.join(blob), REWIND_MAX_FILE_BYTES)?;
+    if current.is_some() {
+        replace_file(&target, &content)?;
+    } else {
+        write_new_file(&target, &content)?;
+    }
+    Ok(Restored::Written)
 }
 
 enum Restored {
@@ -994,6 +1148,25 @@ mod tests {
 
     fn read(fixture: &Fixture, path: &str) -> String {
         fs::read_to_string(fixture.workspace.join(path)).expect("readable")
+    }
+
+    #[test]
+    fn redo_brings_back_a_rewind_and_leaves_later_changes() {
+        let fixture = fixture();
+        fs::write(fixture.workspace.join("a.txt"), "one").expect("seed");
+        run_turn(&fixture, &[("a.txt", "two"), ("b.txt", "new")]);
+        rewind_to(&fixture.workspace, &fixture.session, 1, false).expect("rewound");
+        let report = super::redo_rewind(&fixture.workspace, &fixture.session).expect("redone");
+        assert_eq!(report.restored.len(), 2);
+        assert_eq!(read(&fixture, "a.txt"), "two");
+        assert_eq!(read(&fixture, "b.txt"), "new");
+        assert!(super::redo_rewind(&fixture.workspace, &fixture.session).is_err());
+
+        rewind_to(&fixture.workspace, &fixture.session, 1, false).expect("rewound again");
+        fs::write(fixture.workspace.join("a.txt"), "mine").expect("user edit");
+        let report = super::redo_rewind(&fixture.workspace, &fixture.session).expect("redone");
+        assert_eq!(report.skipped.len(), 1);
+        assert_eq!(read(&fixture, "a.txt"), "mine");
     }
 
     #[test]

@@ -51,6 +51,7 @@ ALLOWED_SCENARIO_KEYS = frozenset({
     "no_new_files",
     "commands_succeed",
     "max_tokens",
+    "max_rounds",
 })
 
 
@@ -238,8 +239,20 @@ def run_crumb(
                 break
             # The tool calls behind a wrong answer; bounded, and kept only on failure.
             result["events"] = completed.stdout[-20000:].splitlines()[:-1]
+            kinds = [event_type(item) for item in completed.stdout.splitlines()]
+            # One usage event per model request; helper agents are not counted.
+            result["rounds"] = kinds.count("usage")
+            result["tool_calls"] = kinds.count("tool_started")
             return result, completed.stderr[-2000:], elapsed, model
     return None, (completed.stderr or completed.stdout)[-2000:], elapsed, model
+
+
+def event_type(line: str) -> str | None:
+    try:
+        event = json.loads(line)
+    except json.JSONDecodeError:
+        return None
+    return event.get("type") if isinstance(event, dict) else None
 
 
 def reported_model(stdout: str) -> str | None:
@@ -311,6 +324,9 @@ def grade(scenario: dict, folder: Path, result: dict | None) -> list[str]:
     budget = scenario.get("max_tokens")
     if budget and spent > budget:
         failures.append(f"used {spent} tokens, budget {budget}")
+    rounds = scenario.get("max_rounds")
+    if rounds and result.get("rounds", 0) > rounds:
+        failures.append(f"took {result['rounds']} model rounds, limit {rounds}")
     if result.get("finish_reason") not in ("stop", None):
         failures.append(f"finished with {result.get('finish_reason')}")
     return failures
@@ -370,6 +386,8 @@ def list_scenarios(directory: Path, only: list[str] | None = None) -> int:
         checks = [key for key in OUTCOME_CHECKS if scenario.get(key)]
         if scenario.get("max_tokens"):
             checks.append("max_tokens")
+        if scenario.get("max_rounds"):
+            checks.append("max_rounds")
         rows.append((path.stem, scenario.get("category", ""), ", ".join(checks)))
     width = max([len(r[0]) for r in rows] + [8])
     cat = max([len(r[1]) for r in rows] + [8])
@@ -462,6 +480,8 @@ def main() -> int:
                 "passed": not failures,
                 "failures": failures,
                 "tokens": tokens,
+                "rounds": (result or {}).get("rounds", 0),
+                "tool_calls": (result or {}).get("tool_calls", 0),
                 "cached_tokens": usage.get("cached_input_tokens", 0),
                 "seconds": round(elapsed, 1),
                 "model": model,
@@ -471,7 +491,8 @@ def main() -> int:
                 "workspace": str(folder) if arguments.keep else None,
             })
             mark = "PASS" if not failures else "FAIL"
-            print(f"{mark}  {label:<31} {tokens:>8} tok  {elapsed:6.1f}s  {'; '.join(failures)}", flush=True)
+            print(f"{mark}  {label:<31} {tokens:>8} tok  {attempts[-1]['rounds']:>2} rounds  "
+                  f"{elapsed:6.1f}s  {'; '.join(failures)}", flush=True)
         passes = sum(attempt["passed"] for attempt in attempts)
         results.append({
             "scenario": path.stem,

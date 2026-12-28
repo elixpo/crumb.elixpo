@@ -202,7 +202,7 @@ also run under a coding CLI backend has not been checked; run
 The default skills are already on: `codebase-map`, `failure-autopsy`,
 `test-repair`, `safe-refactor`, `security-review`, `plan-execute`,
 `web-research`, `github-workflow`, `karpathy-guidelines`, `skill-authoring`,
-`crumb-commands`, `crumb-support` and `polli`. For work on this repository,
+`crumb-commands`, `crumb-support`, `crumb-awareness` and `polli`. For work on this repository,
 also load:
 
 ```text

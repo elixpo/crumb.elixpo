@@ -102,6 +102,46 @@ fn resolve(raw: &str, cwd: &Path, home: Option<&Path>) -> Result<PathBuf, String
     Ok(path)
 }
 
+/// The folder to ask the user about for `target`: its repository, else the
+/// folder itself. `None` when it must never be offered.
+pub(crate) fn access_scope(target: &Path) -> Option<PathBuf> {
+    let directory = if target.is_dir() {
+        target
+    } else {
+        target.parent()?
+    };
+    let home = home_directory()?;
+    let hidden = crumb_tools::hidden_paths();
+    let repository = directory
+        .ancestors()
+        .find(|folder| folder.join(".git").exists());
+    repository
+        .into_iter()
+        .chain([directory])
+        .find(|folder| may_ask(folder, &home, &hidden))
+        .map(Path::to_path_buf)
+}
+
+/// Outside the home directory the user may still allow a folder once asked.
+fn may_ask(folder: &Path, home: &Path, hidden: &[PathBuf]) -> bool {
+    if folder.starts_with(home) {
+        return refusal(folder, Some(home), hidden).is_none();
+    }
+    folder.parent().is_some()
+        && !home.starts_with(folder)
+        && !["/proc", "/sys", "/dev", "/run"]
+            .iter()
+            .any(|system| folder.starts_with(system))
+        && !folder.components().any(|part| {
+            PROTECTED_FOLDERS
+                .iter()
+                .any(|name| part.as_os_str() == *name)
+        })
+        && !hidden
+            .iter()
+            .any(|store| folder.starts_with(store) || store.starts_with(folder))
+}
+
 /// Why `path` (resolved) may not be added, or `None` when it may. `home` is
 /// the resolved home directory and `hidden` the credential stores the
 /// command sandbox hides.

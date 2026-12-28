@@ -9,6 +9,13 @@ test("escapes every HTML metacharacter", () => {
   assert.equal(escapeHtml(`<a b="c" d='e'>&`), "&lt;a b=&quot;c&quot; d=&#39;e&#39;&gt;&amp;");
 });
 
+test("headings, lists and fenced code render the same with LF, CRLF or CR", () => {
+  const lines = ["# Steps", "- Build", "", "1. Run", "", "```", "first", "second", "```"];
+  const expected = renderMarkdown(lines.join("\n"));
+  assert.equal(renderMarkdown(lines.join("\r\n")), expected);
+  assert.equal(renderMarkdown(lines.join("\r")), expected);
+});
+
 test("markup in replies stays text, in prose, code, headings and lists", () => {
   const attack = "<img src=x onerror=alert(1)>";
   const source = [attack, "# " + attack, "- " + attack, "`" + attack + "`", "```", attack, "```"].join("\n");

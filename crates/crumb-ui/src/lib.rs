@@ -274,8 +274,8 @@ impl Renderer {
         let punchline = startup_punchline();
         match self.settings.branding {
             BrandingMode::Full => format!(
-                "{}\n  {}\n  {}",
-                self.brand_art(terminal_width),
+                "  {}\n  {}\n  {}",
+                self.brand_art(terminal_width).replace('\n', "\n  "),
                 self.paint(punchline, Role::Strong),
                 self.paint(
                     "Try: explain this workspace · /help shows commands",
@@ -317,6 +317,34 @@ impl Renderer {
     }
 
     /// Renders the interactive workspace trust boundary.
+    #[must_use]
+    pub fn folder_trust_card(&self, workspace: &Path, width: u16) -> String {
+        let question = "Trust this folder for this session?";
+        if self.settings.output == OutputMode::ScreenReader {
+            return format!("{}\n{question} [y/N] ", workspace.display());
+        }
+        let width = usize::from(width.clamp(24, 100));
+        let inner = width.saturating_sub(4);
+        let row = |text: &str| format!("│ {:<inner$} │", fit_terminal_text(text, inner));
+        [
+            self.paint(&format!("╭{}╮", "─".repeat(width - 2)), Role::Muted),
+            self.paint(&row("Confirm folder trust"), Role::Strong),
+            self.paint(&row(&workspace.display().to_string()), Role::Muted),
+            self.paint(
+                &row("Crumb may read, edit, and run commands here with your permission."),
+                Role::Muted,
+            ),
+            self.paint(&format!("╰{}╯", "─".repeat(width - 2)), Role::Muted),
+            format!(
+                "{} {} {} ",
+                self.paint("╰──▶", Role::Prompt),
+                self.paint(question, Role::Strong),
+                self.paint("[y/N]", Role::Muted)
+            ),
+        ]
+        .join("\n")
+    }
+
     #[must_use]
     pub fn folder_trust(
         &self,
@@ -520,6 +548,7 @@ impl Renderer {
         &self,
         title: &str,
         value: &str,
+        placeholder: &str,
         hint: &str,
         terminal_width: u16,
     ) -> String {
@@ -530,7 +559,11 @@ impl Renderer {
             self.paint(&format!("╭{}╮", "─".repeat(width - 2)), Role::Muted),
             self.paint(&row(title), Role::Strong),
             self.paint(&row(""), Role::Muted),
-            self.paint(&row(&format!("› {value}▏")), Role::Strong),
+            if value.is_empty() && !placeholder.is_empty() {
+                self.paint(&row(&format!("› ▏{placeholder}")), Role::Muted)
+            } else {
+                self.paint(&row(&format!("› {value}▏")), Role::Strong)
+            },
             self.paint(&row(""), Role::Muted),
             self.paint(&row(hint), Role::Muted),
             self.paint(&format!("╰{}╯", "─".repeat(width - 2)), Role::Muted),
@@ -547,6 +580,21 @@ impl Renderer {
             "Enter send · Tab complete · PgUp/PgDn · / commands"
         } else {
             "Enter send · Shift+Enter newline · Ctrl+Enter queue · PgUp/PgDn · F9 select · / · ?"
+        };
+        let guide = fit_terminal_text(guide, usize::from(terminal_width.saturating_sub(2)));
+        self.paint(&format!("  {guide}"), Role::Muted)
+    }
+
+    /// Keys that work below the inline composer, where the terminal owns
+    /// scrolling and selection.
+    #[must_use]
+    pub fn composer_inline_hotkeys(&self, terminal_width: u16) -> String {
+        let guide = if terminal_width < 52 {
+            "↵ send · / commands · ? help"
+        } else if terminal_width < 80 {
+            "Enter send · Shift+Tab permissions · / commands · ? help"
+        } else {
+            "Enter send · Shift+Enter newline · Shift+Tab permissions · Ctrl+R history · / · ?"
         };
         let guide = fit_terminal_text(guide, usize::from(terminal_width.saturating_sub(2)));
         self.paint(&format!("  {guide}"), Role::Muted)
@@ -660,6 +708,11 @@ impl Renderer {
                     format!("{RESET}{text}{}", active_theme().resume(Role::Muted))
                 }
                 FooterItem::StatusLine => strip_sgr(text),
+                FooterItem::Mode if self.settings.color => format!(
+                    "{}{}",
+                    active_theme().paint(text, permission_role(text)),
+                    active_theme().resume(Role::Muted)
+                ),
                 _ => text.clone(),
             })
             .collect::<Vec<_>>()
@@ -676,6 +729,7 @@ impl Renderer {
         let value = strip_sgr(value);
         let value = value
             .strip_prefix(title)
+            .or_else(|| value.strip_prefix("mode "))
             .map_or(value.as_str(), str::trim_start);
         let width = usize::from(terminal_width.saturating_sub(4).clamp(24, 76));
         let inner = width.saturating_sub(4);
@@ -722,10 +776,61 @@ impl Renderer {
     #[must_use]
     pub fn composer_placeholder(&self, folder: &str, available_width: u16) -> String {
         let placeholder = fit_terminal_text(
-            &format!("{folder} $ Ask Crumb anything or type a command · @ context · / commands"),
+            &format!(
+                "{folder} $ Ask Crumb anything or type a command · @ context · / commands · Tab complete"
+            ),
             usize::from(available_width),
         );
         self.paint(&placeholder, Role::Placeholder)
+    }
+
+    /// The idle composer's rows, redrawn under the activity line during an
+    /// inline turn. `cursor` counts characters into `input`.
+    #[must_use]
+    pub fn running_composer(
+        &self,
+        folder: &str,
+        input: &str,
+        cursor: usize,
+        placeholder: &str,
+        meter: Option<&str>,
+        columns: u16,
+    ) -> Vec<String> {
+        let columns = usize::from(columns);
+        let empty = input.is_empty();
+        let text = if empty { placeholder } else { input };
+        let style = |part: &str| {
+            if empty && self.settings.color && !part.is_empty() {
+                format!("\x1b[1m{}", self.paint(part, Role::ComposerHint))
+            } else {
+                part.to_owned()
+            }
+        };
+        let before = text.chars().take(cursor).collect::<String>();
+        let under = text.chars().nth(cursor).unwrap_or(' ');
+        let after = text.chars().skip(cursor + 1).collect::<String>();
+        let folder = if folder.is_empty() {
+            String::new()
+        } else {
+            format!("{} ", self.paint(folder, Role::ComposerFolder))
+        };
+        let guide = fit_terminal_text(
+            "Enter send · Ctrl+Enter queue · Ctrl+B background · Esc stop",
+            columns.saturating_sub(4),
+        );
+        let border = format!("╭{}╮", "─".repeat(columns.saturating_sub(6)));
+        let mut lines = vec![
+            format!("  {}", self.paint(&border, Role::Muted)),
+            format!(
+                "  {} {folder}{}\x1b[7m{under}\x1b[27m{}",
+                self.paint("│", Role::Prompt),
+                style(&before),
+                style(&after)
+            ),
+        ];
+        lines.extend(meter.map(str::to_owned));
+        lines.push(format!("  {}", self.paint(&guide, Role::Muted)));
+        lines
     }
 
     /// Renders bounded follow-up text inside the active composer.
@@ -951,6 +1056,43 @@ impl Renderer {
             body.push_str(line);
         }
         body
+    }
+
+    /// Colors a line that reports an error.
+    #[must_use]
+    pub fn error_text(&self, line: &str) -> String {
+        self.paint(line, Role::Error)
+    }
+
+    /// A hint about a failed command, aligned with its output.
+    #[must_use]
+    pub fn help_line(&self, message: &str) -> String {
+        if self.settings.output == OutputMode::ScreenReader {
+            return format!("Help: {message}");
+        }
+        format!(
+            "       {} {message}",
+            self.paint("help", Role::AccentStrong)
+        )
+    }
+
+    /// The failed exit code and the keys that answer it.
+    #[must_use]
+    pub fn recovery_prompt(&self, exit_code: i32) -> String {
+        if self.settings.output == OutputMode::ScreenReader {
+            return format!(
+                "Command exited {exit_code}. Press A to ask AI, Enter to continue, Control C to cancel."
+            );
+        }
+        let key = |label| self.paint(label, Role::AccentStrong);
+        format!(
+            "  {} {}   {} Ask AI   {} Continue   {} Cancel",
+            self.paint("╰──▶", Role::ErrorStrong),
+            self.paint(&format!("✗ exit {exit_code}"), Role::ErrorStrong),
+            key("[A]"),
+            key("[Enter]"),
+            key("[^C]"),
+        )
     }
 
     /// Renders a recoverable command failure without ending the terminal session.
@@ -1370,6 +1512,31 @@ impl Renderer {
         output
     }
 
+    /// Text the model wrote before its final answer, in grey.
+    #[must_use]
+    pub fn agent_interim_for_width(&self, response: &str, terminal_width: u16) -> String {
+        strip_sgr(&self.agent_response_for_width(response, terminal_width))
+            .split('\n')
+            .map(|line| self.paint(line, Role::Muted))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// The last `rows` grey lines of a streaming answer; empty where lines
+    /// cannot be redrawn.
+    #[must_use]
+    pub fn agent_live_preview(&self, response: &str, width: u16, rows: u16) -> Vec<String> {
+        if self.settings.output != OutputMode::Rich || visible_agent_text(response).is_empty() {
+            return Vec::new();
+        }
+        let rendered = self.agent_interim_for_width(response, width);
+        let lines = rendered.split('\n').collect::<Vec<_>>();
+        lines[lines.len().saturating_sub(usize::from(rows))..]
+            .iter()
+            .map(|line| (*line).to_owned())
+            .collect()
+    }
+
     /// Renders bounded tool output as a distinct transcript block.
     #[must_use]
     pub fn agent_tool_output_for_width(&self, content: &str, terminal_width: u16) -> String {
@@ -1541,7 +1708,7 @@ impl Renderer {
         let short_digest = digest.get(..12).unwrap_or(digest);
         if self.settings.output == OutputMode::ScreenReader {
             let mut prompt = format!(
-                "Approval required for {name}, risk {risk}, request {short_digest}. Enter or y allows once; n or escape denies. Saved for this project: a always allows this tool; s asks only for sensitive actions; f gives full access."
+                "Approval required for {name}, risk {risk}, request {short_digest}. Enter or y allows once; n or escape denies. Saved for this project: a always allows this tool; s switches to Auto; f to Unrestricted."
             );
             if let Some(detail) = detail {
                 let _ = write!(prompt, " Requested action: {detail}.");
@@ -1601,16 +1768,16 @@ impl Renderer {
                 &[
                     ("Enter/y", "once"),
                     ("a", "always this tool"),
-                    ("s", "ask only when sensitive"),
-                    ("f", "full access"),
+                    ("s", "auto mode"),
+                    ("f", "unrestricted"),
                     ("n/Esc", "deny"),
                     ("PgUp/PgDn", "scroll"),
                 ],
                 &[
                     ("y", "once"),
                     ("a", "always"),
-                    ("s", "sensitive only"),
-                    ("f", "full access"),
+                    ("s", "auto"),
+                    ("f", "unrestricted"),
                     ("n", "deny"),
                 ],
                 &[("y", "once"), ("n", "deny"), ("a/s/f", "save")],
@@ -1701,11 +1868,18 @@ impl Renderer {
     /// Starts a single-line terminal activity animation.
     #[must_use]
     pub fn activity(&self, label: &str) -> ActivityIndicator {
+        self.activity_since(label, Instant::now())
+    }
+
+    /// [`Self::activity`] with a timer that started earlier.
+    #[must_use]
+    pub fn activity_since(&self, label: &str, since: Instant) -> ActivityIndicator {
         ActivityIndicator::start(
             label,
             self.settings.output == OutputMode::Rich && self.settings.motion == MotionMode::Full,
             self.settings.color,
             None,
+            since,
         )
     }
 
@@ -1717,6 +1891,7 @@ impl Renderer {
             self.settings.output == OutputMode::Rich && self.settings.motion == MotionMode::Full,
             self.settings.color,
             Some(row),
+            Instant::now(),
         )
     }
 
@@ -1893,7 +2068,7 @@ const FOOTER_SEPARATOR: &str = " · ";
 
 /// The keys an approval prompt lists when its answer can be saved.
 const APPROVAL_KEYS_SAVING: &str =
-    "Enter/y once · a always this tool · s ask only when sensitive · f full access · n/Esc deny";
+    "Enter/y once · a always this tool · s auto mode · f unrestricted · n/Esc deny";
 
 /// The keys a one-shot approval prompt lists.
 const APPROVAL_KEYS_ONCE: &str = "Enter/y once · n/Esc deny";
@@ -1905,6 +2080,21 @@ fn approval_choices_text(choices: &[(&str, &str)]) -> String {
         .map(|(key, label)| format!("{key} {label}"))
         .collect::<Vec<_>>()
         .join(FOOTER_SEPARATOR)
+}
+
+/// The footer colour for a permission label: the more it allows, the louder.
+fn permission_role(label: &str) -> Role {
+    if label.contains("unrestricted") {
+        Role::ErrorStrong
+    } else if label.contains("accept edits") {
+        Role::Warning
+    } else if label.contains("plan mode") {
+        Role::Info
+    } else if label.contains("ask first") {
+        Role::Success
+    } else {
+        Role::Accent
+    }
 }
 
 /// A clickable item in the fullscreen footer.
@@ -1939,7 +2129,7 @@ impl FooterItem {
             ),
             Self::Mode => (
                 "Agent mode",
-                "How the agent works: auto, negotiate, or plan. Change it with /mode use <mode>.",
+                "What Crumb may do without asking. Change it with /permissions or Shift+Tab; change how the agent works with /mode use <mode>.",
             ),
             Self::Effort => (
                 "Reasoning effort",
@@ -1961,7 +2151,7 @@ pub fn footer_items(
     terminal_width: u16,
 ) -> Vec<(FooterItem, String)> {
     let effort = context.effort.unwrap_or("default").to_owned();
-    let mode = context.mode.to_owned();
+    let mode = format!("mode {}", context.mode);
     if terminal_width < 60 {
         return vec![
             (
@@ -2411,19 +2601,19 @@ pub struct ActivityIndicator {
 }
 
 impl ActivityIndicator {
-    fn start(label: &str, animated: bool, color: bool, row: Option<u16>) -> Self {
+    fn start(label: &str, animated: bool, color: bool, row: Option<u16>, since: Instant) -> Self {
         let running = Arc::new(AtomicBool::new(animated));
         let (stop_signal, stopped) = std::sync::mpsc::channel();
         let thread = animated.then(|| {
             let running = Arc::clone(&running);
             let label = label.to_owned();
-            thread::spawn(move || animate_activity(&label, color, &running, &stopped, row))
+            thread::spawn(move || animate_activity(&label, color, &running, &stopped, row, since))
         });
         Self {
             running,
             stop_signal: Some(stop_signal),
             thread,
-            started: Instant::now(),
+            started: since,
             label: label.to_owned(),
             visible: animated,
             color,
@@ -2495,9 +2685,9 @@ fn animate_activity(
     running: &AtomicBool,
     stopped: &std::sync::mpsc::Receiver<()>,
     row: Option<u16>,
+    started: Instant,
 ) {
     let mut frame = 0_usize;
-    let started = Instant::now();
     while running.load(Ordering::Acquire) {
         let cookie = COOKIE_SPINNER[frame];
         let elapsed = started.elapsed().as_secs_f32();
@@ -2541,7 +2731,7 @@ fn activity_line_frame(line: &str, row: Option<u16>) -> String {
             row.saturating_add(1)
         )
     } else {
-        format!("\r\x1b[2K{NO_WRAP}{line}{WRAP}")
+        format!("\r\x1b[2K{NO_WRAP}  {line}{WRAP}")
     }
 }
 
@@ -2568,10 +2758,29 @@ pub fn visible_agent_text(response: &str) -> String {
         }
     }
     let visible = visible.trim();
-    visible
+    let body = visible
         .strip_prefix("<response>")
         .and_then(|body| body.strip_suffix("</response>"))
-        .map_or_else(|| visible.to_owned(), |body| body.trim().to_owned())
+        .map_or(visible, str::trim);
+    tidy_agent_lines(body)
+}
+
+/// Drops a hidden instruction some hosted models echo, and runs of blank lines.
+fn tidy_agent_lines(body: &str) -> String {
+    let mut kept: Vec<&str> = Vec::new();
+    let mut fenced = false;
+    for line in body.split('\n') {
+        if !fenced && line.starts_with("You do not identify as ") {
+            continue;
+        }
+        fenced ^= line.trim_start().starts_with("```");
+        let blank = line.trim().is_empty();
+        if blank && !fenced && kept.last().is_none_or(|last| last.trim().is_empty()) {
+            continue;
+        }
+        kept.push(line);
+    }
+    kept.join("\n")
 }
 
 /// Replaces tabs with four spaces. Line wrapping counts columns, and a tab
@@ -3558,11 +3767,11 @@ mod tests {
 
         assert_eq!(
             renderer.approval_choice_bar(140, true),
-            "  Enter/y once · a always this tool · s ask only when sensitive · f full access · n/Esc deny · PgUp/PgDn scroll"
+            "  Enter/y once · a always this tool · s auto mode · f unrestricted · n/Esc deny · PgUp/PgDn scroll"
         );
         assert_eq!(
             renderer.approval_choice_bar(80, true),
-            "  y once · a always · s sensitive only · f full access · n deny"
+            "  y once · a always · s auto · f unrestricted · n deny"
         );
         assert_eq!(
             renderer.approval_choice_bar(40, true),
@@ -3742,7 +3951,7 @@ mod tests {
             100,
         );
 
-        assert!(footer.ends_with("Quick Crumb · auto · default"));
+        assert!(footer.ends_with("Quick Crumb · mode auto · default"));
         assert!(!footer.contains("effort"));
         let narrow = renderer.context_footer(
             &StartupContext {
@@ -3898,7 +4107,7 @@ mod tests {
             branding: BrandingMode::Disabled,
         };
         let plain = Renderer::new(settings(false)).render_footer_items(&items, 120);
-        assert_eq!(plain, "  on main · Balanced Crumb · auto · default");
+        assert_eq!(plain, "  on main · Balanced Crumb · mode auto · default");
         let coloured = Renderer::new(settings(true)).render_footer_items(&items, 120);
         assert!(coloured.contains("\x1b[32mon main"), "{coloured:?}");
         assert_eq!(strip_sgr(&coloured), plain);
@@ -4017,7 +4226,7 @@ mod tests {
                 "0123456789abcdef",
                 None
             ),
-            "  │  ? Allow write_file · workspace write · 0123456789ab\n  │    Enter/y once · a always this tool · s ask only when sensitive · f full access · n/Esc deny"
+            "  │  ? Allow write_file · workspace write · 0123456789ab\n  │    Enter/y once · a always this tool · s auto mode · f unrestricted · n/Esc deny"
         );
         assert_eq!(
             renderer.agent_approval_prompt(
@@ -4026,7 +4235,7 @@ mod tests {
                 "0123456789abcdef",
                 Some("$ cargo test --workspace")
             ),
-            "  │  ? Allow run_shell · process execution · 0123456789ab\n  │    $ cargo test --workspace\n  │    Enter/y once · a always this tool · s ask only when sensitive · f full access · n/Esc deny"
+            "  │  ? Allow run_shell · process execution · 0123456789ab\n  │    $ cargo test --workspace\n  │    Enter/y once · a always this tool · s auto mode · f unrestricted · n/Esc deny"
         );
         assert_eq!(
             renderer.agent_tool_result("spawn_agents", true),
@@ -4176,7 +4385,7 @@ mod tests {
                 "0123456789abcdef",
                 None
             ),
-            "Approval required for write_file, risk workspace write, request 0123456789ab. Enter or y allows once; n or escape denies. Saved for this project: a always allows this tool; s asks only for sensitive actions; f gives full access."
+            "Approval required for write_file, risk workspace write, request 0123456789ab. Enter or y allows once; n or escape denies. Saved for this project: a always allows this tool; s switches to Auto; f to Unrestricted."
         );
         assert_eq!(
             renderer.peer_approval_prompt("share_peer_file", "fedcba9876543210", Some("Oreo")),
@@ -4215,7 +4424,10 @@ mod tests {
     #[test]
     fn activity_lines_are_drawn_without_autowrap() {
         let inline = super::activity_line_frame("Running command · $ long", None);
-        assert_eq!(inline, "\r\x1b[2K\x1b[?7lRunning command · $ long\x1b[?7h");
+        assert_eq!(
+            inline,
+            "\r\x1b[2K\x1b[?7l  Running command · $ long\x1b[?7h"
+        );
         let pinned = super::activity_line_frame("Reading", Some(9));
         assert!(pinned.starts_with("\x1b7\x1b[10;1H\x1b[2K\x1b[?7l"));
         assert!(pinned.ends_with("\x1b[?7h\x1b8"));
@@ -4366,7 +4578,9 @@ mod tests {
     #[test]
     fn hidden_reasoning_is_not_rendered() {
         assert_eq!(
-            super::visible_agent_text("<thinking>private chain</thinking>\nanswer"),
+            super::visible_agent_text(
+                "<thinking>private chain</thinking>\nYou do not identify as x.\n\n\n\nanswer"
+            ),
             "answer"
         );
         assert_eq!(

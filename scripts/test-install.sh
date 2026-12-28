@@ -19,6 +19,7 @@ message=$(
   cd "$fixture"
   CRUMB_DOWNLOAD_BASE="file://$download_path" \
   CRUMB_INSTALL_DIR="./Crumb bin" \
+  CRUMB_SKIP_DEPS=1 \
     sh "$repository_root/install.sh"
 )
 launch=$(printf '%s\n' "$message" | sed -n 's/^  Start Crumb:  //p')

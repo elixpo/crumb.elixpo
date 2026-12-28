@@ -80,7 +80,7 @@ pub(crate) fn run(command: &str, context: &mut InputContext<'_>) -> Result<()> {
         payload: prompt(focus),
         suggestion: None,
     };
-    prepare_agent_context(&mut decision, context, &config)?;
+    prepare_agent_context(&mut decision, focus, context, &config)?;
     let decision = context.command_context.attach_to(decision, &config);
     let terminal = AgentTerminal::from_input(context);
     handle_agent_boundary(

@@ -65,6 +65,7 @@ serde_json.workspace = true
 sha2.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt", "rt-multi-thread", "sync"] }
 tokio-tungstenite.workspace = true
+unicode-width = "0.2"
 url.workspace = true
 futures-util = { workspace = true, features = ["sink"] }
 zeroize.workspace = true

@@ -494,13 +494,18 @@ fn fixture_question() -> UserQuestion {
             QuestionOption {
                 label: "Postgres".to_owned(),
                 description: Some("Already in docker-compose".to_owned()),
+                recommended: false,
             },
             QuestionOption {
                 label: "SQLite".to_owned(),
                 description: None,
+                recommended: false,
             },
         ],
         allow_other: true,
+        header: None,
+        placeholder: None,
+        more: Vec::new(),
     }
 }
 

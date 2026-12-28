@@ -45,6 +45,10 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Install libseccomp headers
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libseccomp-dev
+
       - name: Build locked release binary
         run: cargo build --locked --release -p crumb-cli
 

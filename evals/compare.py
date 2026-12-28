@@ -22,11 +22,14 @@ def load(path: Path) -> dict:
     if isinstance(data, list):
         data = {"scenarios": data}
     scenarios = {}
+    costs = {}
     for entry in data.get("scenarios", []):
         runs = entry.get("runs", 1)
         passes = entry.get("passes", int(bool(entry.get("passed"))))
         scenarios[entry["scenario"]] = (passes, runs)
+        costs[entry["scenario"]] = entry.get("attempts", [])
     return {
+        "costs": costs,
         "label": path.name,
         "crumb_version": data.get("crumb_version", "unknown"),
         "model": data.get("model", "unknown"),
@@ -78,7 +81,17 @@ def main() -> int:
         totals.append((sum(passes for passes, _ in shared), sum(runs for _, runs in shared)))
     print(f"{'total':<{width}}  {rate(totals[0]):>12}  {rate(totals[1]):>12}"
           "  (scenarios in both files)")
+    shared_names = set(baseline["scenarios"]) & set(candidate["scenarios"])
+    for key in ("tokens", "rounds", "seconds"):
+        before, after = (average(result, shared_names, key) for result in (baseline, candidate))
+        print(f"{key + ' per run':<{width}}  {before:>12}  {after:>12}")
     return 0
+
+
+def average(result: dict, names: set[str], key: str) -> str:
+    values = [attempt[key] for name in names for attempt in result["costs"].get(name, [])
+              if attempt.get(key)]
+    return f"{sum(values) / len(values):.1f}" if values else "-"
 
 
 if __name__ == "__main__":

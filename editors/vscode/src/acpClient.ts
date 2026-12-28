@@ -14,6 +14,7 @@ export interface TextContent {
 /** A prompt content block Crumb accepts (see `prompt_text` in acp.rs). */
 export type ContentBlock =
   | { type: "text"; text: string }
+  | { type: "image"; data: string; mimeType: string }
   | { type: "resource_link"; uri: string; name: string }
   | { type: "resource"; resource: { uri: string; text: string; mimeType?: string } };
 
@@ -36,6 +37,7 @@ export interface ConfigOptionValue {
   value: string;
   name: string;
   description?: string;
+  _meta?: unknown;
 }
 
 /** A named group of values of a `select` session config option. */
@@ -90,6 +92,7 @@ export interface SessionUpdate {
   status?: string;
   rawInput?: unknown;
   locations?: ToolCallLocation[];
+  _meta?: { crumb?: { detail?: string; revised?: boolean } };
 }
 
 export interface PermissionOption {
@@ -131,6 +134,8 @@ export interface SessionInfo {
 export interface AgentHandlers {
   update(sessionId: string, update: SessionUpdate): void;
   requestPermission(request: PermissionRequest): Promise<PermissionAnswer>;
+  /** The agent's `ask_user` question; `undefined` dismisses it. */
+  ask?(params: unknown): Promise<unknown>;
   log(line: string): void;
   exited(reason: string): void;
   /** Crumb's own `_`-prefixed notifications, such as `_crumb/discord/drafts_changed`. */
@@ -215,6 +220,7 @@ export class AgentConnection {
       clientCapabilities: {
         fs: { readTextFile: false, writeTextFile: false },
         terminal: false,
+        ...(this.handlers.ask ? { _meta: { "com.elixpo.crumb/ask": true } } : {}),
       },
       clientInfo: { name: "crumb-vscode", title: "Crumb for VS Code", version },
     })) as InitializeResult;
@@ -231,6 +237,11 @@ export class AgentConnection {
   /** Whether the agent replays a session's conversation on `session/load`. */
   get canLoadSessions(): boolean {
     return this.loadSessions;
+  }
+
+  /** Runs one of the agent's sign-in methods. */
+  async authenticate(methodId: string): Promise<void> {
+    await this.request("authenticate", { methodId });
   }
 
   async newSession(cwd: string, meta?: Record<string, unknown>): Promise<NewSessionResult> {
@@ -374,6 +385,13 @@ export class AgentConnection {
 
   /** Requests from Crumb to the editor. */
   private async answer(id: number | string, method: string, params: unknown): Promise<void> {
+    if (method === "_crumb/ask" && this.handlers.ask) {
+      const result = await this.handlers.ask(params).catch(() => undefined);
+      if (!this.closed) {
+        this.write({ jsonrpc: "2.0", id, result: result ?? {} });
+      }
+      return;
+    }
     if (method !== "session/request_permission") {
       this.write({
         jsonrpc: "2.0",

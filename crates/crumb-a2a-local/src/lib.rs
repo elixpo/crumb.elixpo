@@ -2076,10 +2076,7 @@ impl LocalBus {
             inspect_directory(&self.locks, "local A2A lease lock root")?;
             let path = self.locks.join(format!("{instance_id}.lock"));
             let existed = path_exists_without_following(&path)?;
-            if !existed
-                && visible_regular_entries(&self.locks, MAX_PEERS, "lease lock root")?.len()
-                    >= MAX_PEERS
-            {
+            if !existed && self.prune_instance_locks()? >= MAX_PEERS {
                 bail!("local A2A lease lock limit has been reached");
             }
             let file = open_lock_file(&path)?;
@@ -2089,6 +2086,22 @@ impl LocalBus {
         }
         drop(gate);
         Ok(InstanceLocks { _files: files })
+    }
+
+    /// Counts lease locks, first dropping unheld ones when full. The gate must be held.
+    fn prune_instance_locks(&self) -> Result<usize> {
+        let paths = visible_regular_entries(&self.locks, MAX_PEERS, "lease lock root")?;
+        let mut count = paths.len();
+        if count < MAX_PEERS {
+            return Ok(count);
+        }
+        for path in paths {
+            if open_lock_file(&path)?.try_lock().is_ok() {
+                remove_regular_file(&path, "local A2A lease lock")?;
+                count -= 1;
+            }
+        }
+        Ok(count)
     }
 
     fn recover_processing(&self, instance_id: &str) -> Result<()> {
@@ -3571,6 +3584,18 @@ mod tests {
             first_registration,
             second_registration,
         )
+    }
+
+    #[test]
+    fn leftover_lease_locks_do_not_block_a_new_instance() {
+        let (_temporary, bus, first, _second, first_registration, _) = setup();
+        bus.unregister(&first_registration).expect("unregister");
+        for index in 0..MAX_PEERS - 2 {
+            fs::write(bus.locks.join(format!("old-{index}.lock")), b"").expect("old lock");
+        }
+        fs::remove_file(bus.locks.join(format!("{}.lock", first.instance_id))).expect("lock");
+        fs::write(bus.locks.join("old-last.lock"), b"").expect("old lock");
+        bus.register(&first, process(3)).expect("registers again");
     }
 
     #[test]

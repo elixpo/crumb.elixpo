@@ -60,16 +60,29 @@ fn output_detail(name: &str, output: &ToolOutput) -> Option<String> {
             let deletions = change.get("deletions")?.as_u64()?;
             Some(format!("+{additions} -{deletions}"))
         }
-        "read_file" if !output.is_error => output
-            .text
-            .lines()
-            .take(4)
-            .find_map(|line| line.strip_prefix("lines: "))
-            .and_then(|count| count.parse::<u64>().ok())
-            .map(|count| format!("{count} lines")),
+        "read_file" if !output.is_error => read_detail(&output.text),
         _ if output.is_error => Some("failed".to_owned()),
         _ => None,
     }
+}
+
+/// `lines 40-80 of 900` for part of a file, `12 lines` for all of it.
+fn read_detail(text: &str) -> Option<String> {
+    let number = |value: &str| value.parse::<u64>().ok();
+    text.lines().take(4).find_map(|line| {
+        if let Some(range) = line.strip_prefix("range: ") {
+            let (first, rest) = range.split_once('-')?;
+            let (last, total) = rest.split_once(" of ")?;
+            return Some(format!(
+                "lines {}-{} of {}",
+                number(first)?,
+                number(last)?,
+                number(total)?
+            ));
+        }
+        let count = number(line.strip_prefix("lines: ")?)?;
+        Some(format!("{count} lines"))
+    })
 }
 
 /// The status on a shell result's first line: a number, `signal` or
