@@ -231,6 +231,7 @@ fn recordings_are_transcribed_and_a_busy_server_is_retried() {
     let text = runtime()
         .block_on(provider.transcribe(TranscriptionRequest {
             model: "whisper".to_owned(),
+            language: Some("en".to_owned()),
             wav: b"RIFF".to_vec(),
         }))
         .expect("recording should be transcribed");

@@ -27,7 +27,7 @@ use anyhow::{Context, Result, anyhow};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, poll, read};
 use crossterm::terminal::size;
 use crumb_agent::{AgentConfig, Modality, ModelRoute};
-use crumb_llm::TranscriptionRequest;
+use crumb_llm::{ProviderResult, TranscriptionRequest};
 use crumb_ui::Renderer;
 use tokio::sync::oneshot;
 
@@ -37,6 +37,7 @@ use recorder::{AudioSource, Microphone, SAMPLE_RATE, SourceState};
 pub(crate) const HOST_COMMAND: &str = "crumb:dictate";
 
 const SETTINGS_KEY: &str = "dictation_key";
+const LANGUAGE_SETTINGS_KEY: &str = "dictation_language";
 
 /// Let go sooner than this and the press was a tap.
 const TAP: Duration = Duration::from_millis(300);
@@ -49,6 +50,11 @@ const REPEAT_GAP: Duration = Duration::from_millis(300);
 const MICROPHONE_START: Duration = Duration::from_secs(5);
 /// Longest recording: about 10 MB of audio.
 const MAX_LENGTH: Duration = Duration::from_mins(5);
+/// How long a short recording may take to transcribe, retries included.
+const TRANSCRIPTION_TIME: Duration = Duration::from_secs(30);
+/// The spoken language unless the settings name another. Left to guess, models
+/// return short recordings in the wrong language.
+const DEFAULT_LANGUAGE: &str = "en";
 /// How often the footer is redrawn while dictating.
 const TICK: Duration = Duration::from_millis(80);
 /// How long a notice stays in the footer.
@@ -187,10 +193,10 @@ pub(crate) fn notice() -> Option<String> {
         .map(|(text, _)| text.clone())
 }
 
-/// Puts the notice on a line above the prompt of an inline session, which has
-/// no footer to show it in.
+/// Puts the notice on a line above the prompt of a session without a footer,
+/// as with a screen reader.
 pub(crate) fn notice_above(prompt: String, fullscreen: bool) -> String {
-    match notice().filter(|_| !fullscreen) {
+    match notice().filter(|_| !fullscreen && crate::footer_meter(80).is_none()) {
         Some(notice) => format!("  {notice}\n{prompt}"),
         None => prompt,
     }
@@ -309,8 +315,7 @@ impl<S: AudioSource> Dictation<S> {
         if self.source.state() == SourceState::Starting {
             return "● Starting the microphone… · Esc cancel".to_owned();
         }
-        let seconds = now.duration_since(self.started).as_secs();
-        let mut status = format!("● Listening {}:{:02}", seconds / 60, seconds % 60);
+        let mut status = format!("● Listening {}", clock(now.duration_since(self.started)));
         if meter {
             status.push(' ');
             status.push_str(&level_meter(self.source.level()));
@@ -342,6 +347,12 @@ impl<S: AudioSource> Dictation<S> {
     }
 }
 
+/// Minutes and seconds, as in `1:05`.
+fn clock(elapsed: Duration) -> String {
+    let seconds = elapsed.as_secs();
+    format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
 /// Eight cells that fill up with the loudness.
 #[allow(
     clippy::cast_possible_truncation,
@@ -356,9 +367,10 @@ fn level_meter(level: f32) -> String {
 
 /// Transcribes one recording away from the terminal thread. It resolves the
 /// provider while the user is still speaking, so a missing key shows early.
-/// Dropping it cancels the request.
+/// Dropping it cancels the request, even one already sent.
 struct Transcriber {
     recording: Option<oneshot::Sender<Vec<i16>>>,
+    _cancel: oneshot::Sender<()>,
     result: Receiver<Result<String>>,
 }
 
@@ -366,14 +378,16 @@ impl Transcriber {
     fn start(cwd: &Path) -> io::Result<Self> {
         let cwd = cwd.to_owned();
         let (recording, recorded) = oneshot::channel();
+        let (cancel, cancelled) = oneshot::channel();
         let (sender, result) = mpsc::channel();
         thread::Builder::new()
             .name("crumb-dictation".to_owned())
             .spawn(move || {
-                let _ = sender.send(transcribe(&cwd, recorded));
+                let _ = sender.send(transcribe(&cwd, recorded, cancelled));
             })?;
         Ok(Self {
             recording: Some(recording),
+            _cancel: cancel,
             result,
         })
     }
@@ -388,7 +402,11 @@ impl Transcriber {
     }
 }
 
-fn transcribe(cwd: &Path, recorded: oneshot::Receiver<Vec<i16>>) -> Result<String> {
+fn transcribe(
+    cwd: &Path,
+    recorded: oneshot::Receiver<Vec<i16>>,
+    cancelled: oneshot::Receiver<()>,
+) -> Result<String> {
     let config = crate::read_session_config(cwd)?;
     let route = transcription_route(&config)
         .context("No transcription model: set one with /pack set transcription")?;
@@ -397,6 +415,8 @@ fn transcribe(cwd: &Path, recorded: oneshot::Receiver<Vec<i16>>) -> Result<Strin
         .get(&route.provider)
         .with_context(|| format!("Provider `{}` is not configured", route.provider))?;
     let provider = crate::agent_runtime::native_chat_provider(&route.provider, provider_config)?;
+    let language =
+        configured_language(crate::user_settings::read_string(LANGUAGE_SETTINGS_KEY).as_deref());
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -405,11 +425,50 @@ fn transcribe(cwd: &Path, recorded: oneshot::Receiver<Vec<i16>>) -> Result<Strin
         let samples = recorded.await.context("Dictation cancelled")?;
         let request = TranscriptionRequest {
             model: route.model.clone(),
+            language,
             wav: recorder::wav(&samples),
         };
+        let limit = transcription_limit(samples.len());
         drop(samples);
-        Ok(provider.transcribe(request).await?)
+        answer_within(limit, cancelled, provider.transcribe(request)).await
     })
+}
+
+/// The language a settings value asks for: none for `auto`, which lets the
+/// model guess, and the default without a value or for one that is no code.
+fn configured_language(value: Option<&str>) -> Option<String> {
+    let value = value.unwrap_or_default().trim().to_ascii_lowercase();
+    if value == "auto" {
+        return None;
+    }
+    let is_code = value.len() == 2 && value.bytes().all(|byte| byte.is_ascii_lowercase());
+    Some(if is_code {
+        value
+    } else {
+        DEFAULT_LANGUAGE.to_owned()
+    })
+}
+
+/// How long to wait for a recording's text; long ones take longer to upload.
+fn transcription_limit(samples: usize) -> Duration {
+    let seconds = samples / SAMPLE_RATE as usize;
+    TRANSCRIPTION_TIME + Duration::from_secs(seconds as u64) / 4
+}
+
+/// The answer to `request`, which is dropped at the limit or when the sender
+/// of `cancelled` is.
+async fn answer_within(
+    limit: Duration,
+    cancelled: oneshot::Receiver<()>,
+    request: impl Future<Output = ProviderResult<String>>,
+) -> Result<String> {
+    tokio::select! {
+        biased;
+        _ = cancelled => Err(anyhow!("Dictation cancelled")),
+        answer = tokio::time::timeout(limit, request) => {
+            Ok(answer.context("Transcription timed out, try again")??)
+        }
+    }
 }
 
 /// The active pack's transcription model, or the first one configured.
@@ -453,8 +512,10 @@ pub(crate) fn spaced(transcript: &str, buffer: &str, cursor: usize) -> String {
     )
 }
 
-/// The bottom terminal row while dictation owns the keyboard.
+/// The footer while dictation owns the keyboard: the bottom row in full
+/// screen, and the rows below the input inline.
 struct Footer {
+    /// Set in full screen.
     renderer: Option<Renderer>,
     shown: String,
 }
@@ -462,26 +523,37 @@ struct Footer {
 impl Footer {
     fn draw(&mut self, status: &str) -> io::Result<()> {
         // Full screen redraws every time, over whatever else painted the row.
-        // Inline, unchanged text is left alone for screen readers.
+        // Nothing else paints inline, and screen readers repeat what is redrawn.
         if self.renderer.is_none() && self.shown == status {
             return Ok(());
         }
         status.clone_into(&mut self.shown);
-        let (_, rows) = size()?;
-        let row = self.renderer.map_or_else(
-            || status.to_owned(),
-            |renderer| renderer.composer_status(status),
-        );
-        let row = if row.is_empty() {
-            row
+        let (columns, rows) = size()?;
+        let indented = |row: String| {
+            if row.is_empty() {
+                row
+            } else {
+                format!("  {row}")
+            }
+        };
+        let frame = if let Some(renderer) = self.renderer {
+            crate::fixed_footer_frame(rows, &indented(renderer.composer_status(status)))
+        } else if let Some((renderer, meter)) = crate::footer_meter(columns) {
+            inline_frame(&meter, &indented(renderer.composer_status(status)))
         } else {
-            format!("  {row}")
+            crate::fixed_footer_frame(rows, &indented(status.to_owned()))
         };
         let _frame = crumb_ui::lock_terminal_output();
         let mut stdout = io::stdout();
-        write!(stdout, "{}", crate::fixed_footer_frame(rows, &row))?;
+        write!(stdout, "{frame}")?;
         stdout.flush()
     }
+}
+
+/// Draws the inline footer's two rows below the cursor and returns to it. The
+/// composer's own footer made room for them, so this never scrolls the input.
+fn inline_frame(meter: &str, status: &str) -> String {
+    format!("\x1b7\x1b[?7l\x1b[1B\r\x1b[2K{meter}\x1b[1B\r\x1b[2K{status}\x1b[?7h\x1b8")
 }
 
 /// Records and transcribes one dictation. Returns the text for the composer;
@@ -562,8 +634,10 @@ fn record_and_transcribe(
         // A failed worker reports through `result` below.
         let _ = recording.send(samples);
     }
+    let sent = Instant::now();
     loop {
-        footer.draw("◌ Transcribing… · Esc cancel")?;
+        let elapsed = clock(sent.elapsed());
+        footer.draw(&format!("◌ Transcribing… {elapsed} · Esc cancel"))?;
         match transcriber.result.recv_timeout(TICK) {
             Ok(text) => return Ok(Some(clean_transcript(&text?))),
             Err(RecvTimeoutError::Timeout) => {}

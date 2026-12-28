@@ -17,9 +17,16 @@ pub(crate) struct WireTranscription {
 /// Creates multipart payload for transcription
 pub(crate) fn form(request: &TranscriptionRequest) -> Form {
     let boundary = unused_boundary(&request.wav);
-    let model = request.model.replace(['\r', '\n'], "");
     let mut body = Vec::with_capacity(request.wav.len() + 512);
-    for (name, value) in [("model", model.as_str()), ("response_format", "json")] {
+    let fields = [
+        ("model", Some(request.model.as_str())),
+        ("language", request.language.as_deref()),
+        ("response_format", Some("json")),
+    ];
+    for (name, value) in fields {
+        let Some(value) = value.map(|value| value.replace(['\r', '\n'], "")) else {
+            continue;
+        };
         body.extend_from_slice(
             format!(
                 "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
@@ -63,6 +70,7 @@ mod tests {
     fn the_form_names_the_model_and_carries_the_recording() {
         let form = form(&TranscriptionRequest {
             model: "whisper\r\nX-Injected: 1".to_owned(),
+            language: Some("en".to_owned()),
             wav: b"RIFFdata".to_vec(),
         });
         let body = String::from_utf8(form.body.to_vec()).expect("text fixture");
@@ -71,6 +79,7 @@ mod tests {
             "multipart/form-data; boundary=crumb-form-00000000"
         );
         assert!(body.contains("name=\"model\"\r\n\r\nwhisperX-Injected: 1\r\n"));
+        assert!(body.contains("name=\"language\"\r\n\r\nen\r\n"));
         assert!(body.contains("Content-Type: audio/wav\r\n\r\nRIFFdata\r\n"));
         assert!(body.ends_with("--crumb-form-00000000--\r\n"));
     }
@@ -79,8 +88,10 @@ mod tests {
     fn a_boundary_found_in_the_audio_is_not_used() {
         let form = form(&TranscriptionRequest {
             model: "whisper".to_owned(),
+            language: None,
             wav: b"xxcrumb-form-00000000xx".to_vec(),
         });
+        assert!(!String::from_utf8_lossy(&form.body).contains("name=\"language\""));
         assert!(form.content_type.ends_with("crumb-form-00000001"));
     }
 }

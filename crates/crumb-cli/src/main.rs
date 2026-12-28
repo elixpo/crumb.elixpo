@@ -17580,6 +17580,10 @@ static INLINE_FOOTER: Mutex<Option<(Renderer, Arc<Mutex<TranscriptState>>)>> = M
 /// Context meter and keys, on their own lines; empty outside inline mode.
 fn inline_footer(columns: u16) -> String {
     footer_meter(columns).map_or_else(String::new, |(renderer, meter)| {
+        #[cfg(feature = "dictation")]
+        if let Some(notice) = dictation::notice() {
+            return format!("\n{meter}\n  {}", renderer.composer_status(&notice));
+        }
         format!("\n{meter}\n{}", renderer.composer_inline_hotkeys(columns))
     })
 }

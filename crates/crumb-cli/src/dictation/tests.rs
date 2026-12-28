@@ -5,7 +5,9 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use super::recorder::{AudioSource, SourceState};
 use super::{
     DEFAULT_KEY, Dictation, DictationKey, MAX_LENGTH, MICROPHONE_START, NO_MICROPHONE, NO_RECORDER,
-    Press, Step, clean_transcript, configured_key, level_meter, spaced, transcription_route,
+    Press, Step, TRANSCRIPTION_TIME, answer_within, clean_transcript, configured_key,
+    configured_language, inline_frame, level_meter, spaced, transcription_limit,
+    transcription_route,
 };
 
 struct FakeSource {
@@ -197,6 +199,20 @@ fn the_key_is_configurable_but_never_one_that_types_text() {
 }
 
 #[test]
+fn speech_is_english_unless_the_settings_name_another_language() {
+    assert_eq!(configured_language(None).as_deref(), Some("en"));
+    assert_eq!(configured_language(Some(" HI ")).as_deref(), Some("hi"));
+    assert_eq!(configured_language(Some("auto")), None);
+    for refused in ["", "english", "e1", "é"] {
+        assert_eq!(
+            configured_language(Some(refused)).as_deref(),
+            Some("en"),
+            "{refused}"
+        );
+    }
+}
+
+#[test]
 fn the_dictation_key_is_bound_in_the_composer() {
     let bindings = crate::crumb_keybindings();
     assert_eq!(
@@ -217,6 +233,45 @@ fn transcripts_are_plain_text_spaced_into_the_line() {
     assert_eq!(spaced("the", "run tests", 3), " the");
     assert_eq!(spaced("the", "run tests", 4), "the ");
     assert_eq!(spaced("é", "né", 3), " é");
+}
+
+#[test]
+fn a_request_ends_with_its_answer_the_time_limit_or_a_cancel() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        let minute = Duration::from_mins(1);
+        let (_cancel, cancelled) = tokio::sync::oneshot::channel();
+        let answer = answer_within(minute, cancelled, async { Ok("hello".to_owned()) }).await;
+        assert_eq!(answer.expect("answer"), "hello");
+
+        let (_cancel, cancelled) = tokio::sync::oneshot::channel();
+        let limit = Duration::from_millis(5);
+        let late = answer_within(limit, cancelled, std::future::pending()).await;
+        assert_eq!(
+            late.expect_err("time limit").to_string(),
+            "Transcription timed out, try again"
+        );
+
+        let (cancel, cancelled) = tokio::sync::oneshot::channel();
+        drop(cancel);
+        let stopped = answer_within(minute, cancelled, std::future::pending()).await;
+        assert!(stopped.is_err());
+    });
+    assert_eq!(transcription_limit(0), TRANSCRIPTION_TIME);
+    assert_eq!(
+        transcription_limit(16_000 * 40),
+        TRANSCRIPTION_TIME + Duration::from_secs(10)
+    );
+}
+
+#[test]
+fn the_inline_footer_is_drawn_below_the_input_without_scrolling() {
+    let frame = inline_frame("meter", "status");
+    assert!(frame.starts_with("\x1b7") && frame.ends_with("\x1b8"));
+    assert!(!frame.contains('\n'));
 }
 
 #[test]

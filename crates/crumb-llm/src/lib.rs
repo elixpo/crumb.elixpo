@@ -187,6 +187,8 @@ pub struct EmbeddingResponse {
 #[derive(Clone, Eq, PartialEq)]
 pub struct TranscriptionRequest {
     pub model: String,
+    /// The spoken language as an ISO 639-1 code; `None` lets the model guess.
+    pub language: Option<String>,
     /// The recording as a complete WAV file.
     pub wav: Vec<u8>,
 }
@@ -197,6 +199,7 @@ impl fmt::Debug for TranscriptionRequest {
         formatter
             .debug_struct("TranscriptionRequest")
             .field("model", &self.model)
+            .field("language", &self.language)
             .field("wav_bytes", &self.wav.len())
             .finish()
     }
@@ -419,11 +422,12 @@ mod tests {
         let provider = MockProvider::new(Vec::new(), Vec::new(), embeddings());
         let request = TranscriptionRequest {
             model: "whisper".to_owned(),
+            language: None,
             wav: vec![7; 3],
         };
         assert_eq!(
             format!("{request:?}"),
-            "TranscriptionRequest { model: \"whisper\", wav_bytes: 3 }"
+            "TranscriptionRequest { model: \"whisper\", language: None, wav_bytes: 3 }"
         );
         let error = resolve(provider.transcribe(request)).expect_err("unsupported by default");
         assert_eq!(error.kind, ProviderErrorKind::InvalidRequest);
