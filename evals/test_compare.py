@@ -33,6 +33,7 @@ class CompareCliTests(unittest.TestCase):
         legacy = self.write_result("legacy.json", [
             {"scenario": "improved", "passed": False},
             {"scenario": "regressed", "passed": True},
+            {"scenario": "still-failing", "passed": False},
             {"scenario": "baseline-only", "passed": True},
         ])
         repeated = self.write_result("repeated.json", {
@@ -42,9 +43,10 @@ class CompareCliTests(unittest.TestCase):
             "date": "2026-01-02",
             "repeat": 3,
             "scenarios": [
-                {"scenario": "improved", "passes": 2, "runs": 3},
-                {"scenario": "regressed", "passes": 1, "runs": 3},
-                {"scenario": "candidate-only", "passes": 3, "runs": 3},
+                {"scenario": "candidate-only", "passed": True, "passes": 3, "runs": 3},
+                {"scenario": "improved", "passed": False, "passes": 2, "runs": 3},
+                {"scenario": "regressed", "passed": False, "passes": 1, "runs": 3},
+                {"scenario": "still-failing", "passed": False, "passes": 0, "runs": 3},
             ],
         })
 
@@ -64,7 +66,11 @@ class CompareCliTests(unittest.TestCase):
             ["candidate-only", "-", "3/3", "100%"],
             ["improved", "0/1", "0%", "2/3", "67%", "+67%"],
             ["regressed", "1/1", "100%", "1/3", "33%", "-67%"],
-            ["total", "1/2", "50%", "3/6", "50%", "(scenarios", "in", "both", "files)"],
+            ["still-failing", "0/1", "0%", "0/3", "0%"],
+            ["total", "1/3", "33%", "3/9", "33%", "(scenarios", "in", "both", "files)"],
+            ["tokens", "per", "run", "-", "-"],
+            ["rounds", "per", "run", "-", "-"],
+            ["seconds", "per", "run", "-", "-"],
         ])
 
     def test_missing_result_reports_file_name_on_stderr(self):
