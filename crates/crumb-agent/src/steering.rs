@@ -1,8 +1,35 @@
 //! Bounded, in-memory follow-up steering for active agent turns.
 
 use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::{Result, bail};
+
+/// Messages for a turn that is already running, read between model steps.
+/// Kept in memory only.
+#[derive(Clone, Default)]
+pub struct TurnInbox(Arc<Mutex<Vec<String>>>);
+
+impl TurnInbox {
+    /// # Errors
+    ///
+    /// Returns an error when the unread messages would pass either limit.
+    pub fn push(&self, message: &str, max_messages: usize, max_bytes: usize) -> Result<()> {
+        let mut messages = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let bytes = messages.iter().map(String::len).sum::<usize>();
+        if messages.len() >= max_messages || bytes.saturating_add(message.len()) > max_bytes {
+            bail!("steering queue limit reached");
+        }
+        messages.push(message.to_owned());
+        Ok(())
+    }
+
+    /// Removes the unread messages, oldest first.
+    #[must_use]
+    pub fn take(&self) -> Vec<String> {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
 
 /// User-selected update behavior for an active turn's follow-up queue.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -81,6 +108,12 @@ impl SteeringQueue {
         let message = self.messages.pop_front()?;
         self.bytes = self.bytes.saturating_sub(message.len());
         Some(message)
+    }
+
+    /// `(max_messages, max_bytes)`.
+    #[must_use]
+    pub fn limits(&self) -> (usize, usize) {
+        (self.max_messages, self.max_bytes)
     }
 
     #[must_use]
@@ -162,6 +195,15 @@ impl SteeringQueue {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_inbox_is_bounded_and_drains_in_order() {
+        let inbox = super::TurnInbox::default();
+        inbox.push("one", 2, 16).expect("first");
+        inbox.push("two", 2, 16).expect("second");
+        assert!(inbox.push("three", 2, 16).is_err());
+        assert_eq!(inbox.take(), ["one", "two"]);
+        assert_eq!(inbox.take().len(), 0);
+    }
     use super::{SteeringAction, SteeringQueue};
 
     #[test]

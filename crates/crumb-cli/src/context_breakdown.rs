@@ -56,6 +56,15 @@ impl LastRequest {
         )
     }
 
+    /// Tool schemas loaded, tool calls carried and references attached.
+    pub(crate) fn counts(&self) -> (usize, usize, usize) {
+        (
+            self.composition.tool_schemas.len(),
+            self.composition.tool_activity.len(),
+            self.references.len(),
+        )
+    }
+
     /// Records how much of the runtime context was approved memory.
     pub(crate) fn note_memory(last: &mut Option<Self>, memory_bytes: usize) {
         if let Some(last) = last {
@@ -84,7 +93,18 @@ pub(crate) enum Source {
 }
 
 impl Source {
-    const fn label(self) -> &'static str {
+    pub(crate) const fn is_system(self) -> bool {
+        !matches!(
+            self,
+            Self::Memory
+                | Self::References
+                | Self::Conversation
+                | Self::ToolWork
+                | Self::Unattributed
+        )
+    }
+
+    pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::SystemPrompt => "System prompt",
             Self::ProjectInstructions => "Project instructions",

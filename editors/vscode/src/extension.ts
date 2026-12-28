@@ -1,5 +1,7 @@
 import * as vscode from "vscode";
-import { ChatViewProvider } from "./chatView";
+import { ChatViewProvider, crumbCommand } from "./chatView";
+import { Customizations } from "./customize";
+import { LanguageModels } from "./models";
 import { activeEditor, fileItem, selectionItem } from "./context";
 import { CheckpointsView } from "./checkpointsView";
 import { RunningView } from "./runningView";
@@ -12,7 +14,15 @@ export function activate(context: vscode.ExtensionContext): void {
   const log = vscode.window.createOutputChannel("Crumb");
   const chat = new ChatViewProvider(context, log);
   const inlineAsk = new InlineAsk(chat);
+  const customizations = new Customizations(
+    () => chat.root,
+    (text) => chat.send(text),
+    context.extensionUri,
+    chat,
+  );
+  const models = new LanguageModels(() => chat.root, context.extensionUri, chat);
   context.subscriptions.push(
+    vscode.commands.registerCommand("crumb.history", () => chat.openHistory()),
     log,
     inlineAsk,
     chat,
@@ -20,6 +30,7 @@ export function activate(context: vscode.ExtensionContext): void {
       webviewOptions: { retainContextWhenHidden: true },
     }),
     vscode.commands.registerCommand("crumb.newSession", () => chat.newSession()),
+    vscode.commands.registerCommand("crumb.focusChat", () => chat.reveal()),
     vscode.commands.registerCommand("crumb.resumeSession", () => chat.resumeSession()),
     vscode.commands.registerCommand("crumb.cancel", () => chat.cancel()),
     vscode.commands.registerCommand("crumb.cycleMode", () => chat.cycleMode()),
@@ -29,6 +40,27 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand("crumb.addSelection", () => addSelection(chat)),
     vscode.commands.registerCommand("crumb.addFile", (uri?: vscode.Uri, uris?: vscode.Uri[]) => addFiles(chat, uri, uris)),
     vscode.commands.registerCommand("crumb.showTasks", () => chat.showTasks()),
+    vscode.commands.registerCommand("crumb.newChatEditor", () => {
+      chat.newSession();
+      return chat.openInEditor();
+    }),
+    vscode.commands.registerCommand("crumb.newChatWindow", () => {
+      chat.newSession();
+      return chat.openInEditor(true);
+    }),
+    vscode.commands.registerCommand("crumb.moveToEditor", () => chat.openInEditor()),
+    vscode.commands.registerCommand("crumb.moveToWindow", () => chat.openInEditor(true)),
+    vscode.commands.registerCommand("crumb.newTerminalSession", () =>
+      vscode.window.createTerminal({ name: "Crumb", shellPath: crumbCommand() }).show(),
+    ),
+    vscode.commands.registerCommand("crumb.openCustomizations", () => customizations.show()),
+    vscode.commands.registerCommand("crumb.account", () => customizations.show("account")),
+    vscode.commands.registerCommand("crumb.manageModels", () => models.show()),
+    vscode.commands.registerCommand("crumb.openSettings", () =>
+      vscode.commands.executeCommand("workbench.action.openSettings", "@ext:elixpo.crumb-agent"),
+    ),
+    vscode.commands.registerCommand("crumb.showRunning", () => chat.openPanel("running")),
+    vscode.commands.registerCommand("crumb.showMemory", () => chat.openPanel("memory")),
     new CheckpointsView(chat, log),
     new RunningView(chat, log).register(),
     vscode.commands.registerCommand("crumb.askSelection", () => inlineAsk.start()),
@@ -37,6 +69,9 @@ export function activate(context: vscode.ExtensionContext): void {
     new DiscordInbox(context, chat, log).register(),
     new MemoryView(chat, log),
   );
+  if (vscode.workspace.getConfiguration("crumb").get<boolean>("openOnStartup")) {
+    void vscode.commands.executeCommand("crumb.chat.focus");
+  }
   // A session link that opened this window's folder continues here.
   void resumePendingLink(context, chat).catch((error: unknown) => log.appendLine(String(error)));
 }

@@ -288,7 +288,9 @@ function rejectOutside(run: Run, request: PermissionRequest, outside: string[]):
 function collect(run: Run, update: SessionUpdate): void {
   if (update.sessionUpdate === "agent_message_chunk") {
     const text = (update.content as TextContent | undefined)?.text;
-    if (text) {
+    if (update._meta?.crumb?.revised) {
+      run.answer = "";
+    } else if (text) {
       run.answer += text;
     }
   }

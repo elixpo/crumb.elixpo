@@ -35,7 +35,7 @@ every editor below.
 | Plans | Yes | `plan` updates from Crumb's task list |
 | Slash commands | Custom commands only | `available_commands_update` lists the project's custom commands. Terminal-only commands are not offered. |
 | Modes and model pickers | Yes | Session modes and config options; `session/set_mode` and `session/set_config_option` |
-| Images and audio in prompts | Yes, when the model takes them | `image` blocks (PNG, JPEG, GIF, WebP) and `audio` blocks (WAV, MP3), up to 5 of at most 10 MiB, kept under `.crumb/artifacts/`. `promptCapabilities` says what the current model takes. |
+| Images and audio in prompts | Yes, when the model takes them | `image` blocks (PNG, JPEG, GIF, WebP) and `audio` blocks (WAV, MP3), any number of at most 10 MiB each (50 MiB per request by default), kept under `.crumb/artifacts/`. `promptCapabilities` says what the current model takes. |
 | MCP servers from the editor | No | Ignored with a warning. Put MCP servers in the project's `.crumb/agent.json`. |
 
 Crumb runs its own tools inside its own permissions and sandbox. It does not

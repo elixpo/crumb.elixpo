@@ -4,7 +4,10 @@ mod client;
 mod http_client;
 pub mod oauth;
 
-pub use client::{McpDiagnostic, StdioMcpLimits, register_stdio_servers};
+pub use client::{
+    McpDiagnostic, McpResource, StdioMcpLimits, list_stdio_resources, read_stdio_resource,
+    register_stdio_servers,
+};
 pub use http_client::{StreamableHttpLimits, register_streamable_http_servers};
 pub use oauth::{DefaultTokenStore, FileTokenStore, KeyringTokenStore, OAuthTokenStore};
 

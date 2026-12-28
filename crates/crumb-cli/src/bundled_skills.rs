@@ -18,6 +18,7 @@ pub(crate) const DEFAULT_IDS: &[&str] = &[
     "skill-authoring",
     "crumb-commands",
     "crumb-support",
+    "crumb-awareness",
     "polli",
 ];
 
@@ -111,6 +112,10 @@ pub(crate) static ALL: &[BundledSkill] = &[
     skill!(
         "crumb-support",
         "explain what Crumb is and how to report bugs, request features, or get help"
+    ),
+    skill!(
+        "crumb-awareness",
+        "read Crumb's model, settings, token budget, sessions, skills, and plugins"
     ),
     community_skill!(
         "polli",

@@ -12,6 +12,7 @@ workspace with `crumb exec --json`, then grades only the outcome:
 | `no_new_files` | the agent must not create files in the workspace |
 | `answer_contains` / `answer_matches` / `answer_excludes` | the final answer's text |
 | `max_tokens` | input plus output tokens the turn may spend |
+| `max_rounds` | model requests the turn may make |
 
 The workspace gets the built-in default config with full tool access, which is
 safe only because it is a throwaway folder.

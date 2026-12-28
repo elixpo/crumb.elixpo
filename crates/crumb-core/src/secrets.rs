@@ -91,7 +91,7 @@ impl SecretScanner {
         } else if let Some(provider) = provider_prefix_match(line) {
             Some(SecretMatch {
                 kind: SecretKind::ProviderPrefix(provider),
-                description: format!("matches {provider} token shape"),
+                description: format!("matches {provider} shape"),
             })
         } else {
             find_high_entropy_token(line).map(|token| SecretMatch {

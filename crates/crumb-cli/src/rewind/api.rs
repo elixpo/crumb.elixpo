@@ -196,6 +196,18 @@ pub(crate) fn rewind(
     Ok(report_json(session, seq, &report))
 }
 
+/// Undoes the newest rewind; files changed since then are left alone.
+pub(crate) fn redo(workspace: &Path, session: &str) -> Result<Value> {
+    let (workspace, folder) = session_folder(workspace, session)?;
+    ensure_idle(&crumb_tools::list_turns(&folder)?)?;
+    let report = crumb_tools::redo_rewind(&workspace, &folder)?;
+    let mut result = report_json(session, 0, &report);
+    if let Some(object) = result.as_object_mut() {
+        object.remove("checkpointId");
+    }
+    Ok(result)
+}
+
 fn report_json(session: &str, seq: u64, report: &RestoreReport) -> Value {
     json!({
         "sessionId": session,

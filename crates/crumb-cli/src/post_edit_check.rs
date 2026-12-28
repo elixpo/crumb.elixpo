@@ -93,7 +93,7 @@ fn detect(
         ));
     }
     let tsc = workspace.join("node_modules").join(".bin").join("tsc");
-    if has("tsconfig.json") && tsc.is_file() {
+    if has("tsconfig.json") && tsc.is_file() && available("node") {
         let tsc = tsc.to_string_lossy().into_owned();
         return Some(make(
             &tsc,
@@ -218,7 +218,8 @@ impl TurnVerifier for CommandVerifier {
             }
             std::thread::sleep(Duration::from_millis(100));
         };
-        if status.success() {
+        // 126 and 127 mean the check or its interpreter never started.
+        if status.success() || matches!(status.code(), Some(126 | 127)) {
             return None;
         }
         let collect = |handle: Option<std::thread::JoinHandle<Vec<u8>>>| {
@@ -370,6 +371,14 @@ mod tests {
             .position(|argument| argument == "--")
             .expect("separator");
         &arguments[separator + 1..]
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_check_that_cannot_start_gives_no_verdict() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let verifier = shell(root.path(), "exit 127", Duration::from_secs(10));
+        assert_eq!(verifier.verify(&CancellationToken::default()), None);
     }
 
     #[cfg(unix)]

@@ -9,7 +9,7 @@
 
 use std::fmt::Write as _;
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -30,6 +30,9 @@ use crate::shell::{AgentShellConfig, configure_process_group, terminate};
 pub const START_BACKGROUND: &str = "start_background";
 pub const CHECK_BACKGROUND: &str = "check_background";
 pub const STOP_BACKGROUND: &str = "stop_background";
+pub const SEND_BACKGROUND_INPUT: &str = "send_background_input";
+const MAX_INPUT_BYTES: usize = 4096;
+const INPUT_TIMEOUT: Duration = Duration::from_secs(5);
 const MANIFEST: &str = "jobs.json";
 const MAX_JOBS: usize = 16;
 const MAX_LOG_BYTES: u64 = 20 * 1024 * 1024;
@@ -238,7 +241,7 @@ impl BackgroundJobs {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn start(&self, command: &str, label: &str) -> Result<JobRecord> {
+    fn start(&self, command: &str, label: &str, interactive: bool) -> Result<JobRecord> {
         let mut jobs = self.lock();
         refresh(&mut jobs);
         let running = jobs
@@ -266,7 +269,12 @@ impl BackgroundJobs {
             crate::shell::shell_command(shell, &self.inner.workspace, command, proxy.as_deref());
         process
             .current_dir(&self.inner.workspace)
-            .stdin(Stdio::null())
+            // Off by default: some tools read a piped stdin and never finish.
+            .stdin(if interactive {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(output.try_clone().context("failed to share the job log")?)
             .stderr(output);
         crate::shell::apply_agent_environment(&mut process, shell);
@@ -291,6 +299,40 @@ impl BackgroundJobs {
         });
         save_manifest(&self.inner.folder, &jobs)?;
         Ok(record)
+    }
+
+    /// Writes `text` to an interactive job, then closes its input if asked.
+    fn send_input(&self, id: u32, text: &str, close: bool) -> Result<()> {
+        let mut stdin = self
+            .lock()
+            .iter_mut()
+            .find(|job| job.record.id == id)
+            .with_context(|| format!("no job {id}"))?
+            .child
+            .as_mut()
+            .and_then(|child| child.stdin.take())
+            .with_context(|| format!("job {id} takes no input; start it with interactive: true"))?;
+        // Written off the lock: a job that never reads would block the writer.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let bytes = text.as_bytes().to_vec();
+        thread::spawn(move || {
+            let written = stdin.write_all(&bytes).and_then(|()| stdin.flush());
+            let _ = sender.send(written.map(|()| stdin));
+        });
+        let stdin = receiver
+            .recv_timeout(INPUT_TIMEOUT)
+            .context("the job is not reading its input")?
+            .context("failed to write to the job")?;
+        if !close
+            && let Some(child) = self
+                .lock()
+                .iter_mut()
+                .find(|job| job.record.id == id)
+                .and_then(|job| job.child.as_mut())
+        {
+            child.stdin = Some(stdin);
+        }
+        Ok(())
     }
 
     fn stop(&self, id: u32, reason: &str) -> Result<JobRecord> {
@@ -434,7 +476,57 @@ fn duration_label(duration: Duration) -> String {
 pub fn register_background_tools(host: &mut ToolHost, jobs: BackgroundJobs) -> Result<()> {
     host.register(start_descriptor(), Arc::new(StartBackground(jobs.clone())))?;
     host.register(check_descriptor(), Arc::new(CheckBackground(jobs.clone())))?;
+    host.register(
+        input_descriptor(),
+        Arc::new(SendBackgroundInput(jobs.clone())),
+    )?;
     host.register(stop_descriptor(), Arc::new(StopBackground(jobs)))
+}
+
+struct SendBackgroundInput(BackgroundJobs);
+
+impl ToolHandler for SendBackgroundInput {
+    fn call(&self, arguments: &Value, _cancellation: &CancellationToken) -> Result<ToolOutput> {
+        let job = arguments
+            .get("job")
+            .and_then(Value::as_u64)
+            .and_then(|id| u32::try_from(id).ok());
+        let text = arguments.get("text").and_then(Value::as_str);
+        let (Some(id), Some(text)) = (job, text) else {
+            return Ok(ToolOutput::error("job and text are required"));
+        };
+        if text.len() > MAX_INPUT_BYTES {
+            return Ok(ToolOutput::error(format!(
+                "input can be at most {MAX_INPUT_BYTES} bytes"
+            )));
+        }
+        let close = arguments.get("close").and_then(Value::as_bool) == Some(true);
+        Ok(match self.0.send_input(id, text, close) {
+            Ok(()) => ToolOutput::text(format!(
+                "sent to job {id}; call check_background to see what it did"
+            )),
+            Err(error) => ToolOutput::error(error.to_string()),
+        })
+    }
+}
+
+fn input_descriptor() -> ToolDescriptor {
+    ToolDescriptor {
+        name: SEND_BACKGROUND_INPUT.to_owned(),
+        description: "Type into a background job started with interactive: true, such as answering a prompt or driving a REPL. Include \\n to press Enter; close: true ends its input. The job has a pipe, not a terminal, so full-screen programs will not work.".to_owned(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "job": {"type": "integer", "minimum": 1},
+                "text": {"type": "string"},
+                "close": {"type": "boolean"}
+            },
+            "required": ["job", "text"],
+            "additionalProperties": false
+        }),
+        risk: RiskClass::ProcessExecution,
+        transport: ToolTransport::Native,
+    }
 }
 
 struct StartBackground(BackgroundJobs);
@@ -460,7 +552,8 @@ impl ToolHandler for StartBackground {
             .chars()
             .take(80)
             .collect::<String>();
-        Ok(match self.0.start(command, &label) {
+        let interactive = arguments.get("interactive").and_then(Value::as_bool) == Some(true);
+        Ok(match self.0.start(command, &label, interactive) {
             Ok(record) => ToolOutput::text(format!(
                 "Started job {} ({}). Keep working; call check_background with job {} to see its output, or wait_seconds to wait for it.",
                 record.id, record.label, record.id
@@ -555,7 +648,8 @@ fn start_descriptor() -> ToolDescriptor {
             "type": "object",
             "properties": {
                 "command": {"type": "string", "minLength": 1},
-                "label": {"type": "string", "description": "Short name shown to the user."}
+                "label": {"type": "string", "description": "Short name shown to the user."},
+                "interactive": {"type": "boolean", "description": "Keep stdin open for send_background_input."}
             },
             "required": ["command"],
             "additionalProperties": false

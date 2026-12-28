@@ -66,7 +66,7 @@ pub(crate) fn external_mode(configured: AgentMode) -> AgentMode {
 }
 
 /// Footer label for a non-default mode.
-fn label(mode: PermissionMode) -> Option<&'static str> {
+pub(crate) fn label(mode: PermissionMode) -> Option<&'static str> {
     match mode {
         PermissionMode::Default => None,
         PermissionMode::AcceptEdits => Some("⏵⏵ accept edits"),

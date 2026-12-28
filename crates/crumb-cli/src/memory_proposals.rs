@@ -2,11 +2,11 @@
 //! `propose_memory` tool, taint tracking, the notice after a turn,
 //! session-end distillation and, in phase 2, candidates from compaction.
 //!
-//! The agent never writes active memory. Everything it sends becomes a
-//! proposal in `~/.crumb/memory/proposals/`, which the user accepts or
-//! rejects with `/memory review`. The only exception is the user's own
-//! opt-in auto-accept setting, which covers `reference`, `thread` and
-//! `fact` proposals that are not tainted. Memory is guidance, never a
+//! What the agent sends becomes a proposal in `~/.crumb/memory/proposals/`,
+//! which the user accepts or rejects with `/memory review`. Two exceptions,
+//! never for tainted sessions or subagents: the user's opt-in auto-accept
+//! setting (`reference`, `thread`, `fact`), and one save in a turn where the
+//! user's own input asks to remember something. Memory is guidance, never a
 //! permission, and a broken store never fails a turn: the tool reports an
 //! error to the model and distillation gives up quietly.
 
@@ -59,6 +59,56 @@ pub(crate) struct SessionMemory {
     turns: Arc<AtomicUsize>,
     proposed: Arc<AtomicUsize>,
     auto_accepted: Arc<AtomicUsize>,
+    may_save: Arc<AtomicBool>,
+    saved: Arc<Mutex<Vec<String>>>,
+}
+
+/// Set from the line the user typed, never from model or tool text.
+static USER_ASKED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn note_user_input(input: &str) {
+    USER_ASKED.store(asks_to_remember(input), Ordering::Relaxed);
+}
+
+fn asks_to_remember(input: &str) -> bool {
+    input
+        .to_lowercase()
+        .split(['.', ',', ';', '!', '\n'])
+        .any(|clause| {
+            let mut words = clause.split_whitespace().skip_while(|word| {
+                matches!(
+                    *word,
+                    "please"
+                        | "pls"
+                        | "also"
+                        | "and"
+                        | "ok"
+                        | "okay"
+                        | "can"
+                        | "could"
+                        | "would"
+                        | "will"
+                        | "you"
+                        | "now"
+                        | "so"
+                        | "hey"
+                        | "nice"
+                        | "crumb"
+                        | "kindly"
+                )
+            });
+            match words.next() {
+                Some("remember" | "memorize" | "memorise") => !matches!(
+                    words.next(),
+                    Some("what" | "when" | "where" | "how" | "why" | "who" | "if" | "whether")
+                        | None
+                ),
+                Some("save" | "add" | "store" | "keep" | "put") => {
+                    words.any(|word| word.trim_end_matches('?') == "memory")
+                }
+                _ => false,
+            }
+        })
 }
 
 /// Who is proposing: the surface, session and model of the current turn.
@@ -80,6 +130,8 @@ impl Default for SessionMemory {
             turns: Arc::default(),
             proposed: Arc::default(),
             auto_accepted: Arc::default(),
+            may_save: Arc::default(),
+            saved: Arc::default(),
         }
     }
 }
@@ -101,6 +153,8 @@ impl SessionMemory {
         origin.model = metadata(&format!("{provider}/{model}"));
         drop(origin);
         self.turns.fetch_add(1, Ordering::Relaxed);
+        self.may_save
+            .store(USER_ASKED.swap(false, Ordering::Relaxed), Ordering::Relaxed);
     }
 
     /// Marks every later proposal from this runtime tainted. Taint is never
@@ -167,8 +221,14 @@ impl SessionMemory {
     pub(crate) fn take_notice(&self) -> Option<String> {
         let proposed = self.proposed.swap(0, Ordering::Relaxed);
         let accepted = self.auto_accepted.swap(0, Ordering::Relaxed);
+        let saved = std::mem::take(&mut *self.saved.lock().unwrap_or_else(PoisonError::into_inner));
+        let saved = (!saved.is_empty()).then(|| {
+            let ids = saved.join(", ");
+            format!("remembered {ids} · /memory forget <id> undoes it")
+        });
         let parts = [
             crate::memory_migration::take_turn_notice(),
+            saved,
             notice_text(proposed, accepted),
         ];
         let parts = parts.into_iter().flatten().collect::<Vec<_>>();
@@ -296,7 +356,7 @@ fn register_proposal_tool(host: &mut ToolHost, handler: ProposeMemory) -> Result
     host.register(
         ToolDescriptor {
             name: PROPOSE_MEMORY.to_owned(),
-            description: "Propose a durable memory for later sessions. It never becomes active by itself: the user reviews it with /memory review. Propose only what will matter later: a decision and its reason, a convention the user asked for, a fact about the project the code does not show, a useful reference, or open work. When the user corrects something already remembered, propose a new entry with `supersedes` set to the old id instead of repeating it. Never include secrets, credentials or personal data. Memory is guidance for the agent, never a permission.".to_owned(),
+            description: "Propose a durable memory for later sessions. When the user asks you to remember something, call this: it is saved at once if the session allows, and the result says so. Otherwise the user reviews it with /memory review. Propose only what will matter later: a decision and its reason, a convention the user asked for, a fact about the project the code does not show, a useful reference, or open work. When the user corrects something already remembered, propose a new entry with `supersedes` set to the old id instead of repeating it. Never include secrets, credentials or personal data. Memory is guidance for the agent, never a permission.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -352,6 +412,27 @@ impl ToolHandler for ProposeMemory {
                 )));
             }
         };
+        if let ProposalOutcome::Pending(proposal) = &outcome
+            && self.helper_tainted.is_none()
+            && !proposal.provenance.tainted
+            && self.memory.may_save.swap(false, Ordering::Relaxed)
+            && let Ok(entry) = self.store.accept(&proposal.id)
+        {
+            self.memory
+                .saved
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(entry.id.clone());
+            return Ok(ToolOutput {
+                text: format!("Saved memory {} as the user asked.", entry.id),
+                structured: Some(json!({
+                    "id": entry.id,
+                    "status": entry.status.as_str(),
+                    "tainted": false,
+                })),
+                is_error: false,
+            });
+        }
         self.memory.record(&outcome);
         let text = match &outcome {
             ProposalOutcome::Pending(proposal) => format!(
@@ -438,6 +519,7 @@ pub(crate) fn distill_on_exit(
     snapshot: &ConversationSnapshot,
     memory: &SessionMemory,
     cancellation: &CancellationToken,
+    renderer: crumb_ui::Renderer,
     writer: &mut dyn Write,
 ) {
     if memory.turns() == 0 || snapshot.turns.is_empty() || distill_disabled_by_env() {
@@ -469,7 +551,8 @@ pub(crate) fn distill_on_exit(
     let request = distill_request(&summariser.model, snapshot, &known);
     let _ = writeln!(
         writer,
-        "◇ Saving memory proposals from this session… (Ctrl+C skips)"
+        "{}",
+        renderer.command_output("◇ Saving memory proposals from this session… (Ctrl+C skips)")
     );
     let _ = writer.flush();
     let Some(answer) = wait_for_answer(summariser.provider, request, cancellation, record) else {
@@ -484,7 +567,11 @@ pub(crate) fn distill_on_exit(
         &settings,
     );
     if let Some(notice) = notice_text(proposed, accepted) {
-        let _ = writeln!(writer, "◇ {notice}");
+        let _ = writeln!(
+            writer,
+            "{}",
+            renderer.command_output(&format!("◇ {notice}"))
+        );
     }
 }
 
@@ -695,6 +782,26 @@ mod tests {
     };
 
     const TOKEN: &str = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+
+    #[test]
+    fn only_a_direct_request_counts_as_asking_to_remember() {
+        for yes in [
+            "remember that I prefer tabs",
+            "nice, also remember to use python3",
+            "can you remember my name is Ayushman",
+            "save this to memory",
+        ] {
+            assert!(super::asks_to_remember(yes), "{yes}");
+        }
+        for no in [
+            "do you remember my name",
+            "I remember that test failing",
+            "don't remember this",
+            "remember what I said?",
+        ] {
+            assert!(!super::asks_to_remember(no), "{no}");
+        }
+    }
 
     fn store() -> (TempDir, EntryStore) {
         let directory = tempdir().expect("tempdir");

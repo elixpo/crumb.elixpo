@@ -5,6 +5,73 @@ releases is described in [SUPPORT.md](SUPPORT.md#compatibility).
 
 ## Unreleased
 
+## 2.9.2 - 2026-12-28
+
+### Added
+
+- The agent can read images, PDF, Word, Excel, PowerPoint, OpenDocument, EPUB
+  and RTF files from the workspace. PDF reading needs poppler, which the
+  installers and packages now bring in.
+- The agent can type into a background job it started, after asking.
+- `/agents` opens a live window of what is running, and terminal sessions can
+  message each other.
+- A task that is still making progress continues past the step limits, up to
+  `limits.max_turn_tokens` (2,000,000 by default; 0 turns this off). It stops
+  when it keeps repeating itself, and then says what is left.
+- The input box stays in place while the agent works.
+- Plain sentences reach the agent without a leading `:`.
+
+### Fixed
+
+- Keys typed before an approval prompt appears no longer answer it.
+- The automatic check after edits is skipped when its tool cannot start, such
+  as `tsc` without `node`, instead of sending the agent to fix it.
+- An empty final reply no longer prints every tool result of the turn.
+- Model, pack and effort changes made while the agent works apply from its
+  next model request, in the terminal and the editor, without a reload.
+- A workspace's first session adds `.crumb/.gitignore`, so Crumb's local
+  files are not committed.
+
+### Changed
+
+- `sensitive-only` mode now also asks before destructive commands that are
+  chained or quoted (`ls;rm`, `sh -c '...'`), `find -delete`, and git commands
+  that publish or discard work, such as `git restore` and `git branch -D`.
+- It no longer asks for a command only because it mentions `/etc`, `/usr` or
+  `/bin`, for `chmod` that is not recursive, or for a plain `curl` or `wget`
+  download. Uploads and downloads piped into a shell still ask.
+- The permission levels are now named Ask first (the default), Auto and
+  Unrestricted. The old setting values still work.
+- Editors can choose the permission level for a session, unless `crumb acp`
+  was started with `--approvals`.
+- Auto now says so when there is no sandbox and commands run unconfined.
+- A command you approve to run outside the sandbox now gets your environment
+  (token variables still removed), so `git push` and `gh` find your sign-in.
+  Crumb asks for it when they cannot sign in inside the sandbox.
+- Crumb no longer narrates each tool round.
+- Later turns remember the folders Crumb ran commands in, the branches it
+  pushed or switched, the build and test commands that passed and what needed
+  to run outside the sandbox, so it does not work them out again.
+- VS Code: chat icons are white on dark themes (the theme's text colour on
+  light ones) and sized to the text, and chat text shares one left margin.
+- VS Code: larger composer controls and reply buttons, roomier lines, commands
+  in orange, and the context ring shows before the first reply.
+
+## 2.9.1 - 2026-12-27
+
+### Security
+
+- [GHSA-gj36-vfq7-r6hh](https://github.com/elixpo/crumb.elixpo/security/advisories/GHSA-gj36-vfq7-r6hh).
+  Linux: sandboxed agent commands can no longer open Unix sockets, which let
+  them reach services outside the sandbox such as the user's systemd, Docker or
+  an SSH agent. Commands that need one must run through
+  `run_shell_outside_sandbox`, which asks first. Building Crumb on Linux now
+  needs the libseccomp headers (`libseccomp-dev`).
+
+### Added
+
+- Opt-in `incident-postmortem` and `i18n-extraction` skills.
+
 ## 2.9.0 - 2026-12-27
 
 Includes the 2.8.0 changes below, which were not released separately.

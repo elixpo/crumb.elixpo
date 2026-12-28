@@ -14,14 +14,21 @@
   panel.hidden = true;
   panel.setAttribute("aria-label", "Tasks");
   const details = document.createElement("details");
-  details.open = true;
   const summary = document.createElement("summary");
   const title = document.createElement("span");
   title.className = "plan-title";
   title.textContent = "Tasks";
   const count = document.createElement("span");
   count.className = "plan-count";
-  summary.append(title, count);
+  const current = document.createElement("span");
+  current.className = "plan-active";
+  const toggle = document.createElement("span");
+  toggle.className = "plan-toggle";
+  toggle.textContent = "Expand";
+  details.addEventListener("toggle", () => {
+    toggle.textContent = details.open ? "Minimize" : "Expand";
+  });
+  summary.append(title, count, current, toggle);
   const list = document.createElement("ol");
   list.className = "plan-entries";
   details.append(summary, list);
@@ -62,6 +69,7 @@
       }),
     );
     count.textContent = done + " of " + entries.length + " done";
+    current.textContent = active ? active.querySelector(".plan-text").textContent : "";
     panel.hidden = false;
     if (active && details.open) {
       active.scrollIntoView({ block: "nearest" });

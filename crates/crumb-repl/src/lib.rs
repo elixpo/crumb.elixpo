@@ -624,20 +624,20 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         description: "set default, accept-edits, or plan for this session",
     },
     SlashCommand {
-        usage: "/permissions always-ask",
-        description: "ask before every privileged tool",
+        usage: "/permissions ask",
+        description: "Ask first: approve every write, command and network call",
     },
     SlashCommand {
-        usage: "/permissions sensitive",
-        description: "ask only before sensitive commands",
+        usage: "/permissions auto",
+        description: "Auto: ask only before risky actions",
     },
     SlashCommand {
-        usage: "/permissions full-access",
-        description: "run registered tools without prompts",
+        usage: "/permissions unrestricted",
+        description: "Unrestricted: never ask, sandbox off",
     },
     SlashCommand {
         usage: "/permissions allow-all",
-        description: "grant all packaged tools and full access",
+        description: "grant all packaged tools and Unrestricted",
     },
     SlashCommand {
         usage: "/permissions allow-network ",
