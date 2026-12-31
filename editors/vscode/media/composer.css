@@ -821,15 +821,24 @@
 
 /* The cache timer: a clock and the minutes left, as plain muted words. */
 #composer .composer-context .cache-chip {
-  gap: 3px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   height: 22px;
-  padding: 0 4px;
+  padding: 0 6px;
   border: 0;
   color: var(--vscode-descriptionForeground);
+  line-height: 1;
 }
 #composer .composer-context .cache-chip .ico {
+  display: block;
+  flex: none;
   width: 13px;
   height: 13px;
+}
+#composer .composer-context .cache-chip > span {
+  display: block;
+  line-height: 13px;
 }
 #composer .composer-context .cache-chip.expired {
   opacity: 0.7;
@@ -841,20 +850,22 @@
   font-size: 0.88em;
 }
 
-/* Rewind and fork sit inside the message bubble, on a row of their own. */
+/* Rewind and fork: just left of the bubble, level with its first row. */
 #log .message.user .branch {
-  position: static;
+  position: absolute;
+  top: 6px;
+  right: calc(100% + 6px);
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  margin: 2px 0 -2px -4px;
+  margin: 0;
   transform: none;
-  opacity: 0.45;
+  opacity: 0.55;
 }
 #log .message.user:hover .branch,
 #log .message.user .branch:focus-visible,
 #log .message.user .branch[aria-expanded="true"] {
-  opacity: 0.9;
+  opacity: 0.95;
 }
 
 /* While Crumb works the row keeps its place: the settings give up width
