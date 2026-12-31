@@ -121,6 +121,16 @@ pub(crate) fn model_meta(
     })
 }
 
+/// Whether the catalog lists a cached-input price for `model` on the bundled
+/// provider, which means the provider caches its prompts.
+pub(crate) fn has_cache_price(config: &AgentConfig, provider_id: &str, model: &str) -> bool {
+    is_bundled(config, provider_id)
+        && CATALOG
+            .models
+            .get(model)
+            .is_some_and(|entry| entry.price.cache_read > 0.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{CATALOG, apply_efforts, model_meta};
