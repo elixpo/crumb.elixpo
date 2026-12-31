@@ -1046,3 +1046,85 @@
   margin-left: 0;
   opacity: 1;
 }
+
+/* ---- Step rows and command cards: sizes, spacing and alignment ---- */
+
+/* One size for the whole row; the description is the only weight. */
+#log details.tool {
+  margin: 6px 0;
+}
+#log details.tool > summary {
+  align-items: center;
+  gap: 8px;
+  min-height: 24px;
+  padding: 2px 0;
+  font-size: 1em;
+  line-height: 1.5;
+}
+#log details.tool > summary .verb,
+#log details.tool > summary .title,
+#log details.tool > summary .stat {
+  font-size: 1em;
+  line-height: 1.5;
+}
+#log details.tool > summary .title {
+  font-family: var(--vscode-editor-font-family);
+  font-size: 0.92em;
+}
+#log details.tool.described > summary .title {
+  font-family: inherit;
+  font-size: 1em;
+  font-weight: 600;
+}
+#log details.tool > summary .stat {
+  font-size: 0.92em;
+}
+#log details.tool > summary .step-dot {
+  margin: 0 1px;
+}
+/* The dot sits in the middle of a 24px row. */
+#log details.tool {
+  --dot-middle: 14px;
+}
+#log details.tool + details.tool::before,
+#log details.tool:has(+ details.tool)::after {
+  left: 4px;
+}
+
+/* The card starts under the tool name, not under the dot, and leaves room
+   on the right like the reply text does. */
+#log details.tool[data-kind="execute"] > :not(summary) {
+  margin-left: 17px;
+  margin-right: 4px;
+}
+#log details.tool[data-kind="execute"] .command-block {
+  margin-top: 4px;
+  margin-bottom: 8px;
+}
+
+/* The command and its output at the same size; no inline-code colours. */
+#log .command-block .command,
+#log .command-block .command code,
+#log details.tool[data-kind="execute"] .command-block > details.tool-output .output {
+  font-family: var(--vscode-editor-font-family);
+  font-size: 0.9em;
+  line-height: 1.55;
+}
+#log .command-block .command code {
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  color: var(--vscode-foreground);
+  font-size: 1em;
+}
+#log .command-block .command {
+  padding: 8px 36px 8px 12px;
+}
+#log details.tool[data-kind="execute"] .command-block > details.tool-output .output {
+  padding: 8px 12px 9px;
+}
+#log .command-block .copy-button {
+  top: 6px;
+  right: 6px;
+}

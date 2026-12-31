@@ -960,6 +960,9 @@
   /** Short output shows at once; longer output waits behind its toggle. */
   const SHORT_OUTPUT = 4;
 
+  /** Command output this short opens without a click. */
+  const SHORT_SHELL_LINES = 8;
+
   function showOutput(tool, raw) {
     const shell = tool.kind === "execute" ? steps.shellOutput(raw) : null;
     const text = shell ? shell.body : raw;
@@ -985,6 +988,10 @@
     const lines = steps.textLines(text).length;
     if (shell) {
       tool.stat.textContent = lines ? `${lines} ${lines === 1 ? "line" : "lines"}` : "";
+      // Short output shows at once; long output waits for a click.
+      if (!tool.userToggled && tool.details.dataset.status !== "failed") {
+        tool.details.open = lines > 0 && lines <= SHORT_SHELL_LINES;
+      }
     }
     tool.outputBox.hidden = !lines;
     tool.outputLabel.textContent = lines === 1 ? "Output · 1 line" : `Output · ${lines} lines`;
@@ -1016,6 +1023,10 @@
       const diffs = element("div");
       details.append(summary, files, diffs, outputBox);
       tool = { details, dot, verb, title, stat, status, files, diffs, output, outputBox, outputLabel, name: "", kind: "other" };
+      // Once the user opens or closes a step, Crumb leaves it that way.
+      summary.addEventListener("click", () => {
+        tool.userToggled = true;
+      });
       tools.set(update.id, tool);
       setCurrent(null);
       pickedUp();
