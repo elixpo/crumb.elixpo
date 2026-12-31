@@ -617,6 +617,19 @@
           "type": "boolean",
           "default": false,
           "markdownDescription": "Show the Crumb chat when the window opens."
+        },
+        "crumb.chat.showSteps": {
+          "type": "string",
+          "enum": [
+            "all",
+            "collapsed"
+          ],
+          "enumDescriptions": [
+            "Show every step of every turn.",
+            "Fold a finished turn's steps into one line (`N steps · +A −R lines`) above its answer. Click the line to expand it."
+          ],
+          "default": "all",
+          "markdownDescription": "How the chat shows the steps (tool calls) of a finished turn."
         }
       }
     },

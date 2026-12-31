@@ -4,6 +4,16 @@ All notable changes to the Crumb extension for VS Code. Its major and minor
 version match the Crumb release it is built for; each entry states the minimum
 Crumb version it needs.
 
+## Unreleased
+
+- Step rows in the style of Claude Code: a status dot, a short statement and
+  lines changed; commands in a read-only block with a copy button; long
+  output folded.
+- Queued messages wait in a dashed box until Crumb picks them up.
+- An agent map with the main agent and its helpers as a tree.
+- `crumb.chat.showSteps`: `collapsed` folds a finished turn's steps into one
+  line above the answer.
+
 ## 2.9.2 - 2026-12-28
 
 Needs Crumb 2.9.2 or later.

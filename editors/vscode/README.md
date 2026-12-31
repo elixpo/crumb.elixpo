@@ -42,6 +42,21 @@ as VSCodium, Cursor and Windsurf.
   reasoning and each tool call appear as collapsible blocks.
 - **You approve changes.** Crumb asks before it edits files or runs
   commands, with an approval card in the chat (see [Approvals](#approvals)).
+- **Steps at a glance.** Each tool call is one row: a status dot (pulsing
+  while it runs, green when done, red when it failed, hollow when stopped),
+  a short name and what it acts on, such as `Bash  cargo fmt --all`,
+  `Edit  src/x.rs  +12 −3` or `Read  README.md`. A command also shows in a
+  read-only block with a **Copy** button that copies it exactly; output of
+  more than a few lines stays folded behind **Output · N lines**.
+- **Messages while Crumb works.** Enter steers the running turn, Alt+Enter
+  queues the message for after it. A queued message waits above the message
+  box in a dashed box, with **Send now** and a remove button, until Crumb
+  picks it up; then it shows as a normal message. A steering message stays
+  dashed until Crumb's next step reads it.
+- **Agent map.** The agent button beside the memory map lists the main agent
+  (its model and the tokens in its context) and its helper agents as a tree:
+  running ones first, finished ones under **N earlier agents**, each with its
+  status, time and tokens. The chevron opens a helper's transcript.
 - **Stop a turn.** Press **Stop**, or Esc in the message box.
 - **New sessions.** The `+` in the view title starts a fresh conversation.
 - **Logs.** **Crumb: Show Log** shows what `crumb acp` wrote to stderr.
@@ -252,6 +267,7 @@ the view.
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `crumb.path` | empty | Path to the `crumb` executable. Empty uses `crumb` from `PATH`. |
+| `crumb.chat.showSteps` | `all` | `collapsed` folds a finished turn's steps into one line, `N steps · +A −R lines`, above its answer; click it to expand. |
 
 ## Privacy
 

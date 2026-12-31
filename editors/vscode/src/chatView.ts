@@ -33,7 +33,16 @@ import { loadTranscript, Saved, saveFeedback, saveTranscript, stillCurrent, sugg
 
 /** Messages the extension posts to the webview. */
 type ToWebview =
-  | { type: "user"; text: string; id?: number; at?: number; attachments?: { label: string; preview?: string }[] }
+  | {
+      type: "user";
+      text: string;
+      id?: number;
+      at?: number;
+      attachments?: { label: string; preview?: string }[];
+      /** Sent into the running turn; shown as waiting until Crumb's next step. */
+      steered?: boolean;
+    }
+  | { type: "settings"; showSteps: "all" | "collapsed" }
   | { type: "truncate"; id: number }
   | { type: "chunk"; kind: "message" | "thought" | "user"; text: string; id?: number }
   | {
@@ -106,6 +115,7 @@ type FromWebview =
   | { type: "auth"; action: "browser" | "terminal" | "skip" | "check" | "install" | "path" }
   | { type: "panel"; name: "running" | "memory" }
   | { type: "stopItem"; id: string }
+  | { type: "openItem"; id: string }
   | { type: "memory"; action: "accept" | "reject" | "forget"; id: string }
   | { type: "contextInfo" }
   | { type: "compact" }
@@ -140,6 +150,8 @@ interface RunningCard {
   activity: string;
   meta: string;
   active: boolean;
+  elapsedMs: number;
+  tokens?: number;
 }
 
 const SKIP_SIGN_IN = "crumb.skipSignIn";
@@ -307,7 +319,17 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
           void this.sendHistory();
         }
       }),
+      vscode.workspace.onDidChangeConfiguration((event) => {
+        if (event.affectsConfiguration("crumb.chat.showSteps")) {
+          this.post(this.settingsMessage());
+        }
+      }),
     );
+  }
+
+  private settingsMessage(): ToWebview {
+    const showSteps = vscode.workspace.getConfiguration("crumb").get<string>("chat.showSteps", "all");
+    return { type: "settings", showSteps: showSteps === "collapsed" ? "collapsed" : "all" };
   }
 
   openHistory(): void {
@@ -1020,7 +1042,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     if (how === "steer" && this.sessionId && this.connection && this.attachments.isEmpty) {
       try {
         await this.connection.extension("_crumb/steer", { sessionId: this.sessionId, text });
-        this.post({ type: "user", text });
+        this.post({ type: "user", text, steered: true });
         return;
       } catch (error) {
         // An older crumb, or a command or file reference: it waits its turn.
@@ -1636,6 +1658,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         this.ready = true;
         void this.webview?.postMessage({ type: "welcome", firstTime: !this.context.globalState.get(WELCOMED) });
         void this.context.globalState.update(WELCOMED, true);
+        // Before the replay, so restored turns fold the same way.
+        void this.webview?.postMessage(this.settingsMessage());
         for (const past of [...this.transcript, ...this.queued.splice(0).filter((late) => !this.transcript.includes(late))]) {
           void this.webview?.postMessage(past);
         }
@@ -1699,6 +1723,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         break;
       case "stopItem":
         void this.stopItem(message.id);
+        break;
+      case "openItem":
+        if (typeof message.id === "string") {
+          void vscode.commands.executeCommand("crumb.running.openOutput", message.id);
+        }
         break;
       case "memory":
         void this.memory(message.action, message.id);
@@ -2081,10 +2110,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   private html(webview: vscode.Webview, media: vscode.Uri): string {
     const nonce = makeNonce();
     const uri = (file: string) => webview.asWebviewUri(vscode.Uri.joinPath(media, file)).toString();
-    const styles = ["chat.css", "approvals.css", "plan.css", "ui.css", "theme.css"]
+    const styles = ["chat.css", "approvals.css", "plan.css", "ui.css", "theme.css", "steps.css"]
       .map((file) => `<link rel="stylesheet" href="${uri(file)}">`)
       .join("\n");
-    const scripts = ["icons.js", "keys.js", "links.js", "markdown.js", "highlight.js", "pickers.js", "tools.js", "preview.js", "confirm.js", "context.js", "chat.js", "title.js", "ask.js", "approvals.js", "plan.js", "commands.js", "panels.js", "agents.js", "memorymap.js", "history.js"]
+    const scripts = ["icons.js", "keys.js", "links.js", "markdown.js", "highlight.js", "steps.js", "pickers.js", "tools.js", "preview.js", "confirm.js", "context.js", "chat.js", "title.js", "ask.js", "approvals.js", "plan.js", "commands.js", "panels.js", "agents.js", "memorymap.js", "history.js"]
       .map((file) => `<script nonce="${nonce}" src="${uri(file)}"></script>`)
       .join("\n");
     const csp = [
@@ -2117,6 +2146,7 @@ ${styles}
 <span class="spacer"></span>
 <span id="usage" hidden><svg viewBox="0 0 36 36" aria-hidden="true"><circle cx="18" cy="18" r="15.9"/><circle class="ring-fill" cx="18" cy="18" r="15.9" pathLength="100"/></svg><span></span></span>
 <button type="button" class="icon" id="configure" title="Configure tools" aria-label="Configure tools">${icon('<path d="M2 5h7m3 0h2M2 11h2m3 0h7M10.500 3.500v3M5.500 9.500v3"/>')}</button>
+<button type="button" class="icon" id="agentMap" title="Agent map" aria-label="Agent map">${icon('<path d="M5 6h6v6H5zM8 3v3M2.500 9H5m6 0h2.500"/>')}</button>
 <button type="button" class="icon" id="memoryMap" title="Memory map" aria-label="Memory map">${icon('<path d="M8 3.500C6.500 1.500 3.500 2.500 4 5c-2.500.5-2.500 4 0 4.500-.5 3 2.500 4.500 4 3 1.500 1.500 4.500 0 4-3 2.500-.5 2.500-4 0-4.500.5-2.500-2.500-3.500-4-1.500ZM8 3.500v9"/>')}</button>
 </div>
 <div class="actions">

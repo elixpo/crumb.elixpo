@@ -14,6 +14,11 @@
   const sendMore = document.getElementById("sendMore");
   const links = window.crumbLinks;
   const { escapeHtml, renderMarkdown } = window.crumbMarkdown;
+  const steps = window.crumbSteps;
+  /** `all` shows every step; `collapsed` folds a finished turn's steps into one line. */
+  let showSteps = "all";
+  /** Steering messages shown until Crumb's next step picks them up. */
+  const steering = new Set();
 
   /** Attached context, shown as chips above the message box. */
   const chips = element("div", "chips");
@@ -266,7 +271,8 @@
 
   /** The actions and details under the last turn's reply, added once. */
   function closeTurn(at) {
-    const user = [...log.querySelectorAll(".message.user")].pop();
+    // A message that steered the turn is part of it, not the start of another.
+    const user = [...log.querySelectorAll(".message.user:not(.steered)")].pop();
     if (!user) {
       return;
     }
@@ -278,6 +284,9 @@
       if (node.classList.contains("assistant")) {
         replies.push(node);
       }
+    }
+    if (showSteps === "collapsed") {
+      foldSteps(user);
     }
     const bar = element("div", "turn-actions");
     if (replies.length) {
@@ -321,6 +330,39 @@
     append(bar);
   }
 
+  /** Folds a finished turn's steps into one line above its final answer. */
+  function foldSteps(user) {
+    const nodes = [];
+    for (let node = user.nextElementSibling; node && node !== working?.node; node = node.nextElementSibling) {
+      nodes.push(node);
+    }
+    const answer = nodes.filter((node) => node.classList.contains("assistant")).pop();
+    const last = answer ? nodes.indexOf(answer) : nodes.length;
+    const folded = nodes
+      .slice(0, last)
+      .filter((node) => !node.matches(".user-stamp, .notice, .steps-fold, .message.user"));
+    const rows = folded.filter((node) => node.classList.contains("tool"));
+    if (!rows.length) {
+      return;
+    }
+    let added = 0;
+    let removed = 0;
+    for (const row of rows) {
+      added += row.crumbLines?.added ?? 0;
+      removed += row.crumbLines?.removed ?? 0;
+    }
+    const failed = rows.some((row) => row.dataset.status === "failed");
+    const fold = element("details", "steps-fold");
+    const summary = element("summary");
+    const dot = steps.dotNode(document, failed ? "failed" : "completed");
+    const label = element("span", "steps-label", steps.foldSummary(rows.length, added, removed));
+    summary.append(dot, label, window.crumbIcon("chevron"));
+    const body = element("div", "steps-body");
+    folded[0].before(fold);
+    body.append(...folded);
+    fold.append(summary, body);
+  }
+
   function turnMeta({ id, model, cost, unit }) {
     const stamp = log.querySelector(`.turn-actions[data-turn="${Number(id)}"] .stamp`);
     if (!stamp) {
@@ -347,11 +389,28 @@
     }
   }
 
-  function addUser(text, attachments, id, at) {
+  /** Crumb has taken its next step, so the steering messages before it are read. */
+  function pickedUp() {
+    for (const node of steering) {
+      node.classList.remove("queued");
+      node.removeAttribute("title");
+    }
+    steering.clear();
+  }
+
+  function addUser(text, attachments, id, at, steered) {
     suggest("");
-    setCurrent(null);
+    // A steering message lands mid-turn; the reply streaming above it carries on.
+    if (!steered) {
+      setCurrent(null);
+    }
     log.querySelector(".welcome")?.remove();
     const node = element("div", "message user");
+    if (steered) {
+      node.classList.add("queued", "steered");
+      node.title = "Waiting for Crumb's next step";
+      steering.add(node);
+    }
     const body = element("div", "user-text", text);
     node.appendChild(body);
     editable(node, id);
@@ -405,6 +464,7 @@
       return;
     }
     if (!current || current.kind !== kind) {
+      pickedUp();
       if (kind === "thought") {
         const details = element("details", "thought");
         const summary = element("summary", busy ? "live" : "");
@@ -508,18 +568,35 @@
 
   function drawTool(tool) {
     const { key, target } = activityOf(tool.name, tool.kind);
-    const [icon, running, done] = ACTIVITY[key];
     const state = tool.details.dataset.status;
-    const live = state === "pending" || state === "in_progress";
     tool.details.dataset.kind = key;
-    if (tool.iconName !== icon) {
-      tool.iconName = icon;
-      tool.icon.replaceChildren(window.crumbIcon(icon));
-    }
-    tool.verb.textContent = live ? running : done;
+    steps.setDot(tool.dot, state);
+    tool.verb.textContent = steps.stepName(key, tool.name.split(":")[0]);
     tool.title.textContent = target;
     tool.title.title = target;
     tool.status.textContent = state === "failed" || state === "pending" ? STATUS_LABEL[state] : "";
+    if (key === "execute" && target) {
+      if (!tool.command) {
+        tool.command = steps.commandBlock(document, target, (text) => navigator.clipboard.writeText(text));
+        tool.files.before(tool.command);
+        // The command shows without a click; long output stays folded.
+        tool.details.open = true;
+      }
+      tool.command.crumbSet(target);
+    }
+  }
+
+  /** Short output shows at once; longer output waits behind its toggle. */
+  const SHORT_OUTPUT = 4;
+
+  function showOutput(tool, text) {
+    tool.output.innerHTML = links.linkify(escapeHtml(text));
+    const lines = steps.textLines(text).length;
+    tool.outputBox.hidden = !lines;
+    tool.outputLabel.textContent = lines === 1 ? "Output · 1 line" : `Output · ${lines} lines`;
+    if (!tool.outputTouched) {
+      tool.outputBox.open = lines <= SHORT_OUTPUT || tool.details.dataset.status === "failed";
+    }
   }
 
   function updateTool(update) {
@@ -527,19 +604,27 @@
     if (!tool) {
       const details = element("details", "tool");
       const summary = element("summary");
-      const icon = element("span", "tool-icon");
+      const dot = steps.dotNode(document, update.status || "pending");
       const verb = element("span", "verb");
       const title = element("span", "title");
       const stat = element("span", "stat");
       const status = element("span", "status");
-      summary.append(icon, verb, title, stat, status);
+      summary.append(dot, verb, title, stat, status);
       const files = element("ul", "files");
       const output = element("pre", "output");
+      const outputBox = element("details", "tool-output");
+      const outputLabel = element("summary", "", "Output");
+      outputBox.append(outputLabel, output);
+      outputBox.hidden = true;
+      outputLabel.addEventListener("click", () => {
+        tool.outputTouched = true;
+      });
       const diffs = element("div");
-      details.append(summary, files, diffs, output);
-      tool = { details, icon, verb, title, stat, status, files, diffs, output, name: "", kind: "other" };
+      details.append(summary, files, diffs, outputBox);
+      tool = { details, dot, verb, title, stat, status, files, diffs, output, outputBox, outputLabel, name: "", kind: "other" };
       tools.set(update.id, tool);
       setCurrent(null);
+      pickedUp();
       append(details);
     }
     tool.name = update.title || tool.name;
@@ -564,7 +649,10 @@
       );
     }
     if (update.output !== undefined) {
-      tool.output.innerHTML = links.linkify(escapeHtml(update.output));
+      tool.outputText = update.output;
+    }
+    if (update.output !== undefined || update.status) {
+      showOutput(tool, tool.outputText ?? "");
     }
     if (tool.details.dataset.status === "failed" && tool.kind !== "execute") {
       const reason = tool.output.textContent.trim().split("\n")[0];
@@ -574,8 +662,9 @@
     if (update.diffs) {
       const blocks = update.diffs.map(diffBlock);
       tool.diffs.replaceChildren(...blocks.map((block) => block.node));
-      const total = (key) => blocks.reduce((sum, block) => sum + block[key], 0);
-      tool.stat.replaceChildren(element("span", "plus", `+${total("added")}`), element("span", "minus", `−${total("removed")}`));
+      const { added, removed } = steps.diffTotals(update.diffs);
+      tool.details.crumbLines = { added, removed };
+      tool.stat.replaceChildren(element("span", "plus", `+${added}`), element("span", "minus", `−${removed}`));
       // Edits show their change without a click.
       tool.details.open = true;
     }
@@ -583,20 +672,7 @@
 
   /** The changed middle of a file, with three lines of context around it. */
   function diffBlock(diff) {
-    const before = diff.oldText ? diff.oldText.split("\n") : [];
-    const after = diff.newText.split("\n");
-    let head = 0;
-    while (head < before.length && head < after.length && before[head] === after[head]) {
-      head++;
-    }
-    let tail = 0;
-    while (
-      tail < before.length - head &&
-      tail < after.length - head &&
-      before[before.length - 1 - tail] === after[after.length - 1 - tail]
-    ) {
-      tail++;
-    }
+    const { before, after, head, tail } = steps.diffStats(diff.oldText, diff.newText);
     const node = element("div", "diff");
     node.appendChild(element("div", "path", diff.path));
     const add = (lines, start, className, sign) => {
@@ -805,7 +881,7 @@
         }
         break;
       case "user":
-        addUser(message.text, message.attachments, message.id, message.at);
+        addUser(message.text, message.attachments, message.id, message.at, message.steered && busy);
         break;
       case "truncate":
         truncate(message.id);
@@ -849,6 +925,12 @@
         break;
       case "busy":
         setBusy(message.busy);
+        if (!message.busy) {
+          pickedUp();
+        }
+        break;
+      case "settings":
+        showSteps = message.showSteps === "collapsed" ? "collapsed" : "all";
         break;
       case "reset":
         reset();

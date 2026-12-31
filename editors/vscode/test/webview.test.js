@@ -47,3 +47,89 @@ test("links file references but not URLs or code blocks", () => {
     assert.equal(linkify(html), html);
   }
 });
+
+// ---- Step rows, the queue and the agent map (media/steps.js) ----------------
+
+const steps = require("../media/steps");
+const { document } = require("./dom-stub");
+
+test("a queued message is drawn in its own box with send-now and remove", () => {
+  const posted = [];
+  const row = steps.queuedNode(document, { id: 7, text: "<b>also run the tests</b>" }, (message) => posted.push(message));
+  assert.equal(row.className, "queued");
+  assert.equal(row.dataset.id, "7");
+  // Text only: the markup is not parsed.
+  assert.equal(row.find("queued-text").textContent, "<b>also run the tests</b>");
+  row.find("queued-remove").dispatch("click");
+  row.find("queued-now").dispatch("click");
+  assert.deepEqual(posted, [
+    { type: "queue", action: "remove", id: 7 },
+    { type: "queue", action: "now", id: 7 },
+  ]);
+  assert.equal(row.find("queued-remove").getAttribute("aria-label"), "Remove queued message");
+});
+
+test("status dots pulse while running, green when done, red when failed, grey otherwise", () => {
+  assert.equal(steps.dotClass("pending"), "step-dot running");
+  assert.equal(steps.dotClass("in_progress"), "step-dot running");
+  assert.equal(steps.dotClass("running"), "step-dot running");
+  assert.equal(steps.dotClass("waiting_for_approval"), "step-dot waiting");
+  assert.equal(steps.dotClass("completed"), "step-dot done");
+  assert.equal(steps.dotClass("done"), "step-dot done");
+  assert.equal(steps.dotClass("failed"), "step-dot failed");
+  assert.equal(steps.dotClass("cancelled"), "step-dot stopped");
+  assert.equal(steps.dotClass(undefined), "step-dot stopped");
+  const dot = steps.dotNode(document, "in_progress");
+  steps.setDot(dot, "failed");
+  assert.equal(dot.className, "step-dot failed");
+  assert.equal(dot.getAttribute("aria-label"), "Failed");
+});
+
+test("diff line counts skip the shared start and end", () => {
+  assert.deepEqual(pick(steps.diffStats("a\nb\nc\n", "a\nB\nc\n")), { added: 1, removed: 1 });
+  // A new file: every line is added, and the last line break adds none.
+  assert.deepEqual(pick(steps.diffStats(undefined, "one\ntwo\nthree\n")), { added: 3, removed: 0 });
+  assert.deepEqual(pick(steps.diffStats("x\ny\n", "")), { added: 0, removed: 2 });
+  assert.deepEqual(pick(steps.diffStats("a\r\nb\r\n", "a\nb\nc\n")), { added: 1, removed: 0 });
+  assert.deepEqual(pick(steps.diffStats("same\n", "same\n")), { added: 0, removed: 0 });
+  // Repeated lines are not counted twice.
+  assert.deepEqual(pick(steps.diffStats("a\na\n", "a\na\na\n")), { added: 1, removed: 0 });
+  assert.deepEqual(
+    steps.diffTotals([
+      { path: "a", oldText: "1\n2\n", newText: "1\n3\n4\n" },
+      { path: "b", newText: "x\n" },
+    ]),
+    { added: 3, removed: 1 },
+  );
+  assert.equal(steps.foldSummary(3, 4, 1), "3 steps · +4 −1 lines");
+  assert.equal(steps.foldSummary(1, 0, 0), "1 step");
+});
+
+function pick({ added, removed }) {
+  return { added, removed };
+}
+
+test("the copy button copies the exact command and says Copied for a moment", async () => {
+  const copied = [];
+  const block = steps.commandBlock(document, "cargo fmt --all", (text) => copied.push(text));
+  const button = block.find("copy-button");
+  assert.equal(button.textContent, steps.COPY);
+  assert.equal(block.find("command").textContent, "cargo fmt --all");
+  block.crumbSet("cargo  test -- --nocapture 'a b'");
+  await Promise.all(button.dispatch("click"));
+  assert.deepEqual(copied, ["cargo  test -- --nocapture 'a b'"]);
+  assert.equal(button.textContent, "Copied");
+  assert.ok(button.classList.contains("copied"));
+  const quick = steps.copyButton(document, "ls", () => undefined, 5);
+  await Promise.all(quick.dispatch("click"));
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(quick.textContent, "Copy");
+});
+
+test("step names are short and fall back to the tool's own name", () => {
+  assert.equal(steps.stepName("execute", "run_command"), "Bash");
+  assert.equal(steps.stepName("execute", "powershell"), "PowerShell");
+  assert.equal(steps.stepName("edit", "edit_file"), "Edit");
+  assert.equal(steps.stepName("mcp", "mcp__github__list_issues"), "Github · list issues");
+  assert.equal(steps.stepName("other", ""), "Tool");
+});
