@@ -251,6 +251,26 @@
     return STATUS_WORD[status] || status;
   }
 
+  /**
+   * Which foreground command each running shell card can move to the
+   * background: `cards` are the running `run_shell` cards (`{ title }`)
+   * oldest first, `items` the running view's items. A card takes the
+   * command its title names, else the oldest one left. Returns one item id,
+   * or `undefined`, per card.
+   */
+  function pairForeground(cards, items) {
+    const left = (items || []).filter((item) => item && item.backgroundable && item.id);
+    return (cards || []).map((card) => {
+      const title = String((card && card.title) || "");
+      const named = left.findIndex((item) => {
+        const name = String(item.name || "").replace(/…$/, "");
+        return name !== "" && title.includes(name);
+      });
+      const taken = left.splice(named >= 0 ? named : 0, 1)[0];
+      return taken ? taken.id : undefined;
+    });
+  }
+
   /** A finding header in a `spawn_agents` team report: `<logo> <name> [complete]:`. */
   const FINDING = /^(?:(\S+)\s+)?(.+?)\s+\[(complete|failed)\]:\s*$/;
 
@@ -493,6 +513,7 @@
     elapsed,
     tokens,
     statusWord,
+    pairForeground,
     COPY,
     COPIED,
   };

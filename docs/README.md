@@ -17,6 +17,7 @@ Start here if you are new: [Newcomer guide](NEWCOMERS.md).
 - [Use your chat.elixpo plan in Crumb](guides/chat-elixpo.md): sign in, `chat/` models, credits, teleport and privacy.
 - [Share Crumb memory with other agents](guides/memory-mcp.md): `crumb memory serve` for Claude Code, Codex and other MCP clients.
 - [Limiting the network for agent commands](guides/agent-network.md): `permissions.network`, its host allowlist, and its limits.
+- [Long-running commands and background jobs](guides/background-commands.md): moving a running command to the background, `background.auto_after_seconds`, and how stopped jobs report.
 - [Crumb GitHub Action](guides/github-action.md): answer issue and pull request comments that mention `@crumb`.
 - [Crumb on Discord](guides/discord.md): run Crumb as your own Discord bot, with drafts you approve, rules and digests.
 - [Discord bot config reference](guides/discord-config.md): every key of `.crumb/discord.json`, rules and digests, and how to find Discord ids.

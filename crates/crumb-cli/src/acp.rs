@@ -4389,7 +4389,12 @@ mod tests {
         assert_eq!(running["version"], 1);
         assert_eq!(
             running["methods"],
-            json!(["_crumb/running", "_crumb/stop", "_crumb/running_output"])
+            json!([
+                "_crumb/running",
+                "_crumb/stop",
+                "_crumb/running_output",
+                "_crumb/background"
+            ])
         );
         assert_eq!(running["notifications"], json!(["_crumb/running_changed"]));
     }
@@ -4439,6 +4444,31 @@ mod tests {
             .clone();
         assert_eq!(mine["status"], "cancelled");
         assert_eq!(changed["params"]["active"], 1);
+        editor.close();
+    }
+
+    #[test]
+    fn only_this_connections_foreground_commands_move_to_the_background() {
+        use crate::running::tests::{fake, shell_item};
+        let source = fake(vec![
+            shell_item("shell:s1:1", "s1"),
+            shell_item("shell:s9:1", "s9"),
+        ]);
+        let mut board = crate::running::RunningBoard::default();
+        board.register(Arc::clone(&source) as Arc<dyn crate::running::RunningSource>);
+        let backend = FakeBackend {
+            board,
+            session_ids: vec!["s1".to_owned()],
+            ..FakeBackend::default()
+        };
+        let editor = Editor::start(backend);
+        editor.request(1, "_crumb/background", json!({"id": "shell:s9:1"}));
+        assert_eq!(editor.next()["error"]["code"], INVALID_PARAMS);
+        editor.request(2, "_crumb/background", json!({}));
+        assert_eq!(editor.next()["error"]["code"], INVALID_PARAMS);
+        editor.request(3, "_crumb/background", json!({"id": "shell:s1:1"}));
+        assert_eq!(editor.next()["result"], json!({}));
+        assert_eq!(*source.backgrounded.lock().unwrap(), ["shell:s1:1"]);
         editor.close();
     }
 

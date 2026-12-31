@@ -2,8 +2,9 @@
 //! live list. `/agents` and `/jobs` open it too in an interactive terminal.
 //!
 //! Keys: ↑/↓ (or j/k) choose, Enter (or o) opens the item's transcript or
-//! output, s stops it after a confirmation, a goes to the pending approval,
-//! Esc (or q) closes. The list refreshes twice a second.
+//! output, s stops it after a confirmation, b moves a foreground command to
+//! the background, a goes to the pending approval, Esc (or q) closes. The
+//! list refreshes twice a second.
 
 use std::time::Duration;
 
@@ -17,7 +18,7 @@ use crate::running::{RunningBoard, RunningItem, RunningKind, RunningSnapshot};
 use crate::{InputContext, RawModeGuard};
 
 const REFRESH: Duration = Duration::from_millis(500);
-const HINT: &str = "↑/↓ choose · Enter output · s stop · a approval · Esc close";
+const HINT: &str = "↑/↓ choose · Enter output · s stop · b background · a approval · Esc close";
 const OUTPUT_HINT: &str = "↑/↓ scroll · PgUp/PgDn page · Esc back";
 
 /// How the panel was left.
@@ -132,6 +133,9 @@ pub(crate) fn run(
                 painter.clear()?;
                 message = Some(confirm_stop(board, item, renderer, fullscreen)?);
             }
+            (PanelKey::Background, Some(item)) => {
+                message = Some(move_to_background(board, item));
+            }
             (PanelKey::Approval, _) if snapshot.waiting() > 0 => {
                 painter.clear()?;
                 return Ok(PanelExit::Approval);
@@ -150,6 +154,7 @@ enum PanelKey {
     Down,
     Open,
     Stop,
+    Background,
     Approval,
     Close,
     Other,
@@ -163,6 +168,7 @@ impl From<&KeyEvent> for PanelKey {
             KeyCode::Down | KeyCode::Char('j') => Self::Down,
             KeyCode::Enter | KeyCode::Char('o') => Self::Open,
             KeyCode::Char('s') => Self::Stop,
+            KeyCode::Char('b') => Self::Background,
             KeyCode::Char('a') => Self::Approval,
             KeyCode::Esc | KeyCode::Char('q') => Self::Close,
             _ => Self::Other,
@@ -414,12 +420,43 @@ fn confirm_stop(
     Ok(
         match choice_dialog::run_choice_dialog(renderer, &dialog, &mut rows, fullscreen)? {
             DialogOutcome::Chosen(1) => match board.stop(&item.id) {
-                Ok(()) => format!("Stopping {}", item.name),
+                Ok(()) => stopped_message(board, item),
                 Err(error) => format!("Could not stop {}: {error:#}", item.name),
             },
             _ => format!("{} keeps running", item.name),
         },
     )
+}
+
+/// After a stop: how the item ended (`npm run dev · stopped by you · last:
+/// ready`) once it has, else that it is stopping.
+fn stopped_message(board: &RunningBoard, item: &RunningItem) -> String {
+    board
+        .snapshot()
+        .items
+        .into_iter()
+        .find(|now| now.id == item.id && !now.status.is_active())
+        .map_or_else(
+            || format!("Stopping {}", item.name),
+            |now| format!("{} · {}", now.name, now.activity),
+        )
+}
+
+/// `b`: moves a foreground `run_shell` command to the background.
+fn move_to_background(board: &RunningBoard, item: &RunningItem) -> String {
+    if !item.backgroundable {
+        return format!(
+            "{} is not a foreground command; only those move to the background",
+            item.name
+        );
+    }
+    match board.background(&item.id) {
+        Ok(()) => format!(
+            "Moving {} to the background · it keeps running as a job",
+            item.name
+        ),
+        Err(error) => format!("Could not move {}: {error:#}", item.name),
+    }
 }
 
 #[cfg(test)]
@@ -428,6 +465,41 @@ mod tests {
     use crate::running::tests::item;
 
     use super::{RunningSnapshot, item_row, opens, output_window, plain_list, summary_line};
+
+    #[test]
+    fn b_moves_only_foreground_commands_and_a_stop_reports_how_it_ended() {
+        use std::sync::Arc;
+
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        use crate::running::tests::{fake, shell_item};
+        use crate::running::{RunningBoard, RunningSource};
+
+        let source = fake(vec![
+            shell_item("shell:s1:1", "s1"),
+            item("agent:a", RunningStatus::Running, Some("s1")),
+        ]);
+        let mut board = RunningBoard::default();
+        board.register(Arc::clone(&source) as Arc<dyn RunningSource>);
+        let snapshot = board.snapshot();
+        assert_eq!(
+            super::move_to_background(&board, &snapshot.items[0]),
+            "Moving cargo build to the background · it keeps running as a job"
+        );
+        assert!(
+            super::move_to_background(&board, &snapshot.items[1])
+                .contains("not a foreground command")
+        );
+        assert_eq!(
+            super::PanelKey::from(&KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE)),
+            super::PanelKey::Background
+        );
+        board.stop("agent:a").expect("stops");
+        assert_eq!(
+            super::stopped_message(&board, &snapshot.items[1]),
+            "◆ agent:a · Reading · read_file"
+        );
+    }
 
     #[test]
     fn rows_fit_narrow_widths_and_keep_name_and_status() {

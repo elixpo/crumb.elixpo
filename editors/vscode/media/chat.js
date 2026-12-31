@@ -639,6 +639,45 @@
     }
   }
 
+  /** A running command card offers "Move to background" while Crumb lists it as a foreground command. */
+  function syncShellCards(items) {
+    const live = [...tools.values()].filter(
+      (tool) => tool.kind === "execute" && ["pending", "in_progress"].includes(tool.details.dataset.status),
+    );
+    const ids = steps.pairForeground(
+      live.map((tool) => ({ title: tool.name })),
+      items,
+    );
+    for (const tool of tools.values()) {
+      const index = live.indexOf(tool);
+      setMoveButton(tool, index >= 0 ? ids[index] : undefined);
+    }
+  }
+
+  function setMoveButton(tool, id) {
+    if (!id) {
+      tool.moveButton?.remove();
+      tool.moveButton = undefined;
+      return;
+    }
+    if (!tool.moveButton) {
+      const move = element("button", "small tool-move", "Move to background");
+      move.type = "button";
+      move.title = "Keep this command running as a background job and let Crumb carry on";
+      move.addEventListener("click", (event) => {
+        // The button sits in the card's summary; it must not fold the card.
+        event.preventDefault();
+        event.stopPropagation();
+        move.disabled = true;
+        move.textContent = "Moving…";
+        vscode.postMessage({ type: "backgroundItem", id: move.dataset.id });
+      });
+      tool.status.parentNode.appendChild(move);
+      tool.moveButton = move;
+    }
+    tool.moveButton.dataset.id = id;
+  }
+
   /** Live status from `_crumb/running`: helpers update their card; a new one joins the running delegating step. */
   function syncAgents(items) {
     const live = [...tools.values()].filter(
@@ -780,6 +819,9 @@
     tool.kind = update.kind || tool.kind;
     if (update.status) {
       tool.details.dataset.status = update.status;
+      if (!["pending", "in_progress"].includes(update.status)) {
+        setMoveButton(tool, undefined);
+      }
     }
     drawTool(tool);
     if (update.detail) {
@@ -1127,6 +1169,7 @@
         break;
       case "running":
         syncAgents(message.items || []);
+        syncShellCards(message.items || []);
         break;
       case "agentStarted":
         agentStarted(message.agent);

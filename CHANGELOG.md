@@ -32,9 +32,28 @@ releases is described in [SUPPORT.md](SUPPORT.md#compatibility).
   `docs/design/auto-mode.md`.
 - `moonshotai/kimi-k3.1-pro`, `z-ai/glm-5.3` and `z-ai/glm-5.3-flash` are
   bundled Pollinations models, for use with `/pack set` as fallbacks.
+- A long `run_shell` command can move to the background without being
+  restarted: its process and output carry on as a background job and the
+  agent's turn goes on. It moves after `background.auto_after_seconds` (120
+  by default, 0 turns it off), or when you press Ctrl+B, press `b` in
+  `/running`, or choose Move to background in VS Code. The model can only
+  shorten or turn off the automatic move for one command, with
+  `background_after_seconds`. See `docs/guides/background-commands.md`.
+- ACP method `_crumb/background` moves a running command (an item with
+  `backgroundable: true` in `_crumb/running`) to the background.
+- Background jobs record who stopped them, how they ended, how long they ran
+  and their last lines. You get one status line when a job ends, and the
+  agent's next turn learns that you stopped a job so it does not assume it
+  succeeded.
 
 ### Changed
 
+- Ctrl+B during a turn moves the running shell command to the background
+  when there is one; with none it backgrounds the whole turn, as before.
+  `/background` still backgrounds the turn.
+- Stopping a job or command from VS Code shows its final status (who
+  stopped it, how it ended, its last line), and a stopped command in
+  `/running` and `_crumb/running` says the same in its activity.
 - The `sensitive-only` level is now shown as "Ask if risky" and selected with
   `/permissions sensitive`; `/permissions auto` selects auto mode.
 - With a model pack active, every agent turn uses the pack's `coder` model, or

@@ -7,7 +7,11 @@
 //!   change once the client has asked for the snapshot, at most twice a
 //!   second. Clients that never ask get none.
 //! - `_crumb/stop {"id"}` stops an item one of the connection's sessions
-//!   started.
+//!   started. A stopped command's item then says who stopped it, how it
+//!   ended and its last line.
+//! - `_crumb/background {"id"}` moves a foreground `run_shell` command (an
+//!   item with `backgroundable: true`) to the background: it keeps running
+//!   as a job, and the agent's tool call returns with the job number.
 //! - `_crumb/running_output {"id"}` returns `{"text"}`: an item's
 //!   transcript or output, secrets redacted, for an item on the
 //!   connection's board.
@@ -28,6 +32,7 @@ pub(crate) const CAPABILITY: &str = "com.elixpo.crumb/running";
 pub(crate) const RUNNING: &str = "_crumb/running";
 pub(crate) const RUNNING_CHANGED: &str = "_crumb/running_changed";
 pub(crate) const STOP: &str = "_crumb/stop";
+pub(crate) const BACKGROUND: &str = "_crumb/background";
 pub(crate) const OUTPUT: &str = "_crumb/running_output";
 /// The snapshot is checked, and a change sent, at most this often.
 pub(crate) const INTERVAL: Duration = Duration::from_millis(500);
@@ -44,7 +49,7 @@ pub(crate) fn capability_meta() -> Map<String, Value> {
         CAPABILITY.to_owned(),
         json!({
             "version": 1,
-            "methods": [RUNNING, STOP, OUTPUT],
+            "methods": [RUNNING, STOP, OUTPUT, BACKGROUND],
             "notifications": [RUNNING_CHANGED],
         }),
     );
@@ -101,7 +106,8 @@ impl RunningWatch {
 }
 
 impl<B: AcpBackend, W: Write> AcpServer<B, W> {
-    /// Answers `_crumb/running` and `_crumb/stop`; `None` for other methods.
+    /// Answers `_crumb/running`, `_crumb/stop`, `_crumb/background` and
+    /// `_crumb/running_output`; `None` for other methods.
     pub(super) fn running_request(
         &mut self,
         method: &str,
@@ -114,6 +120,7 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
                 Some(Ok(snapshot_params(&snapshot)))
             }
             STOP => Some(self.stop_running(params)),
+            BACKGROUND => Some(self.background_running(params)),
             OUTPUT => Some(self.running_output(params)),
             _ => None,
         }
@@ -124,6 +131,16 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
         self.backend
             .running()
             .stop_owned(id, &self.backend.session_ids())
+            .map_err(|error| (INVALID_PARAMS, format!("{error:#}")))?;
+        self.running.recheck();
+        Ok(json!({}))
+    }
+
+    fn background_running(&mut self, params: &Value) -> Result<Value, (i64, String)> {
+        let id = id_param(params)?;
+        self.backend
+            .running()
+            .background_owned(id, &self.backend.session_ids())
             .map_err(|error| (INVALID_PARAMS, format!("{error:#}")))?;
         self.running.recheck();
         Ok(json!({}))

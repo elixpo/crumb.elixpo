@@ -49,7 +49,14 @@
     const time = node("span", "agent-time", elapsed(item));
     time.dataset.id = item.id;
     head.append(node("i", "dot"), node("strong", "", item.name), node("span", "badge " + item.kind, item.kind), time);
-    if (item.active) {
+    if (item.backgroundable) {
+      // A foreground command moves on rather than stops; the turn carries on.
+      head.append(
+        button("icon agent-background", "Move " + item.name + " to the background", "move", () =>
+          post({ type: "backgroundItem", id: item.id }),
+        ),
+      );
+    } else if (item.active) {
       head.append(button("icon agent-stop", "Stop " + item.name, "close", () => post({ type: "stopItem", id: item.id })));
     }
     created.appendChild(head);
