@@ -173,6 +173,7 @@ mod session_file;
 mod session_list;
 mod session_resume;
 mod session_selection;
+mod session_steps;
 mod session_teleport;
 mod sessions_view;
 mod shell_command;

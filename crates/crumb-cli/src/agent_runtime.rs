@@ -2244,6 +2244,9 @@ impl AgentRuntime {
                 Conversation::restore(HarnessLimits::default().max_history_turns, snapshot);
         }
         if let Some(mut saved) = crate::session_resume::load_conversation(&folder) {
+            // Steps are for display: a step log left uncut never stops a rewind.
+            let keep = saved.turns.len().saturating_sub(back);
+            let _ = crate::session_steps::keep_turns(&folder, &saved, keep);
             let saved_message = crate::rewind::truncate_snapshot(&mut saved, back, &facts);
             crate::session_resume::save_conversation(&folder, &saved)?;
             if self.native_conversation.is_none() {
@@ -3828,8 +3831,14 @@ impl AgentRuntime {
         // A stopped turn reports no result, so note its context size as it runs.
         let mut peak_context = 0_u64;
         let mut checks = crate::verification::VerificationLog::default();
+        // Display only: the step log is never sent to the model.
+        let mut steps = crate::session_steps::StepRecorder::new(
+            config.sessions.save_conversation && config.sessions.save_steps,
+            config.sessions.save_step_output,
+        );
         let mut watch = |activity: HarnessActivity| {
             checks.observe(&activity);
+            steps.observe(&activity);
             if let HarnessActivity::Usage {
                 input_tokens,
                 output_tokens,
@@ -3883,6 +3892,10 @@ impl AgentRuntime {
         let verification = checks.finish();
         if save {
             verification.record(&folder);
+        }
+        if save && recorded {
+            // Steps are for display: a lost step log never fails the turn.
+            let _ = steps.finish(&folder, &conversation.snapshot());
         }
         self.verification = Some(verification);
         if outcome.is_err() {
@@ -6909,6 +6922,24 @@ mod tests {
             ..crumb_harness::ConversationSnapshot::default()
         };
         crate::session_resume::save_conversation(&folder, &snapshot).expect("saved");
+        let steps = ["first", "second", "third"]
+            .into_iter()
+            .enumerate()
+            .map(|(turn, user)| crate::session_steps::Step {
+                turn,
+                key: crate::session_steps::turn_key(user),
+                tool: format!("tool_{user}"),
+                detail: None,
+                description: None,
+                kind: "other".to_owned(),
+                success: true,
+                started_ms: 0,
+                ended_ms: 0,
+                files: Vec::new(),
+                output: None,
+            })
+            .collect::<Vec<_>>();
+        crate::session_steps::save(&folder, &steps).expect("steps");
         let mut runtime = isolated_runtime();
         runtime
             .resume(&workspace, "session-rewind")
@@ -6924,6 +6955,11 @@ mod tests {
         let saved = crate::session_resume::load_conversation(&folder).expect("saved file");
         assert_eq!(saved.turns.len(), 1);
         assert_eq!(saved.turns[0].user, "first");
+        let kept = crate::session_steps::load(&folder)
+            .into_iter()
+            .map(|step| step.tool)
+            .collect::<Vec<_>>();
+        assert_eq!(kept, ["tool_first"]);
     }
 
     #[test]

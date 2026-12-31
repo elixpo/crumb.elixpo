@@ -30,7 +30,7 @@ every editor below.
 | Streaming text, reasoning and tool calls | Yes | `agent_message_chunk`, `agent_thought_chunk`, `tool_call`, `tool_call_update` |
 | Approvals | Yes | `session/request_permission` with Allow, Always allow (when the project allows it) and Reject. Anything else the editor answers counts as Reject. |
 | Diffs | Yes | File edits carry a `diff`, before approval when one is needed and after the edit. |
-| Sessions | Yes | `session/new`, `session/load` (replays the saved conversation), `session/resume`, `session/list`, `session/close`, `session/cancel` |
+| Sessions | Yes | `session/new`, `session/load` (replays the saved conversation: each message, then its steps as completed or failed `tool_call`s with ids `replay-<turn>-<n>`, title, kind, description, output preview and changed files, then the answer), `session/resume`, `session/list`, `session/close`, `session/cancel` |
 | Sign-in | Yes | A browser sign-in method, plus a terminal method (`crumb auth login`) when the editor supports terminal auth |
 | Plans | Yes | `plan` updates from Crumb's task list |
 | Slash commands | Custom commands only | `available_commands_update` lists the project's custom commands. Terminal-only commands are not offered. |

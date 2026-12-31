@@ -836,12 +836,21 @@ pub struct SessionSettings {
     /// Save each session's conversation (secrets redacted, owner-only file)
     /// so an interrupted session resumes where it stopped.
     pub save_conversation: bool,
+    /// Save each saved turn's steps (tool, detail, outcome, changed files)
+    /// in the session's `steps.jsonl`, so a resumed session shows them
+    /// again. Display only: never sent to the model.
+    pub save_steps: bool,
+    /// Keep a short, redacted preview of each step's output in the step
+    /// log (the first and last lines, at most 4 KB).
+    pub save_step_output: bool,
 }
 
 impl Default for SessionSettings {
     fn default() -> Self {
         Self {
             save_conversation: true,
+            save_steps: true,
+            save_step_output: true,
         }
     }
 }

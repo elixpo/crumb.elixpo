@@ -46,6 +46,7 @@ use crumb_harness_dsh::HarnessActivity;
 use serde_json::{Map, Value, json};
 
 use crate::agent_runtime::{AgentRuntime, AgentTurnTask, ToolSet};
+use crate::session_steps::Step;
 
 mod rewind;
 
@@ -264,6 +265,11 @@ pub(crate) trait AcpBackend {
     /// The redacted conversation saved for an open session, which
     /// `session/load` replays to the editor.
     fn saved_conversation(&self, session: &str) -> Option<ConversationSnapshot>;
+    /// The step log saved for an open session; `session/load` replays each
+    /// turn's steps between its message and its answer.
+    fn saved_steps(&self, _session: &str) -> Vec<Step> {
+        Vec::new()
+    }
     /// The workspace a session's tools run in, for edit paths and diffs.
     fn session_cwd(&self, session: &str) -> Option<PathBuf>;
     /// The settings the editor can change for a session; empty when there
@@ -1034,7 +1040,9 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
         let Some(saved) = self.backend.saved_conversation(session) else {
             return Ok(());
         };
-        for update in history_updates(&saved) {
+        let steps = crate::session_steps::steps_by_turn(self.backend.saved_steps(session), &saved);
+        let cwd = self.backend.session_cwd(session);
+        for update in history_updates(&saved, &steps, cwd.as_deref()) {
             self.update(session, &update)?;
         }
         Ok(())
@@ -1149,9 +1157,14 @@ fn request_title(request: &str) -> Option<String> {
 
 /// The `session/update`s that replay a saved conversation for
 /// `session/load`: the summary of compacted turns first, then each exchange
-/// as a user message and an agent message. Only the saved (redacted) text is
-/// replayed; tool calls, reasoning and plans are not.
-fn history_updates(saved: &ConversationSnapshot) -> Vec<Value> {
+/// as a user message, its saved steps (`steps`, one list for each turn) as
+/// finished tool calls, and an agent message. Only saved (redacted) text is
+/// replayed; reasoning and plans are not.
+fn history_updates(
+    saved: &ConversationSnapshot,
+    steps: &[Vec<Step>],
+    cwd: Option<&Path>,
+) -> Vec<Value> {
     let mut updates = Vec::new();
     if let Some(summary) = saved
         .summary
@@ -1163,17 +1176,68 @@ fn history_updates(saved: &ConversationSnapshot) -> Vec<Value> {
             &format!("Summary of earlier turns:\n\n{summary}"),
         ));
     }
-    for turn in &saved.turns {
-        for (kind, text) in [
-            ("user_message_chunk", &turn.user),
-            ("agent_message_chunk", &turn.assistant),
-        ] {
-            if !text.trim().is_empty() {
-                updates.push(chunk(kind, text));
-            }
+    for (index, turn) in saved.turns.iter().enumerate() {
+        if !turn.user.trim().is_empty() {
+            updates.push(chunk("user_message_chunk", &turn.user));
+        }
+        // `replay-` ids never meet the live `call-N` ones.
+        for (number, step) in steps.get(index).into_iter().flatten().enumerate() {
+            updates.push(replayed_step(
+                step,
+                &format!("replay-{index}-{number}"),
+                cwd,
+            ));
+        }
+        if !turn.assistant.trim().is_empty() {
+            updates.push(chunk("agent_message_chunk", &turn.assistant));
         }
     }
     updates
+}
+
+/// A finished step of a saved turn as one `tool_call`, shaped like the live
+/// call: title, kind, outcome, description, output preview and the files it
+/// changed.
+fn replayed_step(step: &Step, id: &str, cwd: Option<&Path>) -> Value {
+    let title = step
+        .detail
+        .as_deref()
+        .filter(|detail| !detail.is_empty())
+        .map_or_else(
+            || step.tool.clone(),
+            |detail| format!("{}: {detail}", step.tool),
+        );
+    let mut update = json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": id,
+        "title": title,
+        "kind": step.kind,
+        "status": if step.success { "completed" } else { "failed" },
+    });
+    if let Some(description) = &step.description {
+        let mut meta = Map::new();
+        meta.insert(DESCRIPTION_META.to_owned(), json!(description));
+        update["_meta"] = Value::Object(meta);
+    }
+    if let Some(output) = &step.output {
+        update["content"] =
+            json!([{"type": "content", "content": {"type": "text", "text": output}}]);
+    }
+    if !step.files.is_empty() {
+        let locations = step
+            .files
+            .iter()
+            .map(|file| {
+                let path = cwd.map_or_else(
+                    || file.path.clone(),
+                    |cwd| cwd.join(&file.path).display().to_string(),
+                );
+                json!({"path": path})
+            })
+            .collect::<Vec<_>>();
+        update["locations"] = Value::Array(locations);
+    }
+    update
 }
 
 /// A failed `session/load` or `session/resume`: [`lifecycle::SESSION_BUSY`]
@@ -2146,6 +2210,12 @@ impl AcpBackend for RuntimeBackend {
         crate::session_resume::load_conversation(
             &crate::agent_runtime::session_root(&open.cwd).join(session),
         )
+    }
+
+    fn saved_steps(&self, session: &str) -> Vec<Step> {
+        self.sessions.get(session).map_or_else(Vec::new, |open| {
+            crate::session_steps::load(&crate::agent_runtime::session_root(&open.cwd).join(session))
+        })
     }
 
     fn session_cwd(&self, session: &str) -> Option<PathBuf> {
@@ -3858,6 +3928,91 @@ mod tests {
         );
         assert_eq!(out.last().unwrap()["result"], json!({}));
         assert_eq!(refused["error"]["code"], INVALID_PARAMS);
+    }
+
+    fn saved_step(tool: &str, detail: &str, success: bool) -> Step {
+        Step {
+            turn: 0,
+            key: String::new(),
+            tool: tool.to_owned(),
+            detail: Some(detail.to_owned()),
+            description: None,
+            kind: tool_kind(tool).to_owned(),
+            success,
+            started_ms: 0,
+            ended_ms: 0,
+            files: Vec::new(),
+            output: None,
+        }
+    }
+
+    #[test]
+    fn loading_replays_each_turns_steps_between_its_message_and_answer() {
+        let saved = ConversationSnapshot {
+            turns: ["fix the tests", "run them"]
+                .into_iter()
+                .map(|user| crumb_harness::SavedTurn {
+                    user: user.to_owned(),
+                    assistant: format!("done: {user}"),
+                })
+                .collect(),
+            ..ConversationSnapshot::default()
+        };
+        let mut failed = saved_step("run_shell", "cargo test", false);
+        failed.description = Some("Run the tests".to_owned());
+        failed.output = Some("error: 2 failed\nexit 1".to_owned());
+        let mut edit = saved_step("edit_file", "src/lib.rs", true);
+        edit.files.push(crate::session_steps::FileChange {
+            path: "src/lib.rs".to_owned(),
+            additions: 3,
+            deletions: 1,
+        });
+        let steps = vec![
+            vec![failed, edit],
+            vec![saved_step("run_shell", "cargo test", true)],
+        ];
+        let work = Path::new("/work");
+        let updates = history_updates(&saved, &steps, Some(work));
+        let shape = updates
+            .iter()
+            .map(|update| {
+                (
+                    update["sessionUpdate"].as_str().unwrap(),
+                    update["toolCallId"].as_str().unwrap_or_default(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            shape,
+            [
+                ("user_message_chunk", ""),
+                ("tool_call", "replay-0-0"),
+                ("tool_call", "replay-0-1"),
+                ("agent_message_chunk", ""),
+                ("user_message_chunk", ""),
+                ("tool_call", "replay-1-0"),
+                ("agent_message_chunk", ""),
+            ]
+        );
+        let failed = &updates[1];
+        assert_eq!(failed["title"], "run_shell: cargo test");
+        assert_eq!(failed["kind"], "execute");
+        assert_eq!(failed["status"], "failed");
+        assert_eq!(failed["_meta"][DESCRIPTION_META], "Run the tests");
+        assert_eq!(
+            failed["content"][0]["content"]["text"],
+            "error: 2 failed\nexit 1"
+        );
+        let edit = &updates[2];
+        assert_eq!(edit["status"], "completed");
+        assert_eq!(edit["kind"], "edit");
+        assert_eq!(
+            edit["locations"],
+            json!([{"path": work.join("src/lib.rs").display().to_string()}])
+        );
+        assert_eq!(updates[3]["content"]["text"], "done: fix the tests");
+        // Without a step log the turns replay as messages only.
+        assert_eq!(history_updates(&saved, &[], None).len(), 4);
     }
 
     #[test]

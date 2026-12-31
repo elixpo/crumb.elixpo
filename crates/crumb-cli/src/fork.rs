@@ -5,10 +5,10 @@
 //! A fork keeps the conversation up to and including the reply to the chosen
 //! message: the caller names how many of the newest messages to leave out
 //! (none forks the whole conversation). The new session gets the source's
-//! journal up to that point, its saved conversation cut the way `/rewind`
-//! cuts it, its model selection and a "(fork)" title. Background jobs,
-//! locks, usage records, the task list and file checkpoints stay with the
-//! source: they belong to work that ran there.
+//! journal up to that point, its saved conversation and step log cut the way
+//! `/rewind` cuts them, its model selection and a "(fork)" title. Background
+//! jobs, locks, usage records, the task list and file checkpoints stay with
+//! the source: they belong to work that ran there.
 
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -44,6 +44,11 @@ pub(crate) fn fork_session(workspace: &Path, source: &str, back: usize) -> Resul
             snapshot.turns.len()
         );
     }
+    let steps = crate::session_steps::kept_steps(
+        &folder,
+        &snapshot,
+        snapshot.turns.len().saturating_sub(back),
+    );
     if back > 0 {
         let facts = facts_after(&folder, back);
         crate::rewind::truncate_snapshot(&mut snapshot, back, &facts);
@@ -56,6 +61,7 @@ pub(crate) fn fork_session(workspace: &Path, source: &str, back: usize) -> Resul
     }
     let target = root.join(id.as_str());
     crate::session_resume::save_conversation(&target, &snapshot)?;
+    crate::session_steps::save(&target, &steps)?;
     if let Some(models) = export.models {
         crumb_agent::session::set_session_models(&root, id.as_str(), &models)?;
     }
@@ -335,6 +341,43 @@ pub(crate) mod tests {
                 .expect("source")
                 .turns,
             3
+        );
+    }
+
+    #[test]
+    fn a_fork_copies_the_steps_of_the_turns_it_keeps() {
+        use crate::session_steps::{Step, load, save, turn_key};
+        let (_dir, workspace) = source();
+        let root = session_root(&workspace);
+        let steps = ["one", "two", "three"]
+            .into_iter()
+            .enumerate()
+            .map(|(turn, user)| Step {
+                turn,
+                key: turn_key(user),
+                tool: format!("tool_{user}"),
+                detail: None,
+                description: None,
+                kind: "other".to_owned(),
+                success: true,
+                started_ms: 0,
+                ended_ms: 0,
+                files: Vec::new(),
+                output: None,
+            })
+            .collect::<Vec<_>>();
+        save(&root.join("src"), &steps).expect("steps");
+        let id = fork_session(&workspace, "src", 1).expect("forked");
+        let tools = |folder: &Path| {
+            load(folder)
+                .into_iter()
+                .map(|step| step.tool)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(tools(&root.join(&id)), ["tool_one", "tool_two"]);
+        assert_eq!(
+            tools(&root.join("src")),
+            ["tool_one", "tool_two", "tool_three"]
         );
     }
 
