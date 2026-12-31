@@ -306,7 +306,7 @@ button:focus-visible {
   height: 12px;
 }
 /* Nothing to send yet */
-#composer:has(textarea:placeholder-shown):not(:has(.chips .chip, .file-chip[aria-pressed="true"])) .send-split {
+#composer:has(textarea:placeholder-shown):not(:has(.chips .chip, #activeFile[aria-pressed="true"])) .send-split {
   background: var(--vscode-toolbar-hoverBackground);
   color: var(--muted);
 }
@@ -1345,46 +1345,6 @@ summary.live .ico {
   summary.live .ico {
     animation: none !important;
   }
-}
-
-/* Command menu */
-.slash-menu {
-  left: 0;
-  right: 0;
-  bottom: calc(100% + 6px);
-  max-height: 50vh;
-  padding: 0 4px;
-  border-radius: 12px;
-}
-.slash-menu::before,
-.slash-menu::after {
-  display: block;
-  position: sticky;
-  z-index: 1;
-  padding: 6px 8px;
-  background: inherit;
-  color: var(--muted);
-  font-size: 0.82em;
-}
-.slash-menu::before {
-  content: "Commands";
-  top: 0;
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
-}
-.slash-menu::after {
-  content: "↑ ↓ move · Enter pick · Esc close";
-  bottom: 0;
-  border-top: 1px solid var(--line);
-}
-.slash-item {
-  align-items: center;
-  gap: 10px;
-  padding: 5px 8px;
-  border-radius: var(--radius-small);
-}
-.slash-name {
-  font-weight: 600;
 }
 
 /* History dropdown */

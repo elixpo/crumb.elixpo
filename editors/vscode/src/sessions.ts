@@ -38,6 +38,24 @@ export async function pickSession(
   return picked?.session;
 }
 
+/**
+ * The newest session of `sessions` other than `current`, for the welcome
+ * screen's "Resume last session"; undefined when there is none.
+ */
+export function latestSession(
+  sessions: readonly SessionInfo[],
+  current: string | undefined,
+): { sessionId: string; title?: string } | undefined {
+  const newest = sessions
+    .filter((session) => session && typeof session.sessionId === "string" && session.sessionId && session.sessionId !== current)
+    .sort((a, b) => updatedTime(b) - updatedTime(a))[0];
+  if (!newest) {
+    return undefined;
+  }
+  const title = newest.title?.trim();
+  return title ? { sessionId: newest.sessionId, title } : { sessionId: newest.sessionId };
+}
+
 /** An opened session: whether its conversation was replayed, and its modes and options. */
 export interface OpenedSession {
   replayed: boolean;

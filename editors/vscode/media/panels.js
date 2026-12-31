@@ -210,8 +210,10 @@
     const label = size
       ? `Context window: about ${short(used)} of ${short(size)} tokens (${percent}%)`
       : "Context window: nothing used yet";
-    usage.title = size ? "" : label;
-    usage.setAttribute("aria-label", label);
+    const level = window.crumbComposer.usageLevel(percent);
+    usage.title = size ? level.text : label;
+    usage.setAttribute("aria-label", size ? `${label}. ${level.text}` : label);
+    usage.dataset.level = size ? level.level : "low";
     usage.querySelector(".ring-fill").setAttribute("stroke-dasharray", `${percent} 100`);
     usage.querySelector("span").textContent = percent + "%";
     usage.classList.toggle("high", percent >= 80);

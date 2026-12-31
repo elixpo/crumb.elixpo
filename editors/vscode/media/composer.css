@@ -1,7 +1,7 @@
 /* The composer's two rows of controls, loaded last.
-   Row 1 (context): + attach, / commands, open file, attached chips · cache timer, context ring.
-   Row 2 (run settings): permission, mode, model, effort, agents, memory, tools · send.
-   Every control keeps its words; a row wraps rather than cutting a label. */
+   Row 1 (context): + attach, commands, open file, attached chips · agents, memory, tools, cache timer, context ring.
+   Row 2 (run settings): permission, mode, model, effort · send.
+   A thin rule separates the rows; a row wraps rather than cutting a label. */
 
 #composer .composer-context,
 #composer .composer-run {
@@ -27,7 +27,7 @@
 
 /* Plain text and a small icon; the hover shows what can be clicked. */
 #composer .composer-context .icon,
-#composer .composer-run .labelled,
+#composer .composer-context .labelled,
 #composer .composer-run .drop > button {
   display: inline-flex;
   align-items: center;
@@ -50,7 +50,7 @@
   padding: 0;
 }
 #composer .composer-context .icon:hover,
-#composer .composer-run .labelled:hover,
+#composer .composer-context .labelled:hover,
 #composer .composer-run .drop > button:hover {
   background: var(--vscode-toolbar-hoverBackground);
   color: var(--vscode-foreground);
@@ -63,7 +63,7 @@
   text-overflow: clip;
 }
 #composer .composer-context .icon svg,
-#composer .composer-run .labelled svg,
+#composer .composer-context .labelled svg,
 #composer .composer-run .drop > button > .ico:first-child {
   width: 1.2em;
   height: 1.2em;
@@ -74,13 +74,21 @@
   height: 0.9em;
   opacity: 0.7;
 }
-#composer .slash-glyph {
-  font-size: 1.25em;
-  font-weight: 600;
-  line-height: 1;
-}
 
-/* The open editor's file: outlined until attached, filled once it is. */
+/* The open editor's file: outlined until attached, filled once it is, with a × to take it off. */
+#composer .file-chip-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 100%;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
 #composer .file-chip {
   display: inline-flex;
   align-items: center;
@@ -102,7 +110,7 @@
   background: var(--vscode-toolbar-hoverBackground);
   color: var(--vscode-foreground);
 }
-#composer .file-chip[aria-pressed="true"] {
+#composer .file-chip.included {
   border-color: var(--accent);
   background: color-mix(in srgb, var(--accent) 22%, transparent);
   color: var(--vscode-foreground);
@@ -155,7 +163,7 @@
 /* Keyboard focus is always visible. */
 #composer .composer-context button:focus-visible,
 #composer .composer-context #usage:focus-visible,
-#composer .composer-run .labelled:focus-visible,
+#composer .composer-context .labelled:focus-visible,
 #composer .composer-run .drop > button:focus-visible {
   outline: 1px solid var(--vscode-focusBorder);
   outline-offset: 1px;
@@ -168,25 +176,24 @@
   }
 }
 
-/* Very narrow: the words stay, the icons and arrows go. */
+/* Very narrow: the words stay, the icons and arrows go (Agents, Memory and Tools are icons only, so they keep theirs). */
 @media (max-width: 359px) {
-  #composer .composer-run .labelled > svg,
   #composer .composer-run .drop > button > .ico,
-  #composer .file-chip .ico {
+  #composer .file-chip-toggle .ico {
     display: none;
   }
-  #composer .composer-run .labelled,
   #composer .composer-run .drop > button {
     padding: 0 3px;
   }
 }
 
-/* ---- Layout pass: one quiet settings line, tools as icons by Send ---- */
+/* ---- Layout pass: one quiet settings line; tools as icons on row 1 ---- */
 
-/* No rule between the rows; spacing alone separates them. */
+/* A thin rule between the rows, inside the box's padding. */
 #composer .actions + .actions {
-  padding-top: 2px;
-  border-top: 0;
+  margin-top: 2px;
+  padding-top: 4px;
+  border-top: 1px solid var(--line);
 }
 #composer .composer-context,
 #composer .composer-run {
@@ -214,15 +221,15 @@
   max-width: 11em;
 }
 
-/* Agents, Memory and Tools: icons with tooltips, grouped beside Send. */
-#composer .composer-run .labelled {
+/* Agents, Memory and Tools: icons with tooltips, on the right of row 1. */
+#composer .composer-context .labelled {
   width: 24px;
   min-width: 24px;
   height: 22px;
   padding: 0;
   justify-content: center;
 }
-#composer .composer-run .labelled > span {
+#composer .composer-context .labelled > span {
   position: absolute;
   width: 1px;
   height: 1px;
@@ -230,17 +237,18 @@
   clip: rect(0 0 0 0);
   white-space: nowrap;
 }
-#composer .composer-run #agentMap {
-  margin-left: auto;
-}
 #composer .composer-run .spacer {
   display: none;
 }
+#composer .composer-run #stop,
 #composer .composer-run .send-split {
-  margin-left: 6px;
+  margin-left: auto;
+}
+#composer .composer-run #stop:not([hidden]) + .send-split {
+  margin-left: 4px;
 }
 
-/* Row 1: lighter + and / so the file chip leads. */
+/* Row 1: lighter + and commands so the file chip leads. */
 #composer .composer-context .icon {
   min-width: 22px;
   height: 22px;
@@ -257,4 +265,195 @@
   #composer .composer-run {
     flex-wrap: wrap;
   }
+}
+
+/* ---- Polish: removable chips, focus and working borders, suggestions ---- */
+
+/* The × on attached chips and the attached open file. */
+#composer .chip-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  min-width: 14px;
+  height: 14px;
+  margin-right: -3px;
+  padding: 0;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--vscode-descriptionForeground);
+  cursor: pointer;
+}
+#composer .chip-remove[hidden] {
+  display: none;
+}
+#composer .chip-remove:hover {
+  background: var(--vscode-toolbar-hoverBackground);
+  color: var(--vscode-foreground);
+  opacity: 1;
+}
+#composer .chip-remove svg {
+  width: 10px;
+  height: 10px;
+}
+#composer .chip-remove:focus-visible,
+#composer .file-chip-toggle:focus-visible {
+  outline: 1px solid var(--vscode-focusBorder);
+  outline-offset: 1px;
+}
+
+/* Focused: a 1px accent border. Working keeps its moving border; with focus
+   too, a soft accent ring outside it shows both. */
+#composer.focused {
+  border-color: var(--vscode-focusBorder);
+}
+#composer.focused.working {
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--vscode-focusBorder) 55%, transparent);
+}
+
+/* The commands icon sits at the size of the other row icons. */
+#composer #slash svg {
+  width: 1.2em;
+  height: 1.2em;
+}
+
+/* The `/` and `@` suggestion popup, just above the message box. */
+#composer .suggest-menu {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: calc(100% + 6px);
+  z-index: 10;
+  /* About 12 rows, plus the heading and the key hint. */
+  max-height: min(60vh, calc(12 * 26px + 64px));
+  overflow-y: auto;
+  margin: 0;
+  padding: 0 4px;
+  list-style: none;
+  font-size: 0.92em;
+  color: var(--vscode-editorSuggestWidget-foreground, var(--vscode-foreground));
+  background: var(--vscode-editorSuggestWidget-background, var(--vscode-editorWidget-background));
+  border: 1px solid var(--vscode-editorSuggestWidget-border, var(--vscode-widget-border, var(--line)));
+  border-radius: 10px;
+  box-shadow: 0 4px 14px var(--vscode-widget-shadow, transparent);
+}
+#composer .suggest-menu[hidden] {
+  display: none;
+}
+#composer .suggest-menu::before,
+#composer .suggest-menu::after {
+  display: block;
+  position: sticky;
+  z-index: 1;
+  padding: 6px 8px;
+  background: inherit;
+  color: var(--muted);
+  font-size: 0.85em;
+}
+#composer .suggest-menu::before {
+  content: attr(data-heading);
+  top: 0;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+#composer .suggest-menu::after {
+  content: "↑ ↓ move · Enter pick · Esc close";
+  bottom: 0;
+  border-top: 1px solid var(--line);
+}
+#composer .suggest-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 26px;
+  box-sizing: border-box;
+  padding: 0 8px;
+  border-radius: var(--radius-small);
+  cursor: pointer;
+  white-space: nowrap;
+}
+#composer .suggest-item .ico {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  color: var(--vscode-descriptionForeground);
+}
+#composer .suggest-name {
+  flex: none;
+  max-width: 60%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-weight: 500;
+}
+#composer #slash-menu .suggest-name {
+  font-family: var(--vscode-editor-font-family);
+  font-weight: 600;
+}
+#composer .suggest-detail {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--vscode-descriptionForeground);
+  font-size: 0.88em;
+}
+#composer .suggest-item.selected {
+  color: var(--vscode-editorSuggestWidget-selectedForeground, var(--vscode-list-activeSelectionForeground));
+  background: var(--vscode-editorSuggestWidget-selectedBackground, var(--vscode-list-activeSelectionBackground));
+  outline: 1px solid var(--vscode-list-focusOutline, transparent);
+  outline-offset: -1px;
+}
+#composer .suggest-item.selected .ico,
+#composer .suggest-item.selected .suggest-detail {
+  color: inherit;
+}
+#composer .suggest-item.selected .suggest-detail {
+  opacity: 0.8;
+}
+#composer .suggest-browse {
+  color: var(--vscode-textLink-foreground);
+}
+
+/* The context ring: green-ish, amber from half, red from where compaction starts. */
+#composer #usage {
+  --usage-color: var(--vscode-charts-green, var(--accent));
+}
+#composer #usage[data-level="mid"] {
+  --usage-color: var(--vscode-charts-yellow, var(--vscode-editorWarning-foreground));
+}
+#composer #usage[data-level="high"] {
+  --usage-color: var(--vscode-charts-red, var(--vscode-errorForeground));
+}
+#composer #usage .ring-fill {
+  stroke: var(--usage-color);
+}
+#composer #usage > span {
+  color: color-mix(in srgb, var(--usage-color) 60%, var(--vscode-foreground));
+}
+#composer #usage[data-empty] > span {
+  color: var(--muted);
+}
+
+/* The welcome screen's "Resume last session": the session's title, muted. */
+.starter-detail {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--vscode-descriptionForeground);
+}
+.starter[hidden] {
+  display: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #composer.focused.working {
+    box-shadow: none;
+  }
+}
+
+/* Nothing to send: Send reads as disabled until there is text (or, when idle, an attachment). */
+#composer #send.blank {
+  opacity: 0.5;
+  cursor: default;
 }

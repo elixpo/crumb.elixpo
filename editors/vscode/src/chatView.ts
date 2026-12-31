@@ -29,8 +29,11 @@ import {
   pickContext,
   selectionItem,
   activeEditor,
+  suggestableFiles,
 } from "./context";
-import { attachMenu, mcpResources } from "./attach";
+import { FileSuggestion, rankFiles, toSuggestion } from "./fileSuggest";
+import { canSend, messageText } from "./compose";
+import { attachMenu, mcpResources, recentFiles } from "./attach";
 import { Answer, Question as AskedQuestion, QuestionRequest, toReply } from "./ask";
 import { screenshot } from "./capture";
 import { ACTIONS, expandPrompt, parseSlash, PROMPTS } from "./slash";
@@ -54,7 +57,7 @@ import { linkTarget, openLink } from "./links";
 import { MemoryListing, MemoryMapMessage, listMemory, runMemoryAction } from "./memoryMap";
 import { PickerView, SessionPickers } from "./pickers";
 import { CommandLists, PlanEntry, SlashCommand, planEntries, slashCommands } from "./plan";
-import { announceTurnEnd, openSession, pickSession } from "./sessions";
+import { announceTurnEnd, latestSession, openSession, pickSession } from "./sessions";
 import { canEditHistory, HistoryFolder, loadHistory, workspacePaths } from "./history";
 import { AgentReport, AgentTurns, StartedAgent, delegationEvent, runningStatus, withDelegated } from "./delegation";
 import { loadTranscript, Saved, saveFeedback, saveTranscript, stillCurrent, suggestNext } from "./transcripts";
@@ -132,6 +135,10 @@ type ToWebview =
   /** The file in the active editor, for the composer's chip; neither field when there is none. */
   | { type: "activeFile"; name?: string; path?: string }
   | { type: "contextPicked"; picked: boolean }
+  /** The `@` popup's rows for the request with the same `id`. */
+  | { type: "fileSuggestions"; id: number; items: FileSuggestion[] }
+  /** The welcome screen's "Resume last session"; no `show` hides it. */
+  | { type: "lastSession"; show: boolean; title?: string }
   | { type: "focusInput" }
   | { type: "plan"; entries: PlanEntry[] }
   | { type: "commands"; commands: SlashCommand[] }
@@ -153,6 +160,9 @@ type FromWebview =
   | { type: "pickContext" }
   | { type: "removeContext"; id: string }
   | { type: "toggleActiveFile" }
+  | { type: "fileSuggest"; query: string; id: number }
+  | { type: "attachSuggested"; path: string }
+  | { type: "resumeLast" }
   | { type: "openFile"; path?: unknown; line?: unknown; col?: unknown; endLine?: unknown }
   | { type: "pick"; id: string; value: string }
   | { type: "cycleMode" }
@@ -384,6 +394,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   readonly attachments = new ContextStore();
   /** The file in the active editor, which the open-file chip attaches. */
   private activeFile?: vscode.Uri;
+  /** The workspace's files for the `@` popup, by relative path, and when they were listed. */
+  private suggestCache?: { at: number; files: Promise<Map<string, vscode.Uri>> };
+  /** The session "Resume last session" opens. */
+  private lastSession?: { sessionId: string; folder: string };
   private readonly pickers = new SessionPickers();
   private readonly folders: FolderChoice;
   private readonly commandLists = new CommandLists();
@@ -858,6 +872,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     this.post({ type: "plan", entries: [] });
     this.postCommands();
     this.sessionChanged.fire();
+    void this.showLastSession();
   }
 
   private postCommands(): void {
@@ -1144,7 +1159,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
 
   /** A message sent while a turn runs. */
   private async followUp(raw: string, how: "steer" | "queue" | "now"): Promise<void> {
-    const text = raw.trim();
+    const text = messageText(raw);
     if (!text) {
       return;
     }
@@ -2058,19 +2073,25 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         }
         if (this.sessionId) {
           this.postCommands();
+          void this.showLastSession();
         } else {
           this.post({ type: "auth", state: "checking" });
           void this.checkAuth();
         }
         break;
       case "prompt":
-        void this.prompt(message.text);
+        // Blank messages are never sent, whatever the webview says.
+        if (canSend(message.text, this.attachments.isEmpty ? 0 : 1)) {
+          void this.prompt(message.text);
+        }
         break;
       case "history":
         void this.history(message);
         break;
       case "followUp":
-        void this.followUp(message.text, message.how);
+        if (messageText(message.text)) {
+          void this.followUp(message.text, message.how);
+        }
         break;
       case "queue":
         this.queueAction(message.action, message.id);
@@ -2079,7 +2100,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         this.vote(message.id, message.rating === "up" || message.rating === "down" ? message.rating : "none");
         break;
       case "retry":
-        void this.retry(message.id, message.text);
+        if (messageText(message.text)) {
+          void this.retry(message.id, message.text);
+        }
         break;
       case "edit":
         void this.editMessage(message.id, message.text);
@@ -2160,6 +2183,17 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         break;
       case "toggleActiveFile":
         void this.toggleActiveFile();
+        break;
+      case "fileSuggest":
+        void this.suggestFiles(String(message.query ?? ""), Number(message.id));
+        break;
+      case "attachSuggested":
+        void this.attachSuggested(String(message.path ?? ""));
+        break;
+      case "resumeLast":
+        if (this.lastSession) {
+          void this.openSessionById(this.lastSession.sessionId, this.lastSession.folder);
+        }
         break;
       case "contextInfo":
         void this.showContextInfo();
@@ -2258,6 +2292,58 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     }
   }
 
+  /** How long the listed workspace files are reused for the `@` popup. */
+  private static readonly SUGGEST_TTL_MS = 10_000;
+
+  private suggestableFiles(): Promise<Map<string, vscode.Uri>> {
+    const now = Date.now();
+    if (!this.suggestCache || now - this.suggestCache.at > ChatViewProvider.SUGGEST_TTL_MS) {
+      const files = suggestableFiles()
+        .then((uris) => new Map(uris.map((uri) => [displayPath(uri).replace(/\\/g, "/"), uri] as const)))
+        .catch(() => new Map<string, vscode.Uri>());
+      this.suggestCache = { at: now, files };
+    }
+    return this.suggestCache.files;
+  }
+
+  /** Answers the `@` popup: workspace files matching `query`, open editors first. */
+  private async suggestFiles(query: string, id: number): Promise<void> {
+    const files = await this.suggestableFiles();
+    const recent = recentFiles().map((uri) => displayPath(uri));
+    const rows = [...files.keys()].map(toSuggestion);
+    this.post({ type: "fileSuggestions", id, items: rankFiles(rows, query.slice(0, 200), recent) });
+  }
+
+  /** Attaches a file the `@` popup offered; any other path is ignored. */
+  private async attachSuggested(relative: string): Promise<void> {
+    const uri = (await this.suggestableFiles()).get(relative);
+    if (!uri) {
+      return;
+    }
+    const item = await fileItem(uri);
+    if (typeof item === "string") {
+      void vscode.window.showWarningMessage(item);
+    } else {
+      this.attachments.add(item);
+    }
+  }
+
+  /** Tells the welcome screen about the newest earlier session of this workspace, if any. */
+  private async showLastSession(): Promise<void> {
+    const connection = this.connection;
+    const cwd = this.sessionCwd ?? this.folders.current();
+    if (!connection || connection.isClosed) {
+      return;
+    }
+    try {
+      const latest = latestSession(await connection.listSessions(cwd), this.sessionId);
+      this.lastSession = latest && { sessionId: latest.sessionId, folder: cwd };
+      this.post(latest ? { type: "lastSession", show: true, title: latest.title } : { type: "lastSession", show: false });
+    } catch (error) {
+      this.log.appendLine(describe(error));
+    }
+  }
+
   private async pickContext(): Promise<void> {
     const item = await pickContext();
     if (typeof item === "string") {
@@ -2270,7 +2356,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   }
 
   private async prompt(raw: string, attached?: ContextItem[]): Promise<void> {
-    const typed = raw.trim();
+    const typed = messageText(raw);
     const command = this.slash(typed);
     if (command === true) {
       return;
@@ -2629,7 +2715,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     const styles = ["chat.css", "approvals.css", "plan.css", "ui.css", "theme.css", "steps.css", "memorymap.css", "cache.css", "composer.css"]
       .map((file) => `<link rel="stylesheet" href="${uri(file)}">`)
       .join("\n");
-    const scripts = ["icons.js", "composer.js", "keys.js", "links.js", "markdown.js", "highlight.js", "steps.js", "recovery.js", "pickers.js", "tools.js", "preview.js", "confirm.js", "context.js", "chat.js", "title.js", "ask.js", "approvals.js", "plan.js", "commands.js", "panels.js", "agents.js", "memorymap.js", "history.js", "cache.js"]
+    const scripts = ["icons.js", "composer.js", "keys.js", "suggest.js", "links.js", "markdown.js", "highlight.js", "steps.js", "recovery.js", "pickers.js", "tools.js", "preview.js", "confirm.js", "context.js", "chat.js", "title.js", "ask.js", "approvals.js", "plan.js", "commands.js", "mentions.js", "panels.js", "agents.js", "memorymap.js", "history.js", "cache.js"]
       .map((file) => `<script nonce="${nonce}" src="${uri(file)}"></script>`)
       .join("\n");
     const csp = [
@@ -2659,10 +2745,13 @@ ${styles}
 <textarea id="input" rows="2" placeholder="Ask Crumb anything, @ for files, / for commands" aria-label="Message"></textarea>
 <div class="actions composer-context" role="group" aria-label="Context">
 <button type="button" class="icon" id="attach" title="Add context: files, the selection, images" aria-label="Add context">${icon('<path d="M8 3v10M3 8h10"/>')}</button>
-<button type="button" class="icon" id="slash" title="Commands (/)" aria-label="Commands"><span class="slash-glyph" aria-hidden="true">/</span></button>
-<button type="button" class="file-chip" id="activeFile" aria-pressed="false" hidden></button>
+<button type="button" class="icon" id="slash" title="Commands (/)" aria-label="Commands">${icon('<rect x="2.500" y="2.500" width="11" height="11" rx="2.500"/><path d="M9.500 5 6.500 11"/>')}</button>
+<span class="file-chip" id="activeFileChip" hidden><button type="button" class="file-chip-toggle" id="activeFile" aria-pressed="false"></button><button type="button" class="chip-remove" id="activeFileRemove" hidden>${icon('<path d="m4 4 8 8M12 4l-8 8"/>')}</button></span>
 <div class="chips" id="contextChips"></div>
 <span class="spacer"></span>
+<button type="button" class="labelled" id="agentMap" title="Agent map: Crumb and the helpers it started" aria-label="Agent map">${icon('<path d="M5 6h6v6H5zM8 3v3M2.500 9H5m6 0h2.500"/>')}<span>Agents</span></button>
+<button type="button" class="labelled" id="memoryMap" title="Memory map" aria-label="Memory map">${icon('<path d="M8 3.500C6.500 1.500 3.500 2.500 4 5c-2.500.5-2.500 4 0 4.500-.5 3 2.500 4.500 4 3 1.500 1.500 4.500 0 4-3 2.500-.5 2.500-4 0-4.500.5-2.500-2.500-3.500-4-1.500ZM8 3.500v9"/>')}<span>Memory</span></button>
+<button type="button" class="labelled" id="configure" title="Configure tools" aria-label="Configure tools">${icon('<path d="M2 5h7m3 0h2M2 11h2m3 0h7M10.500 3.500v3M5.500 9.500v3"/>')}<span>Tools</span></button>
 <span id="footerSlot" class="footer-slot"></span>
 <span id="usage" hidden><svg viewBox="0 0 36 36" aria-hidden="true"><circle cx="18" cy="18" r="15.9"/><circle class="ring-fill" cx="18" cy="18" r="15.9" pathLength="100"/></svg><span></span></span>
 </div>
@@ -2670,9 +2759,6 @@ ${styles}
 <div id="permission"></div>
 <div id="pickers" hidden></div>
 <div id="tuning"></div>
-<button type="button" class="labelled" id="agentMap" title="Agent map: Crumb and the helpers it started" aria-label="Agent map">${icon('<path d="M5 6h6v6H5zM8 3v3M2.500 9H5m6 0h2.500"/>')}<span>Agents</span></button>
-<button type="button" class="labelled" id="memoryMap" title="Memory map" aria-label="Memory map">${icon('<path d="M8 3.500C6.500 1.500 3.500 2.500 4 5c-2.500.5-2.500 4 0 4.500-.5 3 2.500 4.500 4 3 1.500 1.500 4.500 0 4-3 2.500-.5 2.500-4 0-4.500.5-2.500-2.500-3.500-4-1.500ZM8 3.500v9"/>')}<span>Memory</span></button>
-<button type="button" class="labelled" id="configure" title="Configure tools" aria-label="Configure tools">${icon('<path d="M2 5h7m3 0h2M2 11h2m3 0h7M10.500 3.500v3M5.500 9.500v3"/>')}<span>Tools</span></button>
 <span class="spacer"></span>
 <button type="button" class="icon" id="stop" title="Stop (Esc)" aria-label="Stop" hidden>${icon('<rect x="5" y="5" width="6" height="6" fill="currentColor"/>')}</button>
 <span class="send-split">

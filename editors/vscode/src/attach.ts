@@ -86,7 +86,8 @@ export async function mcpResources(agent: AgentConnection, sessionId: string): P
   return [textItem(name, uri, `MCP resource ${uri} from ${server}:\n${read.text ?? ""}`)];
 }
 
-function recentFiles(): vscode.Uri[] {
+/** Files open in editor tabs, in tab order, secret files left out. */
+export function recentFiles(): vscode.Uri[] {
   const seen = new Map<string, vscode.Uri>();
   for (const group of vscode.window.tabGroups.all) {
     for (const tab of group.tabs) {

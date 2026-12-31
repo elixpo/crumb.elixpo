@@ -59,6 +59,12 @@ releases is described in [SUPPORT.md](SUPPORT.md#compatibility).
   timer and context use, then permission, mode, model, effort, agents,
   memory, tools and a round send button. A chip names the open editor's file;
   clicking it attaches that file to the next message.
+- VS Code: typing `@` lists workspace files in a popup above the message box
+  (open editors first, secret files never listed), and `/` commands use the
+  same popup; attached files and the open file have a × to remove them; the
+  agents, memory and tools icons moved to the first row; the context ring is
+  coloured by how close compaction is; Send stays disabled for a blank
+  message; and the welcome screen offers "Resume last session".
 - The `sensitive-only` level is now shown as "Ask if risky" and selected with
   `/permissions sensitive`; `/permissions auto` selects auto mode.
 - With a model pack active, every agent turn uses the pack's `coder` model, or

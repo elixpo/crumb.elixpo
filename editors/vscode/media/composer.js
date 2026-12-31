@@ -33,7 +33,7 @@
   function fileChipState(active, items) {
     const list = Array.isArray(items) ? items : [];
     if (!active || typeof active.name !== "string" || !active.name) {
-      return { hidden: true, included: false, label: "", title: "", ariaLabel: "", shown: list };
+      return { hidden: true, included: false, attachedId: "", label: "", title: "", ariaLabel: "", removeLabel: "", shown: list };
     }
     const path = typeof active.path === "string" && active.path ? active.path : active.name;
     const attached = list.find((item) => item && item.kind === "file" && item.detail === path);
@@ -41,11 +41,13 @@
     return {
       hidden: false,
       included,
+      attachedId: attached ? String(attached.id) : "",
       label: middleTruncate(active.name, FILE_CHARS),
       title: included
         ? `${path}\nAttached to the next message. Click to take it off.`
         : `${path}\nClick to attach this file to the next message.`,
       ariaLabel: included ? `Open file ${active.name}, attached. Remove from context` : `Attach open file ${active.name}`,
+      removeLabel: `Remove ${active.name}`,
       shown: attached ? list.filter((item) => item !== attached) : list,
     };
   }
@@ -56,7 +58,55 @@
     return short || String(name);
   }
 
-  const api = { middleTruncate, fileChipState, packLabel, FILE_CHARS };
+  /** Context use (percent) at which Crumb compacts the conversation on its own. */
+  const COMPACT_AT = 80;
+
+  /**
+   * The context ring's colour level and tooltip for `percent` of the window
+   * used: "low" under half, "mid" from half, "high" from where compaction
+   * starts.
+   */
+  function usageLevel(percent) {
+    const used = Math.max(0, Math.min(100, Math.round(Number(percent) || 0)));
+    const level = used >= COMPACT_AT ? "high" : used >= 50 ? "mid" : "low";
+    const text =
+      used >= COMPACT_AT
+        ? `${used}% used · compaction is due (from ${COMPACT_AT}%)`
+        : `${used}% used · compacts at ${COMPACT_AT}%`;
+    return { level, text };
+  }
+
+  /** Longest session title shown on the welcome screen's resume button. */
+  const TITLE_CHARS = 40;
+
+  /**
+   * The welcome screen's "Resume last session" button for `last`
+   * ({show, title}, or nothing): hidden without an earlier session.
+   */
+  function resumeStarter(last) {
+    if (!last || last.show !== true) {
+      return { hidden: true, label: "Resume last session", detail: "", ariaLabel: "" };
+    }
+    const title = typeof last.title === "string" ? last.title.trim() : "";
+    return {
+      hidden: false,
+      label: "Resume last session",
+      detail: title ? middleTruncate(title, TITLE_CHARS) : "",
+      ariaLabel: title ? `Resume last session: ${title}` : "Resume last session",
+    };
+  }
+
+  /**
+   * Whether the composer may send `text` with `attached` context chips. Blank
+   * text needs attachments, and while Crumb works (`busy`) a follow-up needs
+   * text, as steering and queueing carry words.
+   */
+  function canSend(text, attached, busy) {
+    const words = typeof text === "string" && text.trim() !== "";
+    return busy ? words : words || attached > 0;
+  }
+
+  const api = { middleTruncate, fileChipState, packLabel, usageLevel, resumeStarter, canSend, FILE_CHARS, COMPACT_AT };
   if (typeof module !== "undefined" && module.exports) {
     module.exports = api;
     return;

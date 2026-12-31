@@ -24,12 +24,17 @@
   const chips = document.getElementById("contextChips");
   /** The open editor's file, which one click attaches to the next message. */
   const fileChip = document.getElementById("activeFile");
+  const fileChipBox = document.getElementById("activeFileChip");
+  const fileChipRemove = document.getElementById("activeFileRemove");
   let activeFile = null;
+  /** The id of the open file's chip while it is attached. */
+  let activeFileId = "";
   let chipItems = [];
   let firstTime = false;
   let chipCount = 0;
-  /** Where the `@` that opened the picker was typed. */
-  let atPosition = -1;
+  /** The newest earlier session, for the welcome screen's "Resume last session". */
+  let lastSession = null;
+  let resumeButton = null;
 
   /** The block the next chunk of each kind is added to. */
   let current = null;
@@ -86,6 +91,11 @@
       starter.addEventListener("click", () => vscode.postMessage({ type: "prompt", text: prompt }));
       starters.appendChild(starter);
     }
+    resumeButton = element("button", "starter resume-starter");
+    resumeButton.type = "button";
+    resumeButton.addEventListener("click", () => vscode.postMessage({ type: "resumeLast" }));
+    starters.appendChild(resumeButton);
+    drawResume();
     for (const name of ["cookie", "spark", "leaf"]) {
       const doodle = element("span", "doodle " + name);
       doodle.appendChild(window.crumbIcon(name));
@@ -94,6 +104,22 @@
     node.append(panda, element("h1", "", title), element("p", "", text), starters);
     node.appendChild(element("p", "hint", "@ attaches a file · / runs a command"));
     log.appendChild(node);
+  }
+
+  /** Shows "Resume last session" with the session's title, or hides it when there is none. */
+  function drawResume() {
+    if (!resumeButton) {
+      return;
+    }
+    const state = window.crumbComposer.resumeStarter(lastSession);
+    resumeButton.hidden = state.hidden;
+    resumeButton.setAttribute("aria-label", state.ariaLabel || state.label);
+    resumeButton.title = lastSession?.title || "";
+    const parts = [window.crumbIcon("restore"), element("span", "", state.label)];
+    if (state.detail) {
+      parts.push(element("span", "starter-detail", "· " + state.detail));
+    }
+    resumeButton.replaceChildren(...parts);
   }
 
   /** Moves on to another block, timing the thought that just ended. */
@@ -440,8 +466,14 @@
   function setChips(items) {
     chipItems = items;
     chipCount = items.length;
+    drawSend();
     const state = window.crumbComposer.fileChipState(activeFile, items);
-    fileChip.hidden = state.hidden;
+    fileChipBox.hidden = state.hidden;
+    fileChipBox.classList.toggle("included", state.included);
+    activeFileId = state.attachedId;
+    fileChipRemove.hidden = !state.included;
+    fileChipRemove.setAttribute("aria-label", state.removeLabel);
+    fileChipRemove.title = state.removeLabel;
     fileChip.setAttribute("aria-pressed", String(state.included));
     fileChip.setAttribute("aria-label", state.ariaLabel);
     fileChip.title = state.title;
@@ -457,6 +489,7 @@
         remove.appendChild(window.crumbIcon("close"));
         remove.dataset.remove = item.id;
         remove.setAttribute("aria-label", "Remove " + item.label);
+        remove.title = "Remove " + item.label;
         chip.appendChild(remove);
         return chip;
       }),
@@ -940,6 +973,7 @@
   function setBusy(value) {
     busy = value;
     drawComposer();
+    drawSend();
     if (busy) {
       cancelEdit?.();
     }
@@ -989,7 +1023,7 @@
   /** While a turn runs, `how` says whether to steer it, queue or replace it. */
   function submit(how) {
     const text = input.value;
-    if (!text.trim() && !chipCount) {
+    if (!window.crumbComposer.canSend(text, chipCount, busy)) {
       return;
     }
     input.value = "";
@@ -997,7 +1031,15 @@
     vscode.postMessage(busy ? { type: "followUp", text, how: how || "steer" } : { type: "prompt", text });
   }
 
+  /** Send looks and reads as disabled while there is nothing to send. */
+  function drawSend() {
+    const ready = window.crumbComposer.canSend(input.value, chipCount, busy);
+    send.setAttribute("aria-disabled", String(!ready));
+    send.classList.toggle("blank", !ready);
+  }
+
   function grow() {
+    drawSend();
     input.style.height = "auto";
     input.style.height = input.scrollHeight + "px";
   }
@@ -1034,6 +1076,11 @@
   });
   document.getElementById("attach").addEventListener("click", () => vscode.postMessage({ type: "attach" }));
   fileChip.addEventListener("click", () => vscode.postMessage({ type: "toggleActiveFile" }));
+  fileChipRemove.addEventListener("click", () => {
+    if (activeFileId) {
+      vscode.postMessage({ type: "removeContext", id: activeFileId });
+    }
+  });
   sendMore.addEventListener("click", () => {
     const idle = !busy;
     window.crumbMenu(
@@ -1066,17 +1113,6 @@
     }
   });
 
-  // Typing `@` at the start of a word opens the extension's picker.
-  input.addEventListener("input", (event) => {
-    if (event.inputType !== "insertText" || event.data !== "@") {
-      return;
-    }
-    const at = input.selectionStart - 1;
-    if (at === 0 || /\s/.test(input.value[at - 1])) {
-      atPosition = at;
-      vscode.postMessage({ type: "pickContext" });
-    }
-  });
   chips.addEventListener("click", (event) => {
     const button = event.target.closest("button[data-remove]");
     if (button) {
@@ -1097,15 +1133,6 @@
       endLine: link.dataset.endLine,
     });
   });
-
-  /** Drops the `@` that opened the picker once something was attached. */
-  function contextPicked(picked) {
-    if (picked && atPosition >= 0 && input.value[atPosition] === "@") {
-      input.value = input.value.slice(0, atPosition) + input.value.slice(atPosition + 1);
-      input.setSelectionRange(atPosition, atPosition);
-    }
-    atPosition = -1;
-  }
 
   window.addEventListener("message", (event) => {
     const message = event.data;
@@ -1130,8 +1157,9 @@
         activeFile = message.name ? { name: message.name, path: message.path } : null;
         setChips(chipItems);
         break;
-      case "contextPicked":
-        contextPicked(message.picked);
+      case "lastSession":
+        lastSession = message.show ? { show: true, title: message.title } : null;
+        drawResume();
         break;
       case "focusInput":
         input.focus();
@@ -1199,6 +1227,7 @@
   });
 
   welcome();
+  drawSend();
   input.focus();
   // After every script has run, so none of them misses a message.
   document.addEventListener("DOMContentLoaded", () => vscode.postMessage({ type: "ready" }));

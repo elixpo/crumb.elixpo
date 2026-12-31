@@ -1,4 +1,4 @@
-/* The task list above the message box and the slash-command menu. */
+/* The task list above the message box and the slash-command hint. */
 
 .plan {
   flex: none;
@@ -86,54 +86,6 @@
 
 #composer {
   position: relative;
-}
-
-.slash-menu {
-  position: absolute;
-  bottom: calc(100% - 4px);
-  left: 12px;
-  right: 12px;
-  z-index: 10;
-  max-height: 40vh;
-  overflow-y: auto;
-  margin: 0;
-  padding: 2px 0;
-  list-style: none;
-  color: var(--vscode-editorSuggestWidget-foreground, var(--vscode-foreground));
-  background: var(--vscode-editorSuggestWidget-background, var(--vscode-editorWidget-background));
-  border: 1px solid var(--vscode-editorSuggestWidget-border, var(--vscode-widget-border, var(--vscode-panel-border)));
-  border-radius: 3px;
-  box-shadow: 0 2px 8px var(--vscode-widget-shadow, transparent);
-}
-
-.slash-item {
-  display: flex;
-  gap: 8px;
-  align-items: baseline;
-  padding: 2px 8px;
-  cursor: pointer;
-}
-
-.slash-item.selected {
-  color: var(--vscode-editorSuggestWidget-selectedForeground, var(--vscode-list-activeSelectionForeground));
-  background: var(--vscode-editorSuggestWidget-selectedBackground, var(--vscode-list-activeSelectionBackground));
-}
-
-.slash-name {
-  flex: none;
-  font-family: var(--vscode-editor-font-family);
-}
-
-.slash-description {
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-  color: var(--vscode-descriptionForeground);
-  font-size: 0.9em;
-}
-
-.slash-item.selected .slash-description {
-  color: inherit;
 }
 
 /* Sits over the message box, matching its font, padding and border. */
