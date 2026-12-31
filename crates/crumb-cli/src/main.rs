@@ -184,6 +184,7 @@ mod theme_command;
 mod unsandboxed_scripts;
 mod usage_cost;
 mod user_settings;
+mod verification;
 mod vim_mode;
 mod workspace_trust;
 
@@ -2138,6 +2139,16 @@ fn workspace_read_host(
         WebFetchLimits {
             timeout: Duration::from_secs(config.limits.max_wall_time_seconds.min(60)),
             max_output_bytes,
+        },
+    )?;
+    crumb_tools::register_screenshot_tool(
+        &mut host,
+        crumb_tools::ScreenshotConfig {
+            workspace: workspace.to_path_buf(),
+            network: config.permissions.network.clone(),
+            browser: config.screenshots.browser.clone(),
+            allow_screen: config.screenshots.screen,
+            timeout: Duration::from_secs(config.limits.max_wall_time_seconds.clamp(5, 60)),
         },
     )?;
     let github_limits = GitHubIssueLimits {
@@ -7574,7 +7585,7 @@ fn trusted_tool_detail(name: &str, arguments: &serde_json::Value) -> Option<Stri
         crumb_agent::OUTSIDE_ACCESS => "request",
         "run_shell" | "run_shell_outside_sandbox" | "start_background" => "command",
         "web_search" => "query",
-        "web_fetch" => "url",
+        "web_fetch" | "screenshot" => "url",
         "search_code" => "pattern",
         "send_background_input" => "text",
         "github_issue" => "target",
@@ -7592,6 +7603,7 @@ fn trusted_tool_detail(name: &str, arguments: &serde_json::Value) -> Option<Stri
         "send_background_input" => format!("type into the job: {detail}"),
         "web_search" => format!("search: {detail}"),
         "web_fetch" => format!("fetch: {detail}"),
+        "screenshot" => format!("screenshot: {detail}"),
         "github_issue" | "github" => format!("GitHub: {detail}"),
         _ => detail,
     })
@@ -8964,6 +8976,7 @@ fn visible_tool_activity(name: &str, detail: Option<&str>) -> String {
         ("web_search", Some(query)) => format!("Searching web · {query}"),
         ("jev_decide", _) => "Asking Jev to weigh the options".to_owned(),
         ("web_fetch", Some(url)) => format!("Fetching page · {url}"),
+        ("screenshot", _) => "Taking screenshot".to_owned(),
         ("github_issue", Some(target)) => format!("Fetching GitHub item · {target}"),
         ("github", Some(repo)) => format!("Reading GitHub · {repo}"),
         ("github", None) => "Searching GitHub".to_owned(),
@@ -8997,6 +9010,8 @@ fn finished_tool_activity(
         ("jev_decide", false) => "Jev decision failed",
         ("web_fetch", true) => "Fetched page",
         ("web_fetch", false) => "Page fetch failed",
+        ("screenshot", true) => "Took screenshot",
+        ("screenshot", false) => "Screenshot failed",
         ("github_issue", true) => "Fetched GitHub item",
         ("github_issue", false) => "GitHub fetch failed",
         ("github", true) => "Read GitHub",
@@ -11079,6 +11094,7 @@ fn show_agent_tools(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
         ("send_background_input", "background process", true),
         ("spawn_agents", "parallel analysis", true),
         ("web_fetch", "network", true),
+        ("screenshot", "network · runs a browser", true),
         ("github_issue", "network", true),
         ("github", "network", true),
         ("github_write", "posts as you · always asks", true),
@@ -11190,11 +11206,16 @@ fn configure_permissions(command: &str, cwd: &Path, writer: &mut dyn Write) -> R
         "network"
             if !matches!(
                 *tool,
-                "web_fetch" | "web_search" | "github_issue" | "github" | "spawn_agents"
+                "web_fetch"
+                    | "web_search"
+                    | "github_issue"
+                    | "github"
+                    | "screenshot"
+                    | "spawn_agents"
             ) =>
         {
             bail!(
-                "network permission tool must be web_fetch, web_search, github_issue, github, or spawn_agents"
+                "network permission tool must be web_fetch, web_search, github_issue, github, screenshot, or spawn_agents"
             );
         }
         "workspace" if *tool != "write_file" => {

@@ -297,6 +297,11 @@ pub(crate) trait AcpBackend {
         Ok(())
     }
     fn finish_turn(&mut self, session: &str, turn: Self::Turn, cancelled: bool) -> TurnEnd;
+    /// How the session's last turn checked its work, once, for the turn's
+    /// `_meta` (see [`crate::verification`]).
+    fn take_verification(&mut self, _session: &str) -> Option<Value> {
+        None
+    }
     /// Summarises earlier turns now, as `/compact` does, and says what was
     /// done.
     fn compact(&mut self, _session: &str, _focus: Option<&str>) -> Result<String> {
@@ -747,11 +752,15 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
         use crate::next_prompt::Suggestion;
         match self.backend.finish_turn(session, turn, cancelled) {
             TurnEnd::Stop(reason) => {
-                let mut result = json!({"stopReason": reason});
+                let mut result = stop_reply(reason, self.backend.take_verification(session));
                 if reason == "end_turn" {
                     match self.backend.next_prompt(session, record) {
                         Some(Suggestion::Ready(text)) => {
-                            result["_meta"] = crate::next_prompt::meta(&text);
+                            if let Value::Object(extra) = crate::next_prompt::meta(&text) {
+                                for (key, value) in extra {
+                                    result["_meta"][key] = value;
+                                }
+                            }
                         }
                         Some(Suggestion::Later(pending)) => {
                             self.late.push((session.to_owned(), pending));
@@ -1199,6 +1208,15 @@ fn string_param(params: &Value, key: &str) -> Result<String, (i64, String)> {
         .filter(|value| !value.is_empty())
         .map(str::to_owned)
         .ok_or_else(|| (INVALID_PARAMS, format!("{key} is required")))
+}
+
+/// A `session/prompt` result, with the turn's verification in `_meta`.
+fn stop_reply(reason: &str, verification: Option<Value>) -> Value {
+    let mut reply = json!({"stopReason": reason});
+    if let Some(verification) = verification {
+        reply["_meta"][crate::verification::ACP_META_KEY] = verification;
+    }
+    reply
 }
 
 /// A choice as an ACP mode (`id`) or config option value (`value`).
@@ -2313,6 +2331,11 @@ impl AcpBackend for RuntimeBackend {
         turn_end(result.map(|result| result.finish_reason), cancelled)
     }
 
+    fn take_verification(&mut self, session: &str) -> Option<Value> {
+        let runtime = self.sessions.get_mut(session)?.runtime.as_mut()?;
+        Some(runtime.take_verification()?.to_json())
+    }
+
     fn drop_messages(&mut self, session: &str, sent: &[String]) -> Result<()> {
         let open = self
             .sessions
@@ -3001,6 +3024,25 @@ mod tests {
         fn take_changed(&mut self) -> bool {
             self.changed.swap(false, Ordering::SeqCst)
         }
+    }
+
+    #[test]
+    fn turn_ends_carry_the_verification_in_meta() {
+        assert_eq!(
+            super::stop_reply("end_turn", None),
+            json!({"stopReason": "end_turn"})
+        );
+        let verification = json!({
+            "status": "passed",
+            "checks": [{"command": "cargo check", "ok": true}],
+            "screenshots": [],
+        });
+        let reply = super::stop_reply("end_turn", Some(verification.clone()));
+        assert_eq!(reply["stopReason"], "end_turn");
+        assert_eq!(
+            reply["_meta"]["com.elixpo.crumb/verification"],
+            verification
+        );
     }
 
     fn draft(id: &str, text: &str, link: Option<&str>) -> discord::DiscordDraft {

@@ -28,8 +28,9 @@ pub use config::{
     CheckSettings, CompatibilityFlag, CredentialReference, DelegationSettings, HardRule,
     HarnessConfig, HookCommand, HookSettings, LiveConfig, MistakePolicy, Modality, ModelPack,
     ModelRoute, OptimizerConfig, ProviderCompatibility, ProviderConfig, ProviderHeader,
-    ProviderModel, ProviderProtocol, ProviderRetryPolicy, ProviderTransport, SessionSettings,
-    SkillConfig, StatusLineSettings, StructuredEncoding, SuggestionSettings, ToolPermissions,
+    ProviderModel, ProviderProtocol, ProviderRetryPolicy, ProviderTransport, ScreenshotSettings,
+    SessionSettings, SkillConfig, StatusLineSettings, StructuredEncoding, SuggestionSettings,
+    ToolPermissions,
 };
 pub use harness::{HarnessTurnRequest, ModelCapabilities};
 pub use jobs::{

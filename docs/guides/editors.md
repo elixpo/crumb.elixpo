@@ -36,6 +36,7 @@ every editor below.
 | Slash commands | Custom commands only | `available_commands_update` lists the project's custom commands. Terminal-only commands are not offered. |
 | Modes and model pickers | Yes | Session modes and config options; `session/set_mode` and `session/set_config_option` |
 | Images and audio in prompts | Yes, when the model takes them | `image` blocks (PNG, JPEG, GIF, WebP) and `audio` blocks (WAV, MP3), any number of at most 10 MiB each (50 MiB per request by default), kept under `.crumb/artifacts/`. `promptCapabilities` says what the current model takes. |
+| Verification of a turn | Yes | The `session/prompt` result's `_meta["com.elixpo.crumb/verification"]`: `{status: passed\|failed\|skipped, checks: [{command, ok}], screenshots: [paths]}`. See [How Crumb finishes work](finishing-work.md). |
 | Context use and prompt cache | Yes | `usage_update` with `used` and `size`; at turn end and when a session opens it carries `_meta["com.elixpo.crumb/cache"]` when the session's prompt is cached (see below) |
 | MCP servers from the editor | No | Ignored with a warning. Put MCP servers in the project's `.crumb/agent.json`. |
 
