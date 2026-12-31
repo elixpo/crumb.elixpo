@@ -237,3 +237,19 @@ test("a helper agent shows its title, activity and a two-line brief that expands
   const short = steps.agentCard(document, { title: "Quick", brief: "one line" });
   assert.equal(short.find("subagent-more").hidden, true);
 });
+
+test("a shell step's output keeps its exit code and the text worth showing", () => {
+  assert.deepEqual(steps.shellOutput("exit: 0\nstdout:\n7564\n\nstderr:\n"), { code: 0, body: "7564" });
+  assert.deepEqual(steps.shellOutput("exit: 1\nstdout:\n\nstderr:\nno such file\n"), { code: 1, body: "no such file" });
+  assert.deepEqual(steps.shellOutput("plain text\n"), { code: null, body: "plain text" });
+  assert.deepEqual(steps.shellOutput(undefined), { code: null, body: "" });
+});
+
+test("long command output folds to its first and last lines", () => {
+  const text = Array.from({ length: 30 }, (_, i) => `line ${i + 1}`).join("\n");
+  const folded = steps.foldLines(text, 6, 5);
+  assert.equal(folded.head.split("\n").length, 6);
+  assert.equal(folded.hidden, 19);
+  assert.equal(folded.tail.split("\n")[4], "line 30");
+  assert.equal(steps.foldLines("a\nb\nc", 6, 5), null);
+});

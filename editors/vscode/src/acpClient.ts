@@ -92,7 +92,7 @@ export interface SessionUpdate {
   status?: string;
   rawInput?: unknown;
   locations?: ToolCallLocation[];
-  _meta?: { crumb?: { detail?: string; revised?: boolean }; [NEXT_PROMPT]?: unknown };
+  _meta?: { crumb?: { detail?: string; revised?: boolean }; [NEXT_PROMPT]?: unknown; [STEP_DESCRIPTION]?: unknown };
 }
 
 /**
@@ -103,6 +103,8 @@ export interface SessionUpdate {
  * no suggestion from Crumb.
  */
 export const NEXT_PROMPT = "com.elixpo.crumb/nextPrompt";
+/** A step's description, in the model's words: "Run the unit tests". */
+export const STEP_DESCRIPTION = "com.elixpo.crumb/description";
 
 /** A usable suggestion from a `_meta` object, if it holds one. */
 export function nextPromptOf(meta: unknown): string | undefined {

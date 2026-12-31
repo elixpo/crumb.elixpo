@@ -818,3 +818,200 @@
   color: var(--vscode-testing-iconPassed, var(--vscode-charts-green, #4caf78));
   opacity: 1;
 }
+
+/* The cache timer: a clock and the minutes left, as plain muted words. */
+#composer .composer-context .cache-chip {
+  gap: 3px;
+  height: 22px;
+  padding: 0 4px;
+  border: 0;
+  color: var(--vscode-descriptionForeground);
+}
+#composer .composer-context .cache-chip .ico {
+  width: 13px;
+  height: 13px;
+}
+#composer .composer-context .cache-chip.expired {
+  opacity: 0.7;
+}
+
+/* Inline code reads at the size of the words around it. */
+.markdown :not(pre) > code,
+.markdown a > code {
+  font-size: 0.88em;
+}
+
+/* Rewind and fork sit inside the message bubble, on a row of their own. */
+#log .message.user .branch {
+  position: static;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin: 2px 0 -2px -4px;
+  transform: none;
+  opacity: 0.45;
+}
+#log .message.user:hover .branch,
+#log .message.user .branch:focus-visible,
+#log .message.user .branch[aria-expanded="true"] {
+  opacity: 0.9;
+}
+
+/* While Crumb works the row keeps its place: the settings give up width
+   (their labels trim) so Esc Stop and Send always fit. */
+#composer .composer-run .drop {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+#composer .composer-run .drop > button {
+  max-width: 100%;
+}
+#composer .composer-run .drop > button > span {
+  min-width: 0;
+}
+#composer .composer-run #stop,
+#composer .composer-run .send-split {
+  flex: none;
+}
+@media (max-width: 420px) {
+  #composer #stop .stop-word {
+    display: none;
+  }
+}
+
+/* Steps, one row each: dot, a muted tool name, what it did in the
+   foreground, then line count and a chevron on the right. A failed command
+   says its exit code in red. Opened, a command shows one card. */
+#log details.tool > summary {
+  gap: 8px;
+  min-width: 0;
+  padding: 3px 0;
+  cursor: pointer;
+}
+#log details.tool > summary .verb {
+  flex: none;
+  color: var(--vscode-descriptionForeground);
+  font-weight: 400;
+}
+#log details.tool > summary .title {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--vscode-descriptionForeground);
+}
+#log details.tool.described > summary .title,
+#log details.tool[data-kind="execute"][open].described > summary .title {
+  display: inline;
+  color: var(--vscode-foreground);
+  font-family: inherit;
+  font-weight: 600;
+}
+#log details.tool > summary .stat {
+  flex: none;
+  margin-left: auto;
+  color: var(--vscode-descriptionForeground);
+  font-size: 0.92em;
+  font-variant-numeric: tabular-nums;
+}
+#log details.tool > summary .status:empty {
+  display: none;
+}
+#log details.tool[data-status="failed"] > summary .status {
+  flex: none;
+  padding: 0 7px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--vscode-errorForeground) 22%, transparent);
+  color: var(--vscode-errorForeground);
+  font-size: 0.88em;
+  line-height: 1.6;
+}
+#log details.tool > summary::after {
+  content: "";
+  flex: none;
+  width: 5px;
+  height: 5px;
+  margin: 0 3px 0 2px;
+  border-right: 1.3px solid var(--vscode-descriptionForeground);
+  border-bottom: 1.3px solid var(--vscode-descriptionForeground);
+  transform: rotate(-45deg);
+  transition: transform 0.12s;
+  opacity: 0.8;
+}
+#log details.tool[open] > summary::after {
+  transform: rotate(45deg);
+}
+#log details.tool > summary:hover .title,
+#log details.tool > summary:hover .verb {
+  color: var(--vscode-foreground);
+}
+/* With nothing on the right, the chevron still sits at the far end. */
+#log details.tool > summary .stat:empty + .status:empty {
+  margin-left: auto;
+}
+
+/* The opened command: one dark card, the command on top, output below. */
+#log details.tool[data-kind="execute"] .command-block {
+  margin: 4px 0 6px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--vscode-textCodeBlock-background);
+  overflow: hidden;
+}
+#log details.tool[data-kind="execute"] .command-block .command {
+  padding: 8px 34px 8px 12px;
+  color: var(--vscode-foreground);
+  font-size: 0.92em;
+  line-height: 1.55;
+}
+#log details.tool[data-kind="execute"] .command-block > details.tool-output .output {
+  padding: 8px 12px;
+  color: var(--vscode-foreground);
+  font-family: var(--vscode-editor-font-family);
+  font-size: 0.9em;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* Folded command output: the middle lines behind "N more lines". */
+#log .command-block .output .output-part {
+  display: block;
+}
+#log .command-block .output .more-lines {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin: 4px 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--vscode-descriptionForeground);
+  font-family: var(--vscode-font-family);
+  font-size: 0.92em;
+  cursor: pointer;
+}
+#log .command-block .output .more-lines::after {
+  content: "";
+  width: 5px;
+  height: 5px;
+  margin: -3px 0 0 2px;
+  border-right: 1.3px solid currentColor;
+  border-bottom: 1.3px solid currentColor;
+  transform: rotate(45deg);
+}
+#log .command-block .output .more-lines:hover {
+  color: var(--vscode-foreground);
+}
+/* The output sits below a line, a shade darker than the command. */
+#log details.tool[data-kind="execute"] .command-block > details.tool-output {
+  border-top: 1px solid color-mix(in srgb, var(--vscode-foreground) 10%, transparent);
+  background: color-mix(in srgb, var(--vscode-editor-background) 45%, transparent);
+}
+
+/* A clearer edge while typing in the message box. */
+#composer.focused {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 45%, transparent);
+}

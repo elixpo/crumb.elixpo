@@ -25,7 +25,7 @@ test("is hidden without a cache or with an unreadable expiry", () => {
 test("counts down while the cache is warm", () => {
   const chip = cacheChip(cache, AT - 252_000);
   assert.equal(chip.state, "live");
-  assert.equal(chip.text, "cache 4:12");
+  assert.equal(chip.text, "5m");
   assert.match(chip.title, /Lifetime 5:00 \(estimated\)\./);
   assert.match(chip.title, /read 12,345 tokens from the cache/);
 });
@@ -34,14 +34,14 @@ test("turns low in the last minute", () => {
   assert.equal(cacheChip(cache, AT - 60_000).state, "live");
   const chip = cacheChip(cache, AT - 59_000);
   assert.equal(chip.state, "low");
-  assert.equal(chip.text, "cache 0:59");
+  assert.equal(chip.text, "1m");
 });
 
 test("says expired once the time is up", () => {
   for (const now of [AT, AT + 1, AT + 3_600_000]) {
     const chip = cacheChip(cache, now);
     assert.equal(chip.state, "expired");
-    assert.equal(chip.text, "cache expired");
+    assert.equal(chip.text, "expired");
     assert.match(chip.title, /reads the whole prompt again/);
   }
 });

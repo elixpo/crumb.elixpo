@@ -744,21 +744,29 @@
     tool.details.dataset.kind = key;
     steps.setDot(tool.dot, state);
     tool.verb.textContent = steps.stepName(key, tool.name.split(":")[0]);
-    tool.title.textContent = target;
+    const described = key === "execute" && tool.description;
+    tool.title.textContent = described ? tool.description : target;
     tool.title.title = target;
+    tool.details.classList.toggle("described", Boolean(described));
     tool.status.textContent = state === "failed" || state === "pending" ? STATUS_LABEL[state] : "";
+    if (key === "execute" && state === "failed" && typeof tool.exitCode === "number" && tool.exitCode !== 0) {
+      tool.status.textContent = `Exit code ${tool.exitCode}`;
+    }
     if (key === "execute" && target) {
       if (!tool.command) {
         tool.command = steps.commandBlock(document, target, (text) => navigator.clipboard.writeText(text));
         tool.files.before(tool.command);
-        // One card: the command, then its output under a line.
+        // One card: the command, then its output under a line. The step
+        // stays folded to one row until it is opened, or until it fails.
         tool.command.append(tool.outputBox);
         tool.outputBox.open = true;
         tool.outputTouched = true;
-        // The command shows without a click; long output stays folded.
-        tool.details.open = true;
       }
       tool.command.crumbSet(target);
+      if (state === "failed" && !tool.openedOnFailure) {
+        tool.openedOnFailure = true;
+        tool.details.open = true;
+      }
     }
   }
 
@@ -952,9 +960,32 @@
   /** Short output shows at once; longer output waits behind its toggle. */
   const SHORT_OUTPUT = 4;
 
-  function showOutput(tool, text) {
-    tool.output.innerHTML = links.linkify(escapeHtml(text));
+  function showOutput(tool, raw) {
+    const shell = tool.kind === "execute" ? steps.shellOutput(raw) : null;
+    const text = shell ? shell.body : raw;
+    tool.exitCode = shell ? shell.code : null;
+    const folded = shell && !tool.outputExpanded ? steps.foldLines(text, 6, 5) : null;
+    if (folded) {
+      // Long command output shows its first and last lines; the rest opens in place.
+      const more = element("button", "more-lines", `${folded.hidden} more lines`);
+      more.type = "button";
+      more.addEventListener("click", (event) => {
+        event.stopPropagation();
+        tool.outputExpanded = true;
+        showOutput(tool, tool.outputText ?? "");
+      });
+      const head = element("span", "output-part");
+      head.innerHTML = links.linkify(escapeHtml(folded.head));
+      const tail = element("span", "output-part");
+      tail.innerHTML = links.linkify(escapeHtml(folded.tail));
+      tool.output.replaceChildren(head, more, tail);
+    } else {
+      tool.output.innerHTML = links.linkify(escapeHtml(text));
+    }
     const lines = steps.textLines(text).length;
+    if (shell) {
+      tool.stat.textContent = lines ? `${lines} ${lines === 1 ? "line" : "lines"}` : "";
+    }
     tool.outputBox.hidden = !lines;
     tool.outputLabel.textContent = lines === 1 ? "Output · 1 line" : `Output · ${lines} lines`;
     if (!tool.outputTouched) {
@@ -992,6 +1023,7 @@
     }
     tool.name = update.title || tool.name;
     tool.kind = update.kind || tool.kind;
+    tool.description = update.description || tool.description;
     if (update.status) {
       tool.details.dataset.status = update.status;
       if (!["pending", "in_progress"].includes(update.status)) {
@@ -1019,6 +1051,9 @@
     }
     if (update.output !== undefined || update.status) {
       showOutput(tool, tool.outputText ?? "");
+      if (tool.kind === "execute") {
+        drawTool(tool);
+      }
     }
     if (update.output !== undefined && tool.details.dataset.kind === "agent") {
       showReports(tool, update.output);

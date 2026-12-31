@@ -35,20 +35,25 @@
     if (remaining <= 0) {
       return {
         state: "expired",
-        text: "cache expired",
+        text: "expired",
         title: ["Prompt cache expired: the next message reads the whole prompt again.", ...notes].join("\n"),
       };
     }
     return {
       state: remaining < LOW_MS ? "low" : "live",
-      text: `cache ${clock(remaining)}`,
+      text: minutes(remaining),
       title: ["Prompt cache: a message sent before this runs out reads the cached prompt cheaply.", ...notes].join(
         "\n",
       ),
     };
   }
 
-  const api = { cacheChip, clock };
+  /** Whole minutes left, rounded up: `5m`; the last minute reads `1m`. */
+  function minutes(ms) {
+    return `${Math.max(1, Math.ceil(ms / 60_000))}m`;
+  }
+
+  const api = { cacheChip, clock, minutes };
   if (typeof module !== "undefined" && module.exports) {
     module.exports = api;
     return;
@@ -80,7 +85,9 @@
     const shown = cacheChip(cache, Date.now());
     chip.hidden = shown.state === "hidden";
     chip.className = "cache-chip " + shown.state;
-    chip.textContent = shown.text;
+    const label = document.createElement("span");
+    label.textContent = shown.text;
+    chip.replaceChildren(window.crumbIcon("clock"), label);
     chip.title = shown.title;
     const ticking = (shown.state === "live" || shown.state === "low") && document.visibilityState !== "hidden";
     if (!ticking) {

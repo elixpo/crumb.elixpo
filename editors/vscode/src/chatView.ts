@@ -12,6 +12,7 @@ import {
   PermissionRequest,
   SessionInfo,
   SessionUpdate,
+  STEP_DESCRIPTION,
   TextContent,
   ToolCallContent,
   nextPromptOf,
@@ -100,6 +101,8 @@ type ToWebview =
       kind?: string;
       status?: string;
       detail?: string;
+      /** What the step is for, in the model's words. */
+      description?: string;
       output?: string;
       files?: string[];
       diffs?: { path: string; oldText?: string; newText: string }[];
@@ -2830,6 +2833,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
           kind: update.kind,
           status: update.status,
           detail: update._meta?.crumb?.detail,
+          description: stepDescription(update),
           output: content ? toolOutput(content) : undefined,
           files: files.length ? [...new Set(files)] : undefined,
           diffs: content && toolDiffs(content),
@@ -2970,4 +2974,10 @@ export function withHint(message: string): string {
 
 function makeNonce(): string {
   return randomBytes(24).toString("base64url");
+}
+
+/** A step's description from Crumb, on one line, when it sent one. */
+function stepDescription(update: SessionUpdate): string | undefined {
+  const value = update._meta?.[STEP_DESCRIPTION];
+  return typeof value === "string" && value.trim() ? value.trim().replace(/\s+/g, " ") : undefined;
 }

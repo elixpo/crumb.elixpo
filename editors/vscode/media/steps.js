@@ -184,6 +184,38 @@
     return button;
   }
 
+  /**
+   * A shell step's output as Crumb reports it (`exit: N`, `stdout:`, `stderr:`
+   * sections) split into its exit code and the text worth showing. Output in
+   * any other shape is shown as it is.
+   */
+  function shellOutput(text) {
+    const value = typeof text === "string" ? text : "";
+    const match = /^exit: (-?\d+)\r?\nstdout:\r?\n([\s\S]*?)(?:\r?\nstderr:\r?\n?([\s\S]*))?$/.exec(value);
+    if (!match) {
+      return { code: null, body: value.replace(/\s+$/, "") };
+    }
+    const out = match[2].replace(/\s+$/, "");
+    const err = (match[3] || "").replace(/\s+$/, "");
+    return { code: Number(match[1]), body: [out, err].filter(Boolean).join("\n") };
+  }
+
+  /**
+   * `text` cut to its first `first` and last `last` lines, with the count of
+   * lines between; `null` when it is short enough to show whole.
+   */
+  function foldLines(text, first, last) {
+    const lines = textLines(text);
+    if (lines.length <= first + last + 2) {
+      return null;
+    }
+    return {
+      head: lines.slice(0, first).join("\n"),
+      hidden: lines.length - first - last,
+      tail: lines.slice(lines.length - last).join("\n"),
+    };
+  }
+
   /** A read-only block with the command and its copy button. */
   function commandBlock(doc, command, write) {
     const block = doc.createElement("div");
@@ -520,6 +552,8 @@
     foldSummary,
     copyButton,
     commandBlock,
+    shellOutput,
+    foldLines,
     queuedNode,
     elapsed,
     tokens,
