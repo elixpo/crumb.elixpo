@@ -72,14 +72,19 @@ turn.
 
 ### Crash recovery
 
-Once the interactive terminal has run an agent turn, it keeps a small marker
-in `~/.crumb/live/` naming the workspace, the session, and whether a turn is
-running. The process holds an exclusive file lock on it while it lives and
-deletes it on a clean exit (`/exit`, Ctrl+D, Ctrl+C twice). The operating
-system releases the lock however the process dies, so at the next start in
-the same folder a marker that can be locked means the last run ended
-unexpectedly. Markers of other windows that are still open stay locked and
-are ignored; markers older than seven days are deleted. Detection reads only
+Once the interactive terminal has run an agent turn, it keeps a marker in
+`~/.crumb/live/` as two owner-only files: `<pid>-<stamp>.json` naming the
+workspace, the session, and whether a turn is running (replaced atomically
+through a temporary file and a rename), and an empty `<pid>-<stamp>.lock`
+that the process holds an exclusive file lock on while it lives. The data is
+never locked, so it can be read on every platform; liveness is only probed on
+the `.lock`. Both are deleted on a clean exit (`/exit`, Ctrl+D, Ctrl+C
+twice). The operating system releases the lock however the process dies, so
+at the next start in the same folder a marker whose `.lock` can be locked
+means the last run ended unexpectedly. Markers of other windows that are
+still open stay locked and are ignored; markers older than seven days are
+deleted, and so is half a marker (a `.json` without its `.lock`, or a `.lock`
+alone older than an hour). Detection reads only
 local files and makes no network call. The interrupted request itself stays in
 the session's `interrupted.json`, not in the marker.
 
@@ -114,9 +119,7 @@ session is `running` when another Crumb window still holds its marker lock,
 and `interrupted` when its `interrupted.json` is there or a crash marker said
 a turn was running. `/resume <id>` (full id, unique prefix or short id)
 resumes one; if its last turn never finished, `continue` or `/continue` picks
-it up the same way. `/sessions <id>` shows one session in full. On Windows a
-held lock also blocks reading the marker, so `running` is not shown there and
-a bare `continue` only follows an offer.
+it up the same way. `/sessions <id>` shows one session in full.
 
 ## Checks after edits
 

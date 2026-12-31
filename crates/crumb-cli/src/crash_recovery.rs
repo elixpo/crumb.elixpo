@@ -1,14 +1,17 @@
 //! Crash recovery for the interactive terminal.
 //!
-//! Once the terminal has run an agent turn it keeps one small marker file
-//! per process in `~/.crumb/live/`: the workspace, the session, and whether
-//! a turn is running. The process holds an exclusive lock on that file for
-//! as long as it lives and removes it on a clean exit. The operating system
-//! drops the lock however the process dies, so at the next start a marker
-//! that can be locked belongs to a run that ended without cleaning up (a
-//! crash, a killed terminal, running out of memory, a power cut). A marker
-//! that cannot be locked belongs to another window that is still open, and
-//! is left alone.
+//! Once the terminal has run an agent turn it keeps a marker per process in
+//! `~/.crumb/live/`, as two files: `<name>.json` with the workspace, the
+//! session, and whether a turn is running, and an empty `<name>.lock` that
+//! the process holds an exclusive lock on for as long as it lives. The data
+//! is never locked, so any platform can read it; liveness is only probed on
+//! the `.lock`. Both go on a clean exit. The operating system drops the lock
+//! however the process dies, so at the next start a marker whose `.lock` can
+//! be locked belongs to a run that ended without cleaning up (a crash, a
+//! killed terminal, running out of memory, a power cut). One whose `.lock`
+//! is held belongs to another window that is still open, and is left alone.
+//! Half a marker (a `.json` without its `.lock`, or an old `.lock` alone) is
+//! what an interrupted clean-up leaves, and is removed.
 //!
 //! Nothing is resumed on its own. The start screen names what was left
 //! unfinished; `/continue` resumes that session and, when a turn was cut
@@ -21,11 +24,11 @@
 
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use crumb_agent::{InputRoute, RouteDecision, RouteReason};
@@ -39,8 +42,8 @@ use crate::agent_runtime::AgentRuntime;
 const MARKER_FOLDER: &str = "live";
 /// Older markers are deleted instead of offered.
 const MAX_MARKER_AGE_SECS: u64 = 7 * 24 * 60 * 60;
-/// An unreadable marker younger than this may be one another window has
-/// just created and not yet written, so it is kept.
+/// A `.lock` without data, or a temporary file, younger than this may be
+/// one another window is creating right now, so it is kept.
 const UNREADABLE_GRACE_SECS: u64 = 60 * 60;
 
 /// The request for the turn `/continue` runs. The interrupted request
@@ -80,9 +83,12 @@ pub(crate) struct Unfinished {
 
 /// This process's marker.
 struct Tracker {
+    /// The data, `<name>.json`.
     path: PathBuf,
+    /// The empty file whose lock says this process is alive, `<name>.lock`.
+    lock_path: PathBuf,
     pid: u32,
-    /// Open and locked from the first turn until a clean exit.
+    /// The `.lock`, open and locked from the first turn until a clean exit.
     file: Option<File>,
     marker: Option<LiveMarker>,
     /// Set when the marker cannot be written or locked; tracking then stops
@@ -92,10 +98,12 @@ struct Tracker {
 
 impl Tracker {
     fn new(directory: &Path, pid: u32, stamp: u128) -> Self {
+        // The stamp keeps a reused process id from overwriting the marker of
+        // an earlier run with the same id.
+        let name = format!("{pid}-{stamp}");
         Self {
-            // The stamp keeps a reused process id from overwriting the
-            // marker of an earlier run with the same id.
-            path: directory.join(format!("{pid}-{stamp}.json")),
+            path: directory.join(format!("{name}.json")),
+            lock_path: directory.join(format!("{name}.lock")),
             pid,
             file: None,
             marker: None,
@@ -125,72 +133,115 @@ impl Tracker {
         self.record(marker);
     }
 
-    /// Writes `marker`. Failing only stops tracking: the terminal never
-    /// fails because of it.
+    /// Writes `marker`, taking the lock first. Failing only stops tracking:
+    /// the terminal never fails because of it.
     fn record(&mut self, marker: LiveMarker) {
         if self.disabled {
             return;
         }
         if self.file.is_none() {
-            self.file = self.open_locked();
+            self.file = open_locked(&self.lock_path);
         }
-        let Some(file) = self.file.as_mut() else {
+        if self.file.is_none() {
             self.disabled = true;
             return;
-        };
+        }
         let written = serde_json::to_vec(&marker)
             .ok()
-            .is_some_and(|bytes| rewrite(file, &bytes).is_ok());
+            .is_some_and(|bytes| write_atomically(&self.path, &bytes).is_ok());
         if written {
             self.marker = Some(marker);
         }
     }
 
-    fn open_locked(&self) -> Option<File> {
-        if let Some(folder) = self.path.parent() {
-            fs::create_dir_all(folder).ok()?;
-        }
-        let mut options = OpenOptions::new();
-        options.read(true).write(true).create(true).truncate(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let file = options.open(&self.path).ok()?;
-        // Without the lock a later start could not tell this window from a
-        // crashed one, so nothing is tracked.
-        file.try_lock().ok()?;
-        Some(file)
-    }
-
-    /// A clean exit: the marker goes away.
+    /// A clean exit: both files go, the data first, so a reader never finds
+    /// data whose owner looks dead.
     fn finish(&mut self) {
         if let Some(file) = self.file.take() {
-            drop(file);
             let _ = fs::remove_file(&self.path);
+            drop(file);
+            let _ = fs::remove_file(&self.lock_path);
         }
         self.marker = None;
     }
 }
 
-fn rewrite(file: &mut File, bytes: &[u8]) -> std::io::Result<()> {
-    file.set_len(0)?;
-    file.seek(SeekFrom::Start(0))?;
+fn private_options() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
+}
+
+/// Opens and locks the `.lock`. Without the lock a later start could not
+/// tell this window from a crashed one, so nothing is tracked.
+fn open_locked(lock_path: &Path) -> Option<File> {
+    if let Some(folder) = lock_path.parent() {
+        fs::create_dir_all(folder).ok()?;
+    }
+    let file = private_options().open(lock_path).ok()?;
+    file.try_lock().ok()?;
+    Some(file)
+}
+
+/// Replaces `path` with `bytes` through a temporary file and a rename, so a
+/// reader sees the old data or the new, never half of it.
+fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let temporary = path.with_extension("tmp");
+    let mut file = private_options().open(&temporary)?;
     file.write_all(bytes)?;
     // A power cut must still leave the marker behind.
-    file.sync_data()
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&temporary, path)
+}
+
+/// Whether a live process holds the lock at `lock_path`. A missing or
+/// unlockable file counts as not held. Getting the lock means no process
+/// holds it; dropping the file lets go at once.
+fn lock_held(lock_path: &Path) -> bool {
+    File::open(lock_path)
+        .ok()
+        .is_some_and(|file| matches!(file.try_lock_shared(), Err(TryLockError::WouldBlock)))
+}
+
+fn age_secs(path: &Path) -> u64 {
+    fs::metadata(path)
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+        .map_or(u64::MAX, |age| age.as_secs())
+}
+
+/// Removes leftovers no live window owns: a `.lock` without data or a
+/// temporary file, once older than the grace period. A `.lock` some window
+/// holds is never touched.
+fn sweep_leftover(path: &Path) {
+    let extension = path.extension().and_then(|extension| extension.to_str());
+    let leftover = match extension {
+        Some("lock") => !path.with_extension("json").exists() && !lock_held(path),
+        Some("tmp") => true,
+        _ => false,
+    };
+    if leftover && age_secs(path) > UNREADABLE_GRACE_SECS {
+        let _ = fs::remove_file(path);
+    }
 }
 
 /// The newest marker in `directory` that a run in `workspace` left behind
 /// when it ended without cleaning up. Every such marker is removed, so only
-/// one start offers it; so are unreadable and week-old ones. Markers of
+/// one start offers it; so are half markers and week-old ones. Markers of
 /// windows that are still open, and of other workspaces, stay.
 fn scan(directory: &Path, workspace: &Path, now: u64) -> Option<Unfinished> {
     let mut newest: Option<LiveMarker> = None;
     for entry in fs::read_dir(directory).ok()?.flatten() {
         let path = entry.path();
         if path.extension().is_none_or(|extension| extension != "json") {
+            sweep_leftover(&path);
             continue;
         }
         let Some(marker) = claim_if_left_behind(&path, workspace, now) else {
@@ -210,38 +261,44 @@ fn scan(directory: &Path, workspace: &Path, now: u64) -> Option<Unfinished> {
     })
 }
 
+/// Removes both files of a marker. The `.lock` handle, if any, is held
+/// until the data is gone, so no other start claims it meanwhile.
+fn remove_marker(path: &Path, lock: Option<File>) {
+    let _ = fs::remove_file(path);
+    drop(lock);
+    let _ = fs::remove_file(path.with_extension("lock"));
+}
+
 fn claim_if_left_behind(path: &Path, workspace: &Path, now: u64) -> Option<LiveMarker> {
-    let mut file = OpenOptions::new().read(true).write(true).open(path).ok()?;
+    let lock_path = path.with_extension("lock");
+    let lock = match File::open(&lock_path) {
+        // Data without its lock: a clean-up that was cut short.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            remove_marker(path, None);
+            return None;
+        }
+        Err(_) => return None,
+        Ok(lock) => lock,
+    };
     // Held by a window that is still open, or locks are unavailable and
     // nothing can be told apart.
-    file.try_lock().ok()?;
-    let mut text = String::new();
-    let marker = file
-        .read_to_string(&mut text)
+    lock.try_lock().ok()?;
+    let Some(marker) = fs::read(path)
         .ok()
-        .and_then(|_| serde_json::from_str::<LiveMarker>(&text).ok());
-    let modified = file
-        .metadata()
-        .and_then(|metadata| metadata.modified())
-        .ok();
-    drop(file);
-    let Some(marker) = marker else {
-        let age = modified
-            .and_then(|modified| SystemTime::now().duration_since(modified).ok())
-            .unwrap_or(Duration::MAX);
-        if age.as_secs() > UNREADABLE_GRACE_SECS {
-            let _ = fs::remove_file(path);
-        }
+        .and_then(|bytes| serde_json::from_slice::<LiveMarker>(&bytes).ok())
+    else {
+        // Writes are atomic, so unreadable data with a free lock is debris.
+        remove_marker(path, Some(lock));
         return None;
     };
     if now.saturating_sub(marker.updated_unix) > MAX_MARKER_AGE_SECS {
-        let _ = fs::remove_file(path);
+        remove_marker(path, Some(lock));
         return None;
     }
     if marker.workspace != workspace {
         return None;
     }
-    let _ = fs::remove_file(path);
+    remove_marker(path, Some(lock));
     Some(marker)
 }
 
@@ -416,23 +473,11 @@ fn open_elsewhere(directory: &Path, own_pid: u32) -> BTreeSet<String> {
             path.extension()
                 .is_some_and(|extension| extension == "json")
         })
-        .filter_map(|path| held_marker(&path))
+        .filter(|path| lock_held(&path.with_extension("lock")))
+        .filter_map(|path| serde_json::from_slice::<LiveMarker>(&fs::read(path).ok()?).ok())
         .filter(|marker| marker.pid != own_pid)
         .map(|marker| marker.session_id)
         .collect()
-}
-
-/// The marker at `path` when a live window holds its lock. Only looks:
-/// markers left behind are claimed at startup, not here. On Windows the lock
-/// also blocks reading, so open windows are not named there.
-fn held_marker(path: &Path) -> Option<LiveMarker> {
-    let file = File::open(path).ok()?;
-    // Getting the lock means no window holds it; dropping the file lets go.
-    if !matches!(file.try_lock_shared(), Err(TryLockError::WouldBlock)) {
-        return None;
-    }
-    drop(file);
-    serde_json::from_slice(&fs::read(path).ok()?).ok()
 }
 
 /// Whether `input` is a bare `continue` or `resume`, in any case, with
@@ -473,12 +518,8 @@ pub(crate) fn continue_message(input: &str, context: &mut crate::InputContext<'_
 }
 
 /// The folder's latest session not open elsewhere, when a turn in it never
-/// finished. Not on Windows, where open windows cannot be named and a turn
-/// still running in one would look interrupted.
+/// finished.
 fn latest_interrupted(cwd: &Path) -> Option<Unfinished> {
-    if cfg!(windows) {
-        return None;
-    }
     let workspace = fs::canonicalize(cwd).ok()?;
     let root = crate::agent_runtime::session_root(&workspace);
     let elsewhere = sessions_open_elsewhere();
@@ -824,8 +865,6 @@ mod tests {
         );
     }
 
-    // Windows locks block reading too, so open windows are not named there.
-    #[cfg(unix)]
     #[test]
     fn windows_still_open_elsewhere_are_found_but_not_this_one_or_crashed_ones() {
         let directory = tempfile::tempdir().expect("directory");
@@ -842,6 +881,35 @@ mod tests {
         // Looking never claims a marker.
         assert!(crashed.path.exists());
         assert!(open.path.exists());
+    }
+
+    #[test]
+    fn half_markers_are_debris_and_new_lock_files_are_kept() {
+        let directory = tempfile::tempdir().expect("directory");
+        let workspace = Path::new("/work");
+        let mut orphan = Tracker::new(directory.path(), 52, 1);
+        orphan.turn_started(workspace, "crumb-orphan", 100);
+        crash(&mut orphan);
+        fs::remove_file(&orphan.lock_path).expect("lock removed");
+
+        let starting = directory.path().join("53-1.lock");
+        fs::write(&starting, b"").expect("lock only");
+
+        assert_eq!(scan(directory.path(), workspace, 200), None);
+        assert!(!orphan.path.exists());
+        assert!(starting.exists());
+    }
+
+    #[test]
+    fn data_is_written_whole_and_readable_while_locked() {
+        let directory = tempfile::tempdir().expect("directory");
+        let mut tracker = Tracker::new(directory.path(), 54, 1);
+        tracker.turn_started(Path::new("/work"), "crumb-10", 100);
+        assert!(lock_held(&tracker.lock_path));
+        assert_eq!(read_marker(&tracker.path).session_id, "crumb-10");
+        assert!(!tracker.path.with_extension("tmp").exists());
+        crash(&mut tracker);
+        assert!(!lock_held(&tracker.lock_path));
     }
 
     #[test]
