@@ -44,7 +44,7 @@ fn part_is_long_running(part: &str) -> bool {
         "tail" => rest
             .iter()
             .any(|flag| matches!(*flag, "-f" | "-F" | "--follow") || flag.starts_with("--follow=")),
-        "watch" | "vite" | "nodemon" => !rest.first().is_some_and(|word| *word == "build"),
+        "watch" | "vite" | "nodemon" => rest.first().is_none_or(|word| *word != "build"),
         "cargo" => rest.first().is_some_and(|word| *word == "watch"),
         "next" | "nuxt" | "astro" => rest.first().is_some_and(|word| *word == "dev"),
         "npx" => part_is_long_running(&rest.join(" ")),
@@ -53,8 +53,8 @@ fn part_is_long_running(part: &str) -> bool {
             .any(|pair| pair[0] == "-m" && pair[1] == "http.server"),
         runner if SCRIPT_RUNNERS.contains(&runner) => {
             let script = match rest {
-                ["run", script, ..] => Some(*script),
-                [script, ..] => Some(*script),
+                // `npm run dev` names the script second, `yarn dev` first.
+                ["run", script, ..] | [script, ..] => Some(*script),
                 [] => None,
             };
             script.is_some_and(|script| SERVER_SCRIPTS.contains(&script))
