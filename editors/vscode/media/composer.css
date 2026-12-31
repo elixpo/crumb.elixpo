@@ -694,6 +694,8 @@
 }
 #log details.tool .step-dot.stopped {
   background: var(--vscode-sideBar-background, var(--vscode-editor-background));
+}
+
 /* Rewind and fork: a grey curved arrow left of a sent message, shown on hover. */
 #log .message.user {
   position: relative;
@@ -1025,4 +1027,22 @@
 #composer.focused {
   border-color: var(--accent);
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 45%, transparent);
+}
+
+/* Attached chips: the × shows on hover or keyboard focus and removes it. */
+#composer .chips .chip .chip-remove,
+#composer .file-chip .chip-remove {
+  width: 0;
+  margin-left: -2px;
+  overflow: hidden;
+  opacity: 0;
+  transition: opacity 0.1s, width 0.1s;
+}
+#composer .chips .chip:hover .chip-remove,
+#composer .chips .chip:focus-within .chip-remove,
+#composer .file-chip:hover .chip-remove,
+#composer .file-chip:focus-within .chip-remove {
+  width: 16px;
+  margin-left: 0;
+  opacity: 1;
 }
