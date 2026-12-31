@@ -12,6 +12,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use super::entry::{normalize_body, normalize_summary, now_utc};
+use super::usage::{DEFAULT_STALE_AFTER_DAYS, MAX_STALE_AFTER_DAYS};
 use super::{
     Entry, EntryDraft, EntryListing, EntryScope, EntryStore, EntryType, ProjectId, Surface, Writer,
     validate_entry, write_atomic, write_private_file,
@@ -56,6 +57,10 @@ pub struct MemorySettings {
     /// proposals. On by default. The name predates compaction distillation
     /// and is kept so existing settings files still load.
     pub distill_on_exit: bool,
+    /// Days without a recall after which an active entry is hinted as
+    /// stale. Defaults to [`DEFAULT_STALE_AFTER_DAYS`]; at most
+    /// [`MAX_STALE_AFTER_DAYS`].
+    pub stale_after_days: u32,
 }
 
 impl Default for MemorySettings {
@@ -63,6 +68,7 @@ impl Default for MemorySettings {
         Self {
             auto_accept: BTreeSet::new(),
             distill_on_exit: true,
+            stale_after_days: DEFAULT_STALE_AFTER_DAYS,
         }
     }
 }
@@ -82,6 +88,20 @@ impl MemorySettings {
             );
         }
         self.auto_accept = types.iter().copied().collect();
+        Ok(())
+    }
+
+    /// Sets the stale threshold.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error, and changes nothing, when `days` is zero or more
+    /// than [`MAX_STALE_AFTER_DAYS`].
+    pub fn set_stale_after_days(&mut self, days: u32) -> Result<()> {
+        if days == 0 || days > MAX_STALE_AFTER_DAYS {
+            bail!("the stale threshold must be between 1 and {MAX_STALE_AFTER_DAYS} days");
+        }
+        self.stale_after_days = days;
         Ok(())
     }
 }
@@ -160,6 +180,12 @@ impl EntryStore {
         settings
             .auto_accept
             .retain(|kind| AUTO_ACCEPT_TYPES.contains(kind));
+        if settings
+            .set_stale_after_days(settings.stale_after_days)
+            .is_err()
+        {
+            settings.stale_after_days = DEFAULT_STALE_AFTER_DAYS;
+        }
         Ok(settings)
     }
 
@@ -172,6 +198,7 @@ impl EntryStore {
     pub fn save_settings(&self, settings: &MemorySettings) -> Result<()> {
         let mut checked = settings.clone();
         checked.set_auto_accept(&settings.auto_accept.iter().copied().collect::<Vec<_>>())?;
+        checked.set_stale_after_days(settings.stale_after_days)?;
         let mut json = serde_json::to_string_pretty(&checked)?;
         json.push('\n');
         write_private_file(&self.root.join(SETTINGS_FILE), json.as_bytes(), true)
