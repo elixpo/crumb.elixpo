@@ -2361,6 +2361,9 @@ fn run_managed_repl(resume_session: Option<&str>) -> Result<ReplOutcome> {
         return Ok(ReplOutcome::Exit);
     }
     config_guard::set_interactive(interactive);
+    if interactive {
+        background_turns::enable_idle_notices();
+    }
     warn_if_instance_unavailable(&initial_cwd, &mut stdout.lock())?;
     // Clears this run's crash marker on a clean exit.
     let (_live, mut queued) = crash_recovery::startup(&initial_cwd, resume_session.is_some());

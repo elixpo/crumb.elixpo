@@ -58,6 +58,15 @@ static REGISTRY: Mutex<Registry> = Mutex::new(Registry {
 
 /// Set while a foreground turn runs; it shows job endings itself.
 static TURN_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Set by the interactive shell, the only place that shows idle notices;
+/// elsewhere (the editor server, `crumb exec`) job endings stay for the
+/// next turn.
+static IDLE_PROMPT: AtomicBool = AtomicBool::new(false);
+
+/// The interactive shell shows idle notices from now on.
+pub(crate) fn enable_idle_notices() {
+    IDLE_PROMPT.store(true, Ordering::Release);
+}
 
 fn registry() -> MutexGuard<'static, Registry> {
     REGISTRY.lock().unwrap_or_else(PoisonError::into_inner)
@@ -275,7 +284,7 @@ pub(crate) fn watch(slot: &SessionJobsSlot) {
 fn watch_loop() {
     loop {
         thread::sleep(WATCH_INTERVAL);
-        if TURN_ACTIVE.load(Ordering::Acquire) {
+        if TURN_ACTIVE.load(Ordering::Acquire) || !IDLE_PROMPT.load(Ordering::Acquire) {
             continue;
         }
         let slots = WATCHED
