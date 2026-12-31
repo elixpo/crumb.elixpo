@@ -1464,6 +1464,10 @@ impl NativeHarness {
                     &mut checks,
                     sink,
                 )? {
+                    // A revision that drifts off the question falls back to it.
+                    if !response_lacks_substantive_answer(&round.text) {
+                        metrics.draft = Some(round.text.clone());
+                    }
                     require_tool = next_required;
                     suppress_tools_once = next_suppressed;
                     continue;
@@ -2579,6 +2583,33 @@ fn interrupted_reply(status: TurnStatus, tool_calls: usize) -> String {
     )
 }
 
+/// The answer the turn ends with. A final revision that says nothing, or
+/// only offers to help, does not replace a real draft written before it;
+/// with no usable draft, successful tool results speak for themselves.
+fn final_answer(
+    revised: String,
+    draft: Option<&str>,
+    successful_tool_outputs: &[String],
+    user_message: &str,
+) -> String {
+    let unusable =
+        |text: &str| response_is_generic_idle(text) || response_lacks_substantive_answer(text);
+    if !unusable(&revised) {
+        return revised;
+    }
+    if let Some(draft) = draft
+        .map(|draft| sanitize_agent_response(draft, user_message))
+        .filter(|draft| !unusable(draft))
+    {
+        return draft;
+    }
+    if successful_tool_outputs.is_empty() {
+        revised
+    } else {
+        render_successful_tool_fallback(successful_tool_outputs)
+    }
+}
+
 fn finish_turn(
     round: &ModelRound,
     turn: HarnessTurn,
@@ -2595,18 +2626,12 @@ fn finish_turn(
         &sanitize_agent_response(&round.text, &turn.user_message),
         &metrics.successful_tool_outputs,
     );
-    let unusable =
-        |text: &str| response_is_generic_idle(text) || response_lacks_substantive_answer(text);
-    let final_text = if !metrics.successful_tool_outputs.is_empty() && unusable(&grounded) {
-        metrics
-            .draft
-            .as_deref()
-            .map(|draft| sanitize_agent_response(draft, &turn.user_message))
-            .filter(|draft| !unusable(draft))
-            .unwrap_or_else(|| render_successful_tool_fallback(&metrics.successful_tool_outputs))
-    } else {
-        grounded
-    };
+    let final_text = final_answer(
+        grounded,
+        metrics.draft.as_deref(),
+        &metrics.successful_tool_outputs,
+        &turn.user_message,
+    );
     // The answer already streamed live. Show the final text only when nothing
     // visible streamed, and append a correction when checks changed it.
     let streamed = strip_private_reasoning(&round.text);
@@ -4664,6 +4689,35 @@ mod tests {
             messages
                 .iter()
                 .all(|message| !message.content.starts_with("## Project instructions"))
+        );
+    }
+
+    #[test]
+    fn an_idle_revision_keeps_the_draft_that_answered_the_question() {
+        let draft =
+            "No background job 1 exists; the turn you moved is job-7 and it is still running.";
+        assert_eq!(
+            super::final_answer(
+                "Ready when you are—give me something interesting.".to_owned(),
+                Some(draft),
+                &[],
+                "is the background job finished?",
+            ),
+            draft
+        );
+        // A real revision wins, and with no draft an idle reply stays.
+        assert_eq!(
+            super::final_answer(
+                "Job 7 finished: done.".to_owned(),
+                Some(draft),
+                &[],
+                "is it finished?"
+            ),
+            "Job 7 finished: done."
+        );
+        assert_eq!(
+            super::final_answer("Ready when you are.".to_owned(), None, &[], "hi"),
+            "Ready when you are."
         );
     }
 

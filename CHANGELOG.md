@@ -93,6 +93,8 @@ releases is described in [SUPPORT.md](SUPPORT.md#compatibility).
 - The next turn no longer prints a raw `warning: local A2A is unavailable`
   while a background turn holds the A2A runtime; any A2A notice is one quiet
   line, once.
+- A revised answer that only says "ready when you are" no longer replaces
+  the draft that answered your question; the draft is kept.
 
 ## 2.9.2 - 2026-12-28
 
