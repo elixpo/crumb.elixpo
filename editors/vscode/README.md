@@ -61,6 +61,13 @@ as VSCodium, Cursor and Windsurf.
   delegating step as a chip, `Report from "<helper>": <first line> ›`.
   Click it for the whole report, again to fold it. The raw team report
   stays under **Output**.
+- **Next prompt.** After a turn, the empty message box may suggest what to
+  send next. Tab takes it, typing replaces it and Esc clears it. Crumb can
+  send the suggestion as `_meta["com.elixpo.crumb/nextPrompt"]` (a short
+  string) on the `session/prompt` response or on the turn's last
+  `agent_message_chunk`; without one the extension falls back to a local
+  guess (no model call), or the usual placeholder. Set
+  `CRUMB_SUGGESTIONS=off` to turn suggestions off.
 - **Stop a turn.** Press **Stop**, or Esc in the message box.
 - **New sessions.** The `+` in the view title starts a fresh conversation.
 - **Logs.** **Crumb: Show Log** shows what `crumb acp` wrote to stderr.

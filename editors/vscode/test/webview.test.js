@@ -192,3 +192,11 @@ test("a report chip opens to the whole report and folds again", () => {
   button.dispatch("click");
   assert.equal(rendered.length, 1, "rendered once");
 });
+
+test("Tab takes the suggestion only into an empty box", () => {
+  assert.equal(steps.acceptSuggestion("", "run cargo test"), "run cargo test");
+  // Real text keeps Tab's usual job.
+  assert.equal(steps.acceptSuggestion("fix the", "run cargo test"), null);
+  assert.equal(steps.acceptSuggestion("", ""), null);
+  assert.equal(steps.acceptSuggestion("", undefined), null);
+});

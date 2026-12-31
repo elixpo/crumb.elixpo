@@ -14,6 +14,7 @@ import {
   SessionUpdate,
   TextContent,
   ToolCallContent,
+  nextPromptOf,
 } from "./acpClient";
 import { ApprovalFromWebview, ApprovalToWebview, Approvals, CHAT_GROUP } from "./approvals";
 import { ContextChip, ContextItem, ContextStore, contextBlocks, imagePreview, pickContext, selectionItem, activeEditor } from "./context";
@@ -271,6 +272,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   private usage?: { used: number; size: number };
   private canSendImages = false;
   private sendNext = false;
+  /** The next prompt Crumb suggested for the running turn, if any. */
+  private nextPrompt: string | undefined;
   private ready = false;
   private queued: ToWebview[] = [];
   private connection?: AgentConnection;
@@ -1379,11 +1382,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     if (["off", "0", "false"].includes(process.env.CRUMB_SUGGESTIONS ?? "")) {
       return;
     }
+    // Crumb's own suggestion first; else the local guess, which needs no model call.
+    const suggested = this.nextPrompt;
+    this.nextPrompt = undefined;
     const start = this.transcript.findIndex((past) => past.type === "user" && past.id === id);
-    if (start < 0) {
+    if (start < 0 && !suggested) {
       return;
     }
-    const text = await suggestNext(this.transcript.slice(start) as Saved[], this.root);
+    const text = suggested ?? (await suggestNext(this.transcript.slice(start) as Saved[], this.root));
     if (text && !this.busy) {
       this.post({ type: "suggest", text });
     }
@@ -1885,7 +1891,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       sent = true;
       // Both requests go out around the prompt, so neither delays it.
       const before = this.sessionReport(agent, this.sessionId);
-      const stopReason = await agent.prompt(this.sessionId, blocks);
+      this.nextPrompt = undefined;
+      const turn = await agent.promptTurn(this.sessionId, blocks);
+      const stopReason = turn.stopReason;
+      this.nextPrompt = nextPromptOf(turn.meta) ?? this.nextPrompt;
       stopped = stopReason === "cancelled";
       if (!stopped && text) {
         this.sentTexts.set(id, text);
@@ -2061,6 +2070,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         if (update._meta?.crumb?.revised) {
           this.dropDraft();
           break;
+        }
+        if (update.sessionUpdate === "agent_message_chunk") {
+          this.nextPrompt = nextPromptOf(update._meta) ?? this.nextPrompt;
         }
         const text = (update.content as TextContent | undefined)?.text;
         if (text) {

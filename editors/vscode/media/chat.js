@@ -804,11 +804,15 @@
     submit();
   });
   input.addEventListener("keydown", (event) => {
-    if (event.key === "Tab" && !event.shiftKey && suggestion && !input.value) {
+    const accepted = event.key === "Tab" && !event.shiftKey ? steps.acceptSuggestion(input.value, suggestion) : null;
+    if (accepted) {
       event.preventDefault();
-      input.value = suggestion;
+      input.value = accepted;
       suggest("");
       grow();
+    } else if (event.key === "Escape" && !busy && suggestion && !input.value) {
+      event.preventDefault();
+      suggest("");
     } else if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
       event.preventDefault();
       submit(event.altKey ? "queue" : undefined);
@@ -818,7 +822,13 @@
     }
   });
   stop.addEventListener("click", () => vscode.postMessage({ type: "cancel" }));
-  input.addEventListener("input", grow);
+  input.addEventListener("input", () => {
+    grow();
+    // What the user types replaces the suggestion.
+    if (input.value && suggestion) {
+      suggest("");
+    }
+  });
   document.getElementById("attach").addEventListener("click", () => vscode.postMessage({ type: "attach" }));
   sendMore.addEventListener("click", () => {
     const idle = !busy;

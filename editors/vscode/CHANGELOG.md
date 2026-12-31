@@ -11,6 +11,8 @@ Crumb version it needs.
   output folded.
 - Queued messages wait in a dashed box until Crumb picks them up.
 - Helper reports show as chips that open to the whole report.
+- The message box takes a next-prompt suggestion from Crumb
+  (`_meta["com.elixpo.crumb/nextPrompt"]`); Esc clears it.
 - An agent map with the main agent and its helpers as a tree.
 - `crumb.chat.showSteps`: `collapsed` folds a finished turn's steps into one
   line above the answer.

@@ -92,7 +92,27 @@ export interface SessionUpdate {
   status?: string;
   rawInput?: unknown;
   locations?: ToolCallLocation[];
-  _meta?: { crumb?: { detail?: string; revised?: boolean } };
+  _meta?: { crumb?: { detail?: string; revised?: boolean }; [NEXT_PROMPT]?: unknown };
+}
+
+/**
+ * The next-prompt contract: `crumb acp` may set `_meta["com.elixpo.crumb/nextPrompt"]`
+ * to a short string, on the `session/prompt` response or on the turn's last
+ * `agent_message_chunk`. The chat shows it as the message box's placeholder,
+ * for Tab to take. The response's value wins; a missing or empty value means
+ * no suggestion from Crumb.
+ */
+export const NEXT_PROMPT = "com.elixpo.crumb/nextPrompt";
+
+/** A usable suggestion from a `_meta` object, if it holds one. */
+export function nextPromptOf(meta: unknown): string | undefined {
+  const value = meta && typeof meta === "object" ? (meta as Record<string, unknown>)[NEXT_PROMPT] : undefined;
+  if (typeof value !== "string") {
+    return undefined;
+  }
+  // One line, and short enough for the box.
+  const line = value.split(/\r?\n/)[0].trim();
+  return line ? line.slice(0, 200) : undefined;
 }
 
 export interface PermissionOption {
@@ -261,8 +281,16 @@ export class AgentConnection {
   }
 
   async prompt(sessionId: string, prompt: ContentBlock[]): Promise<string> {
-    const result = (await this.request("session/prompt", { sessionId, prompt })) as { stopReason?: string };
-    return result.stopReason ?? "end_turn";
+    return (await this.promptTurn(sessionId, prompt)).stopReason;
+  }
+
+  /** Runs a turn; `meta` is the response's `_meta`, such as a suggested next prompt. */
+  async promptTurn(sessionId: string, prompt: ContentBlock[]): Promise<{ stopReason: string; meta?: unknown }> {
+    const result = (await this.request("session/prompt", { sessionId, prompt })) as {
+      stopReason?: string;
+      _meta?: unknown;
+    };
+    return { stopReason: result?.stopReason ?? "end_turn", meta: result?._meta };
   }
 
   cancel(sessionId: string): void {

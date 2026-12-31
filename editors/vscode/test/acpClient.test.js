@@ -97,3 +97,13 @@ test("reports a crumb that is not installed", async () => {
   assert.equal(connection.notFound, true);
   assert.match(reason, /Crumb was not found/);
 });
+
+test("a suggested next prompt is one short line from _meta", () => {
+  const { nextPromptOf, NEXT_PROMPT } = require("../out/acpClient");
+  assert.equal(NEXT_PROMPT, "com.elixpo.crumb/nextPrompt");
+  assert.equal(nextPromptOf({ [NEXT_PROMPT]: "  run the tests\nand more" }), "run the tests");
+  assert.equal(nextPromptOf({ [NEXT_PROMPT]: "   " }), undefined);
+  assert.equal(nextPromptOf({ [NEXT_PROMPT]: 3 }), undefined);
+  assert.equal(nextPromptOf(undefined), undefined);
+  assert.equal(nextPromptOf({ [NEXT_PROMPT]: "x".repeat(500) }).length, 200);
+});
