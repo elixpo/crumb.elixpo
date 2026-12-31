@@ -48,7 +48,7 @@ type ToWebview =
       diffs?: { path: string; oldText?: string; newText: string }[];
     }
   | { type: "auth"; state: AuthState | "checking"; detail?: string }
-  | { type: "usage"; used: number; size: number }
+  | { type: "usage"; used: number; size: number; cache?: unknown }
   | { type: "queue"; items: { id: number; text: string }[] }
   | { type: "running"; items: RunningCard[] }
   | { type: "memory"; proposals: unknown[]; entries: unknown[] }
@@ -256,7 +256,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   private creating?: Promise<void>;
   /** Bumped when the session is dropped, so a late `session/new` is discarded. */
   private generation = 0;
-  private usage?: { used: number; size: number };
+  private usage?: { used: number; size: number; cache?: unknown };
   private canSendImages = false;
   private sendNext = false;
   private ready = false;
@@ -2011,10 +2011,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       return;
     }
     if (update.sessionUpdate === "usage_update") {
-      const { used, size } = update as unknown as { used?: unknown; size?: unknown };
+      const { used, size, _meta } = update as unknown as { used?: unknown; size?: unknown; _meta?: Record<string, unknown> };
       if (typeof used === "number" && typeof size === "number") {
-        this.usage = { used, size };
-        this.post({ type: "usage", used, size });
+        // The prompt-cache countdown (media/cache.js); updates sent mid-turn leave it out.
+        const cache = _meta?.["com.elixpo.crumb/cache"] ?? this.usage?.cache;
+        this.usage = { used, size, cache };
+        this.post({ type: "usage", used, size, cache });
       }
       return;
     }
@@ -2081,10 +2083,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   private html(webview: vscode.Webview, media: vscode.Uri): string {
     const nonce = makeNonce();
     const uri = (file: string) => webview.asWebviewUri(vscode.Uri.joinPath(media, file)).toString();
-    const styles = ["chat.css", "approvals.css", "plan.css", "ui.css", "theme.css"]
+    const styles = ["chat.css", "approvals.css", "plan.css", "ui.css", "cache.css", "theme.css"]
       .map((file) => `<link rel="stylesheet" href="${uri(file)}">`)
       .join("\n");
-    const scripts = ["icons.js", "keys.js", "links.js", "markdown.js", "highlight.js", "pickers.js", "tools.js", "preview.js", "confirm.js", "context.js", "chat.js", "title.js", "ask.js", "approvals.js", "plan.js", "commands.js", "panels.js", "agents.js", "memorymap.js", "history.js"]
+    const scripts = ["icons.js", "keys.js", "links.js", "markdown.js", "highlight.js", "pickers.js", "tools.js", "preview.js", "confirm.js", "context.js", "chat.js", "title.js", "ask.js", "approvals.js", "plan.js", "commands.js", "panels.js", "agents.js", "memorymap.js", "history.js", "cache.js"]
       .map((file) => `<script nonce="${nonce}" src="${uri(file)}"></script>`)
       .join("\n");
     const csp = [
