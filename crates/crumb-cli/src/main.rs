@@ -117,6 +117,7 @@ mod connectors_command;
 mod context;
 mod context_breakdown;
 mod copy_command;
+mod crash_recovery;
 mod custom_agents;
 mod custom_commands;
 mod device_auth;
@@ -165,6 +166,7 @@ mod rewind;
 mod running;
 mod running_panel;
 mod session_file;
+mod session_list;
 mod session_resume;
 mod session_selection;
 mod session_teleport;
@@ -238,10 +240,15 @@ fn main() -> Result<()> {
     theme_command::load();
     reasoning::load();
     let mut resume_session = resume_session_argument()?;
-    if resume_session.is_none() {
+    let continue_last =
+        crash_recovery::continue_requested(&std::env::args().skip(1).collect::<Vec<_>>());
+    if continue_last {
+        crash_recovery::continue_on_start();
+    }
+    if resume_session.is_none() && !continue_last {
         resume_session = session_teleport::from_command_line()?;
     }
-    if resume_session.is_none() && run_command_line_action()? {
+    if resume_session.is_none() && !continue_last && run_command_line_action()? {
         return Ok(());
     }
     if run_managed_repl(resume_session.as_deref())? == ReplOutcome::LaunchNativeShell {
@@ -349,6 +356,8 @@ Your terminal, with an AI agent built in.
 Usage:
   crumb                         Start the interactive terminal
   crumb --resume <session-id>   Resume a saved session
+  crumb --continue              Pick up the session that ended unexpectedly,
+                                or else the latest one
   crumb session checkpoints <session-id>
                                 List a session's rewind checkpoints (JSON)
   crumb session rewind <session-id> <checkpoint-id> [--force] [--dry-run]
@@ -2332,6 +2341,8 @@ fn run_managed_repl(resume_session: Option<&str>) -> Result<ReplOutcome> {
     }
     config_guard::set_interactive(interactive);
     warn_if_instance_unavailable(&initial_cwd, &mut stdout.lock())?;
+    // Clears this run's crash marker on a clean exit.
+    let (_live, mut queued) = crash_recovery::startup(&initial_cwd, resume_session.is_some());
     let command_catalog = native_command_catalog(platform);
     let (mut session, mut agent_runtime) =
         (None, resume_agent_runtime(&initial_cwd, resume_session)?);
@@ -2371,15 +2382,18 @@ fn run_managed_repl(resume_session: Option<&str>) -> Result<ReplOutcome> {
         let status = permission_mode::decorate_status(repl_prompt_status(&cwd, footer_shown));
         let prompt = render_repl_prompt(renderer, &cwd, platform, last_exit_code);
         transcript.prepare_composer(agent_runtime.as_ref())?;
-        let submission = read_repl_submission(
-            line_editor.as_mut(),
-            &stdin,
-            &stdout,
-            &cwd,
-            &prompt,
-            &status,
-            fullscreen,
-        )?;
+        let submission = match queued.take() {
+            Some(submission) => submission,
+            None => read_repl_submission(
+                line_editor.as_mut(),
+                &stdin,
+                &stdout,
+                &cwd,
+                &prompt,
+                &status,
+                fullscreen,
+            )?,
+        };
         let (event, submitted_input) = match next_repl_action(submission, &mut exit_gesture) {
             ReplLoopAction::Input(event, input) => (event, input),
             ReplLoopAction::Transcript(TranscriptAction::ToggleLatestToolOutput) if !fullscreen => {
@@ -2489,8 +2503,10 @@ fn resume_agent_runtime(cwd: &Path, session_id: Option<&str>) -> Result<Option<A
     let Some(session_id) = session_id else {
         return Ok(None);
     };
+    // A unique prefix or the short id `/sessions` shows works too.
+    let session_id = session_list::resolve_in(cwd, session_id)?;
     let mut runtime = AgentRuntime::new()?;
-    runtime.resume(cwd, session_id)?;
+    runtime.resume(cwd, &session_id)?;
     Ok(Some(runtime))
 }
 
@@ -2613,6 +2629,11 @@ fn handle_repl_event(
         {
             clear_command::run(&command, context).map(|()| None)
         }
+        InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
+            if crash_recovery::handles(&command) =>
+        {
+            crash_recovery::run_command(&command, context).map(|()| None)
+        }
         InputEvent::BuiltIn(BuiltInCommand::Reserved(command)) if command == "/rewind" => {
             rewind::handle_rewind_command(context)?;
             Ok(None)
@@ -2661,6 +2682,7 @@ enum PanelCommand {
     Compact,
     Mcp,
     Sessions,
+    Resume,
 }
 
 fn panel_command(command: &str) -> Option<PanelCommand> {
@@ -2680,8 +2702,10 @@ fn panel_command(command: &str) -> Option<PanelCommand> {
         Some(PanelCommand::Compact)
     } else if named("/mcp") {
         Some(PanelCommand::Mcp)
-    } else if command == "/sessions" || command == "/sessions all" {
+    } else if named("/sessions") {
         Some(PanelCommand::Sessions)
+    } else if named("/resume") {
+        Some(PanelCommand::Resume)
     } else {
         None
     }
@@ -2700,6 +2724,7 @@ fn run_panel_command(command: &str, context: &mut InputContext<'_>) -> Result<()
         Some(PanelCommand::Compact) => compaction::run_command(command, context),
         Some(PanelCommand::Mcp) => mcp_panel::handle_command(command, context),
         Some(PanelCommand::Sessions) => handle_sessions_command(command, context),
+        Some(PanelCommand::Resume) => session_list::resume_command(command, context),
         None => Ok(()),
     }
 }
@@ -2710,6 +2735,9 @@ fn handle_native_input(
     command: &str,
     context: &mut InputContext<'_>,
 ) -> Result<Option<ReplOutcome>> {
+    if crash_recovery::continue_message(command, context)? {
+        return Ok(None);
+    }
     if let Some(request) = custom_commands::expand_input(command, context.cwd)? {
         let config = load_effective_agent_config(context.cwd, context.writer)?;
         dispatch_explicit_agent_request(command, &request, &config, Vec::new(), context)?;
@@ -2771,14 +2799,15 @@ fn agent_map_text(
     }
 }
 
-/// `/sessions` opens a picker for this folder's sessions; `/sessions all`
-/// lists every folder that has sessions.
+/// `/sessions` lists this folder's sessions with their details and badges,
+/// `/sessions <id>` shows one, `/sessions pick` opens the picker to resume,
+/// rename or archive, and `/sessions all` lists every folder with sessions.
 fn handle_sessions_command(command: &str, context: &mut InputContext<'_>) -> Result<()> {
-    if command == "/sessions all" {
-        return sessions_view::show_folder_groups(context.cwd, context.writer);
-    }
-    if !context.interactive {
-        return show_session_list(&sessions_view::session_root(context.cwd), context.writer);
+    match command.strip_prefix("/sessions").unwrap_or_default().trim() {
+        "all" => return sessions_view::show_folder_groups(context.cwd, context.writer),
+        "pick" if context.interactive => {}
+        "" | "pick" => return session_list::show_list(context),
+        id => return session_list::show_session(id, context),
     }
     sessions_view::browse_sessions(
         context.cwd,
@@ -4127,9 +4156,12 @@ fn initialize_transcript(
     if fullscreen {
         status_line::enable();
     }
-    let warning = read_agent_config(cwd)
+    let warnings = read_agent_config(cwd)
         .ok()
-        .and_then(|config| unconfined_auto_warning(&config));
+        .and_then(|config| unconfined_auto_warning(&config))
+        .into_iter()
+        .chain(crash_recovery::startup_notice())
+        .collect::<Vec<_>>();
     let (header_rows, startup_transcript) = if fullscreen {
         let mut startup = Vec::new();
         let header_rows = render_startup(
@@ -4140,7 +4172,7 @@ fn initialize_transcript(
             context_tokens,
             &mut startup,
         )?;
-        if let Some(warning) = &warning {
+        for warning in &warnings {
             writeln!(startup, "  {warning}")?;
         }
         writer.write_all(&startup)?;
@@ -4161,8 +4193,10 @@ fn initialize_transcript(
             None,
         )
     };
-    if !fullscreen && let Some(warning) = &warning {
-        writeln!(writer, "  {warning}")?;
+    if !fullscreen {
+        for warning in &warnings {
+            writeln!(writer, "  {warning}")?;
+        }
     }
     let footer_items =
         context_footer_items(platform, cwd, FooterUsage::context_only(context_tokens));
@@ -9265,6 +9299,8 @@ const HELP_GROUPS: &[(&str, &[&str])] = &[
             "/peer",
             "/session",
             "/sessions",
+            "/continue",
+            "/dismiss",
             "/rewind",
             "/compact",
             "/review",
@@ -13345,6 +13381,8 @@ fn show_sessions(
         [] | ["list"] => show_session_list(&root, writer)?,
         ["inspect", id] => show_session_details(&root, id, writer)?,
         ["resume", id] => {
+            let id = session_list::resolve_id(&root, id)?;
+            let id = id.as_str();
             if runtime.is_none() {
                 *runtime = Some(AgentRuntime::new()?);
             }
@@ -13418,11 +13456,25 @@ fn write_interrupted_note(
     if let Some(recap) = runtime.and_then(|runtime| runtime.resume_recap(cwd)) {
         writeln!(writer, "  {recap}")?;
     }
-    if let Some(request) = runtime.and_then(|runtime| runtime.interrupted_request(cwd)) {
-        let request = request.lines().next().unwrap_or_default();
+    let Some(session) = runtime.and_then(AgentRuntime::active_session_id) else {
+        return Ok(());
+    };
+    if crash_recovery::sessions_open_elsewhere().contains(session) {
+        // Its unfinished turn is still running there.
         writeln!(
             writer,
-            "  Interrupted while working on: {request}\n  Say \"continue\" to pick it up where it stopped."
+            "  It is also open in another window; turns from both go into it."
+        )?;
+        return Ok(());
+    }
+    let workspace = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let folder = agent_runtime::session_root(&workspace).join(session);
+    if let Some(turn) = session_resume::interrupted_turn(&folder) {
+        crash_recovery::offer_interrupted(session, turn.started_unix);
+        let request = turn.request.lines().next().unwrap_or_default();
+        writeln!(
+            writer,
+            "  Interrupted while working on: {request}\n  Type continue or /continue to pick it up where it stopped."
         )?;
     }
     Ok(())
@@ -19180,6 +19232,7 @@ mod tests {
             "crumb discord",
             "--version",
             "--resume",
+            "--continue",
         ] {
             assert!(help.contains(command), "help lacks {command}");
         }
