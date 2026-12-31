@@ -17,7 +17,19 @@ import {
   nextPromptOf,
 } from "./acpClient";
 import { ApprovalFromWebview, ApprovalToWebview, Approvals, CHAT_GROUP } from "./approvals";
-import { ContextChip, ContextItem, ContextStore, contextBlocks, imagePreview, pickContext, selectionItem, activeEditor } from "./context";
+import {
+  ContextChip,
+  ContextItem,
+  ContextStore,
+  contextBlocks,
+  displayPath,
+  editorFile,
+  fileItem,
+  imagePreview,
+  pickContext,
+  selectionItem,
+  activeEditor,
+} from "./context";
 import { attachMenu, mcpResources } from "./attach";
 import { Answer, Question as AskedQuestion, QuestionRequest, toReply } from "./ask";
 import { screenshot } from "./capture";
@@ -117,6 +129,8 @@ type ToWebview =
   | { type: "reset" }
   | ApprovalToWebview
   | { type: "context"; items: ContextChip[] }
+  /** The file in the active editor, for the composer's chip; neither field when there is none. */
+  | { type: "activeFile"; name?: string; path?: string }
   | { type: "contextPicked"; picked: boolean }
   | { type: "focusInput" }
   | { type: "plan"; entries: PlanEntry[] }
@@ -138,6 +152,7 @@ type FromWebview =
   | ApprovalFromWebview
   | { type: "pickContext" }
   | { type: "removeContext"; id: string }
+  | { type: "toggleActiveFile" }
   | { type: "openFile"; path?: unknown; line?: unknown; col?: unknown; endLine?: unknown }
   | { type: "pick"; id: string; value: string }
   | { type: "cycleMode" }
@@ -367,6 +382,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   });
   /** Selections and files attached to the next prompt. */
   readonly attachments = new ContextStore();
+  /** The file in the active editor, which the open-file chip attaches. */
+  private activeFile?: vscode.Uri;
   private readonly pickers = new SessionPickers();
   private readonly folders: FolderChoice;
   private readonly commandLists = new CommandLists();
@@ -392,7 +409,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       context.storageUri ? vscode.Uri.joinPath(context.storageUri, "active-session.json").fsPath : undefined,
     );
     this.attachments.onDidChange(() => this.post({ type: "context", items: this.attachments.chips() }));
+    this.activeFile = editorFile(vscode.window.activeTextEditor);
     context.subscriptions.push(
+      vscode.window.onDidChangeActiveTextEditor((editor) => {
+        // Output, git and other views keep the last file; no editor clears it.
+        const file = editorFile(editor);
+        if (file || !editor) {
+          this.activeFile = file;
+          this.showActiveFile();
+        }
+      }),
       vscode.workspace.onDidChangeWorkspaceFolders(() => {
         if (this.connection && !this.connection.isClosed) {
           void this.sendHistory();
@@ -2024,6 +2050,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
           this.post({ type: "ask", askId: this.openAsk.askId, tabs: this.openAsk.tabs });
         }
         this.post({ type: "context", items: this.attachments.chips() });
+        this.showActiveFile();
         this.showPickers();
         this.showQueue();
         if (this.usage) {
@@ -2131,6 +2158,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       case "removeContext":
         this.attachments.remove(String(message.id));
         break;
+      case "toggleActiveFile":
+        void this.toggleActiveFile();
+        break;
       case "contextInfo":
         void this.showContextInfo();
         break;
@@ -2196,6 +2226,36 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   private setBusy(busy: boolean): void {
     this.busy = busy;
     this.post({ type: "busy", busy });
+  }
+
+  /** Tells the webview which file the open-file chip names; only the live view needs it. */
+  private showActiveFile(): void {
+    if (!this.webview || !this.ready) {
+      return;
+    }
+    const file = this.activeFile;
+    const name = file && (file.path.slice(file.path.lastIndexOf("/") + 1) || "Untitled");
+    const message: ToWebview = file ? { type: "activeFile", name, path: displayPath(file) } : { type: "activeFile" };
+    void this.webview.postMessage(message);
+  }
+
+  /** The open-file chip: attaches the active editor's file to the next message, or takes it off again. */
+  private async toggleActiveFile(): Promise<void> {
+    const file = this.activeFile;
+    if (!file) {
+      return;
+    }
+    const attached = this.attachments.fileId(file);
+    if (attached) {
+      this.attachments.remove(attached);
+      return;
+    }
+    const item = await fileItem(file);
+    if (typeof item === "string") {
+      void vscode.window.showWarningMessage(item);
+    } else {
+      this.attachments.add(item);
+    }
   }
 
   private async pickContext(): Promise<void> {
@@ -2566,10 +2626,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   private html(webview: vscode.Webview, media: vscode.Uri): string {
     const nonce = makeNonce();
     const uri = (file: string) => webview.asWebviewUri(vscode.Uri.joinPath(media, file)).toString();
-    const styles = ["chat.css", "approvals.css", "plan.css", "ui.css", "theme.css", "steps.css", "memorymap.css", "cache.css"]
+    const styles = ["chat.css", "approvals.css", "plan.css", "ui.css", "theme.css", "steps.css", "memorymap.css", "cache.css", "composer.css"]
       .map((file) => `<link rel="stylesheet" href="${uri(file)}">`)
       .join("\n");
-    const scripts = ["icons.js", "keys.js", "links.js", "markdown.js", "highlight.js", "steps.js", "recovery.js", "pickers.js", "tools.js", "preview.js", "confirm.js", "context.js", "chat.js", "title.js", "ask.js", "approvals.js", "plan.js", "commands.js", "panels.js", "agents.js", "memorymap.js", "history.js", "cache.js"]
+    const scripts = ["icons.js", "composer.js", "keys.js", "links.js", "markdown.js", "highlight.js", "steps.js", "recovery.js", "pickers.js", "tools.js", "preview.js", "confirm.js", "context.js", "chat.js", "title.js", "ask.js", "approvals.js", "plan.js", "commands.js", "panels.js", "agents.js", "memorymap.js", "history.js", "cache.js"]
       .map((file) => `<script nonce="${nonce}" src="${uri(file)}"></script>`)
       .join("\n");
     const csp = [
@@ -2597,22 +2657,26 @@ ${styles}
 <main id="log" aria-live="polite"></main>
 <form id="composer">
 <textarea id="input" rows="2" placeholder="Ask Crumb anything, @ for files, / for commands" aria-label="Message"></textarea>
-<div class="actions">
-<button type="button" class="icon" id="attach" title="Add context" aria-label="Add context">${icon('<path d="M8 3v10M3 8h10"/>')}</button>
+<div class="actions composer-context" role="group" aria-label="Context">
+<button type="button" class="icon" id="attach" title="Add context: files, the selection, images" aria-label="Add context">${icon('<path d="M8 3v10M3 8h10"/>')}</button>
+<button type="button" class="icon" id="slash" title="Commands (/)" aria-label="Commands"><span class="slash-glyph" aria-hidden="true">/</span></button>
+<button type="button" class="file-chip" id="activeFile" aria-pressed="false" hidden></button>
+<div class="chips" id="contextChips"></div>
 <span class="spacer"></span>
 <span id="footerSlot" class="footer-slot"></span>
 <span id="usage" hidden><svg viewBox="0 0 36 36" aria-hidden="true"><circle cx="18" cy="18" r="15.9"/><circle class="ring-fill" cx="18" cy="18" r="15.9" pathLength="100"/></svg><span></span></span>
-<button type="button" class="icon" id="configure" title="Configure tools" aria-label="Configure tools">${icon('<path d="M2 5h7m3 0h2M2 11h2m3 0h7M10.500 3.500v3M5.500 9.500v3"/>')}</button>
-<button type="button" class="icon" id="agentMap" title="Agent map" aria-label="Agent map">${icon('<path d="M5 6h6v6H5zM8 3v3M2.500 9H5m6 0h2.500"/>')}</button>
-<button type="button" class="icon" id="memoryMap" title="Memory map" aria-label="Memory map">${icon('<path d="M8 3.500C6.500 1.500 3.500 2.500 4 5c-2.500.5-2.500 4 0 4.500-.5 3 2.500 4.500 4 3 1.500 1.500 4.500 0 4-3 2.500-.5 2.500-4 0-4.500.5-2.500-2.500-3.500-4-1.500ZM8 3.500v9"/>')}</button>
 </div>
-<div class="actions">
+<div class="actions composer-run" role="group" aria-label="Run settings">
 <div id="permission"></div>
 <div id="pickers" hidden></div>
+<div id="tuning"></div>
+<button type="button" class="labelled" id="agentMap" title="Agent map: Crumb and the helpers it started" aria-label="Agent map">${icon('<path d="M5 6h6v6H5zM8 3v3M2.500 9H5m6 0h2.500"/>')}<span>Agents</span></button>
+<button type="button" class="labelled" id="memoryMap" title="Memory map" aria-label="Memory map">${icon('<path d="M8 3.500C6.500 1.500 3.500 2.500 4 5c-2.500.5-2.500 4 0 4.500-.5 3 2.500 4.500 4 3 1.500 1.500 4.500 0 4-3 2.500-.5 2.500-4 0-4.500.5-2.500-2.500-3.500-4-1.500ZM8 3.500v9"/>')}<span>Memory</span></button>
+<button type="button" class="labelled" id="configure" title="Configure tools" aria-label="Configure tools">${icon('<path d="M2 5h7m3 0h2M2 11h2m3 0h7M10.500 3.500v3M5.500 9.500v3"/>')}<span>Tools</span></button>
 <span class="spacer"></span>
 <button type="button" class="icon" id="stop" title="Stop (Esc)" aria-label="Stop" hidden>${icon('<rect x="5" y="5" width="6" height="6" fill="currentColor"/>')}</button>
 <span class="send-split">
-<button type="submit" class="icon" id="send" title="Send (Enter)&#10;While Crumb works: Enter steers, Alt+Enter queues" aria-label="Send">${icon('<path d="M2.500 2.500 14 8 2.500 13.500 4.500 8ZM4.500 8H9"/>')}</button>
+<button type="submit" class="icon" id="send" title="Send (Enter)&#10;While Crumb works: Enter steers, Alt+Enter queues" aria-label="Send">${icon('<path d="M8 13V3M4 7l4-4 4 4"/>')}</button>
 <button type="button" class="icon" id="sendMore" title="Send options" aria-label="Send options">${icon('<path d="m4 6 4 4 4-4"/>')}</button>
 </span>
 </div>

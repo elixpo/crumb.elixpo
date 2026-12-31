@@ -20,14 +20,12 @@
   /** Steering messages shown until Crumb's next step picks them up. */
   const steering = new Set();
 
-  /** Attached context, shown as chips above the message box. */
-  const chips = element("div", "chips");
-  const addContext = element("button", "context-add");
-  addContext.type = "button";
-  addContext.append(window.crumbIcon("paperclip"), element("span", "", "Add context"));
-  addContext.addEventListener("click", () => vscode.postMessage({ type: "attach" }));
-  chips.appendChild(addContext);
-  form.insertBefore(chips, input);
+  /** Attached context, shown as chips on the row under the message box. */
+  const chips = document.getElementById("contextChips");
+  /** The open editor's file, which one click attaches to the next message. */
+  const fileChip = document.getElementById("activeFile");
+  let activeFile = null;
+  let chipItems = [];
   let firstTime = false;
   let chipCount = 0;
   /** Where the `@` that opened the picker was typed. */
@@ -440,10 +438,16 @@
   }
 
   function setChips(items) {
+    chipItems = items;
     chipCount = items.length;
+    const state = window.crumbComposer.fileChipState(activeFile, items);
+    fileChip.hidden = state.hidden;
+    fileChip.setAttribute("aria-pressed", String(state.included));
+    fileChip.setAttribute("aria-label", state.ariaLabel);
+    fileChip.title = state.title;
+    fileChip.replaceChildren(window.crumbIcon(state.included ? "check" : "file"), element("span", "", state.label));
     chips.replaceChildren(
-      addContext,
-      ...items.map((item) => {
+      ...state.shown.map((item) => {
         const chip = item.preview
           ? window.crumbImageChip(item.label, item.preview)
           : element("span", "chip " + item.kind, item.label);
@@ -1029,6 +1033,7 @@
     }
   });
   document.getElementById("attach").addEventListener("click", () => vscode.postMessage({ type: "attach" }));
+  fileChip.addEventListener("click", () => vscode.postMessage({ type: "toggleActiveFile" }));
   sendMore.addEventListener("click", () => {
     const idle = !busy;
     window.crumbMenu(
@@ -1120,6 +1125,10 @@
         break;
       case "context":
         setChips(message.items);
+        break;
+      case "activeFile":
+        activeFile = message.name ? { name: message.name, path: message.path } : null;
+        setChips(chipItems);
         break;
       case "contextPicked":
         contextPicked(message.picked);

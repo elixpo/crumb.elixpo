@@ -191,6 +191,16 @@
     },
     true,
   );
+  // The `/` button: starts a command in the message box, which opens the menu.
+  document.getElementById("slash")?.addEventListener("click", () => {
+    // Typed words stay after the command a pick puts in front of them.
+    if (input.value[0] !== "/") {
+      input.value = input.value ? "/ " + input.value : "/";
+    }
+    input.focus();
+    input.setSelectionRange(1, 1);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
   input.addEventListener("input", refresh);
   input.addEventListener("click", refresh);
   input.addEventListener("blur", close);

@@ -1,0 +1,182 @@
+/* The composer's two rows of controls, loaded last.
+   Row 1 (context): + attach, / commands, open file, attached chips · cache timer, context ring.
+   Row 2 (run settings): permission, mode, model, effort, agents, memory, tools · send.
+   Every control keeps its words; a row wraps rather than cutting a label. */
+
+#composer .composer-context,
+#composer .composer-run {
+  flex-wrap: wrap;
+  gap: 2px 4px;
+  font-size: 0.82em;
+}
+
+/* Each picker and chip is its own item in the row, so the row wraps between them. */
+#composer #contextChips,
+#composer #permission,
+#composer #tuning,
+#composer #pickers:not([hidden]) {
+  display: contents;
+}
+#composer .composer-run > *,
+#composer .composer-run .drop,
+#composer .composer-context > :not(.spacer),
+#composer #contextChips > * {
+  flex: none;
+  min-width: 0;
+}
+
+/* Plain text and a small icon; the hover shows what can be clicked. */
+#composer .composer-context .icon,
+#composer .composer-run .labelled,
+#composer .composer-run .drop > button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: none;
+  height: 24px;
+  padding: 0 5px;
+  border: 0;
+  border-radius: var(--radius-small);
+  background: transparent;
+  color: var(--muted);
+  font-size: 1em;
+  white-space: nowrap;
+  cursor: pointer;
+}
+#composer .composer-context .icon {
+  justify-content: center;
+  min-width: 24px;
+  padding: 0;
+}
+#composer .composer-context .icon:hover,
+#composer .composer-run .labelled:hover,
+#composer .composer-run .drop > button:hover {
+  background: var(--vscode-toolbar-hoverBackground);
+  color: var(--vscode-foreground);
+}
+#composer .composer-run #permission .drop > button {
+  color: color-mix(in srgb, var(--level) 55%, var(--vscode-foreground));
+}
+#composer .composer-run .drop > button > span {
+  overflow: visible;
+  text-overflow: clip;
+}
+#composer .composer-context .icon svg,
+#composer .composer-run .labelled svg,
+#composer .composer-run .drop > button > .ico:first-child {
+  width: 1.2em;
+  height: 1.2em;
+  color: inherit;
+}
+#composer .composer-run .drop > button > .ico:last-child:not(:first-child) {
+  width: 0.9em;
+  height: 0.9em;
+  opacity: 0.7;
+}
+#composer .slash-glyph {
+  font-size: 1.25em;
+  font-weight: 600;
+  line-height: 1;
+}
+
+/* The open editor's file: outlined until attached, filled once it is. */
+#composer .file-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 6px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-small);
+  background: transparent;
+  color: var(--muted);
+  font-size: 1em;
+  white-space: nowrap;
+  cursor: pointer;
+}
+#composer .file-chip[hidden] {
+  display: none;
+}
+#composer .file-chip:hover {
+  background: var(--vscode-toolbar-hoverBackground);
+  color: var(--vscode-foreground);
+}
+#composer .file-chip[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+  color: var(--vscode-foreground);
+}
+#composer .file-chip .ico {
+  width: 1.1em;
+  height: 1.1em;
+  color: inherit;
+}
+
+/* Attached chips, the cache timer and the ring read at the row's size. */
+#composer .composer-context .chips .chip,
+#composer .composer-context #usage,
+#composer .composer-context .cache-chip {
+  font-size: 1em;
+}
+#composer .composer-context .chips .chip {
+  height: 20px;
+  box-sizing: border-box;
+}
+#composer .composer-context #usage {
+  height: 24px;
+  border-radius: var(--radius-small);
+  cursor: default;
+}
+
+/* Send: round, in the accent colour, with its options beside it. */
+#composer .composer-run .send-split {
+  margin-left: auto;
+  border-radius: 999px;
+}
+#composer .composer-run #send {
+  width: 28px;
+  min-width: 28px;
+  height: 26px;
+  font-size: 13px;
+}
+#composer .composer-run #sendMore {
+  min-width: 18px;
+  height: 26px;
+  padding-right: 2px;
+  font-size: 13px;
+}
+#composer .composer-run #stop {
+  min-width: 26px;
+  height: 26px;
+  font-size: 13px;
+}
+
+/* Keyboard focus is always visible. */
+#composer .composer-context button:focus-visible,
+#composer .composer-context #usage:focus-visible,
+#composer .composer-run .labelled:focus-visible,
+#composer .composer-run .drop > button:focus-visible {
+  outline: 1px solid var(--vscode-focusBorder);
+  outline-offset: 1px;
+}
+
+/* theme.css hides the mode's word in a narrow sidebar; it stays. */
+@media (max-width: 440px) {
+  #composer #pickers .drop[data-view="mode"] > button > span {
+    display: inline;
+  }
+}
+
+/* Very narrow: the words stay, the icons and arrows go. */
+@media (max-width: 359px) {
+  #composer .composer-run .labelled > svg,
+  #composer .composer-run .drop > button > .ico,
+  #composer .file-chip .ico {
+    display: none;
+  }
+  #composer .composer-run .labelled,
+  #composer .composer-run .drop > button {
+    padding: 0 3px;
+  }
+}

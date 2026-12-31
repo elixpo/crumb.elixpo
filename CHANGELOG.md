@@ -54,6 +54,11 @@ releases is described in [SUPPORT.md](SUPPORT.md#compatibility).
 - Stopping a job or command from VS Code shows its final status (who
   stopped it, how it ended, its last line), and a stopped command in
   `/running` and `_crumb/running` says the same in its activity.
+- VS Code: the message box controls sit in two rows with every label in
+  full: attach, commands, the open file and attached context with the cache
+  timer and context use, then permission, mode, model, effort, agents,
+  memory, tools and a round send button. A chip names the open editor's file;
+  clicking it attaches that file to the next message.
 - The `sensitive-only` level is now shown as "Ask if risky" and selected with
   `/permissions sensitive`; `/permissions auto` selects auto mode.
 - With a model pack active, every agent turn uses the pack's `coder` model, or

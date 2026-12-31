@@ -227,7 +227,6 @@ button:focus-visible {
 .chips {
   align-items: center;
 }
-.context-add,
 .chips .chip {
   display: inline-flex;
   align-items: center;
@@ -238,13 +237,6 @@ button:focus-visible {
   background: transparent;
   color: var(--vscode-foreground);
   font-size: 0.9em;
-}
-.context-add {
-  color: var(--muted);
-}
-.context-add:hover {
-  background: var(--vscode-toolbar-hoverBackground);
-  color: var(--vscode-foreground);
 }
 #composer textarea {
   min-height: 5.2em;
@@ -314,7 +306,7 @@ button:focus-visible {
   height: 12px;
 }
 /* Nothing to send yet */
-#composer:has(textarea:placeholder-shown):not(:has(.chips .chip)) .send-split {
+#composer:has(textarea:placeholder-shown):not(:has(.chips .chip, .file-chip[aria-pressed="true"])) .send-split {
   background: var(--vscode-toolbar-hoverBackground);
   color: var(--muted);
 }
@@ -379,7 +371,6 @@ body {
   font-size: 0.82em;
 }
 /* `#composer button` above would otherwise keep these at full size. */
-#composer .context-add,
 #composer .chips .chip,
 #composer #usage,
 #composer .cache-chip {

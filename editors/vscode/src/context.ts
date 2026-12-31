@@ -76,6 +76,12 @@ export class ContextStore implements vscode.Disposable {
     this.changed.fire();
   }
 
+  /** The id of the attached whole file at `uri`, if it is attached. */
+  fileId(uri: vscode.Uri): string | undefined {
+    const key = uri.toString();
+    return this.items.find((item) => item.kind === "file" && item.uri.toString() === key)?.id;
+  }
+
   remove(id: string): void {
     const before = this.items.length;
     this.items = this.items.filter((item) => item.id !== id);
@@ -296,6 +302,12 @@ async function fileBlock(uri: vscode.Uri): Promise<ContentBlock> {
   }
 }
 
-function displayPath(uri: vscode.Uri): string {
+/** The file shown in `editor`, for the composer's open-file chip; undefined for output, git and other views. */
+export function editorFile(editor: vscode.TextEditor | undefined): vscode.Uri | undefined {
+  const uri = editor?.document.uri;
+  return uri && (uri.scheme === "file" || uri.scheme === "untitled") ? uri : undefined;
+}
+
+export function displayPath(uri: vscode.Uri): string {
   return uri.scheme === "file" ? vscode.workspace.asRelativePath(uri) : uri.toString(true);
 }
