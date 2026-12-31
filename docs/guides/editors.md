@@ -41,6 +41,43 @@ every editor below.
 Crumb runs its own tools inside its own permissions and sandbox. It does not
 use the editor's file system or terminal methods.
 
+## Lifetime and session locks
+
+`crumb acp` stops when its standard input ends, which happens when the editor
+closes the pipe or exits. A running turn is cancelled first and the session is
+saved. If the editor's process can die while the pipe stays open (for example
+because a child process inherited it), pass the editor's process id with
+`--parent-pid <pid>` or the `CRUMB_ACP_PARENT_PID` environment variable.
+`crumb acp` then checks that process every 2 seconds and stops the same way
+once it is gone.
+
+| Platform | How the editor's exit is noticed |
+| --- | --- |
+| Linux | End of input, or the process in `/proc/<pid>` ending. Its start time is compared, so a reused process id does not count. |
+| macOS and other Unix | End of input, or the process ending when it is `crumb acp`'s direct parent. |
+| Windows | End of input only. |
+
+While a session is open, `crumb acp` holds an exclusive lock on `acp.lock` in
+the session's folder (`.crumb/sessions/crumb/<session>/`). The file names the
+holder: `{"pid", "parentPid", "startedAt"}`. The operating system releases the
+lock when the process ends, however it ends, so a leftover file never blocks.
+
+A `session/load` or `session/resume` for a session another live `crumb acp`
+holds waits up to 10 seconds for it to stop. If it is still held, the request
+fails with code `-32011` and:
+
+```json
+{
+  "code": -32011,
+  "message": "session is open in another Crumb process (pid 4242)",
+  "data": {"_meta": {"com.elixpo.crumb/error": "session_busy", "pid": 4242}}
+}
+```
+
+`pid` is `null` when the holder could not be read (always on Windows). An
+editor can retry a little later, or open a new session. On file systems
+without file locks, sessions open unguarded, as before.
+
 ## Zed
 
 Zed documents custom ACP agents under `agent_servers` in `settings.json`

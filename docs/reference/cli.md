@@ -227,8 +227,12 @@ Runs Crumb as an [Agent Client Protocol](https://agentclientprotocol.com) agent
 on standard input and output, for editors to start.
 
 ```bash
-crumb acp [--approvals always-ask|sensitive-only|full-access]
+crumb acp [--approvals always-ask|sensitive-only|full-access] [--parent-pid <pid>]
 ```
+
+`--parent-pid` (or `CRUMB_ACP_PARENT_PID`) names the editor's process, so
+`crumb acp` stops when that process ends even if its input pipe stays open.
+See [Lifetime and session locks](../guides/editors.md#lifetime-and-session-locks).
 
 See [In your editor](../../README.md#in-your-editor-agent-client-protocol).
 
