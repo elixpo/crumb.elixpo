@@ -912,11 +912,20 @@ fn track_shell_call(
             calls.fetch_add(1, Ordering::SeqCst);
         }
         HarnessActivity::ToolFinished { name, .. } if is_shell_tool(name) => {
-            let previous = calls
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |open| {
-                    Some(open.saturating_sub(1))
-                })
-                .unwrap_or_default();
+            // A plain compare-exchange loop: `fetch_update` is deprecated on
+            // new toolchains and its replacement is missing on older ones.
+            let mut previous = calls.load(Ordering::SeqCst);
+            while previous > 0 {
+                match calls.compare_exchange(
+                    previous,
+                    previous - 1,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                ) {
+                    Ok(_) => break,
+                    Err(now) => previous = now,
+                }
+            }
             if previous <= 1
                 && let Some((_, jobs)) = jobs
                     .lock()
