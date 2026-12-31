@@ -293,7 +293,8 @@
   /** A pack keeps its first word ("Balanced"), a model its short name; the tooltip keeps the full name. */
   function modelLabel(choice) {
     const name = shortName(choice.name);
-    return choice.meta?.pack ? window.crumbComposer.packLabel(name) : name;
+    // A model id never ends in " Crumb" or " pack", so only pack names change.
+    return window.crumbComposer.packLabel(name);
   }
 
   /** "openai/gpt-6" reads as "gpt-6"; the tooltip keeps the full name. */

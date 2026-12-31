@@ -180,3 +180,81 @@
     padding: 0 3px;
   }
 }
+
+/* ---- Layout pass: one quiet settings line, tools as icons by Send ---- */
+
+/* No rule between the rows; spacing alone separates them. */
+#composer .actions + .actions {
+  padding-top: 2px;
+  border-top: 0;
+}
+#composer .composer-context,
+#composer .composer-run {
+  justify-content: flex-start;
+  align-items: center;
+  gap: 2px;
+  line-height: 1.4;
+  letter-spacing: 0.01em;
+}
+#composer .composer-run {
+  flex-wrap: nowrap;
+  min-width: 0;
+}
+
+/* Settings read as muted words; the chosen value is the only emphasis. */
+#composer .composer-run .drop > button {
+  height: 22px;
+  padding: 0 6px;
+  color: var(--vscode-descriptionForeground);
+  font-weight: 500;
+}
+#composer .composer-run .drop > button > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 11em;
+}
+
+/* Agents, Memory and Tools: icons with tooltips, grouped beside Send. */
+#composer .composer-run .labelled {
+  width: 24px;
+  min-width: 24px;
+  height: 22px;
+  padding: 0;
+  justify-content: center;
+}
+#composer .composer-run .labelled > span {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+#composer .composer-run #agentMap {
+  margin-left: auto;
+}
+#composer .composer-run .spacer {
+  display: none;
+}
+#composer .composer-run .send-split {
+  margin-left: 6px;
+}
+
+/* Row 1: lighter + and / so the file chip leads. */
+#composer .composer-context .icon {
+  min-width: 22px;
+  height: 22px;
+  color: var(--vscode-descriptionForeground);
+}
+#composer .file-chip {
+  height: 20px;
+  margin-left: 2px;
+  font-weight: 500;
+}
+
+/* A narrow sidebar lets the settings wrap under each other before anything is cut. */
+@media (max-width: 380px) {
+  #composer .composer-run {
+    flex-wrap: wrap;
+  }
+}
