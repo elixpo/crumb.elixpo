@@ -74,6 +74,10 @@ releases is described in [SUPPORT.md](SUPPORT.md#compatibility).
   watch`, `watch`, `tail -f`) move to the background after 5 seconds instead
   of 120, unless `background.auto_after_seconds` is 0; the agent is told to
   start them with `start_background` in the first place.
+- Replies are shorter by default: the answer comes first, with no preamble,
+  restated request or closing offer of more help; greetings and small talk
+  get one short line and no emoji unless you use them. An output style you
+  picked still decides length and tone.
 
 ## 2.9.2 - 2026-12-28
 
