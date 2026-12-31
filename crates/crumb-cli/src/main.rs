@@ -447,12 +447,15 @@ fn parse_approval_flag(value: &str) -> Option<ApprovalMode> {
     }
 }
 
-const ACP_USAGE: &str = "usage: crumb acp [--approvals always-ask|sensitive-only|auto|full-access]";
+const ACP_USAGE: &str =
+    "usage: crumb acp [--approvals always-ask|sensitive-only|full-access] [--parent-pid <pid>]";
 
-/// `crumb acp [--approvals <mode>]`.
-#[derive(Debug, PartialEq, Eq)]
+/// `crumb acp [--approvals <mode>] [--parent-pid <pid>]`.
+#[derive(Debug, Default, PartialEq, Eq)]
 struct AcpCommand {
     approvals: Option<ApprovalMode>,
+    /// The editor's process; `crumb acp` stops when it ends.
+    parent_pid: Option<u32>,
 }
 
 /// Parses `crumb acp`; `None` when the command is something else.
@@ -463,19 +466,23 @@ fn parse_acp_command(arguments: &[std::ffi::OsString]) -> Result<Option<AcpComma
     if command != "acp" {
         return Ok(None);
     }
-    match rest {
-        [] => Ok(Some(AcpCommand { approvals: None })),
-        [flag, value] if flag == "--approvals" => value
-            .to_str()
-            .and_then(parse_approval_flag)
-            .map(|mode| {
-                Some(AcpCommand {
-                    approvals: Some(mode),
-                })
-            })
-            .with_context(|| format!("unknown approval mode; {ACP_USAGE}")),
-        _ => bail!("{ACP_USAGE}"),
+    let mut parsed = AcpCommand::default();
+    let mut flags = rest.iter();
+    while let Some(flag) = flags.next() {
+        let value = flags.next().and_then(|value| value.to_str());
+        if flag == "--approvals" && parsed.approvals.is_none() {
+            let mode = value.and_then(parse_approval_flag);
+            parsed.approvals =
+                Some(mode.with_context(|| format!("unknown approval mode; {ACP_USAGE}"))?);
+        } else if flag == "--parent-pid" && parsed.parent_pid.is_none() {
+            let pid = value.and_then(acp::parse_parent_pid);
+            parsed.parent_pid =
+                Some(pid.with_context(|| format!("invalid process id; {ACP_USAGE}"))?);
+        } else {
+            bail!("{ACP_USAGE}");
+        }
     }
+    Ok(Some(parsed))
 }
 
 /// The usage line for each command word that takes a fixed set of actions.
@@ -552,7 +559,7 @@ fn run_server_command(arguments: &[OsString]) -> Result<bool> {
         // Routed Discord mentions (`discord.receive`); returns at once.
         discord_relay::shell::start_user_role("acp", false);
         workspace_trust::enforce(hosted::WorkspaceTrust::None);
-        acp::serve(command.approvals)?;
+        acp::serve(command.approvals, command.parent_pid)?;
         return Ok(true);
     }
     if matches!(arguments, [group, action] if group == "mcp" && action == "serve") {
@@ -19324,20 +19331,29 @@ mod tests {
     }
 
     #[test]
-    fn acp_arguments_take_only_an_approval_override() {
+    fn acp_arguments_take_an_approval_override_and_a_parent_pid() {
         fn parse(arguments: &[&str]) -> anyhow::Result<Option<AcpCommand>> {
             parse_acp_command(&arguments.iter().map(OsString::from).collect::<Vec<_>>())
         }
-        assert_eq!(
-            parse(&["acp"]).unwrap(),
-            Some(AcpCommand { approvals: None })
-        );
+        assert_eq!(parse(&["acp"]).unwrap(), Some(AcpCommand::default()));
         assert_eq!(
             parse(&["acp", "--approvals", "sensitive-only"]).unwrap(),
             Some(AcpCommand {
-                approvals: Some(ApprovalMode::SensitiveOnly)
+                approvals: Some(ApprovalMode::SensitiveOnly),
+                parent_pid: None,
             })
         );
+        assert_eq!(
+            parse(&["acp", "--parent-pid", "4242", "--approvals", "full-access"]).unwrap(),
+            Some(AcpCommand {
+                approvals: Some(ApprovalMode::FullAccess),
+                parent_pid: Some(4242),
+            })
+        );
+        assert!(parse(&["acp", "--parent-pid", "0"]).is_err());
+        assert!(parse(&["acp", "--parent-pid", "me"]).is_err());
+        assert!(parse(&["acp", "--parent-pid"]).is_err());
+        assert!(parse(&["acp", "--parent-pid", "1", "--parent-pid", "2"]).is_err());
         assert!(parse(&["acp", "--approvals", "yolo"]).is_err());
         assert!(parse(&["acp", "--approvals"]).is_err());
         assert!(parse(&["acp", "extra"]).is_err());
