@@ -46,6 +46,7 @@
   }
 
   root.crumbMentionText = fill;
+  root.crumbMentionParts = mentionParts;
 
   const input = document.getElementById("input");
   if (!input) {

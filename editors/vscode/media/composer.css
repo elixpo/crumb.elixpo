@@ -1128,3 +1128,22 @@
   top: 6px;
   right: 6px;
 }
+
+/* An answer being reworked stays in place, faded, until the new one starts. */
+#log .message.assistant.revising {
+  opacity: 0.45;
+  transition: opacity 0.2s;
+}
+
+/* While Crumb works with an empty box there is nothing to send: Esc Stop
+   takes Send's place, so the row never runs past the edge. With text typed,
+   Send (steer) comes back and Stop keeps only its Esc key. */
+#composer.working:has(#input:placeholder-shown) .composer-run .send-split {
+  display: none;
+}
+#composer.working:not(:has(#input:placeholder-shown)) #stop .stop-word {
+  display: none;
+}
+#composer .composer-run {
+  overflow: hidden;
+}

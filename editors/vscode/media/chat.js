@@ -576,9 +576,18 @@
     if (id !== undefined && !steered) {
       branchButton(node);
     }
-    if (attachments && attachments.length) {
+    // A file named inline with @ reads in the sentence; only other
+    // attachments get a chip under the message.
+    const named = new Set(
+      window
+        .crumbMentionParts(text || "")
+        .filter((part) => part.mention)
+        .map((part) => part.text.slice(1).split("/").pop()),
+    );
+    const shownItems = (attachments || []).filter((item) => item.preview || !named.has(item.label));
+    if (shownItems.length) {
       const list = element("div", "attached");
-      for (const item of attachments) {
+      for (const item of shownItems) {
         list.appendChild(item.preview ? window.crumbImageChip(item.label, item.preview) : element("span", "chip", item.label));
       }
       node.appendChild(list);
@@ -630,6 +639,18 @@
     );
   }
 
+  /** An answer Crumb is reworking, shown faded until the new one starts. */
+  let staleDraft = null;
+
+  /** A turn that ends without a new answer keeps the reworked one as it was. */
+  function settleDraft() {
+    if (staleDraft) {
+      staleDraft.classList.remove("revising");
+      staleDraft.removeAttribute("title");
+      staleDraft = null;
+    }
+  }
+
   function addChunk(kind, text, id) {
     if (kind === "user") {
       addUserChunk(text, id);
@@ -648,6 +669,10 @@
         setCurrent({ kind, body, label, started: Date.now(), text: "" });
       } else {
         const body = element("div", "message assistant markdown");
+        if (staleDraft) {
+          staleDraft.remove();
+          staleDraft = null;
+        }
         append(body);
         setCurrent({ kind, body, text: "" });
       }
@@ -1118,6 +1143,7 @@
   };
 
   function endTurn(reason, at) {
+    settleDraft();
     setCurrent(null);
     const note = STOP_NOTE[reason];
     if (note) {
@@ -1177,6 +1203,7 @@
   }
 
   function reset() {
+    staleDraft = null;
     suggest("");
     current = null;
     tools.clear();
@@ -1372,8 +1399,13 @@
         addChunk(message.kind, message.text, message.id);
         break;
       case "revised":
+        // Crumb is reworking this answer: it stays, faded, until the new one
+        // starts, so the reply never blinks out.
         if (current?.kind === "message") {
-          current.body.remove();
+          staleDraft?.remove();
+          staleDraft = current.body;
+          staleDraft.classList.add("revising");
+          staleDraft.title = "Crumb is checking and reworking this answer";
           dirty.delete(current);
           current = null;
         }
