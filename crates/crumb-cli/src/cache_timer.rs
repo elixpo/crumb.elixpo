@@ -28,6 +28,11 @@ use serde_json::{Value, json};
 /// prefixes for five minutes, refreshed on every hit.
 const DEFAULT_LIFETIME: Duration = Duration::from_mins(5);
 const ONE_HOUR: Duration = Duration::from_hours(1);
+/// The shortest lifetime OpenAI documents for automatic prompt caching from
+/// GPT-5.6 on (the default `30m` `prompt_cache_options.ttl`). Earlier
+/// models keep prefixes about 5 to 10 minutes idle, so they get
+/// [`DEFAULT_LIFETIME`].
+const OPENAI_MIN_LIFETIME: Duration = Duration::from_mins(30);
 
 /// How often the idle footer is redrawn while a countdown shows.
 const TICK: Duration = Duration::from_secs(15);
@@ -50,12 +55,14 @@ pub(crate) enum TtlSource {
     OneHour,
     /// The provider's `cache_ttl_seconds`.
     Configured,
+    /// Crumb's estimate from OpenAI's documented automatic-cache retention.
+    OpenAiAutomatic,
 }
 
 impl TtlSource {
     /// Whether the lifetime is Crumb's guess rather than asked for or set.
     pub(crate) const fn estimated(self) -> bool {
-        matches!(self, Self::ProviderDefault)
+        matches!(self, Self::ProviderDefault | Self::OpenAiAutomatic)
     }
 
     const fn describe(self) -> &'static str {
@@ -65,6 +72,9 @@ impl TtlSource {
             }
             Self::OneHour => "the one hour `/cache long` asks for",
             Self::Configured => "the provider's `cache_ttl_seconds`",
+            Self::OpenAiAutomatic => {
+                "estimated: the least OpenAI documents for automatic caching (30 minutes from GPT-5.6, 5 before); set it with `/provider set <id> cache-ttl-seconds <n>`"
+            }
         }
     }
 }
@@ -143,23 +153,71 @@ impl CacheWindow {
 /// How long a native turn on `route` keeps the prompt cache warm, and where
 /// that comes from. `None` when nothing is cached: caching is off, the model
 /// is not cached, or the provider's lifetime is unknown and not configured.
-/// A `cache_ttl_seconds` of `0` turns the countdown off.
-pub(crate) fn route_ttl(config: &AgentConfig, route: &ModelRoute) -> Option<(Duration, TtlSource)> {
+/// `cached_tokens` are what the turn read from the cache; above zero they
+/// show the model caches even when nothing else says so. A
+/// `cache_ttl_seconds` of `0` turns the countdown off.
+pub(crate) fn route_ttl(
+    config: &AgentConfig,
+    route: &ModelRoute,
+    cached_tokens: u64,
+) -> Option<(Duration, TtlSource)> {
     let lifetime = crate::cache_command::route_lifetime(config, route);
+    let marked = match lifetime {
+        Some(PromptCacheLifetime::Off) => return None,
+        Some(PromptCacheLifetime::Default) => Some((DEFAULT_LIFETIME, TtlSource::ProviderDefault)),
+        Some(PromptCacheLifetime::OneHour) => Some((ONE_HOUR, TtlSource::OneHour)),
+        Some(PromptCacheLifetime::Unsupported) | None => None,
+    };
+    let estimate = marked.or_else(|| automatic_ttl(config, route, cached_tokens));
     let configured = config
         .providers
         .get(&route.provider)
         .and_then(|provider| provider.cache_ttl_seconds);
-    match (lifetime, configured) {
-        (Some(PromptCacheLifetime::Off | PromptCacheLifetime::Unsupported), _)
-        | (_, Some(0))
-        | (None, None) => None,
-        (_, Some(seconds)) => Some((Duration::from_secs(seconds), TtlSource::Configured)),
-        (Some(PromptCacheLifetime::Default), None) => {
-            Some((DEFAULT_LIFETIME, TtlSource::ProviderDefault))
+    match configured {
+        Some(0) => None,
+        Some(seconds) if estimate.is_some() || lifetime.is_none() => {
+            Some((Duration::from_secs(seconds), TtlSource::Configured))
         }
-        (Some(PromptCacheLifetime::OneHour), None) => Some((ONE_HOUR, TtlSource::OneHour)),
+        _ => estimate,
     }
+}
+
+/// The lifetime of a cache the provider keeps without markers, as OpenAI
+/// models do, when the catalog prices cached input for the model or the
+/// turn read from the cache.
+fn automatic_ttl(
+    config: &AgentConfig,
+    route: &ModelRoute,
+    cached_tokens: u64,
+) -> Option<(Duration, TtlSource)> {
+    if cached_tokens == 0
+        && !crate::model_catalog::has_cache_price(config, &route.provider, &route.model)
+    {
+        return None;
+    }
+    Some(match openai_version(&route.model) {
+        Some(version) if version >= (5, 6) => (OPENAI_MIN_LIFETIME, TtlSource::OpenAiAutomatic),
+        Some(_) => (DEFAULT_LIFETIME, TtlSource::OpenAiAutomatic),
+        None => (DEFAULT_LIFETIME, TtlSource::ProviderDefault),
+    })
+}
+
+/// The major and minor version of an OpenAI `gpt-` model, such as `(6, 2)`
+/// for `openai/gpt-6.2-sol` and `(6, 0)` for `openai/gpt-6-luna`.
+fn openai_version(model: &str) -> Option<(u32, u32)> {
+    let name = model.rsplit('/').next()?.to_ascii_lowercase();
+    let version = name
+        .strip_prefix("gpt-")?
+        .chars()
+        .take_while(|character| character.is_ascii_digit() || *character == '.')
+        .collect::<String>();
+    let mut parts = version.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = match parts.next() {
+        Some(minor) => minor.parse().ok()?,
+        None => 0,
+    };
+    Some((major, minor))
 }
 
 /// Records the prompt cache written by the latest turn, or `None` to hide
@@ -314,45 +372,104 @@ mod tests {
     fn route_ttl_follows_retention_and_configuration() {
         let (mut config, route) = pollinations("claude");
         assert_eq!(
-            route_ttl(&config, &route),
+            route_ttl(&config, &route, 0),
             Some((Duration::from_mins(5), TtlSource::ProviderDefault))
         );
         let provider = config.providers.get_mut("pollinations").unwrap();
         provider.cache_retention = Some(CacheRetention::Long);
         assert_eq!(
-            route_ttl(&config, &route),
+            route_ttl(&config, &route, 0),
             Some((Duration::from_hours(1), TtlSource::OneHour))
         );
         let provider = config.providers.get_mut("pollinations").unwrap();
         provider.cache_ttl_seconds = Some(600);
         assert_eq!(
-            route_ttl(&config, &route),
+            route_ttl(&config, &route, 0),
             Some((Duration::from_secs(600), TtlSource::Configured))
         );
         let provider = config.providers.get_mut("pollinations").unwrap();
         provider.cache_ttl_seconds = Some(0);
-        assert_eq!(route_ttl(&config, &route), None);
+        assert_eq!(route_ttl(&config, &route, 0), None);
         let provider = config.providers.get_mut("pollinations").unwrap();
         provider.cache_ttl_seconds = Some(600);
         provider.cache_retention = Some(CacheRetention::None);
-        assert_eq!(route_ttl(&config, &route), None);
+        assert_eq!(route_ttl(&config, &route, 0), None);
     }
 
     #[test]
     fn route_ttl_needs_a_cached_model_or_a_configured_lifetime() {
         let (config, route) = pollinations("openai");
-        assert_eq!(route_ttl(&config, &route), None);
+        assert_eq!(route_ttl(&config, &route, 0), None);
 
         let (mut config, route) = pollinations("gpt-5");
         let provider = config.providers.get_mut("pollinations").unwrap();
         provider.protocol = ProviderProtocol::OpenAiResponses;
-        assert_eq!(route_ttl(&config, &route), None);
+        assert_eq!(route_ttl(&config, &route, 0), None);
         let provider = config.providers.get_mut("pollinations").unwrap();
         provider.cache_ttl_seconds = Some(300);
         assert_eq!(
-            route_ttl(&config, &route),
+            route_ttl(&config, &route, 0),
             Some((Duration::from_secs(300), TtlSource::Configured))
         );
+    }
+
+    #[test]
+    fn openai_models_cache_when_priced_or_seen_reading_the_cache() {
+        let mut config = crate::builtin_agent_config();
+        let route = |model: &str| ModelRoute {
+            provider: "pollinations".to_owned(),
+            model: model.to_owned(),
+            reasoning_effort: None,
+        };
+        let automatic = |minutes| Some((Duration::from_mins(minutes), TtlSource::OpenAiAutomatic));
+        for model in [
+            "openai/gpt-6-luna",
+            "openai/gpt-6.2-sol",
+            "openai/gpt-6.1-terra",
+        ] {
+            assert_eq!(
+                route_ttl(&config, &route(model), 0),
+                automatic(30),
+                "{model}"
+            );
+        }
+        assert_eq!(
+            route_ttl(&config, &route("openai/gpt-5.4-nano"), 0),
+            automatic(5)
+        );
+        // OpenAI caches on its own, so `/cache off` does not stop it.
+        let provider = config.providers.get_mut("pollinations").unwrap();
+        provider.cache_retention = Some(CacheRetention::None);
+        assert_eq!(
+            route_ttl(&config, &route("openai/gpt-6-luna"), 0),
+            automatic(30)
+        );
+        // Unpriced models count once a turn reads from the cache.
+        assert_eq!(route_ttl(&config, &route("mistral"), 0), None);
+        assert_eq!(
+            route_ttl(&config, &route("mistral"), 640),
+            Some((Duration::from_mins(5), TtlSource::ProviderDefault))
+        );
+        assert_eq!(
+            route_ttl(&config, &route("openai/gpt-5"), 640),
+            automatic(5)
+        );
+        // A configured lifetime still wins.
+        let provider = config.providers.get_mut("pollinations").unwrap();
+        provider.cache_ttl_seconds = Some(120);
+        assert_eq!(
+            route_ttl(&config, &route("openai/gpt-6-luna"), 0),
+            Some((Duration::from_secs(120), TtlSource::Configured))
+        );
+    }
+
+    #[test]
+    fn openai_versions_parse_from_the_model_id() {
+        assert_eq!(openai_version("openai/gpt-6.2-sol"), Some((6, 2)));
+        assert_eq!(openai_version("openai/gpt-6-luna"), Some((6, 0)));
+        assert_eq!(openai_version("gpt-5.4-nano"), Some((5, 4)));
+        assert_eq!(openai_version("claude"), None);
+        assert_eq!(openai_version("openai/o3"), None);
     }
 
     #[test]

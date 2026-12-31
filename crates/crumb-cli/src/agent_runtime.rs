@@ -2356,7 +2356,12 @@ impl AgentRuntime {
         let Some(result) = result.filter(|result| native && result.input_tokens > 0) else {
             return;
         };
-        self.cache_window = crate::cache_timer::route_ttl(config, route).map(|(ttl, source)| {
+        self.cache_window = crate::cache_timer::route_ttl(
+            config,
+            route,
+            result.cached_input_tokens,
+        )
+        .map(|(ttl, source)| {
             crate::cache_timer::CacheWindow::starting_now(ttl, source, result.cached_input_tokens)
         });
     }

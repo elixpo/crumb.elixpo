@@ -63,9 +63,13 @@ at turn end (and when a session opens) carries:
   reads the cached prefix cheaply; after it the whole prompt is read again.
 - `ttlSeconds` comes from the provider's `cache_ttl_seconds` in
   `.crumb/agent.json` when set (`0` turns the countdown off), from the one
-  hour `/cache long` asks for, or otherwise from Crumb's estimate of the
-  provider's usual five minutes.
-- `estimated` is `true` for that five-minute estimate. Providers do not report
+  hour `/cache long` asks for, or otherwise from Crumb's estimate: five
+  minutes for Claude and Nova; for OpenAI models, which cache on their own,
+  the least OpenAI documents (30 minutes from GPT-5.6, such as
+  `openai/gpt-6-luna`, and five minutes for earlier models). A model counts as
+  cached when it takes cache markers, when the model catalog prices cached
+  input for it, or when its last turn read from the cache.
+- `estimated` is `true` for those estimates. Providers do not report
   their cache lifetime, so `false` means it was asked for or configured, not
   confirmed.
 - `cachedTokens` is the input the last turn read from the cache; above `0`
