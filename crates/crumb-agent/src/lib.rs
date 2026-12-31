@@ -29,7 +29,7 @@ pub use config::{
     MistakePolicy, Modality, ModelPack, ModelRoute, OptimizerConfig, ProviderCompatibility,
     ProviderConfig, ProviderHeader, ProviderModel, ProviderProtocol, ProviderRetryPolicy,
     ProviderTransport, SessionSettings, SkillConfig, StatusLineSettings, StructuredEncoding,
-    ToolPermissions,
+    SuggestionSettings, ToolPermissions,
 };
 pub use harness::{HarnessTurnRequest, ModelCapabilities};
 pub use jobs::{

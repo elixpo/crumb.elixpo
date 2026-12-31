@@ -36,7 +36,7 @@ on.
 
 | Variable | What it does | Accepted values | Default | Read in |
 | --- | --- | --- | --- | --- |
-| `CRUMB_SUGGESTIONS` | Controls next-reply ghost-text suggestions in the empty composer. | `0`, `off`, `false` or `no` (case-insensitive, surrounding whitespace ignored) disables suggestions. `model` (case-insensitive, surrounding whitespace ignored) keeps local rules on and adds an opt-in model fallback when rules find nothing. Any other non-empty value, blank, or unset runs local rules only. | On (local rules only; model fallback off). | `crates/crumb-cli/src/next_reply.rs` (`enabled`), `crates/crumb-cli/src/next_reply_model.rs` (`enabled`) |
+| `CRUMB_SUGGESTIONS` | Controls next-prompt suggestions: ghost text in the terminal's empty composer and `_meta["com.elixpo.crumb/nextPrompt"]` for `crumb acp` editors. | `0`, `off`, `false` or `no` (case-insensitive, surrounding whitespace ignored) disables suggestions. Any other value, blank, or unset leaves them on: local rules first, then one small router-model call (at most 40 output tokens, 4 s) when no rule fits, unless the agent config sets `suggestions.next_prompt = false`. | On. | `crates/crumb-cli/src/next_prompt.rs` (`enabled`), `crates/crumb-cli/src/next_reply.rs` (`enabled`) |
 
 ### Account
 

@@ -502,6 +502,9 @@ pub struct AgentConfig {
     pub sessions: SessionSettings,
     pub status_line: StatusLineSettings,
     pub checks: CheckSettings,
+    /// Suggestions offered after a turn, such as the likely next prompt.
+    #[serde(skip_serializing_if = "SuggestionSettings::is_default")]
+    pub suggestions: SuggestionSettings,
     pub hooks: HookSettings,
     /// Directories outside the workspace the agent may use like the
     /// workspace, for every session in this project (`/add-dir` adds more
@@ -596,6 +599,28 @@ impl Default for CheckSettings {
             command: None,
             timeout_secs: 120,
         }
+    }
+}
+
+/// Suggestions Crumb offers after a turn.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SuggestionSettings {
+    /// After each agent turn, suggest the user's likely next prompt: from
+    /// local rules when they fit, otherwise with one small call to the
+    /// router model. `CRUMB_SUGGESTIONS=off` also turns it off.
+    pub next_prompt: bool,
+}
+
+impl Default for SuggestionSettings {
+    fn default() -> Self {
+        Self { next_prompt: true }
+    }
+}
+
+impl SuggestionSettings {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
     }
 }
 
@@ -1296,6 +1321,19 @@ mod tests {
             Some("~/.crumb/status.sh")
         );
         assert!(serde_json::from_str::<AgentConfig>(r#"{"status_line":{"cmd":"x"}}"#).is_err());
+    }
+
+    #[test]
+    fn next_prompt_suggestions_default_on_and_can_be_turned_off() {
+        let default = AgentConfig::default();
+        assert!(default.suggestions.next_prompt);
+        let encoded = serde_json::to_value(&default).expect("config encodes");
+        assert!(encoded.get("suggestions").is_none());
+        let config =
+            serde_json::from_str::<AgentConfig>(r#"{"suggestions":{"next_prompt":false}}"#)
+                .expect("suggestions parse");
+        assert!(!config.suggestions.next_prompt);
+        assert!(serde_json::from_str::<AgentConfig>(r#"{"suggestions":{"next":1}}"#).is_err());
     }
 
     #[test]
