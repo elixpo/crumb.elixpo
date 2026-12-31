@@ -30,6 +30,7 @@ import { PickerView, SessionPickers } from "./pickers";
 import { CommandLists, PlanEntry, SlashCommand, planEntries, slashCommands } from "./plan";
 import { announceTurnEnd, openSession, pickSession } from "./sessions";
 import { canEditHistory, HistoryFolder, loadHistory, workspacePaths } from "./history";
+import { AgentReport, AgentTurns, StartedAgent, delegationEvent, runningStatus, withDelegated } from "./delegation";
 import { loadTranscript, Saved, saveFeedback, saveTranscript, stillCurrent, suggestNext } from "./transcripts";
 
 /** Messages the extension posts to the webview. */
@@ -81,6 +82,9 @@ type ToWebview =
   | { type: "turnMeta"; id: number; model?: string; cost?: number; unit: string }
   | { type: "notice"; level: "info" | "error"; text: string }
   | { type: "busy"; busy: boolean }
+  | { type: "agentStarted"; agent: StartedAgent }
+  | { type: "agentReport"; report: AgentReport }
+  | { type: "agentTurn"; reason: string }
   | { type: "pickers"; pickers: PickerView[]; hidden: string[] }
   | { type: "reset" }
   | ApprovalToWebview
@@ -301,6 +305,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   /** Closes an open question when its turn ends. */
   private asking?: vscode.CancellationTokenSource;
   private busy = false;
+  /** A turn Crumb started itself after a sub-agent reported. */
+  private readonly agentTurns = new AgentTurns();
+  /** Sub-agents Crumb told about, for the agent map. */
+  private readonly delegated = new Map<string, RunningCard>();
+  /** The last `_crumb/running` snapshot, before the delegated agents join it. */
+  private runningItems: RunningCard[] = [];
   /** Sessions beside the chat's own, by id. */
   private readonly side = new Map<string, SideHandlers>();
   /** Whether a side session holds the agent; `crumb acp` runs one turn at a time. */
@@ -1219,7 +1229,104 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       brief: item.brief,
       model: item.model,
     }));
-    this.post({ type: "running", items });
+    this.runningItems = items;
+    this.post({ type: "running", items: withDelegated(items, this.delegated.values()) });
+  }
+
+  /** `_crumb/agent_started`, `_crumb/agent_report` and the turns Crumb starts itself. */
+  private delegation(method: string, params: unknown): void {
+    const event = delegationEvent(method, params, this.sessionId);
+    if (!event) {
+      return;
+    }
+    switch (event.kind) {
+      case "agent":
+        this.post({ type: "agentStarted", agent: event.agent });
+        this.mapAgent(event.agent.id, event.agent.title, event.agent.status ?? "queued", event.agent);
+        break;
+      case "report":
+        this.post({ type: "agentReport", report: event.report });
+        this.mapAgent(event.report.id, event.report.title, event.report.status, {
+          ...event.report,
+          activity: event.report.firstLine ?? "",
+        });
+        this.keepTranscript();
+        break;
+      case "turnStarted":
+        if (!this.agentTurns.start(this.busy || this.sideBusy)) {
+          this.log.appendLine("Ignored a turn Crumb started while another one runs.");
+          break;
+        }
+        this.nextPrompt = undefined;
+        this.post({ type: "agentTurn", reason: event.reason });
+        this.setBusy(true);
+        break;
+      case "turnFinished":
+        if (!this.agentTurns.finish()) {
+          break;
+        }
+        this.endAgentTurn(event.stopReason, event.error);
+        break;
+    }
+  }
+
+  /** Closes a turn Crumb started itself, then sends what the user queued meanwhile. */
+  private endAgentTurn(stopReason: string | undefined, error: string | undefined): void {
+    const stopped = stopReason === "cancelled";
+    if (error) {
+      this.post({ type: "notice", level: "error", text: withHint(error) });
+    } else {
+      this.post({ type: "turnEnd", stopReason: stopReason ?? "end_turn", at: Date.now() });
+    }
+    announceTurnEnd(this.view?.visible === true, error ?? stopReason ?? "end_turn", !!error);
+    this.asking?.cancel();
+    this.approvals.cancelAll(CHAT_GROUP);
+    this.setBusy(false);
+    this.keepTranscript();
+    this.sessionChanged.fire();
+    if (this.sendNext || !stopped) {
+      this.sendNext = false;
+      this.sendQueued();
+    }
+  }
+
+  /** Puts a sub-agent on the agent map, beside what `_crumb/running` lists. */
+  private mapAgent(
+    id: string,
+    title: string,
+    status: string,
+    details: { activity?: string; tokens?: number; model?: string; elapsedMs?: number; brief?: string },
+  ): void {
+    const mapped = runningStatus(status);
+    const known = this.delegated.get(id);
+    const card: RunningCard = {
+      id,
+      name: title,
+      kind: "agent",
+      status: mapped,
+      activity: details.activity ?? known?.activity ?? "",
+      meta: describeItem({
+        id,
+        kind: "agent",
+        name: title,
+        status: mapped,
+        activity: "",
+        elapsedMs: details.elapsedMs ?? 0,
+        tokens: details.tokens,
+      }),
+      active: mapped === "running",
+      elapsedMs: details.elapsedMs ?? known?.elapsedMs ?? 0,
+      tokens: details.tokens ?? known?.tokens,
+      title,
+      brief: details.brief ?? known?.brief,
+      model: details.model ?? known?.model,
+    };
+    this.delegated.set(id, card);
+    this.post({ type: "running", items: withDelegated(this.runningItems, this.delegated.values()) });
+    // Crumb lists its sub-agents in the running view too; take its fresher view.
+    if (this.connection && runningMethods(this.agentMeta)) {
+      void this.showRunning(this.connection);
+    }
   }
 
   private async stopItem(id: string): Promise<void> {
@@ -1840,10 +1947,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   private record(message: ToWebview): void {
     if (message.type === "reset") {
       this.transcript = [];
+      this.delegated.clear();
+      this.runningItems = [];
       this.usage = undefined;
       this.sentTexts.clear();
       this.sentItems.clear();
-    } else if (["user", "chunk", "tool", "turnEnd", "turnMeta", "vote", "notice", "plan"].includes(message.type)) {
+    } else if (
+      ["user", "chunk", "tool", "turnEnd", "turnMeta", "vote", "notice", "plan", "agentStarted", "agentReport", "agentTurn"].includes(
+        message.type,
+      )
+    ) {
       this.transcript.push(message);
       if (this.transcript.length > MAX_QUEUED) {
         this.transcript.shift();
@@ -2010,10 +2123,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       ask: (params) => this.ask(params),
       log: (line) => this.log.appendLine(line),
       exited: (reason) => this.exited(connection, reason),
+      agentTurns: true,
       extensionNotification: (method, params) => {
         if (method === CHANGED) {
           this.postRunning(params);
         }
+        this.delegation(method, params);
         this.agentNotified.fire({ method, params });
       },
     });
@@ -2053,6 +2168,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     this.sessionChanged.fire();
     this.agentChanged.fire(undefined);
     this.sessionCwd = undefined;
+    this.delegated.clear();
+    this.runningItems = [];
+    if (this.agentTurns.finish()) {
+      this.endAgentTurn(undefined, reason);
+      return;
+    }
     // A failed start is reported by the prompt that tried it.
     if (this.busy) {
       return;

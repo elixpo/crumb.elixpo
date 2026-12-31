@@ -68,6 +68,17 @@ as VSCodium, Cursor and Windsurf.
   delegating step as a chip, `Report from "<helper>": <first line> ›`.
   Click it for the whole report, again to fold it. The raw team report
   stays under **Output**.
+- **Background sub-agents.** With a Crumb that delegates work
+  (`agentCapabilities._meta["com.elixpo.crumb/delegation"]`), each
+  sub-agent it starts (`_crumb/agent_started`) shows as a helper row in the
+  running turn, or on its own while Crumb is idle, and joins the agent map.
+  Its report (`_crumb/agent_report`) turns the row done or failed and shows
+  as a `Report from "<title>"` pill with the whole report and links to the
+  files it changed. The extension opts in to turns Crumb starts itself
+  after reports (`clientCapabilities._meta["com.elixpo.crumb/delegation"]`):
+  such a turn opens under **Continued after reports**, streams like any
+  other, and Stop cancels it. Messages sent meanwhile steer it or wait in
+  the queue as usual.
 - **Next prompt.** After a turn, the empty message box may suggest what to
   send next. Tab takes it, typing replaces it and Esc clears it. Crumb can
   send the suggestion as `_meta["com.elixpo.crumb/nextPrompt"]` (a short

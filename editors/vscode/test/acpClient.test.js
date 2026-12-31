@@ -14,7 +14,13 @@ require("readline").createInterface({ input: process.stdin }).on("line", (line) 
   const message = JSON.parse(line);
   if (message.method === "initialize") {
     process.stdout.write("not json\\n");
-    send({ id: message.id, result: { protocolVersion: Number(process.env.TEST_ACP_VERSION || 1) } });
+    send({
+      id: message.id,
+      result: {
+        protocolVersion: Number(process.env.TEST_ACP_VERSION || 1),
+        agentCapabilities: { _meta: { echo: message.params.clientCapabilities._meta } },
+      },
+    });
   } else if (message.method === "session/new") {
     send({ method: "session/update", params: { sessionId: "s1", update: { sessionUpdate: "plan" } } });
     send({ method: "_crumb/ping", params: { n: 1 } });
@@ -32,7 +38,7 @@ require("readline").createInterface({ input: process.stdin }).on("line", (line) 
 });
 `;
 
-function agent(t, answer) {
+function agent(t, answer, extra = {}) {
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "crumb-acp-"));
   fs.writeFileSync(path.join(cwd, "acp"), AGENT);
   const seen = { updates: [], notes: [], log: [], exited: [] };
@@ -42,6 +48,7 @@ function agent(t, answer) {
     log: (line) => seen.log.push(line),
     exited: (reason) => seen.exited.push(reason),
     extensionNotification: (method, params) => seen.notes.push([method, params]),
+    ...extra,
   });
   t.after(() => {
     connection.dispose();
@@ -106,4 +113,13 @@ test("a suggested next prompt is one short line from _meta", () => {
   assert.equal(nextPromptOf({ [NEXT_PROMPT]: 3 }), undefined);
   assert.equal(nextPromptOf(undefined), undefined);
   assert.equal(nextPromptOf({ [NEXT_PROMPT]: "x".repeat(500) }).length, 200);
+});
+
+test("opts in to agent-started turns only when the client shows them", async (t) => {
+  const plain = agent(t, () => undefined);
+  const sent = await plain.connection.initialize("0.0.0");
+  assert.deepEqual(sent.agentCapabilities._meta.echo, {});
+  const opted = agent(t, () => undefined, { agentTurns: true, ask: async () => ({}) });
+  const echoed = (await opted.connection.initialize("0.0.0")).agentCapabilities._meta.echo;
+  assert.deepEqual(echoed, { "com.elixpo.crumb/ask": true, "com.elixpo.crumb/delegation": true });
 });

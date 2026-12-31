@@ -160,6 +160,11 @@ export interface AgentHandlers {
   exited(reason: string): void;
   /** Crumb's own `_`-prefixed notifications, such as `_crumb/discord/drafts_changed`. */
   extensionNotification?(method: string, params: unknown): void;
+  /**
+   * Opts in to turns Crumb starts itself (`_crumb/turn_started` …
+   * `_crumb/turn_finished`); set only when `extensionNotification` shows them.
+   */
+  agentTurns?: boolean;
 }
 
 export class AgentError extends Error {
@@ -240,7 +245,11 @@ export class AgentConnection {
       clientCapabilities: {
         fs: { readTextFile: false, writeTextFile: false },
         terminal: false,
-        ...(this.handlers.ask ? { _meta: { "com.elixpo.crumb/ask": true } } : {}),
+        _meta: {
+          ...(this.handlers.ask ? { "com.elixpo.crumb/ask": true } : {}),
+          // Turns Crumb starts itself after a sub-agent reports; older crumbs ignore it.
+          ...(this.handlers.agentTurns ? { "com.elixpo.crumb/delegation": true } : {}),
+        },
       },
       clientInfo: { name: "crumb-vscode", title: "Crumb for VS Code", version },
     })) as InitializeResult;
