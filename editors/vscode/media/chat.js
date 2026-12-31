@@ -414,7 +414,8 @@
       node.title = "Waiting for Crumb's next step";
       steering.add(node);
     }
-    const body = element("div", "user-text", text);
+    const body = element("div", "user-text");
+    window.crumbMentionText(body, text);
     node.appendChild(body);
     editable(node, id);
     if (attachments && attachments.length) {
@@ -434,9 +435,6 @@
         more.textContent = open ? "Show less" : "Show more";
       });
       body.after(more);
-    }
-    if (at) {
-      append(element("div", "stamp user-stamp", clock(at)));
     }
     return node;
   }
@@ -506,7 +504,7 @@
   function addUserChunk(text, id) {
     if (current && current.kind === "user") {
       current.text += text;
-      current.body.querySelector(".user-text").textContent = current.text;
+      window.crumbMentionText(current.body.querySelector(".user-text"), current.text);
       return;
     }
     // Replayed turns have no end of their own.
@@ -1020,6 +1018,7 @@
     drawSend();
     input.style.height = "auto";
     input.style.height = input.scrollHeight + "px";
+    window.crumbSyncMentions?.();
   }
 
   form.addEventListener("submit", (event) => {

@@ -2743,7 +2743,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     const styles = ["chat.css", "approvals.css", "plan.css", "ui.css", "theme.css", "steps.css", "memorymap.css", "cache.css", "composer.css"]
       .map((file) => `<link rel="stylesheet" href="${uri(file)}">`)
       .join("\n");
-    const scripts = ["icons.js", "composer.js", "keys.js", "suggest.js", "links.js", "markdown.js", "highlight.js", "steps.js", "recovery.js", "pickers.js", "tools.js", "preview.js", "confirm.js", "context.js", "chat.js", "title.js", "ask.js", "approvals.js", "plan.js", "commands.js", "mentions.js", "panels.js", "agents.js", "memorymap.js", "history.js", "cache.js"]
+    const scripts = ["icons.js", "composer.js", "keys.js", "suggest.js", "links.js", "markdown.js", "highlight.js", "steps.js", "recovery.js", "pickers.js", "tools.js", "preview.js", "confirm.js", "context.js", "inlineMentions.js", "chat.js", "title.js", "ask.js", "approvals.js", "plan.js", "commands.js", "mentions.js", "panels.js", "agents.js", "memorymap.js", "history.js", "cache.js"]
       .map((file) => `<script nonce="${nonce}" src="${uri(file)}"></script>`)
       .join("\n");
     const csp = [

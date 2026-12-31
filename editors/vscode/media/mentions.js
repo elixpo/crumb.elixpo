@@ -2,8 +2,8 @@
 // suggestion popup (suggest.js) above the message box; what follows the `@`
 // filters it. The extension ranks the workspace's files and never lists
 // secret files; only the answer to the newest request is shown. Picking a
-// file takes the `@query` out of the message and attaches the file as a
-// chip; the last row opens the full file picker instead.
+// file puts `@path` in the message, where it reads as part of the sentence,
+// and attaches the file; the last row opens the full file picker instead.
 (function () {
   "use strict";
 
@@ -53,12 +53,15 @@
     }, DEBOUNCE_MS);
   }
 
-  /** Takes the `@query` out of the message, then attaches the file or opens the picker. */
+  /** Puts `@path` in place of the `@query`, then attaches the file or opens the picker. */
   function pick(row) {
     if (mention) {
       const end = mention.start + 1 + mention.query.length;
-      input.value = input.value.slice(0, mention.start) + input.value.slice(end);
-      input.setSelectionRange(mention.start, mention.start);
+      const tag = row.browse || /\s/.test(row.path) ? "" : `@${row.path} `;
+      const rest = input.value.slice(end);
+      input.value = input.value.slice(0, mention.start) + tag + (tag ? rest.replace(/^ /, "") : rest);
+      const caret = mention.start + tag.length;
+      input.setSelectionRange(caret, caret);
     }
     stop();
     input.focus();

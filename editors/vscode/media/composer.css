@@ -627,3 +627,71 @@
 #log .turn-actions .icon:focus-visible {
   opacity: 1;
 }
+
+/* `@file` mentions: tinted in sent messages, and in the message box through
+   a copy of its text behind the transparent textarea (inlineMentions.js). */
+.mention {
+  color: var(--vscode-textLink-foreground);
+  background: color-mix(in srgb, var(--vscode-textLink-foreground) 14%, transparent);
+  border-radius: 3px;
+}
+#composer .input-mirror {
+  position: absolute;
+  z-index: 0;
+  box-sizing: border-box;
+  overflow: hidden;
+  border-style: solid;
+  border-color: transparent;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  color: transparent;
+  pointer-events: none;
+}
+#composer .input-mirror {
+  color: var(--vscode-input-foreground);
+}
+/* With a mention in the box, the copy behind shows the text in colour and
+   the textarea keeps only the caret and the selection. */
+#composer #input.has-mentions {
+  color: transparent;
+  caret-color: var(--vscode-input-foreground);
+}
+#composer:not(:has(#input.has-mentions)) .input-mirror {
+  visibility: hidden;
+}
+#composer #input {
+  position: relative;
+  z-index: 1;
+  background: transparent;
+}
+
+/* A thin line joins the dots of steps that follow one another, running
+   behind each dot and down past an opened step to the next one. */
+#log details.tool {
+  position: relative;
+  --dot-middle: calc(4px + 0.85em);
+}
+#log details.tool + details.tool::before,
+#log details.tool:has(+ details.tool)::after {
+  content: "";
+  position: absolute;
+  left: 3px;
+  width: 1px;
+  background: var(--line);
+  pointer-events: none;
+}
+#log details.tool + details.tool::before {
+  top: 0;
+  height: var(--dot-middle);
+}
+#log details.tool:has(+ details.tool)::after {
+  top: var(--dot-middle);
+  bottom: -8px;
+}
+#log details.tool .step-dot {
+  position: relative;
+  z-index: 1;
+}
+#log details.tool .step-dot.stopped {
+  background: var(--vscode-sideBar-background, var(--vscode-editor-background));
+}
