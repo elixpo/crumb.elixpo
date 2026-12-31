@@ -12,10 +12,10 @@
 //! | `/memory replace <scope> <id> <text>` | a correction that supersedes the entry |
 //! | `/memory tag\|untag <scope> <id> <tag>` | a correction with the tag added or removed |
 //! | `/memory search <words>` | searches summaries, bodies and tags |
-//! | `/memory status` | counts, and what happened to the old files |
+//! | `/memory status` | counts (active, proposals, stale), and what happened to the old files |
 //! | `/memory compact\|conflicts\|resolve\|repair` | retired, with a pointer to the above |
 //!
-//! The new forms (`list`, `show <id>`, `forget <id>`, `review`,
+//! The new forms (`list`, `stale`, `show <id>`, `forget <id>`, `review`,
 //! `auto-accept`, `distill`) go to [`crate::memory_review`].
 
 use std::io::Write;
@@ -23,15 +23,17 @@ use std::io::Write;
 use anyhow::{Context, Result, anyhow, bail};
 use crumb_memory::MemoryScope;
 use crumb_memory::store::{
-    Entry, EntryDraft, EntryScope, EntryStatus, EntryType, Provenance, Surface, Writer,
-    is_valid_entry_id, split_content,
+    Entry, EntryDraft, EntryScope, EntryStatus, EntryType, MemoryUsage, Provenance, Surface,
+    Writer, is_valid_entry_id, split_content,
 };
 
 use crate::memory_migration::MemoryPlace;
-use crate::memory_review::{entry_line, run_text_command, visible, write_broken};
+use crate::memory_review::{
+    ago, counts_line, entry_line, run_text_command, usage_label, visible, write_broken,
+};
 use crate::table;
 
-const USAGE: &str = "usage: /memory [status | list | show [<id> | project | global] | remember [project|global] <text> | forget <id> | replace <id> <text> | tag|untag <id> <tag> | search <words> | review | auto-accept | distill on|off]";
+const USAGE: &str = "usage: /memory [status | list | stale [after <days>] | show [<id> | project | global] | remember [project|global] <text> | forget <id> | replace <id> <text> | tag|untag <id> <tag> | search <words> | review | auto-accept | distill on|off]";
 
 /// The type of a `/memory remember` entry: a `rule` when the text reads as
 /// an instruction, otherwise a `fact`. The heuristic is shared with
@@ -77,7 +79,7 @@ pub(crate) fn run(command: &str, place: &MemoryPlace, writer: &mut dyn Write) ->
             )?;
             Ok(())
         }
-        "list" | "show" | "inspect" | "forget" | "review" | "auto-accept" | "distill" => {
+        "list" | "stale" | "show" | "inspect" | "forget" | "review" | "auto-accept" | "distill" => {
             let rest = rest.replacen("inspect", "show", 1);
             run_text_command(&rest, store, &place.project, writer)
         }
@@ -290,7 +292,9 @@ fn search(query: &str, place: &MemoryPlace, writer: &mut dyn Write) -> Result<()
 
 fn status(place: &MemoryPlace, writer: &mut dyn Write) -> Result<()> {
     writeln!(writer, "◆ Memory · {}", place.store.root().display())?;
+    writeln!(writer, "  {}", counts_line(&place.store, &place.project)?)?;
     let now = chrono::Utc::now();
+    let usage = place.store.usage();
     let mut broken = Vec::new();
     for (name, scope) in [
         ("Global", EntryScope::Global),
@@ -307,7 +311,7 @@ fn status(place: &MemoryPlace, writer: &mut dyn Write) -> Result<()> {
         if entries.is_empty() {
             writeln!(writer, "    nothing yet · /memory remember <text>")?;
         } else {
-            write_entries(&entries, now, writer)?;
+            write_entries(&entries, now, Some(&usage), writer)?;
         }
     }
     let pending = place.store.pending(Some(&place.project))?;
@@ -318,7 +322,12 @@ fn status(place: &MemoryPlace, writer: &mut dyn Write) -> Result<()> {
         pending.entries.len()
     )?;
     if !pending.entries.is_empty() {
-        write_entries(&pending.entries.iter().collect::<Vec<_>>(), now, writer)?;
+        write_entries(
+            &pending.entries.iter().collect::<Vec<_>>(),
+            now,
+            None,
+            writer,
+        )?;
     }
     write_broken(&broken, writer)?;
     for (name, scope, path) in [
@@ -345,22 +354,22 @@ fn status(place: &MemoryPlace, writer: &mut dyn Write) -> Result<()> {
     Ok(())
 }
 
-/// Entries as a table with where each came from.
+/// Entries as a table with where each came from and, for active entries
+/// (`usage` given), when each was last recalled.
 fn write_entries(
     entries: &[&Entry],
     now: chrono::DateTime<chrono::Utc>,
+    usage: Option<&MemoryUsage>,
     writer: &mut dyn Write,
 ) -> Result<()> {
     let rows = entries
         .iter()
         .map(|entry| {
-            let age = now.signed_duration_since(entry.created);
-            let age = match (age.num_days(), age.num_hours(), age.num_minutes()) {
-                (days @ 1.., ..) => format!("{days} d ago"),
-                (_, hours @ 1.., _) => format!("{hours} h ago"),
-                (.., minutes @ 1..) => format!("{minutes} min ago"),
-                _ => "just now".to_owned(),
-            };
+            let age = ago(now, entry.created);
+            let used = usage.map_or_else(
+                || "not active yet".to_owned(),
+                |usage| usage_label(usage, entry, now),
+            );
             let author = match entry.provenance.writer {
                 Writer::User => "you",
                 Writer::Agent => "agent",
@@ -378,6 +387,7 @@ fn write_entries(
                 entry.summary.clone(),
                 author.to_owned(),
                 age,
+                used,
                 notes.join(" "),
                 entry.id.clone(),
             ]
@@ -387,7 +397,7 @@ fn write_entries(
         writer,
         "{}",
         table::render(
-            &["Type", "Summary", "By", "Added", "Notes", "Id"],
+            &["Type", "Summary", "By", "Added", "Used", "Notes", "Id"],
             &rows,
             table::terminal_width()
         )
