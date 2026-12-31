@@ -406,27 +406,9 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
             }
             self.notify_running()?;
             self.notify_discord_drafts()?;
-            let (session, turn, request) = match started {
-                Ok(started) => started,
-                Err(error) => return self.reply(id, Err(error)),
-            };
-            // A new prompt makes the last turn's suggestion moot.
-            self.late.retain(|(waiting, _)| *waiting != session);
-            let record = crate::next_prompt::TurnRecord::new(request);
-            let reply = self.drive_turn(&session, turn, record, incoming)?;
-            self.reply(id, reply)
-        }
-
-        /// Streams one turn to the editor until it ends and returns the
-        /// `session/prompt` reply.
-        fn drive_turn(
-            &mut self,
-            session: &str,
-            mut turn: B::Turn,
-            mut record: crate::next_prompt::TurnRecord,
-            incoming: &Receiver<Incoming>,
-        ) -> Result<Result<Value, (i64, String)>> {
-            let session = session.to_owned();
+            self.notify_next_prompts()?;
+            self.notify_agents()?;
+            self.wake_idle_session(incoming)?;
         }
     }
 
@@ -845,18 +827,14 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
             let (turn, request) = self.start_prompt(&session, params)?;
             Ok((session, turn, request))
         });
-        let (session, mut turn, request) = match started {
+        let (session, turn, request) = match started {
             Ok(started) => started,
             Err(error) => return self.reply(id, Err(error)),
         };
         // A new prompt makes the last turn's suggestion moot.
         self.late.retain(|(waiting, _)| *waiting != session);
-        let mut record = crate::next_prompt::TurnRecord::new(request);
-        let (session, turn) = match started {
-            Ok(started) => started,
-            Err(error) => return self.reply(id, Err(error)),
-        };
-        let reply = self.drive_turn(&session, turn, incoming)?;
+        let record = crate::next_prompt::TurnRecord::new(request);
+        let reply = self.drive_turn(&session, turn, record, incoming)?;
         self.reply(id, reply)
     }
 
@@ -866,6 +844,7 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
         &mut self,
         session: &str,
         mut turn: B::Turn,
+        mut record: crate::next_prompt::TurnRecord,
         incoming: &Receiver<Incoming>,
     ) -> Result<Result<Value, (i64, String)>> {
         let session = session.to_owned();

@@ -55,6 +55,12 @@ pub struct HelperStatus {
 }
 
 impl HelperStatus {
+    /// When the helper was registered.
+    #[must_use]
+    pub const fn started(&self) -> Instant {
+        self.started
+    }
+
     #[must_use]
     pub fn elapsed(&self) -> Duration {
         self.finished
