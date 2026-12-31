@@ -2441,6 +2441,12 @@ fn run_managed_repl(resume_session: Option<&str>) -> Result<ReplOutcome> {
         )?;
         let mut writer = TranscriptCapture::new(stdout.lock());
         let outcome = {
+            // Inline, a slash command's lines get the gutter full screen gives them.
+            let slash = submitted_input
+                .as_deref()
+                .is_some_and(|input| input.trim_start().starts_with('/'));
+            let mut styled =
+                CommandLineStyler::new(&mut writer, renderer, slash && interactive && !fullscreen);
             let mut context = InputContext {
                 command_catalog: &command_catalog,
                 agent_runtime: &mut agent_runtime,
@@ -2451,7 +2457,7 @@ fn run_managed_repl(resume_session: Option<&str>) -> Result<ReplOutcome> {
                 interactive,
                 fullscreen,
                 renderer,
-                writer: &mut writer,
+                writer: &mut styled,
                 last_exit_code: &mut last_exit_code,
                 command_context: &mut command_context,
                 transcript: &transcript_state,
@@ -2469,6 +2475,73 @@ fn run_managed_repl(resume_session: Option<&str>) -> Result<ReplOutcome> {
             Some(outcome) => return Ok(outcome),
             None => {}
         }
+    }
+}
+
+/// Gives a slash command's plain output lines the same left gutter and
+/// `◆`/`◇` styling as full screen (see [`Renderer::command_output`]).
+/// Lines with escape sequences or carriage returns (progress, panels, raw
+/// mode) pass through untouched, as does everything when it is off.
+struct CommandLineStyler<'a> {
+    inner: &'a mut dyn Write,
+    renderer: Renderer,
+    enabled: bool,
+    pending: Vec<u8>,
+}
+
+impl<'a> CommandLineStyler<'a> {
+    fn new(inner: &'a mut dyn Write, renderer: Renderer, enabled: bool) -> Self {
+        Self {
+            inner,
+            renderer,
+            enabled,
+            pending: Vec::new(),
+        }
+    }
+
+    fn write_line(&mut self, line: &[u8]) -> io::Result<()> {
+        let text = String::from_utf8_lossy(line);
+        let body = text.strip_suffix('\n').unwrap_or(&text);
+        if body.contains(['\x1b', '\r']) {
+            return self.inner.write_all(line);
+        }
+        self.inner
+            .write_all(self.renderer.command_output(body).as_bytes())?;
+        self.inner.write_all(b"\n")
+    }
+
+    fn write_pending(&mut self) -> io::Result<()> {
+        let pending = std::mem::take(&mut self.pending);
+        self.inner.write_all(&pending)
+    }
+}
+
+impl Write for CommandLineStyler<'_> {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        // Live drawing (cursor moves, raw-mode lines) goes out at once.
+        if !self.enabled
+            || (self.pending.is_empty() && buffer.iter().any(|byte| matches!(byte, 0x1b | b'\r')))
+        {
+            return self.inner.write(buffer);
+        }
+        self.pending.extend_from_slice(buffer);
+        while let Some(end) = self.pending.iter().position(|byte| *byte == b'\n') {
+            let line = self.pending.drain(..=end).collect::<Vec<_>>();
+            self.write_line(&line)?;
+        }
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        // A prompt without a newline must show before input is read.
+        self.write_pending()?;
+        self.inner.flush()
+    }
+}
+
+impl Drop for CommandLineStyler<'_> {
+    fn drop(&mut self) {
+        let _ = self.write_pending();
     }
 }
 
@@ -5460,7 +5533,8 @@ fn peer_runtime_notice(error: &anyhow::Error) -> Option<String> {
     if background_turns::any_running() || TOLD.swap(true, Ordering::Relaxed) {
         return None;
     }
-    Some(format!("  ◇ Local A2A is off for this run · {error}"))
+    let renderer = Renderer::new(UiSettings::from_environment(io::stdout().is_terminal()));
+    Some(renderer.agent_notice(&format!("Local A2A is off for this run · {error}")))
 }
 
 fn warn_if_instance_unavailable(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
@@ -22218,6 +22292,34 @@ mod tests {
             enabled: false,
         });
         assert!(!should_auto_enable_rtk(&config));
+    }
+
+    #[test]
+    fn inline_slash_command_lines_get_the_command_gutter() {
+        let renderer = Renderer::new(UiSettings {
+            color: false,
+            output: crumb_ui::OutputMode::Plain,
+            motion: crumb_ui::MotionMode::Reduced,
+            branding: crumb_ui::BrandingMode::Disabled,
+        });
+        let mut output = Vec::new();
+        {
+            let mut styled = super::CommandLineStyler::new(&mut output, renderer, true);
+            write!(styled, "◇ Summarising earlier turns…\n◆ Jobs\n  one\n").expect("write");
+            styled.write_all(b"\r\x1b[2Kprogress").expect("raw");
+            write!(styled, "\nask? ").expect("prompt");
+            styled.flush().expect("flush");
+        }
+        assert_eq!(
+            String::from_utf8(output).expect("utf-8"),
+            "  ◇ Summarising earlier turns…\n  ◆ Jobs\n    one\n\r\x1b[2Kprogress\nask? "
+        );
+        let mut untouched = Vec::new();
+        {
+            let mut off = super::CommandLineStyler::new(&mut untouched, renderer, false);
+            write!(off, "◇ plain\n").expect("write");
+        }
+        assert_eq!(untouched, b"\xe2\x97\x87 plain\n");
     }
 
     #[test]
