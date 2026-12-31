@@ -395,6 +395,8 @@ struct State {
     auto_assign: bool,
     entries: Vec<Entry>,
     pending: Vec<AgentReport>,
+    /// Reports pushed into the running turn's inbox, not yet known read.
+    in_flight: Vec<AgentReport>,
     notices: VecDeque<DelegationNotice>,
     parent: Option<TurnInbox>,
     approver: Option<Arc<dyn ApprovalBroker>>,
@@ -481,8 +483,10 @@ impl DelegationBoard {
         for report in pending {
             if inbox
                 .push(&report.message(), PARENT_INBOX_MESSAGES, PARENT_INBOX_BYTES)
-                .is_err()
+                .is_ok()
             {
+                state.in_flight.push(report);
+            } else {
                 state.pending.push(report);
             }
         }
@@ -491,11 +495,29 @@ impl DelegationBoard {
     }
 
     /// The main turn ended: reports wait for [`Self::take_reports`], and
-    /// approvals fall back to the non-interactive policy.
+    /// approvals fall back to the non-interactive policy. Reports the turn
+    /// never read move back to the waiting ones and wake the caller; other
+    /// unread messages stay in the inbox.
     pub fn detach_parent(&self) {
         let mut state = self.lock();
-        state.parent = None;
         state.approver = None;
+        let in_flight = std::mem::take(&mut state.in_flight);
+        let Some(inbox) = state.parent.take() else {
+            return;
+        };
+        let mut returned = false;
+        for message in inbox.take() {
+            if let Some(report) = in_flight.iter().find(|report| report.message() == message) {
+                state.pending.push(report.clone());
+                returned = true;
+            } else {
+                let _ = inbox.push(&message, PARENT_INBOX_MESSAGES, PARENT_INBOX_BYTES);
+            }
+        }
+        drop(state);
+        if returned {
+            self.wake(true);
+        }
     }
 
     /// Whether a main turn has set up delegation in this session.
@@ -813,7 +835,9 @@ impl DelegationBoard {
                 .push(&report.message(), PARENT_INBOX_MESSAGES, PARENT_INBOX_BYTES)
                 .is_ok()
         });
-        if !delivered {
+        if delivered {
+            state.in_flight.push(report.clone());
+        } else {
             state.pending.push(report.clone());
         }
         drop(state);

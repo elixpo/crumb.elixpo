@@ -511,3 +511,30 @@ fn busy_requests_are_triaged_by_size_wording_and_file_claims() {
     );
     gate.open();
 }
+
+#[test]
+fn a_report_the_turn_never_read_waits_for_the_next_wake_up() {
+    let mut host = ToolHost::default();
+    let (_workspace, board) = setup(
+        &mut host,
+        DelegationLimits::default(),
+        Box::new(|_| answer("Late news.")),
+        Arc::new(DenyAllApprovals),
+    );
+    let inbox = TurnInbox::default();
+    board.attach_parent(inbox.clone(), Arc::new(DenyAllApprovals));
+    inbox
+        .push("the user's own follow-up", 4, 1024)
+        .expect("steering fits");
+
+    board.delegate(request("Late reporter")).expect("starts");
+    wait_until("the finish", || {
+        board
+            .status("d1")
+            .is_some_and(|status| !status.state.is_active())
+    });
+    board.detach_parent();
+
+    assert!(board.has_reports(), "the unread report waits");
+    assert_eq!(inbox.take(), ["the user's own follow-up"]);
+}
