@@ -5,6 +5,19 @@ releases is described in [SUPPORT.md](SUPPORT.md#compatibility).
 
 ## Unreleased
 
+### Added
+
+- Auto mode: `/permissions auto`, `--approvals auto`, or the `auto` session
+  mode (Shift+Tab, ACP mode `auto`). Each action that would ask is checked by
+  fixed rules and a separate reviewer model first; cleared actions run with a
+  one-line note, the rest still ask. Settings are in `permissions.auto`;
+  `/permissions auto log` lists recent decisions. See
+  `docs/design/auto-mode.md`.
+
+### Changed
+
+- The `sensitive-only` level is now shown as "Ask if risky" and selected with
+  `/permissions sensitive`; `/permissions auto` selects auto mode.
 ### Changed
 
 - With a model pack active, every agent turn uses the pack's `coder` model, or

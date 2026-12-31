@@ -57,6 +57,8 @@ struct TurnApprovals {
     started: std::time::Instant,
     /// Told when Crumb notifies that an approval is waiting.
     hooks: Option<Arc<crate::hooks::CommandHooks>>,
+    /// Auto mode's check, consulted before the prompt while it is on.
+    auto: Option<Arc<crate::auto_mode::AutoGate>>,
 }
 
 struct TurnResources {
@@ -113,6 +115,11 @@ impl ApprovalBroker for TurnApprovals {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .contains(&key)
+        {
+            return ApprovalDecision::AllowOnce;
+        }
+        if let Some(auto) = self.auto.as_ref().filter(|auto| auto.active())
+            && auto.review(request, arguments, cancellation) == crate::auto_mode::Outcome::Approved
         {
             return ApprovalDecision::AllowOnce;
         }
@@ -185,23 +192,30 @@ fn configured_approvals(config: &AgentConfig) -> ConfiguredApprovals {
         .with_mcp_tools(config.permissions.allow_mcp_tools.clone())
 }
 
-/// The session's permission mode decides first; the configured policy and
-/// the interactive prompt handle whatever it defers.
+/// The session's permission mode decides first; the configured policy,
+/// auto mode's check (`auto`) and the interactive prompt handle whatever it
+/// defers.
 fn turn_approvals(
     config: &AgentConfig,
     interactive: Option<InteractiveApprovalBroker>,
     workspace: &Path,
+    auto: Option<Arc<crate::auto_mode::AutoGate>>,
 ) -> Arc<dyn ApprovalBroker> {
     let configured = configured_approvals(config);
-    let policy: Arc<dyn ApprovalBroker> = match interactive {
-        Some(interactive) => Arc::new(TurnApprovals {
+    let policy: Arc<dyn ApprovalBroker> = match (interactive, auto) {
+        (Some(interactive), auto) => Arc::new(TurnApprovals {
             configured,
             interactive,
             approved: Mutex::new(BTreeSet::new()),
             started: std::time::Instant::now(),
             hooks: crate::hooks::for_config(config, workspace),
+            auto,
         }),
-        None => Arc::new(configured),
+        (None, Some(gate)) => Arc::new(crate::auto_mode::AutoApprovals {
+            policy: Arc::new(configured),
+            gate,
+        }),
+        (None, None) => Arc::new(configured),
     };
     crate::permission_mode::guard(policy, workspace, crate::add_dir::effective(config))
 }
@@ -1371,22 +1385,56 @@ impl AgentRuntime {
         self.research = policy;
     }
 
-    /// The approval broker for a turn. An unattended turn's own broker
-    /// (#603) and a research loop's fixed broker come first, untouched; they
-    /// never ask anyone. Otherwise the session mode in front of the
-    /// configured policy and the interactive prompt.
+    /// The approval broker for a turn, and auto mode's check when it can
+    /// run. An unattended turn's own broker (#603) and a research loop's
+    /// fixed broker come first, untouched; they never ask anyone and never
+    /// review. Otherwise the session mode in front of the configured
+    /// policy, auto mode's check and the interactive prompt.
     fn approvals_for_turn(
         &self,
         config: &AgentConfig,
         interactive: Option<InteractiveApprovalBroker>,
-        workspace: &Path,
-    ) -> Arc<dyn ApprovalBroker> {
+        (workspace, request): (&Path, &str),
+    ) -> (
+        Arc<dyn ApprovalBroker>,
+        Option<Arc<crate::auto_mode::AutoGate>>,
+    ) {
         if let Some(unattended) = &self.unattended {
-            return Arc::clone(&unattended.approvals);
+            return (Arc::clone(&unattended.approvals), None);
         }
-        match &self.research {
-            Some(policy) => policy.broker(),
-            None => turn_approvals(config, interactive, workspace),
+        if let Some(policy) = &self.research {
+            return (policy.broker(), None);
+        }
+        let gate =
+            crate::auto_mode::gate_for_turn(config, workspace, request, self.active_session_id());
+        let approvals = turn_approvals(config, interactive, workspace, Some(Arc::clone(&gate)));
+        (approvals, Some(gate))
+    }
+
+    /// Writes the turn's auto-mode decisions to the session journal and
+    /// shows any note not shown yet.
+    fn flush_auto_decisions(
+        &mut self,
+        gate: Option<&crate::auto_mode::AutoGate>,
+        on_activity: &mut impl FnMut(HarnessActivity) -> Result<()>,
+    ) {
+        let Some(gate) = gate else {
+            return;
+        };
+        for text in gate.take_notes() {
+            // A note that cannot be shown is still journaled below.
+            let _ = on_activity(HarnessActivity::Notice { text });
+        }
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        for decision in gate.take_decisions() {
+            // The journal must not fail a finished turn.
+            let _ = session.record_auto_review(
+                (decision.tool, decision.risk, decision.arguments_digest),
+                decision.approved,
+                (decision.decided_by, decision.reason),
+            );
         }
     }
 
@@ -2837,8 +2885,10 @@ impl AgentRuntime {
         connect_native_mcp_servers(&mut tools, &workspace, config, &mut on_activity)?;
         let ask = interaction.interactive.is_some();
         tools = self.ask_before_leaving(tools, &workspace, config, ask);
-        let approvals = self.approvals_for_turn(config, interaction.interactive, &workspace);
         self.ensure_session(&workspace, config.mode)?;
+        let (approvals, auto) =
+            self.approvals_for_turn(config, interaction.interactive, (&workspace, request));
+        let mut on_activity = crate::auto_mode::with_notes(on_activity, auto.clone());
         self.pin_session_models(&workspace, application.profile.is_some(), &selected)?;
         let background = self.background_jobs(&workspace, config)?;
         crumb_tools::register_background_tools(&mut tools, background.clone())?;
@@ -2879,11 +2929,7 @@ impl AgentRuntime {
         );
         trusted_context.extend(self.turn_notes(&background, config));
         trusted_context.extend(self.peer_note(&workspace));
-        let dispatched_request = if native {
-            request
-        } else {
-            prepared_request.as_str()
-        };
+        let dispatched_request: &str = if native { request } else { &prepared_request };
         let cancellation_slot = self.turn_cancellation_slot();
         let _active = ActiveCancellation::new(&cancellation_slot, cancellation.clone())?;
         let result = self.dispatch_harness_turn(
@@ -2903,6 +2949,7 @@ impl AgentRuntime {
             TurnResources { tools, approvals },
             &mut on_activity,
         );
+        self.flush_auto_decisions(auto.as_deref(), &mut on_activity);
         LastRequest::note_memory(&mut self.last_request, memory_bytes);
         self.retain_loaded_skill_receipts();
         self.record_recalled_memory(memory.turn.as_deref());

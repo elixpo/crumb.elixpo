@@ -165,6 +165,18 @@ pub enum SessionEvent {
         model: String,
         reasoning_effort: Option<String>,
     },
+    /// An auto-mode decision: whether the call ran without asking, what
+    /// decided (a fixed rule, the reviewer, a reviewer failure) and a short
+    /// redacted reason. Arguments appear only as a digest.
+    AutoReviewed {
+        at_ms: u64,
+        name: String,
+        risk: crate::tools::RiskClass,
+        arguments_digest: String,
+        approved: bool,
+        decided_by: String,
+        reason: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -571,7 +583,8 @@ const fn event_timestamp(event: &SessionEvent) -> u64 {
         | SessionEvent::ToolFinished { at_ms, .. }
         | SessionEvent::TurnFinished { at_ms, .. }
         | SessionEvent::ModeChanged { at_ms, .. }
-        | SessionEvent::ModelSelected { at_ms, .. } => *at_ms,
+        | SessionEvent::ModelSelected { at_ms, .. }
+        | SessionEvent::AutoReviewed { at_ms, .. } => *at_ms,
     }
 }
 
@@ -784,6 +797,29 @@ impl AgentSession {
             name,
             risk,
             arguments_digest: digest(arguments),
+        })
+    }
+
+    /// Records one auto-mode decision. `reason` must already be redacted
+    /// and short; the arguments are represented only by their digest.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the event cannot be persisted.
+    pub fn record_auto_review(
+        &mut self,
+        (name, risk, arguments_digest): (String, crate::tools::RiskClass, String),
+        approved: bool,
+        (decided_by, reason): (String, String),
+    ) -> Result<()> {
+        self.journal.append(&SessionEvent::AutoReviewed {
+            at_ms: timestamp_ms(),
+            name,
+            risk,
+            arguments_digest,
+            approved,
+            decided_by,
+            reason,
         })
     }
 

@@ -621,7 +621,7 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     },
     SlashCommand {
         usage: "/permissions session ",
-        description: "set default, accept-edits, or plan for this session",
+        description: "set default, accept-edits, plan, or auto for this session",
     },
     SlashCommand {
         usage: "/permissions ask",
@@ -629,7 +629,15 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     },
     SlashCommand {
         usage: "/permissions auto",
-        description: "Auto: ask only before risky actions",
+        description: "Auto: a reviewer model clears safe actions; the rest ask",
+    },
+    SlashCommand {
+        usage: "/permissions auto log",
+        description: "show recent auto-mode decisions",
+    },
+    SlashCommand {
+        usage: "/permissions sensitive",
+        description: "Ask if risky: ask only before risky actions",
     },
     SlashCommand {
         usage: "/permissions unrestricted",
