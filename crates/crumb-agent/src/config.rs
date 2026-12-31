@@ -620,6 +620,9 @@ pub struct AgentConfig {
     /// Background sub-agents the main agent hands work to.
     #[serde(skip_serializing_if = "DelegationSettings::is_default")]
     pub delegation: DelegationSettings,
+    /// When foreground `run_shell` commands move to the background.
+    #[serde(skip_serializing_if = "BackgroundSettings::is_default")]
+    pub background: BackgroundSettings,
 }
 
 /// Commands run around agent tool calls and at the end of each turn.
@@ -772,6 +775,34 @@ impl Default for DelegationSettings {
 }
 
 impl DelegationSettings {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Long-running agent commands.
+///
+/// A `run_shell` command still running after `auto_after_seconds` moves to
+/// the background as a job, keeping its process and output, and the agent
+/// carries on. The model may ask for a shorter time, or none, for one
+/// command; it cannot lengthen this or turn it on.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BackgroundSettings {
+    /// Seconds before a foreground command moves to the background; 0 keeps
+    /// commands in the foreground until they end or time out.
+    pub auto_after_seconds: u64,
+}
+
+impl Default for BackgroundSettings {
+    fn default() -> Self {
+        Self {
+            auto_after_seconds: 120,
+        }
+    }
+}
+
+impl BackgroundSettings {
     fn is_default(&self) -> bool {
         *self == Self::default()
     }
@@ -1462,6 +1493,24 @@ mod tests {
         assert_eq!(
             config.reasoning_effort_for(&config.models[&Modality::Text][0]),
             Some("high")
+        );
+    }
+
+    #[test]
+    fn background_settings_default_to_two_minutes_and_stay_out_of_saved_files() {
+        let config = AgentConfig::default();
+        assert_eq!(config.background.auto_after_seconds, 120);
+        let saved = serde_json::to_value(&config).expect("serializes");
+        assert!(saved.get("background").is_none());
+
+        let off = serde_json::from_str::<AgentConfig>(r#"{"background":{"auto_after_seconds":0}}"#)
+            .expect("parses");
+        assert_eq!(off.background.auto_after_seconds, 0);
+        let saved = serde_json::to_value(&off).expect("serializes");
+        assert_eq!(saved["background"]["auto_after_seconds"], 0);
+        assert!(
+            serde_json::from_str::<AgentConfig>(r#"{"background":{"after":5}}"#).is_err(),
+            "unknown keys are refused"
         );
     }
 
