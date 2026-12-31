@@ -2094,7 +2094,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
           break;
         }
         if (update.sessionUpdate === "agent_message_chunk") {
-          this.nextPrompt = nextPromptOf(update._meta) ?? this.nextPrompt;
+          const late = nextPromptOf(update._meta);
+          if (late && !this.busy && !["off", "0", "false"].includes(process.env.CRUMB_SUGGESTIONS ?? "")) {
+            // A model suggestion arrives after the turn has ended: show it now.
+            this.post({ type: "suggest", text: late });
+          } else {
+            this.nextPrompt = late ?? this.nextPrompt;
+          }
         }
         const text = (update.content as TextContent | undefined)?.text;
         if (text) {
