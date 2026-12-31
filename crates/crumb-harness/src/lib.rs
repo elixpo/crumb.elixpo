@@ -4032,7 +4032,7 @@ const EFFICIENCY_PROMPT: &str = "\n\n## Token budget\nEvery byte read is paid fo
 
 /// How a careful engineer finishes: check the work, ask when the request is
 /// unclear, and wrap up honestly.
-const COMPLETION_PROMPT: &str = "\n\n## Finishing the work\nWhen a request is ambiguous and the answer changes what you build, ask before working: one focused question with ask_user (when offered), with two to four concrete options that narrow toward a solution. Never ask what you can find out yourself by reading the code, searching or running a command; when the request is clear, just do it. After you change anything, check it as a careful engineer would before you answer: run the narrowest relevant tests, build or type-check the project already has (look in Cargo.toml, package.json scripts, Makefile, pyproject.toml); for web or UI work, take a screenshot of the page and look at it; confirm unsure facts or APIs with web_search. Fix what the checks find and check again. Work without commentary between tool calls. End with a wrap-up of a few lines: what changed, what you checked and the result (commands and pass or fail, screenshots looked at), and anything left. If a check still fails, say so plainly; never call failing work done.";
+const COMPLETION_PROMPT: &str = "\n\n## Finishing the work\nWhen a request is ambiguous and the answer changes what you build, ask before working: one focused question with ask_user (when offered), with two to four concrete options that narrow toward a solution. Never ask what you can find out yourself by reading the code, searching or running a command; when the request is clear, just do it. After you change anything, check it as a careful engineer would before you answer: run the narrowest relevant tests, build or type-check the project already has (look in Cargo.toml, package.json scripts, Makefile, pyproject.toml); for web or UI work, take a screenshot of the page and look at it; confirm unsure facts or APIs with web_search. Fix what the checks find and check again. Work without commentary between tool calls, and use only the tools the request needs. When you changed something, end with a wrap-up of a few lines: what changed, what you checked and the result (commands and pass or fail, screenshots looked at), and anything left. If a check still fails, say so plainly; never call failing work done. When you only read, explained or looked something up, give just the answer, with no wrap-up and no note about checks. Answer like a good mentor: exactly what the user needs, in the order they need it, in plain words; nothing extra.";
 
 fn system_messages(turn: &HarnessTurn) -> Vec<ChatMessage> {
     let mut stable = String::from(BASE_SYSTEM_PROMPT);
@@ -5833,6 +5833,7 @@ mod tests {
         assert!(stable.contains("Never ask what you can find out yourself"));
         assert!(stable.contains("take a screenshot of the page and look at it"));
         assert!(stable.contains("never call failing work done"));
+        assert!(stable.contains("with no wrap-up and no note about checks"));
     }
 
     fn ask_and_write_tools(asked: Arc<AtomicUsize>, wrote: Arc<AtomicUsize>) -> ToolHost {
