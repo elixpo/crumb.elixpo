@@ -23,7 +23,20 @@ import { Answer, Question as AskedQuestion, QuestionRequest, toReply } from "./a
 import { screenshot } from "./capture";
 import { ACTIONS, expandPrompt, parseSlash, PROMPTS } from "./slash";
 import { AuthState, authState, runAuth } from "./auth";
-import { AgentBrief, CHANGED, RUNNING, STOP, describeItem, toolAgents, isActive, parseSnapshot, runningMethods } from "./running";
+import {
+  AgentBrief,
+  BACKGROUND,
+  CHANGED,
+  RUNNING,
+  STOP,
+  canMoveToBackground,
+  describeItem,
+  toolAgents,
+  isActive,
+  parseSnapshot,
+  runningMethods,
+  stoppedNotes,
+} from "./running";
 import { FolderChoice, folderOf } from "./folder";
 import { linkTarget, openLink } from "./links";
 import { MemoryListing, MemoryMapMessage, listMemory, runMemoryAction } from "./memoryMap";
@@ -138,6 +151,7 @@ type FromWebview =
   | { type: "auth"; action: "browser" | "terminal" | "skip" | "check" | "install" | "path" }
   | { type: "panel"; name: "running" | "memory" }
   | { type: "stopItem"; id: string }
+  | { type: "backgroundItem"; id: string }
   | { type: "openItem"; id: string }
   | MemoryMapMessage
   | { type: "contextInfo" }
@@ -178,6 +192,8 @@ interface RunningCard {
   title?: string;
   brief?: string;
   model?: string;
+  /** A foreground command the user can move to the background. */
+  backgroundable?: boolean;
 }
 
 const SKIP_SIGN_IN = "crumb.skipSignIn";
@@ -338,6 +354,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   private readonly delegated = new Map<string, RunningCard>();
   /** The last `_crumb/running` snapshot, before the delegated agents join it. */
   private runningItems: RunningCard[] = [];
+  /** Items the user asked to stop; their final status shows once they end. */
+  private readonly stopping = new Set<string>();
   /** Sessions beside the chat's own, by id. */
   private readonly side = new Map<string, SideHandlers>();
   /** Whether a side session holds the agent; `crumb acp` runs one turn at a time. */
@@ -1254,7 +1272,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   }
 
   private postRunning(value: unknown): void {
-    const items = parseSnapshot(value).items.map((item) => ({
+    const parsed = parseSnapshot(value).items;
+    for (const text of stoppedNotes(this.stopping, parsed)) {
+      this.post({ type: "notice", level: "info", text });
+    }
+    const items = parsed.map((item) => ({
       id: item.id,
       name: item.name,
       kind: item.kind,
@@ -1267,6 +1289,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       title: item.title,
       brief: item.brief,
       model: item.model,
+      backgroundable: canMoveToBackground(item),
     }));
     this.runningItems = items;
     this.post({ type: "running", items: withDelegated(items, this.delegated.values()) });
@@ -1368,12 +1391,40 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     }
   }
 
+  /** Stops an item; its final status (who stopped it, how it ended, its
+   * last line) shows in the chat once it has ended. */
   private async stopItem(id: string): Promise<void> {
+    const connection = this.connection;
+    if (!connection) {
+      return;
+    }
     try {
-      await this.connection?.extension(STOP, { id });
+      await connection.extension(STOP, { id });
+    } catch (error) {
+      this.post({ type: "notice", level: "error", text: describe(error) });
+      return;
+    }
+    this.stopping.add(id);
+    void this.showRunning(connection);
+  }
+
+  /** Moves a foreground `run_shell` command to the background; the agent's
+   * tool call then returns with the job number and the turn carries on. */
+  private async backgroundItem(id: string): Promise<void> {
+    const connection = this.connection;
+    if (!connection) {
+      return;
+    }
+    if (!runningMethods(this.agentMeta)?.has(BACKGROUND)) {
+      this.post({ type: "notice", level: "error", text: "This version of Crumb cannot move commands to the background." });
+      return;
+    }
+    try {
+      await connection.extension(BACKGROUND, { id });
     } catch (error) {
       this.post({ type: "notice", level: "error", text: describe(error) });
     }
+    void this.showRunning(connection);
   }
 
   /** Lists memory for the map, after running the user's action from it, if any. */
@@ -2028,6 +2079,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         break;
       case "stopItem":
         void this.stopItem(message.id);
+        break;
+      case "backgroundItem":
+        if (typeof message.id === "string") {
+          void this.backgroundItem(message.id);
+        }
         break;
       case "openItem":
         if (typeof message.id === "string") {

@@ -217,6 +217,12 @@
         "icon": "$(debug-stop)"
       },
       {
+        "command": "crumb.running.moveToBackground",
+        "title": "Move to Background",
+        "category": "Crumb",
+        "icon": "$(run-below)"
+      },
+      {
         "command": "crumb.running.openOutput",
         "title": "Open Output",
         "category": "Crumb",
@@ -390,6 +396,10 @@
           "when": "false"
         },
         {
+          "command": "crumb.running.moveToBackground",
+          "when": "false"
+        },
+        {
           "command": "crumb.running.openOutput",
           "when": "false"
         },
@@ -559,6 +569,11 @@
         {
           "command": "crumb.running.stop",
           "when": "view == crumb.running && viewItem =~ /^runningItem\\.(active|approval)$/",
+          "group": "inline@3"
+        },
+        {
+          "command": "crumb.running.moveToBackground",
+          "when": "view == crumb.running && viewItem == runningItem.foreground",
           "group": "inline@3"
         },
         {

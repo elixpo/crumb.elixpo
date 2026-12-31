@@ -8,6 +8,8 @@ export const RUNNING = "_crumb/running";
 export const CHANGED = "_crumb/running_changed";
 export const STOP = "_crumb/stop";
 export const OUTPUT = "_crumb/running_output";
+/** Moves a foreground `run_shell` command to the background (`{"id"}`). */
+export const BACKGROUND = "_crumb/background";
 
 export type RunningStatus = "running" | "waiting_for_approval" | "done" | "failed" | "cancelled";
 export type RunningKind = "agent" | "command" | "job" | "service";
@@ -31,6 +33,8 @@ export interface RunningItem {
   title?: string;
   brief?: string;
   model?: string;
+  /** A `run_shell` command running in the foreground, which can move to the background. */
+  backgroundable?: boolean;
 }
 
 export interface RunningSnapshot {
@@ -88,8 +92,14 @@ function parseItem(entry: unknown): RunningItem[] {
       title: text(item.title),
       brief: text(item.brief) ?? text(item.prompt),
       model: text(item.model),
+      backgroundable: item.backgroundable === true,
     },
   ];
+}
+
+/** Whether `item` is a running foreground command that can move to the background. */
+export function canMoveToBackground(item: Pick<RunningItem, "backgroundable" | "status">): boolean {
+  return item.backgroundable === true && isActive(item.status);
 }
 
 function text(value: unknown): string | undefined {
@@ -240,6 +250,32 @@ export function itemDetails(item: RunningItem): string {
     lines.push("", item.activity);
   }
   return lines.join("\n");
+}
+
+/** The final status line of an item that ended: for a command, Crumb's
+ * activity says who stopped it or how it ended, and its last output line
+ * (`npm run dev · stopped by you (signal 9) · last: ready`). */
+export function finalStatus(item: RunningItem): string {
+  return `${item.name} · ${item.activity || statusLabel(item.status)}`;
+}
+
+/**
+ * Status lines for the items the user asked to stop that have now ended;
+ * those are taken out of `stopping`. Items still stopping stay in it, and
+ * items that are gone are dropped.
+ */
+export function stoppedNotes(stopping: Set<string>, items: RunningItem[]): string[] {
+  const notes: string[] = [];
+  for (const id of [...stopping]) {
+    const item = items.find((candidate) => candidate.id === id);
+    if (!item || !isActive(item.status)) {
+      stopping.delete(id);
+    }
+    if (item && !isActive(item.status)) {
+      notes.push(finalStatus(item));
+    }
+  }
+  return notes;
 }
 
 /** What the user should hear about between two snapshots. */

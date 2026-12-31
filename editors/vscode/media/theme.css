@@ -819,9 +819,16 @@ body {
   color: var(--muted);
   white-space: nowrap;
 }
-.agent-head .agent-stop {
+.agent-head .agent-stop,
+.agent-head .agent-background {
   min-width: 20px;
   height: 20px;
+}
+/* "Move to background" on a running command's card, after its status. */
+.tool > summary .tool-move {
+  margin-left: 8px;
+  padding: 0 6px;
+  flex: none;
 }
 .agent-head .dot {
   flex: none;

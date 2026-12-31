@@ -10,6 +10,7 @@
 import * as vscode from "vscode";
 import { AgentConnection, InitializeResult } from "./acpClient";
 import {
+  BACKGROUND,
   CHANGED,
   OUTPUT,
   RUNNING,
@@ -17,7 +18,9 @@ import {
   RunningSnapshot,
   RunningStatus,
   STOP,
+  canMoveToBackground,
   describeItem,
+  finalStatus,
   isActive,
   itemDetails,
   parseSnapshot,
@@ -90,6 +93,7 @@ export class RunningView
       }),
       command("crumb.running.refresh", () => this.refresh()),
       command("crumb.running.stop", (item) => this.stop(this.find(item))),
+      command("crumb.running.moveToBackground", (item) => this.moveToBackground(this.find(item))),
       command("crumb.running.openOutput", (item) => this.openOutput(this.find(item))),
       command("crumb.running.revealApproval", () => this.revealApproval()),
     );
@@ -104,7 +108,13 @@ export class RunningView
     // A plain string, so names and output are never read as Markdown.
     tree.tooltip = itemDetails(item);
     tree.iconPath = statusIcon(item.status);
-    const state = item.status === "waiting_for_approval" ? "approval" : isActive(item.status) ? "active" : "finished";
+    const state = canMoveToBackground(item)
+      ? "foreground"
+      : item.status === "waiting_for_approval"
+        ? "approval"
+        : isActive(item.status)
+          ? "active"
+          : "finished";
     tree.contextValue = `runningItem.${state}`;
     tree.command = { command: "crumb.running.openOutput", title: "Open Output", arguments: [item.id] };
     return tree;
@@ -199,7 +209,7 @@ export class RunningView
   private announce(approvals: RunningItem[], finished: RunningItem[]): void {
     const notices = [
       ...approvals.map((item) => ({ item, text: `${item.name} needs your approval${item.approval ? ` to run ${item.approval}` : ""}.` })),
-      ...finished.map((item) => ({ item, text: `${item.name} ${finishedLabel(item.status)}.` })),
+      ...finished.map((item) => ({ item, text: finishedText(item) })),
     ];
     for (const { item, text } of notices.slice(0, MAX_NOTIFICATIONS)) {
       const waiting = item.status === "waiting_for_approval";
@@ -245,6 +255,33 @@ export class RunningView
       await connection.extensionRequest(STOP, { id: item.id });
     } catch (error) {
       void vscode.window.showErrorMessage(`Could not stop ${item.name}: ${describe(error)}`);
+      return;
+    }
+    await this.refresh();
+    const ended = this.items.find((candidate) => candidate.id === item.id && !isActive(candidate.status));
+    if (ended) {
+      void vscode.window.showInformationMessage(`Crumb: ${finalStatus(ended)}`);
+    }
+  }
+
+  /** A foreground command keeps running as a background job; the agent's turn carries on. */
+  private async moveToBackground(item: RunningItem | undefined): Promise<void> {
+    const connection = this.connection;
+    if (!item || !connection) {
+      return;
+    }
+    if (!canMoveToBackground(item)) {
+      void vscode.window.showInformationMessage(`${item.name} is not a command running in the foreground.`);
+      return;
+    }
+    if (!this.methods.has(BACKGROUND)) {
+      void vscode.window.showInformationMessage("This version of Crumb cannot move commands to the background.");
+      return;
+    }
+    try {
+      await connection.extensionRequest(BACKGROUND, { id: item.id });
+    } catch (error) {
+      void vscode.window.showErrorMessage(`Could not move ${item.name} to the background: ${describe(error)}`);
     }
     await this.refresh();
   }
@@ -285,6 +322,12 @@ function statusIcon(status: RunningStatus): vscode.ThemeIcon {
 
 function finishedLabel(status: RunningStatus): string {
   return status === "done" ? "finished" : statusLabel(status);
+}
+
+/** `cargo build finished.`; a command adds who stopped it or how it ended. */
+function finishedText(item: RunningItem): string {
+  const detail = item.kind === "command" && item.activity ? ` · ${item.activity}` : "";
+  return `${item.name} ${finishedLabel(item.status)}${detail}.`;
 }
 
 function describe(error: unknown): string {

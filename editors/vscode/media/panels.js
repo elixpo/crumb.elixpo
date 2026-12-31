@@ -109,7 +109,9 @@
     }
     const foot = element("footer");
     foot.append(element("span", "meta", item.meta));
-    if (item.active) {
+    if (item.backgroundable) {
+      foot.append(button("small", "Move to background", () => post({ type: "backgroundItem", id: item.id })));
+    } else if (item.active) {
       foot.append(button("small danger", "Stop", () => post({ type: "stopItem", id: item.id })));
     }
     card.append(foot);
