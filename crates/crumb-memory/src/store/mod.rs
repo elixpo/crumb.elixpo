@@ -463,7 +463,11 @@ impl EntryStore {
 
     /// The global scope plus every project area that exists on disk, from
     /// either `projects/` or `proposals/`.
-    pub(crate) fn scopes(&self) -> Result<Vec<EntryScope>> {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a store folder cannot be read.
+    pub fn scopes(&self) -> Result<Vec<EntryScope>> {
         let mut scopes = vec![EntryScope::Global];
         for parent in [self.root.join(PROJECTS_DIR), self.root.join(PROPOSALS_DIR)] {
             if !parent.is_dir() {
