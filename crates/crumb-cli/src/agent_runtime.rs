@@ -3273,12 +3273,44 @@ impl AgentRuntime {
             id: None,
         });
         let summariser = self.summariser(config, summary_route(config, route), workspace);
+        let fixed = self
+            .last_request
+            .as_ref()
+            .map_or(0, LastRequest::fixed_bytes);
         self.compaction_notice = self.compact_conversation(
             summariser.as_ref(),
             (AUTO_KEEP_TURNS, None, true),
             config,
             workspace,
         );
+        self.last_request = None;
+        if self.compaction_notice.is_some() {
+            self.context_tokens_estimate = self.context_after_compaction(fixed);
+        }
+    }
+
+    /// What the next request carries right after a compaction: the summary,
+    /// the kept turns and their facts, plus the fixed prompt (`fixed_bytes`)
+    /// the last request carried. The next provider report replaces it.
+    fn context_after_compaction(&self, fixed_bytes: usize) -> u64 {
+        let held = self.native_conversation.as_ref().map_or(0, |conversation| {
+            let snapshot = conversation.snapshot();
+            snapshot.summary.as_ref().map_or(0, String::len)
+                + snapshot
+                    .turns
+                    .iter()
+                    .map(|turn| turn.user.len() + turn.assistant.len())
+                    .sum::<usize>()
+                + snapshot.action_facts.iter().map(String::len).sum::<usize>()
+                + snapshot
+                    .artifact_references
+                    .iter()
+                    .map(String::len)
+                    .sum::<usize>()
+        });
+        u64::try_from(held.saturating_add(fixed_bytes))
+            .unwrap_or(u64::MAX)
+            .div_ceil(4)
     }
 
     /// Compacts the conversation now, for `/compact`, keeping the newest turn
@@ -3293,6 +3325,10 @@ impl AgentRuntime {
         let workspace = std::fs::canonicalize(workspace).ok()?;
         let route = crate::selected_text_route(config);
         let summariser = route.and_then(|route| self.summariser(config, route, &workspace));
+        let fixed = self
+            .last_request
+            .as_ref()
+            .map_or(0, LastRequest::fixed_bytes);
         let notice = self.compact_conversation(
             summariser.as_ref(),
             (COMMAND_KEEP_TURNS, focus, false),
@@ -3301,10 +3337,7 @@ impl AgentRuntime {
         )?;
         self.compactions = self.compactions.saturating_add(1);
         self.last_request = None;
-        if let Some(route) = route {
-            let reset = context_token_budget(config, route).saturating_mul(16) / 100;
-            self.context_tokens_estimate = self.context_tokens_estimate.min(reset);
-        }
+        self.context_tokens_estimate = self.context_after_compaction(fixed);
         Some(notice)
     }
 
@@ -3611,15 +3644,17 @@ impl AgentRuntime {
         let turn_tokens = estimated.max(reported);
         self.session_tokens_estimate = self.session_tokens_estimate.saturating_add(turn_tokens);
         let reported_context = result.map_or(0, |result| result.context_tokens);
+        // The provider's count for the last request is what the context
+        // holds now, also when a compaction made it smaller.
         self.context_tokens_estimate = if reported_context > 0 {
-            self.context_tokens_estimate.max(reported_context)
+            reported_context
         } else {
             self.context_tokens_estimate.saturating_add(estimated)
         };
         let threshold = limit.saturating_mul(4) / 5;
         if auto_compaction && threshold > 0 && self.context_tokens_estimate >= threshold {
+            // A native compaction replaces this with what the summary holds.
             self.context_tokens_estimate = limit.saturating_mul(16) / 100;
-            self.last_request = None;
             self.compactions = self.compactions.saturating_add(1);
             return true;
         }
@@ -6811,7 +6846,7 @@ mod tests {
     }
 
     #[test]
-    fn reported_context_never_moves_backwards_without_compaction() {
+    fn reported_context_replaces_the_estimate() {
         let mut runtime = AgentRuntime::new().expect("runtime");
         runtime.context_tokens_estimate = 5_700;
         let result = crumb_harness_dsh::RunResult {
@@ -6828,7 +6863,7 @@ mod tests {
 
         runtime.record_token_estimate("request", Some(&result), 64_000, false);
 
-        assert_eq!(runtime.token_usage().0, 5_700);
+        assert_eq!(runtime.token_usage().0, 4_400);
         assert_eq!(runtime.last_response(), Some("done"));
     }
 

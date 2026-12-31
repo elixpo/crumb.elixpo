@@ -95,6 +95,13 @@ releases is described in [SUPPORT.md](SUPPORT.md#compatibility).
   line, once.
 - A revised answer that only says "ready when you are" no longer replaces
   the draft that answered your question; the draft is kept.
+- Context usage after `/compact` or an automatic compaction shows what the
+  conversation really holds now (summary, kept turns and the fixed prompt)
+  instead of a flat 16%, and the next provider count replaces it rather than
+  keeping the older, higher number.
+- Slash command notices such as `/compact`'s `◇ Summarising earlier turns…`
+  get the same left gutter inline as in full screen, instead of starting at
+  the terminal's edge.
 
 ## 2.9.2 - 2026-12-28
 
