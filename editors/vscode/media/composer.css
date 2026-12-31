@@ -487,3 +487,37 @@
     animation: none;
   }
 }
+
+/* Row 1: every control on one 24px line, every icon 15px, left and right alike. */
+#composer .composer-context {
+  align-items: center;
+  min-height: 24px;
+}
+#composer .composer-context .icon,
+#composer .composer-context .labelled {
+  width: 24px;
+  min-width: 24px;
+  height: 24px;
+}
+#composer .composer-context .icon svg,
+#composer .composer-context .labelled svg,
+#composer .composer-context #usage svg {
+  width: 15px;
+  height: 15px;
+}
+#composer .composer-context #usage {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+}
+#composer .composer-context .file-chip {
+  height: 22px;
+}
+
+/* Typing: the box takes the accent colour, which reads on every theme
+   (the focus border colour is faint on many dark themes). */
+#composer.focused {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 35%, transparent);
+}

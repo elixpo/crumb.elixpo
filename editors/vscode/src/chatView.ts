@@ -2749,7 +2749,7 @@ ${styles}
 <span class="file-chip" id="activeFileChip" hidden><button type="button" class="file-chip-toggle" id="activeFile" aria-pressed="false"></button><button type="button" class="chip-remove" id="activeFileRemove" hidden>${icon('<path d="m4 4 8 8M12 4l-8 8"/>')}</button></span>
 <div class="chips" id="contextChips"></div>
 <span class="spacer"></span>
-<button type="button" class="labelled" id="agentMap" title="Agent map: Crumb and the helpers it started" aria-label="Agent map">${icon('<path d="M5 6h6v6H5zM8 3v3M2.500 9H5m6 0h2.500"/>')}<span>Agents</span></button>
+<button type="button" class="labelled" id="agentMap" title="Agent map: Crumb and the helpers it started" aria-label="Agent map">${icon('<circle cx="8" cy="3.500" r="1.800"/><circle cx="3.500" cy="12" r="1.800"/><circle cx="12.500" cy="12" r="1.800"/><path d="M7.100 5.100 4.400 10.400M8.900 5.100l2.700 5.300M5.300 12h5.400"/>')}<span>Agents</span></button>
 <button type="button" class="labelled" id="memoryMap" title="Memory map" aria-label="Memory map">${icon('<path d="M8 3.500C6.500 1.500 3.500 2.500 4 5c-2.500.5-2.500 4 0 4.500-.5 3 2.500 4.500 4 3 1.500 1.500 4.500 0 4-3 2.500-.5 2.500-4 0-4.500.5-2.500-2.500-3.500-4-1.500ZM8 3.500v9"/>')}<span>Memory</span></button>
 <button type="button" class="labelled" id="configure" title="Configure tools" aria-label="Configure tools">${icon('<path d="M2 5h7m3 0h2M2 11h2m3 0h7M10.500 3.500v3M5.500 9.500v3"/>')}<span>Tools</span></button>
 <span id="footerSlot" class="footer-slot"></span>
