@@ -2668,6 +2668,12 @@ mod tests {
         board: crate::running::RunningBoard,
         session_ids: Vec<String>,
         drafts: Option<FakeDrafts>,
+        /// Sub-agent notices, sent once.
+        notices: Vec<(&'static str, Value)>,
+        /// A wake-up for an idle session, taken once.
+        wake: Option<(String, String)>,
+        /// What a delegating call's `_meta` lists.
+        agents: Vec<Value>,
     }
 
     fn fake_setting(
@@ -2848,6 +2854,18 @@ mod tests {
             self.drafts
                 .as_mut()
                 .map(|drafts| drafts as &mut dyn discord::DraftStore)
+        }
+
+        fn agent_notices(&mut self) -> Vec<(&'static str, Value)> {
+            std::mem::take(&mut self.notices)
+        }
+
+        fn take_wake(&mut self) -> Option<(String, String)> {
+            self.wake.take()
+        }
+
+        fn agents_since(&self, _session: &str, _since: std::time::Instant) -> Vec<Value> {
+            self.agents.clone()
         }
     }
 
@@ -4053,5 +4071,101 @@ mod tests {
         // One change, one notification.
         assert!(editor.from_server.recv_timeout(IDLE_POLL * 3).is_err());
         editor.close();
+    }
+
+    #[test]
+    fn a_report_to_an_idle_session_starts_a_turn_the_editor_opted_into() {
+        let mut backend = script(
+            vec![TurnSignal::Activity(HarnessActivity::ResponseDelta {
+                text: "merged the findings".to_owned(),
+            })],
+            false,
+        );
+        backend.notices = vec![(
+            agents::AGENT_REPORT,
+            json!({"sessionId": "s1", "report": {"id": "d1", "report": "full text"}}),
+        )];
+        backend.wake = Some(("s1".to_owned(), "Report from sub-agent".to_owned()));
+        let prompts = Arc::clone(&backend.prompts);
+        let editor = Editor::start(backend);
+        editor.request(
+            0,
+            "initialize",
+            json!({"protocolVersion": 1, "clientCapabilities": {"_meta": {"com.elixpo.crumb/delegation": true}}}),
+        );
+        // Notices may come before the reply; the turn only after it.
+        let mut methods = Vec::new();
+        loop {
+            let message = editor.next();
+            if message["id"] == 0 {
+                assert_eq!(
+                    message["result"]["agentCapabilities"]["_meta"]["com.elixpo.crumb/delegation"],
+                    true
+                );
+                methods.push("initialized".to_owned());
+                continue;
+            }
+            let method = message["method"].as_str().unwrap_or_default().to_owned();
+            if method == agents::AGENT_REPORT {
+                assert_eq!(message["params"]["report"]["report"], "full text");
+            }
+            let finished = method == agents::TURN_FINISHED;
+            if finished {
+                assert_eq!(message["params"]["stopReason"], "end_turn");
+            }
+            methods.push(method);
+            if finished {
+                break;
+            }
+        }
+        editor.close();
+        let at = |name: &str| methods.iter().position(|method| method == name);
+        assert!(at(agents::AGENT_REPORT).is_some(), "{methods:?}");
+        assert!(at("initialized") < at(agents::TURN_STARTED), "{methods:?}");
+        assert!(
+            at(agents::TURN_STARTED) < at("session/update"),
+            "{methods:?}"
+        );
+        assert_eq!(*prompts.lock().unwrap(), ["Report from sub-agent"]);
+    }
+
+    #[test]
+    fn a_finished_delegate_call_lists_its_agents_in_meta() {
+        let mut backend = script(
+            vec![
+                TurnSignal::Activity(HarnessActivity::ToolStarted {
+                    name: "delegate".to_owned(),
+                    detail: None,
+                    id: None,
+                }),
+                TurnSignal::Activity(HarnessActivity::ToolFinished {
+                    name: "delegate".to_owned(),
+                    success: true,
+                    id: None,
+                    detail: None,
+                    sources: Vec::new(),
+                }),
+            ],
+            false,
+        );
+        backend.agents = vec![json!({"id": "d1", "title": "Audit", "brief": "Read the parser"})];
+        let editor = Editor::start(backend);
+        editor.request(
+            0,
+            "session/new",
+            json!({"cwd": work_dir(), "mcpServers": []}),
+        );
+        assert_eq!(editor.next()["result"]["sessionId"], "s1");
+        editor.request(1, "session/prompt", text_prompt("s1", "audit the parser"));
+        let out = editor.until_response(1);
+        editor.close();
+        let finished = out
+            .iter()
+            .find(|message| message["params"]["update"]["status"] == "completed")
+            .expect("the call finishes");
+        assert_eq!(
+            finished["params"]["update"]["_meta"]["com.elixpo.crumb/agents"][0]["title"],
+            "Audit"
+        );
     }
 }

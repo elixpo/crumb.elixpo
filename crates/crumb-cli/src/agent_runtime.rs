@@ -2715,9 +2715,12 @@ impl AgentRuntime {
         workspace: &Path,
         config: &AgentConfig,
     ) -> Result<Vec<(String, String)>> {
-        const LATER: [(&str, &str); 8] = [
+        const LATER: [(&str, &str); 11] = [
             ("update_tasks", "Keep the task list for the current work"),
             ("spawn_agents", "Delegate work to parallel helper agents"),
+            ("delegate", "Hand a task to a background sub-agent"),
+            ("message_agent", "Steer a running sub-agent"),
+            ("stop_agent", "Stop a sub-agent"),
             ("start_background", "Start a command in the background"),
             ("check_background", "Read background command output"),
             ("stop_background", "Stop a background command"),
