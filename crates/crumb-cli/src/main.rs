@@ -9402,6 +9402,7 @@ const HELP_GROUPS: &[(&str, &[&str])] = &[
             "/pack",
             "/effort",
             "/agents",
+            "/reports",
             "/instance",
             "/peers",
             "/peer",

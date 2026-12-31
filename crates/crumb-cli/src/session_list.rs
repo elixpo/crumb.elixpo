@@ -579,7 +579,7 @@ mod tests {
         };
         let [first, second] = row_lines(&row, &details, 1_000_000);
         assert_eq!(first, "    86400000  Fix the flaky login test");
-        assert!(second.contains("no model yet · 0 tokens"), "{second}");
+        assert!(second.contains("no model yet · 48.2k tokens"), "{second}");
     }
 
     #[test]
