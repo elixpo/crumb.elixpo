@@ -213,6 +213,34 @@ current step, time and tokens. It updates as they change.
 - The status bar counts what is running. When the Crumb views are hidden,
   a notification says when something needs approval or finishes.
 
+## After a crash
+
+The extension remembers which session the chat had open, and whether a turn
+was running, for each workspace. When the window comes back after an
+unexpected exit (the extension host crashed, VS Code was killed, or the
+window reloaded while Crumb was working), the chat opens on its own,
+reconnects to that session and shows its conversation, with a banner:
+**Recovered your session after an unexpected exit · Continue · New chat**.
+Nothing is sent until you act:
+
+- **Continue** after an interrupted turn asks Crumb to check `git status`,
+  `git diff` and the files it was changing before carrying on, so done work
+  is not redone. Typing `continue` or `resume` does the same.
+- Any other message goes to the recovered session too.
+- **New chat** starts over.
+
+If `crumb acp` dies while the window stays open, the extension restarts it
+(up to 3 tries, waiting 1, 3 and 9 seconds) and reopens the same session:
+**Crumb restarted · session restored**. If the automatic recovery does not
+run or fails, the next message you send reopens the session first. A
+session older than a day, or from a folder no longer open, is not
+recovered; a window closed normally while idle starts a fresh chat. Turn
+this off with `crumb.recoverAfterCrash`.
+
+To try it in the Extension Development Host: send a long request, then run
+**Developer: Reload Window** or **Developer: Restart Extension Host**, or
+kill the agent with `pkill -f "crumb acp"`.
+
 ## Ask about a selection
 
 Select code in an editor and run **Crumb: Ask about Selection**
@@ -288,6 +316,7 @@ the view.
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `crumb.path` | empty | Path to the `crumb` executable. Empty uses `crumb` from `PATH`. |
+| `crumb.recoverAfterCrash` | `true` | After an unexpected exit, reopen the chat on the session that was active, and restart `crumb acp` if it dies. See [After a crash](#after-a-crash). |
 | `crumb.chat.showSteps` | `all` | `collapsed` folds a finished turn's steps into one line, `N steps · +A −R lines`, above its answer; click it to expand. |
 
 ## Privacy

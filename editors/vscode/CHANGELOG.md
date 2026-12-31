@@ -17,6 +17,11 @@ Crumb version it needs.
   (`_meta["com.elixpo.crumb/nextPrompt"]`); Esc clears it.
 - The message box shows focus, and a moving border while Crumb works.
 - An agent map with the main agent and its helpers as a tree.
+- After a crash or an unexpected exit the chat reopens on the session that
+  was active, with its conversation and a Continue banner; a dying
+  `crumb acp` is restarted (3 tries) on the same session, and the next
+  message goes to that session when recovery did not run.
+  `crumb.recoverAfterCrash` turns it off.
 - `crumb.chat.showSteps`: `collapsed` folds a finished turn's steps into one
   line above the answer.
 

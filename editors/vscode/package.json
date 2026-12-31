@@ -618,6 +618,11 @@
           "default": false,
           "markdownDescription": "Show the Crumb chat when the window opens."
         },
+        "crumb.recoverAfterCrash": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "After VS Code, the window or `crumb acp` stops unexpectedly, reopen the Crumb chat on the session that was active and show its conversation, and restart `crumb acp` (up to 3 tries) if it dies. Nothing is sent until you click **Continue** or type a message."
+        },
         "crumb.chat.showSteps": {
           "type": "string",
           "enum": [

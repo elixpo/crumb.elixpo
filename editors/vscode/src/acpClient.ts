@@ -203,8 +203,10 @@ export class AgentConnection {
   ) {
     this.child = spawn(command, ["acp"], {
       cwd,
-      // VS Code runs the extension only in folders the user trusts.
-      env: { ...process.env, CRUMB_TRUSTED_WORKSPACE: cwd },
+      // VS Code runs the extension only in folders the user trusts. The
+      // parent pid lets `crumb acp` stop when this extension host dies, even
+      // if its stdin stays open; older builds ignore the variable.
+      env: { ...process.env, CRUMB_TRUSTED_WORKSPACE: cwd, CRUMB_ACP_PARENT_PID: String(process.pid) },
       stdio: "pipe",
       windowsHide: true,
     });

@@ -795,6 +795,21 @@
     closeTurn(at);
   }
 
+  /** The recovery banner, above the message box. */
+  let banner = null;
+  function showRecovered(message) {
+    clearRecovered();
+    banner = window.crumbRecovery.bannerNode(document, message, (posted) => {
+      clearRecovered();
+      vscode.postMessage(posted);
+    });
+    form.parentNode.insertBefore(banner, form);
+  }
+  function clearRecovered() {
+    banner?.remove();
+    banner = null;
+  }
+
   function notice(level, text) {
     setCurrent(null);
     append(element("div", "notice " + level, text));
@@ -1029,6 +1044,12 @@
         break;
       case "notice":
         notice(message.level, message.text);
+        break;
+      case "recovered":
+        showRecovered(message);
+        break;
+      case "recoveredClear":
+        clearRecovered();
         break;
       case "busy":
         setBusy(message.busy);
