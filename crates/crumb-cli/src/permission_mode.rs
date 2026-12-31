@@ -14,7 +14,7 @@ use crumb_agent::{AgentMode, ApprovalBroker, ModeApprovals, PermissionMode, Perm
 /// Reedline host command sent by Shift+Tab.
 pub(crate) const CYCLE_HOST_COMMAND: &str = "crumb:cycle-permission-mode";
 
-const USAGE: &str = "usage: /permissions session [default|accept-edits|plan]";
+const USAGE: &str = "usage: /permissions session [default|accept-edits|plan|auto]";
 
 fn session_cell() -> &'static PermissionModeCell {
     static CELL: OnceLock<PermissionModeCell> = OnceLock::new();
@@ -23,6 +23,11 @@ fn session_cell() -> &'static PermissionModeCell {
 
 pub(crate) fn current() -> PermissionMode {
     session_cell().get()
+}
+
+/// A handle on the live mode, for auto mode's per-turn review.
+pub(crate) fn cell() -> PermissionModeCell {
+    session_cell().clone()
 }
 
 /// Advances the mode from the composer key. The footer shows the result.
@@ -71,6 +76,7 @@ pub(crate) fn label(mode: PermissionMode) -> Option<&'static str> {
         PermissionMode::Default => None,
         PermissionMode::AcceptEdits => Some("⏵⏵ accept edits"),
         PermissionMode::Plan => Some("⏸ plan mode"),
+        PermissionMode::Auto => Some("⏵ auto review"),
     }
 }
 
@@ -110,7 +116,10 @@ pub(crate) fn report(mode: PermissionMode, writer: &mut dyn Write) -> Result<()>
         mode.id(),
         mode.description()
     )?;
-    writeln!(writer, "  shift+tab cycles default → accept-edits → plan")?;
+    writeln!(
+        writer,
+        "  shift+tab cycles default → accept-edits → plan → auto"
+    )?;
     Ok(())
 }
 

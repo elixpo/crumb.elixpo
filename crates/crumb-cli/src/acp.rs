@@ -20,15 +20,18 @@ mod agents;
 pub(crate) mod diff;
 pub(crate) mod discord;
 mod extras;
+mod lifecycle;
 pub(crate) mod memory;
 pub(crate) mod running;
+
+pub(crate) use lifecycle::parse_parent_pid;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -82,6 +85,8 @@ pub(crate) enum Incoming {
     },
     /// A line that is not a valid JSON-RPC message; the error is answered.
     Invalid(Value),
+    /// The editor is gone: its input ended or its process exited.
+    Hangup,
 }
 
 pub(crate) fn parse_incoming(line: &str) -> Incoming {
@@ -305,6 +310,11 @@ pub(crate) trait AcpBackend {
     fn context_usage(&self, _session: &str) -> Option<(u64, u64)> {
         None
     }
+    /// The prompt cache the session's latest turn wrote, as the
+    /// `_meta["com.elixpo.crumb/cache"]` of its usage updates.
+    fn prompt_cache(&self, _session: &str) -> Option<Value> {
+        None
+    }
     /// What this connection's sessions are running, for `_crumb/running`.
     fn running(&self) -> crate::running::RunningBoard {
         crate::running::RunningBoard::default()
@@ -346,6 +356,8 @@ pub(crate) struct AcpServer<B: AcpBackend, W: Write> {
     /// Whether the editor shows turns the agent starts itself, when a
     /// sub-agent reports to an idle session.
     auto_wake: bool,
+    /// The editor is gone; the server stops once the current turn ends.
+    hung_up: bool,
 }
 
 impl<B: AcpBackend, W: Write> AcpServer<B, W> {
@@ -358,10 +370,12 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
             discord_notify: false,
             can_ask: false,
             auto_wake: false,
+            hung_up: false,
         }
     }
 
-    /// Serves messages until the editor closes the connection.
+    /// Serves messages until the editor closes the connection or its
+    /// process ends. A running turn is cancelled first.
     pub(crate) fn run(&mut self, incoming: &Receiver<Incoming>) -> Result<()> {
         loop {
             // Wakes for whichever of the running view and the Discord drafts
@@ -370,6 +384,9 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
                 Ok(message) => self.handle(message, incoming)?,
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return Ok(()),
+            }
+            if self.hung_up {
+                return Ok(());
             }
             self.notify_running()?;
             self.notify_discord_drafts()?;
@@ -387,6 +404,10 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
                 self.answer(&id, &method, &params)
             }
             Incoming::Invalid(error) => self.send(&error),
+            Incoming::Hangup => {
+                self.hung_up = true;
+                Ok(())
+            }
             // Notifications outside a turn (a late cancel) and stray
             // responses need no answer.
             Incoming::Notification { .. } | Incoming::Response { .. } => Ok(()),
@@ -448,7 +469,7 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
                 warn_unused_mcp_servers(params);
                 self.backend
                     .resume_session(&session, &cwd)
-                    .map_err(|error| internal(&error))?;
+                    .map_err(|error| open_error(&error))?;
                 Ok(Value::Object(self.session_setup(&session)))
             }
             "session/load" => {
@@ -457,7 +478,7 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
                 warn_unused_mcp_servers(params);
                 self.backend
                     .resume_session(&session, &cwd)
-                    .map_err(|error| internal(&error))?;
+                    .map_err(|error| open_error(&error))?;
                 self.replay_history(&session)
                     .map_err(|error| internal(&error))?;
                 // A loaded session offers the same modes and options as a
@@ -635,7 +656,10 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
 
     fn notify_context(&mut self, session: &str) -> Result<()> {
         match self.backend.context_usage(session) {
-            Some((used, size)) => self.update(session, &usage_update(used, size)),
+            Some((used, size)) => {
+                let cache = self.backend.prompt_cache(session);
+                self.update(session, &usage_update(used, size, cache))
+            }
             None => Ok(()),
         }
     }
@@ -750,10 +774,9 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
         loop {
             loop {
                 let message = match incoming.try_recv() {
-                    Ok(message) => message,
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => {
+                    Ok(Incoming::Hangup) | Err(TryRecvError::Disconnected) => {
                         // The editor went away: stop the turn, deny what waits.
+                        self.hung_up = true;
                         if !cancelled {
                             cancelled = true;
                             turn.cancel();
@@ -762,6 +785,8 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
                         }
                         break;
                     }
+                    Ok(message) => message,
+                    Err(TryRecvError::Empty) => break,
                 };
                 if matches!(&message, Incoming::Notification { method, params }
                     if method == "session/cancel"
@@ -787,7 +812,7 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
                         && let Some(size) = turn.context_window()
                     {
                         let used = input_tokens.saturating_add(*output_tokens);
-                        self.update(&session, &usage_update(used, size))?;
+                        self.update(&session, &usage_update(used, size, None))?;
                     }
                     for mut update in tools.updates(&activity) {
                         self.mark_delegating(&session, &activity, &mut delegating, &mut update);
@@ -867,7 +892,7 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
                 self.answer(&id, &method, &params)?;
             }
             Incoming::Invalid(error) => self.send(&error)?,
-            Incoming::Notification { .. } => {}
+            Incoming::Notification { .. } | Incoming::Hangup => {}
         }
         Ok(())
     }
@@ -922,11 +947,27 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
     fn reply(&mut self, id: &Value, reply: Result<Value, (i64, String)>) -> Result<()> {
         match reply {
             Ok(result) => self.send(&json!({"jsonrpc": "2.0", "id": id, "result": result})),
-            Err((code, message)) => self.send(&error_response(id, code, &message)),
+            Err((code, message)) => {
+                let mut error = error_response(id, code, &message);
+                if code == lifecycle::SESSION_BUSY {
+                    error["error"]["data"] = lifecycle::busy_data(busy_pid(&message));
+                }
+                self.send(&error)
+            }
         }
     }
 
     fn send(&mut self, message: &Value) -> Result<()> {
+        let written = self.write_line(message);
+        // Once the editor is gone its pipe may be closed. The turn must
+        // still wind down and save, so a failed write no longer stops it.
+        if self.hung_up {
+            return Ok(());
+        }
+        written
+    }
+
+    fn write_line(&mut self, message: &Value) -> Result<()> {
         serde_json::to_writer(&mut self.out, message)?;
         self.out.write_all(b"\n")?;
         self.out.flush()?;
@@ -934,8 +975,14 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
     }
 }
 
-fn usage_update(used: u64, size: u64) -> Value {
-    json!({"sessionUpdate": "usage_update", "used": used, "size": size})
+/// A `usage_update`, with the prompt-cache countdown in its `_meta` when
+/// the session has one.
+fn usage_update(used: u64, size: u64, cache: Option<Value>) -> Value {
+    let mut update = json!({"sessionUpdate": "usage_update", "used": used, "size": size});
+    if let Some(cache) = cache {
+        update["_meta"][crate::cache_timer::ACP_META_KEY] = cache;
+    }
+    update
 }
 
 /// `_crumb/steer`: only a plain message joins a running turn, as in the terminal.
@@ -1023,6 +1070,21 @@ fn history_updates(saved: &ConversationSnapshot) -> Vec<Value> {
         }
     }
     updates
+}
+
+/// A failed `session/load` or `session/resume`: [`lifecycle::SESSION_BUSY`]
+/// when another Crumb process has the session open.
+fn open_error(error: &anyhow::Error) -> (i64, String) {
+    match error.downcast_ref::<lifecycle::SessionBusy>() {
+        Some(busy) => (lifecycle::SESSION_BUSY, busy.to_string()),
+        None => internal(error),
+    }
+}
+
+/// The process id in a [`lifecycle::SessionBusy`] message.
+fn busy_pid(message: &str) -> Option<u32> {
+    let (_, rest) = message.rsplit_once("(pid ")?;
+    lifecycle::parse_parent_pid(rest.strip_suffix(')')?)
 }
 
 fn internal(error: &anyhow::Error) -> (i64, String) {
@@ -1649,9 +1711,9 @@ pub(crate) fn tool_kind(name: &str) -> &'static str {
 }
 
 /// Reads newline-delimited messages from `input` on a separate thread, so a
-/// cancel or a permission answer arrives while a turn is running.
-pub(crate) fn spawn_reader(input: impl BufRead + Send + 'static) -> Receiver<Incoming> {
-    let (sender, receiver) = std::sync::mpsc::channel();
+/// cancel or a permission answer arrives while a turn is running. The end of
+/// `input`, or a read error, sends [`Incoming::Hangup`].
+pub(crate) fn spawn_reader(input: impl BufRead + Send + 'static, sender: Sender<Incoming>) {
     std::thread::spawn(move || {
         for line in input.lines() {
             let Ok(line) = line else { break };
@@ -1659,17 +1721,19 @@ pub(crate) fn spawn_reader(input: impl BufRead + Send + 'static) -> Receiver<Inc
                 continue;
             }
             if sender.send(parse_incoming(&line)).is_err() {
-                break;
+                return;
             }
         }
+        let _ = sender.send(Incoming::Hangup);
     });
-    receiver
 }
 
 /// Real Crumb turns: one runtime per ACP session.
 pub(crate) struct RuntimeBackend {
     approvals: Option<ApprovalMode>,
     sessions: BTreeMap<String, Session>,
+    /// What this process writes into the lock of each session it opens.
+    owner: lifecycle::LockOwner,
 }
 
 struct Session {
@@ -1699,6 +1763,8 @@ struct Session {
     picked: Option<SessionModels>,
     /// The running turn's context window, for the editor's meter.
     window: Arc<AtomicU64>,
+    /// Keeps other Crumb processes off this session while it is open here.
+    lock: Option<lifecycle::SessionLock>,
 }
 
 impl Session {
@@ -1741,11 +1807,27 @@ pub(crate) struct RuntimeTurn {
 }
 
 impl RuntimeBackend {
-    pub(crate) fn new(approvals: Option<ApprovalMode>) -> Self {
+    pub(crate) fn new(approvals: Option<ApprovalMode>, parent_pid: Option<u32>) -> Self {
         Self {
             approvals,
             sessions: BTreeMap::new(),
+            owner: lifecycle::LockOwner::current(parent_pid),
         }
+    }
+
+    /// Locks `session` in `cwd` for this process, waiting up to `wait` for
+    /// another one to let go of it.
+    fn lock(
+        &self,
+        cwd: &Path,
+        session: &str,
+        wait: Duration,
+    ) -> Result<Option<lifecycle::SessionLock>> {
+        let root = crate::agent_runtime::session_root(cwd);
+        let Some(folder) = lifecycle::session_folder(&root, session) else {
+            return Ok(None);
+        };
+        Ok(lifecycle::lock_session(&folder, &self.owner, wait)?)
     }
 
     fn open(&self, cwd: &Path) -> Result<(PathBuf, AgentConfig, AgentRuntime)> {
@@ -1786,6 +1868,7 @@ impl AcpBackend for RuntimeBackend {
             .prepare_local_job(config.mode, &cwd)?
             .as_str()
             .to_owned();
+        let lock = self.lock(&cwd, &session, Duration::ZERO)?;
         self.sessions.insert(
             session.clone(),
             Session {
@@ -1803,6 +1886,7 @@ impl AcpBackend for RuntimeBackend {
                 live: crumb_harness::LiveSettings::default(),
                 picked: None,
                 window: Arc::default(),
+                lock,
             },
         );
         Ok(session)
@@ -1818,9 +1902,25 @@ impl AcpBackend for RuntimeBackend {
 
     fn resume_session(&mut self, session: &str, cwd: &Path) -> Result<()> {
         let (cwd, config, mut runtime) = self.open(cwd)?;
-        runtime
-            .resume(&cwd, session)
-            .with_context(|| format!("session `{session}` could not be resumed"))?;
+        // A session already open here keeps its lock: a second lock from
+        // this same process would conflict with the first.
+        let held = self
+            .sessions
+            .get_mut(session)
+            .filter(|open| open.cwd == cwd)
+            .and_then(|open| open.lock.take());
+        let lock = match held {
+            Some(lock) => Some(lock),
+            None => self.lock(&cwd, session, lifecycle::LOCK_WAIT)?,
+        };
+        if let Err(error) = runtime.resume(&cwd, session) {
+            if let Some(open) = self.sessions.get_mut(session)
+                && open.cwd == cwd
+            {
+                open.lock = lock;
+            }
+            return Err(error).with_context(|| format!("session `{session}` could not be resumed"));
+        }
         self.sessions.insert(
             session.to_owned(),
             Session {
@@ -1838,6 +1938,7 @@ impl AcpBackend for RuntimeBackend {
                 live: crumb_harness::LiveSettings::default(),
                 picked: None,
                 window: Arc::default(),
+                lock,
             },
         );
         Ok(())
@@ -2155,6 +2256,16 @@ impl AcpBackend for RuntimeBackend {
         Some((runtime.token_usage().0, size))
     }
 
+    fn prompt_cache(&self, session: &str) -> Option<Value> {
+        let window = self
+            .sessions
+            .get(session)?
+            .runtime
+            .as_ref()?
+            .cache_window()?;
+        Some(window.acp_meta())
+    }
+
     fn context_report(&self, session: &str) -> Result<Value> {
         let (used, size) = self
             .context_usage(session)
@@ -2296,6 +2407,7 @@ fn mode_setting(current: PermissionMode) -> SessionSetting {
                     PermissionMode::Default => "Default",
                     PermissionMode::AcceptEdits => "Accept edits",
                     PermissionMode::Plan => "Plan",
+                    PermissionMode::Auto => "Auto",
                 };
                 choice(mode.id(), name, Some(mode.description()))
             })
@@ -2317,7 +2429,18 @@ fn approvals_setting(current: ApprovalMode, unconfined: bool) -> SessionSetting 
             "Ask first",
             "Asks before every write, command and network call",
         ),
-        (ApprovalMode::SensitiveOnly, "sensitive-only", "Auto", auto),
+        (
+            ApprovalMode::SensitiveOnly,
+            "sensitive-only",
+            "Ask if risky",
+            auto,
+        ),
+        (
+            ApprovalMode::Auto,
+            "auto",
+            "Auto",
+            "A reviewer model and fixed rules clear safe actions; the rest ask you",
+        ),
         (
             ApprovalMode::FullAccess,
             "full-access",
@@ -2613,12 +2736,29 @@ fn approval_prompt(pending: PendingApproval, cwd: PathBuf) -> ApprovalPrompt {
 }
 
 /// `crumb acp`: serves one editor connection on stdin and stdout.
-pub(crate) fn serve(approvals: Option<ApprovalMode>) -> Result<()> {
+/// `parent_pid` (else [`lifecycle::PARENT_PID_ENV`]) is the editor's
+/// process; the server stops when it ends, as when standard input does.
+pub(crate) fn serve(approvals: Option<ApprovalMode>, parent_pid: Option<u32>) -> Result<()> {
+    let (sender, incoming) = std::sync::mpsc::channel();
     // StdinLock is not Send, so the reader thread needs its own buffer.
     #[allow(unknown_lints, clippy::bufreader_stdin)]
-    let incoming = spawn_reader(std::io::BufReader::new(std::io::stdin()));
-    let mut server = AcpServer::new(RuntimeBackend::new(approvals), std::io::stdout());
-    server.run(&incoming)
+    let stdin = std::io::BufReader::new(std::io::stdin());
+    spawn_reader(stdin, sender.clone());
+    let parent_pid = parent_pid.or_else(lifecycle::parent_from_env);
+    if let Some(pid) = parent_pid {
+        lifecycle::watch_parent(pid, sender);
+    } else {
+        drop(sender);
+    }
+    let mut server = AcpServer::new(
+        RuntimeBackend::new(approvals, parent_pid),
+        std::io::stdout(),
+    );
+    let served = server.run(&incoming);
+    // Dropping the server releases every session lock before the process
+    // exits.
+    drop(server);
+    served
 }
 
 #[cfg(test)]
@@ -2776,6 +2916,9 @@ mod tests {
         fn resume_session(&mut self, session: &str, _cwd: &Path) -> Result<()> {
             if session == "missing" {
                 bail!("no such session");
+            }
+            if session == "busy" {
+                return Err(lifecycle::SessionBusy { pid: Some(4242) }.into());
             }
             Ok(())
         }
@@ -2944,6 +3087,11 @@ mod tests {
         fn close(mut self) {
             self.to_server.take();
             self.server.take().unwrap().join().unwrap();
+        }
+
+        /// Drops the channel after the server has already stopped.
+        fn close_channel(mut self) {
+            self.to_server.take();
         }
     }
 
@@ -3187,6 +3335,70 @@ mod tests {
         editor.request(1, "session/prompt", text_prompt("s1", "long task"));
         editor.close();
         assert!(*cancelled.lock().unwrap());
+    }
+
+    #[test]
+    fn a_hangup_stops_the_server_while_the_channel_stays_open() {
+        let mut editor = Editor::start(FakeBackend::default());
+        editor.send(Incoming::Hangup);
+        // The sender is still held, as the parent watch and reader hold it.
+        editor.server.take().unwrap().join().unwrap();
+        editor.close_channel();
+    }
+
+    #[test]
+    fn a_hangup_cancels_a_running_turn_and_stops_the_server() {
+        let cancelled = Arc::new(Mutex::new(false));
+        let backend = FakeBackend {
+            scripts: VecDeque::from([(VecDeque::new(), true)]),
+            cancelled: Arc::clone(&cancelled),
+            ..FakeBackend::default()
+        };
+        let mut editor = Editor::start(backend);
+        editor.request(1, "session/prompt", text_prompt("s1", "long task"));
+        editor.send(Incoming::Hangup);
+        let out = editor.until_response(1);
+        assert_eq!(out.last().unwrap()["result"]["stopReason"], "cancelled");
+        editor.server.take().unwrap().join().unwrap();
+        editor.close_channel();
+        assert!(*cancelled.lock().unwrap());
+    }
+
+    #[test]
+    fn the_end_of_input_is_a_hangup() {
+        let (sender, incoming) = channel();
+        let input = std::io::Cursor::new(b"{\"jsonrpc\":\"2.0\",\"method\":\"x\"}\n\n".to_vec());
+        spawn_reader(input, sender);
+        let first = incoming.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(first, Incoming::Notification { .. }));
+        let last = incoming.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(last, Incoming::Hangup);
+    }
+
+    #[test]
+    fn a_session_open_elsewhere_is_refused_with_its_own_code() {
+        let editor = Editor::start(FakeBackend::default());
+        for (id, method) in [(1, "session/load"), (2, "session/resume")] {
+            editor.request(
+                id,
+                method,
+                json!({"sessionId": "busy", "cwd": work_dir(), "mcpServers": []}),
+            );
+            let refused = editor.until_response(id);
+            let error = &refused.last().unwrap()["error"];
+            assert_eq!(error["code"], lifecycle::SESSION_BUSY);
+            assert_eq!(
+                error["message"],
+                "session is open in another Crumb process (pid 4242)"
+            );
+            assert_eq!(
+                error["data"]["_meta"][lifecycle::ERROR_META],
+                "session_busy"
+            );
+            assert_eq!(error["data"]["_meta"]["pid"], 4242);
+        }
+        editor.close();
+        assert_eq!(busy_pid("session is open in another Crumb process"), None);
     }
 
     #[test]
@@ -4167,5 +4379,22 @@ mod tests {
             finished["params"]["update"]["_meta"]["com.elixpo.crumb/agents"][0]["title"],
             "Audit"
         );
+    }
+
+    #[test]
+    fn usage_updates_carry_the_prompt_cache_in_meta() {
+        assert_eq!(
+            usage_update(1_200, 200_000, None),
+            json!({"sessionUpdate": "usage_update", "used": 1_200, "size": 200_000})
+        );
+        let cache = json!({
+            "expiresAt": "2027-01-01T00:05:00Z",
+            "ttlSeconds": 300,
+            "estimated": true,
+            "cachedTokens": 900,
+        });
+        let update = usage_update(1_200, 200_000, Some(cache.clone()));
+        assert_eq!(update["_meta"]["com.elixpo.crumb/cache"], cache);
+        assert_eq!(update["used"], 1_200);
     }
 }

@@ -24,12 +24,12 @@ pub mod usage;
 pub use approvals::{ApprovalInbox, InteractiveApprovalBroker, PendingApproval, approval_channel};
 pub use backend::{BackendDiscovery, CodingBackend};
 pub use config::{
-    AgentConfig, AgentLimits, AgentMode, ApprovalMode, CacheRetention, CheckSettings,
-    CompatibilityFlag, CredentialReference, DelegationSettings, HarnessConfig, HookCommand,
-    HookSettings, LiveConfig, MistakePolicy, Modality, ModelPack, ModelRoute, OptimizerConfig,
-    ProviderCompatibility, ProviderConfig, ProviderHeader, ProviderModel, ProviderProtocol,
-    ProviderRetryPolicy, ProviderTransport, SessionSettings, SkillConfig, StatusLineSettings,
-    StructuredEncoding, ToolPermissions,
+    AgentConfig, AgentLimits, AgentMode, ApprovalMode, AutoReviewConfig, CacheRetention,
+    CheckSettings, CompatibilityFlag, CredentialReference, DelegationSettings, HardRule,
+    HarnessConfig, HookCommand, HookSettings, LiveConfig, MistakePolicy, Modality, ModelPack,
+    ModelRoute, OptimizerConfig, ProviderCompatibility, ProviderConfig, ProviderHeader,
+    ProviderModel, ProviderProtocol, ProviderRetryPolicy, ProviderTransport, SessionSettings,
+    SkillConfig, StatusLineSettings, StructuredEncoding, ToolPermissions,
 };
 pub use harness::{HarnessTurnRequest, ModelCapabilities};
 pub use jobs::{

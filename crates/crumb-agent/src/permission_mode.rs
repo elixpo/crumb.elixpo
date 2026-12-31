@@ -24,10 +24,14 @@ pub enum PermissionMode {
     AcceptEdits,
     /// Read-only research: writes and command execution are denied.
     Plan,
+    /// Auto review: calls that would ask go to fixed rules and a reviewer
+    /// model first; whatever they do not clear still asks the user. The
+    /// mode defers here; the turn's approval policy runs the review.
+    Auto,
 }
 
 impl PermissionMode {
-    pub const ALL: [Self; 3] = [Self::Default, Self::AcceptEdits, Self::Plan];
+    pub const ALL: [Self; 4] = [Self::Default, Self::AcceptEdits, Self::Plan, Self::Auto];
 
     /// The next mode in the Shift+Tab cycle.
     #[must_use]
@@ -35,7 +39,8 @@ impl PermissionMode {
         match self {
             Self::Default => Self::AcceptEdits,
             Self::AcceptEdits => Self::Plan,
-            Self::Plan => Self::Default,
+            Self::Plan => Self::Auto,
+            Self::Auto => Self::Default,
         }
     }
 
@@ -46,6 +51,7 @@ impl PermissionMode {
             Self::Default => "default",
             Self::AcceptEdits => "accept-edits",
             Self::Plan => "plan",
+            Self::Auto => "auto",
         }
     }
 
@@ -66,6 +72,9 @@ impl PermissionMode {
             Self::Plan => {
                 "read-only: file writes and commands are denied; the agent researches and plans"
             }
+            Self::Auto => {
+                "a reviewer model and fixed safety rules check each action that would ask; cleared ones run, the rest still ask"
+            }
         }
     }
 
@@ -79,7 +88,7 @@ impl PermissionMode {
                  with read-only tools, then reply with a concrete step-by-step plan. The user \
                  will leave plan mode themselves and ask you to carry it out.",
             ),
-            Self::Default | Self::AcceptEdits => None,
+            Self::Default | Self::AcceptEdits | Self::Auto => None,
         }
     }
 
@@ -88,6 +97,7 @@ impl PermissionMode {
             Self::Default => 0,
             Self::AcceptEdits => 1,
             Self::Plan => 2,
+            Self::Auto => 3,
         }
     }
 
@@ -95,6 +105,7 @@ impl PermissionMode {
         match bits {
             1 => Self::AcceptEdits,
             2 => Self::Plan,
+            3 => Self::Auto,
             _ => Self::Default,
         }
     }
@@ -123,7 +134,7 @@ impl PermissionMode {
         additional: &[PathBuf],
     ) -> Option<ApprovalDecision> {
         match self {
-            Self::Default => None,
+            Self::Default | Self::Auto => None,
             Self::AcceptEdits => workspace_edit(request, arguments, workspace, additional)
                 .then_some(ApprovalDecision::AllowOnce),
             Self::Plan => match request.risk {
@@ -305,6 +316,7 @@ mod tests {
         assert_eq!(cell.get(), PermissionMode::Default);
         assert_eq!(cell.cycle(), PermissionMode::AcceptEdits);
         assert_eq!(cell.cycle(), PermissionMode::Plan);
+        assert_eq!(cell.cycle(), PermissionMode::Auto);
         assert_eq!(cell.cycle(), PermissionMode::Default);
         for mode in PermissionMode::ALL {
             assert_eq!(PermissionMode::parse(mode.id()), Some(mode));
@@ -316,6 +328,8 @@ mod tests {
     fn default_mode_always_defers_to_configured_policy() {
         for risk in ALL_RISKS {
             assert_eq!(decide(PermissionMode::Default, "tool", risk, "a.rs"), None);
+            // Auto mode's review runs in the turn's policy, never here.
+            assert_eq!(decide(PermissionMode::Auto, "tool", risk, "a.rs"), None);
         }
     }
 
