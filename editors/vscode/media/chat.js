@@ -1067,6 +1067,17 @@
     }
   });
   stop.addEventListener("click", () => vscode.postMessage({ type: "cancel" }));
+  // Esc stops Crumb from anywhere in the view, unless a menu or popup used it first.
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape" || !busy || event.defaultPrevented || event.target === input) {
+      return;
+    }
+    if (event.target instanceof Element && event.target.closest("[role=menu], [role=listbox], [role=dialog], dialog")) {
+      return;
+    }
+    event.preventDefault();
+    vscode.postMessage({ type: "cancel" });
+  });
   input.addEventListener("input", () => {
     grow();
     // What the user types replaces the suggestion.

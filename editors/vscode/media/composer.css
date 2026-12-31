@@ -561,3 +561,47 @@
   font-size: 0.85em;
   font-variant-numeric: tabular-nums;
 }
+
+/* The message box starts one line tall and grows as the user types. */
+#composer #input {
+  min-height: calc(1.45em + 12px);
+  max-height: 40vh;
+  overflow-y: auto;
+  line-height: 1.45;
+}
+
+/* While Crumb works: "Esc Stop" beside Send, so the shortcut is in view. */
+#composer .composer-run #stop:not([hidden]) {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  width: auto;
+  height: 24px;
+  padding: 0 8px 0 4px;
+  border-radius: 999px;
+  color: var(--vscode-descriptionForeground);
+}
+#composer .composer-run #stop:hover {
+  color: var(--vscode-foreground);
+  background: var(--vscode-toolbar-hoverBackground);
+}
+#composer #stop .stop-key {
+  padding: 0 4px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  font-family: var(--vscode-font-family);
+  font-size: 0.85em;
+  line-height: 1.4;
+}
+#composer #stop .stop-word {
+  font-size: 0.9em;
+}
+#composer #stop svg {
+  width: 11px;
+  height: 11px;
+}
+@media (max-width: 359px) {
+  #composer #stop .stop-word {
+    display: none;
+  }
+}

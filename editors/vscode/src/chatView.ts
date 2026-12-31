@@ -2742,7 +2742,7 @@ ${styles}
 </header>
 <main id="log" aria-live="polite"></main>
 <form id="composer">
-<textarea id="input" rows="2" placeholder="Ask Crumb anything, @ for files, / for commands" aria-label="Message"></textarea>
+<textarea id="input" rows="1" placeholder="Ask Crumb anything, @ for files, / for commands" aria-label="Message"></textarea>
 <div class="actions composer-context" role="group" aria-label="Context">
 <button type="button" class="icon" id="attach" title="Add context: files, the selection, images" aria-label="Add context">${icon('<path d="M8 3v10M3 8h10"/>')}</button>
 <button type="button" class="icon" id="slash" title="Commands (/)" aria-label="Commands">${icon('<rect x="2.500" y="2.500" width="11" height="11" rx="2.500"/><path d="M9.500 5 6.500 11"/>')}</button>
@@ -2760,7 +2760,7 @@ ${styles}
 <div id="pickers" hidden></div>
 <div id="tuning"></div>
 <span class="spacer"></span>
-<button type="button" class="icon" id="stop" title="Stop (Esc)" aria-label="Stop" hidden>${icon('<rect x="5" y="5" width="6" height="6" fill="currentColor"/>')}</button>
+<button type="button" class="icon" id="stop" title="Stop Crumb (Esc)" aria-label="Stop, shortcut Escape" aria-keyshortcuts="Escape" hidden><kbd class="stop-key">Esc</kbd><span class="stop-word">Stop</span>${icon('<rect x="5" y="5" width="6" height="6" fill="currentColor"/>')}</button>
 <span class="send-split">
 <button type="submit" class="icon" id="send" title="Send (Enter)&#10;While Crumb works: Enter steers, Alt+Enter queues" aria-label="Send">${icon('<path d="M8 13V3M4 7l4-4 4 4"/>')}</button>
 <button type="button" class="icon" id="sendMore" title="Send options" aria-label="Send options">${icon('<path d="m4 6 4 4 4-4"/>')}</button>
