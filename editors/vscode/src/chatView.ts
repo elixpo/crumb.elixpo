@@ -32,12 +32,14 @@ import { announceTurnEnd, openSession, pickSession } from "./sessions";
 import { canEditHistory, HistoryFolder, loadHistory, workspacePaths } from "./history";
 import { loadTranscript, Saved, saveFeedback, saveTranscript, stillCurrent, suggestNext } from "./transcripts";
 import {
+  BUSY_WAITING_TEXT,
   Recovery,
   RestartBudget,
   SessionRecord,
   isContinue,
   recoveryFor,
   restartWithBackoff,
+  retryWhileBusy,
   routeMessage,
 } from "./recovery";
 
@@ -1361,7 +1363,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       if (previous && previous !== sessionId) {
         await agent.closeSession(previous).catch((error: unknown) => this.log.appendLine(describe(error)));
       }
-      const opened = await openSession(agent, sessionId, cwd);
+      // After a crash the old `crumb acp` may still hold the session for a
+      // few seconds, until it notices this window's previous host is gone.
+      const opened = await retryWhileBusy(() => openSession(agent, sessionId, cwd), {
+        waiting: () => this.post({ type: "notice", level: "info", text: BUSY_WAITING_TEXT }),
+      });
       // A cut-off turn stays marked until the next turn, in case of another crash.
       this.sessionRecord.opened(sessionId, cwd, this.recovery?.record.sessionId === sessionId && this.recovery.interrupted);
       if (this.recovery && this.recovery.record.sessionId !== sessionId) {

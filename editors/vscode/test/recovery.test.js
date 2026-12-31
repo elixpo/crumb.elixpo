@@ -10,12 +10,17 @@ const {
   CONTINUE_PROMPT,
   RECORD_KEY,
   RESTART_DELAYS_MS,
+  BUSY_RETRY_MS,
+  BUSY_WAITING_TEXT,
   RestartBudget,
+  SESSION_BUSY,
   STALE_AFTER_MS,
   SessionRecord,
   isContinue,
+  isSessionBusy,
   recoveryFor,
   restartWithBackoff,
+  retryWhileBusy,
   routeMessage,
 } = require("../out/recovery");
 const { bannerNode } = require("../media/recovery");
@@ -199,6 +204,91 @@ test("a bare continue after an interrupted turn becomes the continue prompt", ()
   assert.match(CONTINUE_PROMPT, /interrupted/);
   assert.match(CONTINUE_PROMPT, /git status/);
   assert.match(CONTINUE_PROMPT, /git diff/);
+});
+
+// ---- A session the previous crumb acp still holds ----------------------------
+
+/** An error as `AgentConnection` rejects with it. */
+function agentError(message, code) {
+  return Object.assign(new Error(message), { code });
+}
+
+/** A clock that only moves when the retry loop waits. */
+function fakeClock() {
+  const clock = { now: NOW, waits: [] };
+  clock.wait = async (ms) => {
+    clock.waits.push(ms);
+    clock.now += ms;
+  };
+  return clock;
+}
+
+const BUSY = "session is open in another Crumb process (pid 4242)";
+
+test("a busy session is recognised by its code or its message", () => {
+  assert.equal(SESSION_BUSY, -32011);
+  assert.ok(isSessionBusy(agentError("anything", SESSION_BUSY)));
+  assert.ok(isSessionBusy(agentError(BUSY, -32603)));
+  assert.ok(!isSessionBusy(agentError("unknown session", -32603)));
+  assert.ok(!isSessionBusy(undefined));
+  assert.match(BUSY_WAITING_TEXT, /previous Crumb/);
+});
+
+test("loading waits for the previous crumb acp to let go, then opens the session", async () => {
+  const clock = fakeClock();
+  let calls = 0;
+  let waiting = 0;
+  const opened = await retryWhileBusy(
+    async () => {
+      calls++;
+      if (calls < 3) {
+        throw agentError(BUSY, SESSION_BUSY);
+      }
+      return "setup";
+    },
+    { wait: clock.wait, now: () => clock.now, waiting: () => waiting++ },
+  );
+  assert.equal(opened, "setup");
+  assert.equal(calls, 3);
+  assert.equal(waiting, 1, "the waiting notice shows once");
+  assert.deepEqual(clock.waits, [1000, 2000]);
+});
+
+test("loading gives up after about 15 seconds and throws the busy error", async () => {
+  const clock = fakeClock();
+  let calls = 0;
+  await assert.rejects(
+    retryWhileBusy(
+      async () => {
+        calls++;
+        throw agentError(BUSY, SESSION_BUSY);
+      },
+      { wait: clock.wait, now: () => clock.now },
+    ),
+    (error) => error.code === SESSION_BUSY,
+  );
+  assert.equal(
+    clock.waits.reduce((sum, ms) => sum + ms, 0),
+    BUSY_RETRY_MS,
+  );
+  assert.ok(calls > 2);
+});
+
+test("other errors are not retried", async () => {
+  const clock = fakeClock();
+  let calls = 0;
+  await assert.rejects(
+    retryWhileBusy(
+      async () => {
+        calls++;
+        throw agentError("unknown session", -32603);
+      },
+      { wait: clock.wait, now: () => clock.now },
+    ),
+    /unknown session/,
+  );
+  assert.equal(calls, 1);
+  assert.deepEqual(clock.waits, []);
 });
 
 // ---- The banner ------------------------------------------------------------

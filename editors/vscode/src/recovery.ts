@@ -196,6 +196,73 @@ export function routeMessage(text: string, recovery: Recovery | undefined): { lo
   };
 }
 
+/**
+ * The error code `crumb acp` answers `session/load` and `session/resume`
+ * with while another Crumb process still has the session open (an orphaned
+ * `crumb acp` from the window that crashed, which stops on its own once it
+ * notices the old extension host is gone).
+ */
+export const SESSION_BUSY = -32011;
+
+/** How long to keep retrying a session another Crumb process still holds. */
+export const BUSY_RETRY_MS = 15_000;
+
+/** Waits between those retries; the last one repeats. */
+export const BUSY_RETRY_DELAYS_MS = [1000, 2000, 3000];
+
+/** Shown while waiting for the previous `crumb acp` to let go of the session. */
+export const BUSY_WAITING_TEXT = "Waiting for the previous Crumb to close…";
+
+/** Whether `error` is Crumb's "session is open in another Crumb process". */
+export function isSessionBusy(error: unknown): boolean {
+  const failure = error as { code?: unknown; message?: unknown } | undefined;
+  return (
+    failure?.code === SESSION_BUSY ||
+    (typeof failure?.message === "string" && failure.message.startsWith("session is open in another Crumb process"))
+  );
+}
+
+/**
+ * Runs `open`, and while it fails because another Crumb process holds the
+ * session, tries again with backoff for up to `BUSY_RETRY_MS`. `waiting` is
+ * called once, at the first such failure. Any other error, or the last busy
+ * one, is thrown.
+ */
+export async function retryWhileBusy<T>(
+  open: () => Promise<T>,
+  options: {
+    waiting?: () => void;
+    wait?: (ms: number) => Promise<void>;
+    now?: () => number;
+    limitMs?: number;
+    delays?: readonly number[];
+  } = {},
+): Promise<T> {
+  const wait = options.wait ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const now = options.now ?? Date.now;
+  const limit = options.limitMs ?? BUSY_RETRY_MS;
+  const delays = options.delays ?? BUSY_RETRY_DELAYS_MS;
+  let deadline: number | undefined;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await open();
+    } catch (error) {
+      if (!isSessionBusy(error)) {
+        throw error;
+      }
+      if (deadline === undefined) {
+        deadline = now() + limit;
+        options.waiting?.();
+      }
+      const left = deadline - now();
+      if (left <= 0) {
+        throw error;
+      }
+      await wait(Math.min(delays[Math.min(attempt, delays.length - 1)], left));
+    }
+  }
+}
+
 /** Restarts of `crumb acp` left until a turn succeeds again. */
 export class RestartBudget {
   private used = 0;
