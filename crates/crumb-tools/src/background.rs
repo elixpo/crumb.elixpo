@@ -1567,7 +1567,7 @@ mod tests {
         board.set_auto_background_after(0);
         let host = session_host(workspace.path(), &board);
         assert_eq!(board.move_to_background(None), 0, "nothing runs yet");
-        let mover = {
+        let requester = {
             let board = board.clone();
             std::thread::spawn(move || {
                 let deadline = std::time::Instant::now() + Duration::from_secs(20);
@@ -1585,7 +1585,7 @@ mod tests {
             "run_shell",
             &json!({"command": "echo started; sleep 30"}),
         );
-        mover.join().expect("mover");
+        requester.join().expect("requester");
         assert!(
             moved
                 .text
