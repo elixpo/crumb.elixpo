@@ -441,9 +441,11 @@ mod tests {
     #[test]
     fn output_is_cleaned_or_rejected() {
         assert_eq!(
-            clean_suggestion("  \"commit and push\"  "),
-            Some("commit and push".to_owned())
+            clean_suggestion("  \"run the tests again\"  "),
+            Some("run the tests again".to_owned())
         );
+        // Shipping is never suggested.
+        assert_eq!(clean_suggestion("commit and push"), None);
         assert_eq!(
             clean_suggestion("`cargo test`"),
             Some("cargo test".to_owned())
