@@ -214,6 +214,9 @@ pub(crate) fn drop_workspace_commands(
     if let Some(command) = config.status_line.command.take() {
         ignore("status_line.command", command);
     }
+    if let Some(browser) = config.screenshots.browser.take() {
+        ignore("screenshots.browser", browser.display().to_string());
+    }
     if config.checks.after_edit {
         let command = config
             .checks

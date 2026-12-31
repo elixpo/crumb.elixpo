@@ -111,7 +111,40 @@ fn detect(
             "ruff check",
         ));
     }
+    if let Some(script) = package_script(workspace)
+        && available("npm")
+    {
+        let label = format!("npm run {script}");
+        return Some(make("npm", &["run", "--silent", script], &label));
+    }
+    if makefile_has_check(workspace) && available("make") {
+        return Some(make("make", &["--quiet", "check"], "make check"));
+    }
     None
+}
+
+/// Fast check scripts in `package.json`, in the order they are preferred;
+/// `test` is left out because suites can be slow or need services.
+const PACKAGE_SCRIPTS: [&str; 4] = ["typecheck", "type-check", "check", "lint"];
+
+/// The first of [`PACKAGE_SCRIPTS`] that `package.json` defines.
+fn package_script(workspace: &Path) -> Option<&'static str> {
+    let text = std::fs::read_to_string(workspace.join("package.json")).ok()?;
+    let manifest: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let scripts = manifest.get("scripts")?.as_object()?;
+    PACKAGE_SCRIPTS.into_iter().find(|script| {
+        scripts
+            .get(*script)
+            .is_some_and(serde_json::Value::is_string)
+    })
+}
+
+/// Whether the `Makefile` defines a `check` target.
+fn makefile_has_check(workspace: &Path) -> bool {
+    std::fs::read_to_string(workspace.join("Makefile")).is_ok_and(|text| {
+        text.lines()
+            .any(|line| line.starts_with("check:") || line.starts_with("check :"))
+    })
 }
 
 fn on_path(program: &str) -> bool {
@@ -297,6 +330,42 @@ mod tests {
             Some("ruff check".to_owned())
         );
         assert_eq!(detect(py.path(), &settings(), &|_| false), None);
+    }
+
+    #[test]
+    fn detects_package_scripts_and_make_check() {
+        let web = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            web.path().join("package.json"),
+            r#"{"scripts": {"test": "jest", "lint": "eslint .", "typecheck": "tsc -p ."}}"#,
+        )
+        .expect("write");
+        assert_eq!(
+            detect(web.path(), &settings(), &|_| true).map(|v| v.label),
+            Some("npm run typecheck".to_owned())
+        );
+        assert_eq!(detect(web.path(), &settings(), &|_| false), None);
+
+        let only_tests = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            only_tests.path().join("package.json"),
+            r#"{"scripts": {"test": "jest"}}"#,
+        )
+        .expect("write");
+        assert_eq!(detect(only_tests.path(), &settings(), &|_| true), None);
+
+        let make = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            make.path().join("Makefile"),
+            "build:\n\tcc main.c\ncheck: build\n\t./run-tests\n",
+        )
+        .expect("write");
+        assert_eq!(
+            detect(make.path(), &settings(), &|_| true).map(|v| v.label),
+            Some("make check".to_owned())
+        );
+        std::fs::write(make.path().join("Makefile"), "build:\n\tcc main.c\n").expect("write");
+        assert_eq!(detect(make.path(), &settings(), &|_| true), None);
     }
 
     #[test]

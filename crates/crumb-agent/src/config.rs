@@ -503,6 +503,9 @@ pub struct AgentConfig {
     pub status_line: StatusLineSettings,
     pub checks: CheckSettings,
     pub hooks: HookSettings,
+    /// What the `screenshot` tool may capture and which browser it uses.
+    #[serde(skip_serializing_if = "ScreenshotSettings::is_default")]
+    pub screenshots: ScreenshotSettings,
     /// Directories outside the workspace the agent may use like the
     /// workspace, for every session in this project (`/add-dir` adds more
     /// for one session). Relative entries are relative to the folder that
@@ -587,6 +590,9 @@ pub struct CheckSettings {
     /// Seconds before the check is abandoned; an abandoned check never fails
     /// the turn.
     pub timeout_secs: u64,
+    /// Most times the check runs in one turn. A check that still fails on
+    /// the last run ends the turn with an answer that says what fails.
+    pub max_rounds: u32,
 }
 
 impl Default for CheckSettings {
@@ -595,7 +601,29 @@ impl Default for CheckSettings {
             after_edit: true,
             command: None,
             timeout_secs: 120,
+            max_rounds: 3,
         }
+    }
+}
+
+/// The agent's `screenshot` tool.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ScreenshotSettings {
+    /// Let the agent capture the whole screen, not only web pages and
+    /// workspace files. Off by default; models cannot turn it on.
+    pub screen: bool,
+    /// Browser to take page screenshots with, instead of looking for
+    /// Chromium, Chrome, Edge, Brave or Firefox.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub browser: Option<PathBuf>,
+}
+
+impl ScreenshotSettings {
+    /// Whether nothing is set, so it can be left out of the saved file.
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
     }
 }
 

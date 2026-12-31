@@ -145,7 +145,10 @@ fn with_turn_checks(
         &config.checks,
         crate::sandbox_launcher(config),
     ) {
-        harness = harness.with_verifier(verifier);
+        let rounds = usize::try_from(config.checks.max_rounds).unwrap_or(usize::MAX);
+        harness = harness
+            .with_verifier(verifier)
+            .with_verification_rounds(rounds);
     }
     let hooks = crate::hosted::with_shell_guard(crate::hooks::tool_hooks(config, workspace));
     if let Some(hooks) = hooks {
@@ -789,6 +792,8 @@ pub struct AgentRuntime {
     outside_access: crumb_tools::OutsideAccess,
     /// What the last native request carried, for `/context`.
     last_request: Option<LastRequest>,
+    /// How the last native turn checked its work.
+    verification: Option<crate::verification::Verification>,
     /// Taint, provenance and notices for memory proposals from this runtime.
     memory: crate::memory_proposals::SessionMemory,
     /// Set for research loop turns: fixed approvals and scoped tools.
@@ -1353,6 +1358,7 @@ impl AgentRuntime {
             turn_checkpoints: crumb_tools::TurnCheckpoints::default(),
             outside_access: crumb_tools::OutsideAccess::default(),
             last_request: None,
+            verification: None,
             memory: crate::memory_proposals::SessionMemory::default(),
             research: None,
             unattended: None,
@@ -3151,6 +3157,11 @@ impl AgentRuntime {
         self.compaction_notice.take()
     }
 
+    /// How the last native turn checked its work, once.
+    pub(crate) fn take_verification(&mut self) -> Option<crate::verification::Verification> {
+        self.verification.take()
+    }
+
     /// Messages sent during the last turn that it never read.
     pub(crate) fn take_unread_messages(&self) -> Vec<String> {
         self.inbox.take()
@@ -3571,7 +3582,9 @@ impl AgentRuntime {
         }
         // A stopped turn reports no result, so note its context size as it runs.
         let mut peak_context = 0_u64;
+        let mut checks = crate::verification::VerificationLog::default();
         let mut watch = |activity: HarnessActivity| {
+            checks.observe(&activity);
             if let HarnessActivity::Usage {
                 input_tokens,
                 output_tokens,
@@ -3615,6 +3628,11 @@ impl AgentRuntime {
         }
         let spent = events.spent;
         let finished = events.finish();
+        let verification = checks.finish();
+        if save {
+            verification.record(&folder);
+        }
+        self.verification = Some(verification);
         if outcome.is_err() {
             self.context_tokens_estimate = self.context_tokens_estimate.max(peak_context);
             if spent.input_tokens.saturating_add(spent.output_tokens) > 0 {
@@ -5658,6 +5676,7 @@ mod tests {
             turn_checkpoints: crumb_tools::TurnCheckpoints::default(),
             outside_access: crumb_tools::OutsideAccess::default(),
             last_request: None,
+            verification: None,
             memory: crate::memory_proposals::SessionMemory::default(),
             research: None,
             unattended: None,
