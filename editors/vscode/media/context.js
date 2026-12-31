@@ -122,7 +122,8 @@
 
   function show() {
     clearTimeout(timer);
-    if (card || ring.hasAttribute("data-empty")) {
+    // An empty ring still opens the card: it says what is known so far.
+    if (card) {
       return;
     }
     card = node("div", "context-card");

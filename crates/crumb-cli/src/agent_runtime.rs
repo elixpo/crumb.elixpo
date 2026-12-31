@@ -48,6 +48,9 @@ static ACTIVE_CANCELLATION: OnceLock<Arc<Mutex<Option<CancellationToken>>>> = On
 static CANCELLATION_INSTALL_LOCK: Mutex<()> = Mutex::new(());
 static INTERRUPT_HOOK: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 const MAX_WARM_SESSION_STATES: usize = 8;
+/// About what the system prompt and tool definitions add to a request,
+/// for the context estimate of a session restored from disk.
+const RESUMED_FIXED_BYTES: usize = 24 * 1024;
 
 struct TurnApprovals {
     configured: ConfiguredApprovals,
@@ -2148,6 +2151,9 @@ impl AgentRuntime {
                 // What the restored turns read is not recorded, so memory
                 // proposals from a restored session are treated as tainted.
                 self.memory.mark_tainted();
+                // The context meter shows the restored conversation, not 0%,
+                // until the next turn's provider report replaces it.
+                self.context_tokens_estimate = self.context_after_compaction(RESUMED_FIXED_BYTES);
                 ResumeContinuity::Restored
             }
             None => ResumeContinuity::MetadataOnly,
