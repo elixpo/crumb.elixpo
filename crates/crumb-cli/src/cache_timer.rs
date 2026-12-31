@@ -1,24 +1,31 @@
-//! The footer's prompt-cache countdown (`· cache 4m`).
+//! The prompt-cache countdown: the footer's `· cache 4:12`, the details
+//! `/cache` prints, and the `_meta` an ACP editor gets with usage updates.
 //!
 //! After a native agent turn on a model that caches prompts, the provider
-//! keeps the cached prefix warm for its lifetime (about five minutes by
-//! default, an hour with `/cache long` on models that allow it). The footer
-//! shows how long is left, so the user knows whether a follow-up will be
-//! cheap. While idle in full screen, a background ticker redraws only the
-//! footer's context row; it never sends requests to keep the cache warm.
+//! keeps the cached prefix warm for its lifetime, counted from the latest
+//! request, which refreshes it. Providers do not report that lifetime, so it
+//! comes from the provider's `cache_ttl_seconds` when set, from the one hour
+//! `/cache long` asks for, or from Crumb's estimate of the usual five
+//! minutes. Cached input tokens on the latest turn confirm the cache is live.
+//! While idle in full screen, a background ticker redraws only the footer's
+//! context row; it never sends requests to keep the cache warm.
 
 use std::fmt::Write as _;
 use std::io::{self, Write as _};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
+use chrono::{DateTime, Local, SecondsFormat, Utc};
+use crumb_agent::{AgentConfig, ModelRoute};
 use crumb_pollinations::PromptCacheLifetime;
 use crumb_ui::{FooterItem, Renderer};
+use serde_json::{Value, json};
 
-/// The provider's default prompt-cache lifetime. Anthropic and Bedrock both
-/// keep cached prefixes for five minutes, refreshed on every hit.
+/// Crumb's estimate of the provider's default prompt-cache lifetime.
+/// Anthropic and Bedrock, behind Pollinations' cached models, keep cached
+/// prefixes for five minutes, refreshed on every hit.
 const DEFAULT_LIFETIME: Duration = Duration::from_mins(5);
 const ONE_HOUR: Duration = Duration::from_hours(1);
 
@@ -28,35 +35,161 @@ const TICK: Duration = Duration::from_secs(15);
 /// What the countdown appends to the footer's context item.
 const LABEL_PREFIX: &str = " · cache ";
 
-/// When the current prompt cache goes cold, if a countdown is showing.
-static WARM_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
+/// The `_meta` key of the countdown in ACP `usage_update`s.
+pub(crate) const ACP_META_KEY: &str = "com.elixpo.crumb/cache";
 
-/// How long a request keeps the prompt cache warm under `lifetime`.
-pub(crate) const fn warm_time(lifetime: PromptCacheLifetime) -> Option<Duration> {
-    match lifetime {
-        PromptCacheLifetime::Default => Some(DEFAULT_LIFETIME),
-        PromptCacheLifetime::OneHour => Some(ONE_HOUR),
-        PromptCacheLifetime::Unsupported | PromptCacheLifetime::Off => None,
+/// The prompt cache the latest turn wrote, if a countdown is showing.
+static WINDOW: Mutex<Option<CacheWindow>> = Mutex::new(None);
+
+/// Where a countdown's lifetime comes from.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TtlSource {
+    /// Crumb's estimate of the provider's default lifetime.
+    ProviderDefault,
+    /// The one-hour lifetime asked for with `/cache long`.
+    OneHour,
+    /// The provider's `cache_ttl_seconds`.
+    Configured,
+}
+
+impl TtlSource {
+    /// Whether the lifetime is Crumb's guess rather than asked for or set.
+    pub(crate) const fn estimated(self) -> bool {
+        matches!(self, Self::ProviderDefault)
+    }
+
+    const fn describe(self) -> &'static str {
+        match self {
+            Self::ProviderDefault => {
+                "estimated: the provider's usual five minutes; set it with `/provider set <id> cache-ttl-seconds <n>`"
+            }
+            Self::OneHour => "the one hour `/cache long` asks for",
+            Self::Configured => "the provider's `cache_ttl_seconds`",
+        }
     }
 }
 
-/// Records when the prompt cache written by the latest turn goes cold.
-pub(crate) fn set_deadline(warm_until: Option<Instant>) {
-    *WARM_UNTIL.lock().unwrap_or_else(PoisonError::into_inner) = warm_until;
+/// The prompt cache a finished turn wrote or refreshed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct CacheWindow {
+    refreshed: Instant,
+    refreshed_at: SystemTime,
+    ttl: Duration,
+    source: TtlSource,
+    /// Input tokens the turn read from the cache; above zero confirms the
+    /// cache is live.
+    cached_tokens: u64,
 }
 
-fn deadline() -> Option<Instant> {
-    *WARM_UNTIL.lock().unwrap_or_else(PoisonError::into_inner)
+impl CacheWindow {
+    /// A cache refreshed now that stays warm for `ttl`.
+    pub(crate) fn starting_now(ttl: Duration, source: TtlSource, cached_tokens: u64) -> Self {
+        Self {
+            refreshed: Instant::now(),
+            refreshed_at: SystemTime::now(),
+            ttl,
+            source,
+            cached_tokens,
+        }
+    }
+
+    /// Warm time left at `now`; zero once the cache has gone cold.
+    pub(crate) fn remaining(&self, now: Instant) -> Duration {
+        (self.refreshed + self.ttl).saturating_duration_since(now)
+    }
+
+    /// When the cache goes cold, by the wall clock.
+    pub(crate) fn expires_at(&self) -> SystemTime {
+        self.refreshed_at + self.ttl
+    }
+
+    /// The `_meta["com.elixpo.crumb/cache"]` value for an ACP editor.
+    pub(crate) fn acp_meta(&self) -> Value {
+        json!({
+            "expiresAt": DateTime::<Utc>::from(self.expires_at())
+                .to_rfc3339_opts(SecondsFormat::Secs, true),
+            "ttlSeconds": self.ttl.as_secs(),
+            "estimated": self.source.estimated(),
+            "cachedTokens": self.cached_tokens,
+        })
+    }
+
+    /// The lines `/cache` adds about this session's cache at `now`.
+    pub(crate) fn details(&self, now: Instant) -> Vec<String> {
+        let remaining = self.remaining(now);
+        let expires = DateTime::<Local>::from(self.expires_at()).format("%H:%M:%S");
+        let state = if remaining.is_zero() {
+            format!("expired at {expires}; the next turn reads the whole prompt again")
+        } else {
+            format!("{} left, until {expires}", clock(remaining))
+        };
+        let hit = if self.cached_tokens > 0 {
+            format!("{} input tokens read from the cache", self.cached_tokens)
+        } else {
+            "written, not read back yet".to_owned()
+        };
+        vec![
+            "◆ This session's cache".to_owned(),
+            format!("  warm   {state}"),
+            format!(
+                "  last   refreshed {} ago · {hit}",
+                clock(now.saturating_duration_since(self.refreshed))
+            ),
+            format!("  ttl    {} · {}", clock(self.ttl), self.source.describe()),
+        ]
+    }
 }
 
-/// The countdown text for `remaining` warm time: whole minutes, rounded up,
-/// or `<1m` in the last minute.
-fn label(remaining: Duration) -> String {
-    let seconds = remaining.as_secs();
-    if seconds < 60 {
-        "<1m".to_owned()
+/// How long a native turn on `route` keeps the prompt cache warm, and where
+/// that comes from. `None` when nothing is cached: caching is off, the model
+/// is not cached, or the provider's lifetime is unknown and not configured.
+/// A `cache_ttl_seconds` of `0` turns the countdown off.
+pub(crate) fn route_ttl(config: &AgentConfig, route: &ModelRoute) -> Option<(Duration, TtlSource)> {
+    let lifetime = crate::cache_command::route_lifetime(config, route);
+    let configured = config
+        .providers
+        .get(&route.provider)
+        .and_then(|provider| provider.cache_ttl_seconds);
+    match (lifetime, configured) {
+        (Some(PromptCacheLifetime::Off | PromptCacheLifetime::Unsupported), _)
+        | (_, Some(0))
+        | (None, None) => None,
+        (_, Some(seconds)) => Some((Duration::from_secs(seconds), TtlSource::Configured)),
+        (Some(PromptCacheLifetime::Default), None) => {
+            Some((DEFAULT_LIFETIME, TtlSource::ProviderDefault))
+        }
+        (Some(PromptCacheLifetime::OneHour), None) => Some((ONE_HOUR, TtlSource::OneHour)),
+    }
+}
+
+/// Records the prompt cache written by the latest turn, or `None` to hide
+/// the countdown.
+pub(crate) fn set_window(window: Option<CacheWindow>) {
+    *WINDOW.lock().unwrap_or_else(PoisonError::into_inner) = window;
+}
+
+fn window() -> Option<CacheWindow> {
+    *WINDOW.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// `remaining` as `m:ss`, or `h:mm:ss` from an hour, rounded up to the
+/// second.
+fn clock(remaining: Duration) -> String {
+    let seconds = remaining.as_millis().div_ceil(1000);
+    let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
     } else {
-        format!("{}m", seconds.div_ceil(60))
+        format!("{minutes}:{seconds:02}")
+    }
+}
+
+/// The countdown text: the warm time left, or `expired`.
+fn label(remaining: Duration) -> String {
+    if remaining.is_zero() {
+        "expired".to_owned()
+    } else {
+        clock(remaining)
     }
 }
 
@@ -73,13 +206,22 @@ pub(crate) fn decorate(items: &mut [(FooterItem, String)], now: Instant) -> bool
     if let Some(start) = text.find(LABEL_PREFIX) {
         text.truncate(start);
     }
-    if let Some(remaining) = deadline()
-        .and_then(|until| until.checked_duration_since(now))
-        .filter(|remaining| !remaining.is_zero())
-    {
-        let _ = write!(text, "{LABEL_PREFIX}{}", label(remaining));
+    if let Some(window) = window() {
+        let _ = write!(text, "{LABEL_PREFIX}{}", label(window.remaining(now)));
     }
     *text != before
+}
+
+/// How long the ticker sleeps: a tick, or less so `expired` shows on time.
+fn next_tick(now: Instant) -> Duration {
+    window()
+        .map(|window| window.remaining(now))
+        .filter(|remaining| !remaining.is_zero())
+        .map_or(TICK, |remaining| {
+            remaining
+                .saturating_add(Duration::from_millis(50))
+                .min(TICK)
+        })
 }
 
 /// Starts the idle ticker for the full-screen footer. It stops when the
@@ -96,19 +238,16 @@ pub(crate) fn start_ticker(
             .name("crumb-cache-timer".to_owned())
             .spawn(move || {
                 loop {
-                    thread::sleep(TICK);
+                    thread::sleep(next_tick(Instant::now()));
                     let Some(transcript) = transcript.upgrade() else {
                         return;
                     };
-                    if deadline().is_none() || turn_on_screen() {
+                    if window().is_none() || turn_on_screen() {
                         continue;
                     }
                     let mut state = transcript.lock().unwrap_or_else(PoisonError::into_inner);
                     if decorate(&mut state.footer_items, Instant::now()) {
                         let _ = redraw_context_row(&state, renderer, header_rows);
-                    }
-                    if deadline().is_some_and(|until| until <= Instant::now()) {
-                        set_deadline(None);
                     }
                 }
             }),
@@ -141,31 +280,163 @@ fn redraw_context_row(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crumb_agent::{CacheRetention, ProviderConfig, ProviderProtocol};
 
-    #[test]
-    fn warm_time_follows_the_lifetime() {
-        assert_eq!(
-            warm_time(PromptCacheLifetime::Default),
-            Some(Duration::from_mins(5))
+    fn window_at(refreshed: Instant, ttl: Duration, source: TtlSource) -> CacheWindow {
+        CacheWindow {
+            refreshed,
+            refreshed_at: SystemTime::UNIX_EPOCH + Duration::from_secs(1_798_761_600),
+            ttl,
+            source,
+            cached_tokens: 12_345,
+        }
+    }
+
+    fn pollinations(model: &str) -> (AgentConfig, ModelRoute) {
+        let mut config = AgentConfig::default();
+        config.providers.insert(
+            "pollinations".to_owned(),
+            ProviderConfig::new(
+                "Pollinations",
+                ProviderProtocol::OpenAiCompletions,
+                "https://gen.pollinations.ai/v1",
+            ),
         );
-        assert_eq!(
-            warm_time(PromptCacheLifetime::OneHour),
-            Some(Duration::from_hours(1))
-        );
-        assert_eq!(warm_time(PromptCacheLifetime::Off), None);
-        assert_eq!(warm_time(PromptCacheLifetime::Unsupported), None);
+        let route = ModelRoute {
+            provider: "pollinations".to_owned(),
+            model: model.to_owned(),
+            reasoning_effort: None,
+        };
+        (config, route)
     }
 
     #[test]
-    fn label_rounds_minutes_up() {
-        assert_eq!(label(Duration::from_secs(300)), "5m");
-        assert_eq!(label(Duration::from_secs(241)), "5m");
-        assert_eq!(label(Duration::from_secs(240)), "4m");
-        assert_eq!(label(Duration::from_secs(60)), "1m");
-        assert_eq!(label(Duration::from_secs(59)), "<1m");
+    fn route_ttl_follows_retention_and_configuration() {
+        let (mut config, route) = pollinations("claude");
+        assert_eq!(
+            route_ttl(&config, &route),
+            Some((Duration::from_mins(5), TtlSource::ProviderDefault))
+        );
+        let provider = config.providers.get_mut("pollinations").unwrap();
+        provider.cache_retention = Some(CacheRetention::Long);
+        assert_eq!(
+            route_ttl(&config, &route),
+            Some((Duration::from_hours(1), TtlSource::OneHour))
+        );
+        let provider = config.providers.get_mut("pollinations").unwrap();
+        provider.cache_ttl_seconds = Some(600);
+        assert_eq!(
+            route_ttl(&config, &route),
+            Some((Duration::from_secs(600), TtlSource::Configured))
+        );
+        let provider = config.providers.get_mut("pollinations").unwrap();
+        provider.cache_ttl_seconds = Some(0);
+        assert_eq!(route_ttl(&config, &route), None);
+        let provider = config.providers.get_mut("pollinations").unwrap();
+        provider.cache_ttl_seconds = Some(600);
+        provider.cache_retention = Some(CacheRetention::None);
+        assert_eq!(route_ttl(&config, &route), None);
     }
 
-    // The deadline is process-wide, so every step that touches it runs in
+    #[test]
+    fn route_ttl_needs_a_cached_model_or_a_configured_lifetime() {
+        let (config, route) = pollinations("openai");
+        assert_eq!(route_ttl(&config, &route), None);
+
+        let (mut config, route) = pollinations("gpt-5");
+        let provider = config.providers.get_mut("pollinations").unwrap();
+        provider.protocol = ProviderProtocol::OpenAiResponses;
+        assert_eq!(route_ttl(&config, &route), None);
+        let provider = config.providers.get_mut("pollinations").unwrap();
+        provider.cache_ttl_seconds = Some(300);
+        assert_eq!(
+            route_ttl(&config, &route),
+            Some((Duration::from_secs(300), TtlSource::Configured))
+        );
+    }
+
+    #[test]
+    fn expiry_is_the_refresh_plus_the_lifetime() {
+        let now = Instant::now();
+        let window = window_at(now, Duration::from_mins(5), TtlSource::ProviderDefault);
+        assert_eq!(window.remaining(now), Duration::from_mins(5));
+        assert_eq!(
+            window.remaining(now + Duration::from_secs(48)),
+            Duration::from_secs(252)
+        );
+        assert_eq!(
+            window.remaining(now + Duration::from_mins(5)),
+            Duration::ZERO
+        );
+        assert_eq!(
+            window.remaining(now + Duration::from_hours(1)),
+            Duration::ZERO
+        );
+        assert_eq!(
+            window.expires_at(),
+            SystemTime::UNIX_EPOCH + Duration::from_secs(1_798_761_900)
+        );
+    }
+
+    #[test]
+    fn acp_meta_has_the_documented_shape() {
+        let estimated = window_at(
+            Instant::now(),
+            Duration::from_mins(5),
+            TtlSource::ProviderDefault,
+        );
+        assert_eq!(
+            estimated.acp_meta(),
+            json!({
+                "expiresAt": "2027-01-01T00:05:00Z",
+                "ttlSeconds": 300,
+                "estimated": true,
+                "cachedTokens": 12_345,
+            })
+        );
+        let asked = window_at(Instant::now(), Duration::from_hours(1), TtlSource::OneHour);
+        assert_eq!(asked.acp_meta()["estimated"], false);
+        assert_eq!(asked.acp_meta()["ttlSeconds"], 3600);
+    }
+
+    #[test]
+    fn clock_rounds_up_to_the_second() {
+        assert_eq!(clock(Duration::from_secs(300)), "5:00");
+        assert_eq!(clock(Duration::from_millis(251_200)), "4:12");
+        assert_eq!(clock(Duration::from_secs(59)), "0:59");
+        assert_eq!(clock(Duration::from_hours(1)), "1:00:00");
+        assert_eq!(label(Duration::ZERO), "expired");
+    }
+
+    #[test]
+    fn details_say_what_is_left_and_where_the_lifetime_comes_from() {
+        let now = Instant::now();
+        let window = window_at(now, Duration::from_mins(5), TtlSource::ProviderDefault);
+        let lines = window.details(now + Duration::from_secs(48));
+        assert_eq!(lines[0], "◆ This session's cache");
+        assert!(
+            lines[1].starts_with("  warm   4:12 left, until "),
+            "{}",
+            lines[1]
+        );
+        assert_eq!(
+            lines[2],
+            "  last   refreshed 0:48 ago · 12345 input tokens read from the cache"
+        );
+        assert!(
+            lines[3].starts_with("  ttl    5:00 · estimated"),
+            "{}",
+            lines[3]
+        );
+        let expired = window.details(now + Duration::from_mins(6));
+        assert!(
+            expired[1].starts_with("  warm   expired at "),
+            "{}",
+            expired[1]
+        );
+    }
+
+    // The window is process-wide, so every step that touches it runs in
     // this one test.
     #[test]
     fn decorate_adds_replaces_and_clears_the_countdown() {
@@ -178,21 +449,36 @@ mod tests {
             (FooterItem::Mode, "auto".to_owned()),
         ];
 
-        set_deadline(None);
+        set_window(None);
         assert!(!decorate(&mut items, now));
         assert_eq!(items[0].1, "18.6k / 256.0k · 87% cached");
+        assert_eq!(next_tick(now), TICK);
 
-        set_deadline(Some(now + Duration::from_secs(270)));
+        set_window(Some(window_at(
+            now,
+            Duration::from_secs(270),
+            TtlSource::ProviderDefault,
+        )));
         assert!(decorate(&mut items, now));
-        assert_eq!(items[0].1, "18.6k / 256.0k · 87% cached · cache 5m");
+        assert_eq!(items[0].1, "18.6k / 256.0k · 87% cached · cache 4:30");
         assert!(!decorate(&mut items, now));
+        assert_eq!(next_tick(now), TICK);
 
-        assert!(decorate(&mut items, now + Duration::from_secs(60)));
-        assert_eq!(items[0].1, "18.6k / 256.0k · 87% cached · cache 4m");
+        assert!(decorate(&mut items, now + Duration::from_secs(18)));
+        assert_eq!(items[0].1, "18.6k / 256.0k · 87% cached · cache 4:12");
+        assert_eq!(
+            next_tick(now + Duration::from_secs(265)),
+            Duration::from_millis(5_050)
+        );
 
         assert!(decorate(&mut items, now + Duration::from_secs(270)));
+        assert_eq!(items[0].1, "18.6k / 256.0k · 87% cached · cache expired");
+        assert!(!decorate(&mut items, now + Duration::from_secs(400)));
+        assert_eq!(next_tick(now + Duration::from_secs(400)), TICK);
+
+        set_window(None);
+        assert!(decorate(&mut items, now));
         assert_eq!(items[0].1, "18.6k / 256.0k · 87% cached");
         assert_eq!(items[1].1, "auto");
-        set_deadline(None);
     }
 }

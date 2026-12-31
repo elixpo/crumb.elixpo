@@ -3257,7 +3257,7 @@ impl FullscreenTranscript {
         runtime: Option<&AgentRuntime>,
     ) -> Result<()> {
         status_line::refresh_soon(runtime.and_then(AgentRuntime::active_session_id));
-        cache_timer::set_deadline(runtime.and_then(AgentRuntime::cache_warm_until));
+        cache_timer::set_window(runtime.and_then(AgentRuntime::cache_window));
         refresh_context_footer(
             self.renderer,
             platform,
@@ -12179,6 +12179,7 @@ fn set_provider_field(
             "base-url" => value.clone_into(&mut provider.base_url),
             "transport" => provider.transport = parse_provider_transport(value)?,
             "cache-retention" => provider.cache_retention = parse_cache_retention(value)?,
+            "cache-ttl-seconds" => provider.cache_ttl_seconds = parse_optional_u64(value, field)?,
             "optimizer" => provider.optimizer = parse_optional_string(value),
             "reasoning" => provider.reasoning = parse_optional_string(value),
             "timeout-ms" => provider.timeout_ms = parse_optional_u64(value, field)?,
@@ -12199,7 +12200,7 @@ fn set_provider_field(
             }
             _ => {
                 return Err(anyhow!(
-                    "provider field must be display-name, protocol, base-url, transport, cache-retention, optimizer, reasoning, timeout-ms, websocket-connect-timeout-ms, stream-idle-timeout-ms, max-request-image-bytes, default-context-window, or default-max-output-tokens"
+                    "provider field must be display-name, protocol, base-url, transport, cache-retention, cache-ttl-seconds, optimizer, reasoning, timeout-ms, websocket-connect-timeout-ms, stream-idle-timeout-ms, max-request-image-bytes, default-context-window, or default-max-output-tokens"
                 ));
             }
         }

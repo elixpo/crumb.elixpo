@@ -301,6 +301,7 @@
       "reasoning": null,
       "thinking_budgets": {},
       "cache_retention": null,
+      "cache_ttl_seconds": null,
       "transport": null,
       "timeout_ms": null,
       "websocket_connect_timeout_ms": null,

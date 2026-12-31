@@ -304,6 +304,11 @@ pub(crate) trait AcpBackend {
     fn context_usage(&self, _session: &str) -> Option<(u64, u64)> {
         None
     }
+    /// The prompt cache the session's latest turn wrote, as the
+    /// `_meta["com.elixpo.crumb/cache"]` of its usage updates.
+    fn prompt_cache(&self, _session: &str) -> Option<Value> {
+        None
+    }
     /// What this connection's sessions are running, for `_crumb/running`.
     fn running(&self) -> crate::running::RunningBoard {
         crate::running::RunningBoard::default()
@@ -613,7 +618,10 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
 
     fn notify_context(&mut self, session: &str) -> Result<()> {
         match self.backend.context_usage(session) {
-            Some((used, size)) => self.update(session, &usage_update(used, size)),
+            Some((used, size)) => {
+                let cache = self.backend.prompt_cache(session);
+                self.update(session, &usage_update(used, size, cache))
+            }
             None => Ok(()),
         }
     }
@@ -750,7 +758,7 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
                         && let Some(size) = turn.context_window()
                     {
                         let used = input_tokens.saturating_add(*output_tokens);
-                        self.update(&session, &usage_update(used, size))?;
+                        self.update(&session, &usage_update(used, size, None))?;
                     }
                     for update in tools.updates(&activity) {
                         self.update(&session, &update)?;
@@ -896,8 +904,14 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
     }
 }
 
-fn usage_update(used: u64, size: u64) -> Value {
-    json!({"sessionUpdate": "usage_update", "used": used, "size": size})
+/// A `usage_update`, with the prompt-cache countdown in its `_meta` when
+/// the session has one.
+fn usage_update(used: u64, size: u64, cache: Option<Value>) -> Value {
+    let mut update = json!({"sessionUpdate": "usage_update", "used": used, "size": size});
+    if let Some(cache) = cache {
+        update["_meta"][crate::cache_timer::ACP_META_KEY] = cache;
+    }
+    update
 }
 
 /// `_crumb/steer`: only a plain message joins a running turn, as in the terminal.
@@ -2115,6 +2129,16 @@ impl AcpBackend for RuntimeBackend {
         let window = context_window(&config)?;
         let size = open.context.map_or(window, |limit| window.min(limit));
         Some((runtime.token_usage().0, size))
+    }
+
+    fn prompt_cache(&self, session: &str) -> Option<Value> {
+        let window = self
+            .sessions
+            .get(session)?
+            .runtime
+            .as_ref()?
+            .cache_window()?;
+        Some(window.acp_meta())
     }
 
     fn context_report(&self, session: &str) -> Result<Value> {
@@ -3987,5 +4011,22 @@ mod tests {
         // One change, one notification.
         assert!(editor.from_server.recv_timeout(IDLE_POLL * 3).is_err());
         editor.close();
+    }
+
+    #[test]
+    fn usage_updates_carry_the_prompt_cache_in_meta() {
+        assert_eq!(
+            usage_update(1_200, 200_000, None),
+            json!({"sessionUpdate": "usage_update", "used": 1_200, "size": 200_000})
+        );
+        let cache = json!({
+            "expiresAt": "2027-01-01T00:05:00Z",
+            "ttlSeconds": 300,
+            "estimated": true,
+            "cachedTokens": 900,
+        });
+        let update = usage_update(1_200, 200_000, Some(cache.clone()));
+        assert_eq!(update["_meta"]["com.elixpo.crumb/cache"], cache);
+        assert_eq!(update["used"], 1_200);
     }
 }
