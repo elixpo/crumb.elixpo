@@ -43,6 +43,17 @@ crumb --resume <session-id>
 
 `--resume=<session-id>` works too.
 
+To pick up after Crumb ended unexpectedly (a crash, a closed terminal, a
+power cut):
+
+```bash
+crumb --continue
+```
+
+It resumes the session the last run in this folder left unfinished and, if a
+turn was cut off, runs it again; with nothing left unfinished it resumes the
+folder's latest session. See [crash recovery](../development/agent-foundation.md#crash-recovery).
+
 ## `crumb exec`
 
 Runs one request without the interactive terminal and prints the answer. It

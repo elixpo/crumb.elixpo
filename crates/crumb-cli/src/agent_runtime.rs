@@ -3589,6 +3589,8 @@ impl AgentRuntime {
         if save {
             crate::session_resume::mark_turn_started(&folder, request)?;
         }
+        // Lets the next terminal start notice a turn this run never finished.
+        crate::crash_recovery::turn_started(&workspace, session_id);
         let rewind =
             crate::rewind::begin_turn(&self.turn_checkpoints, &workspace, &folder, conversation);
         let committed = conversation.committed();
@@ -3604,6 +3606,7 @@ impl AgentRuntime {
             ),
         );
         crate::session_resume::mark_turn_finished(&folder);
+        crate::crash_recovery::turn_finished(session_id);
         let recorded = conversation.committed() > committed;
         rewind.finish(recorded, conversation);
         if save && recorded {

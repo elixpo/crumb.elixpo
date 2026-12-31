@@ -70,6 +70,36 @@ interrupted, and gives the next turn a brief of the interrupted request, open
 tasks, and earlier jobs. Project memory and the code graph are read again each
 turn.
 
+### Crash recovery
+
+Once the interactive terminal has run an agent turn, it keeps a small marker
+in `~/.crumb/live/` naming the workspace, the session, and whether a turn is
+running. The process holds an exclusive file lock on it while it lives and
+deletes it on a clean exit (`/exit`, Ctrl+D, Ctrl+C twice). The operating
+system releases the lock however the process dies, so at the next start in
+the same folder a marker that can be locked means the last run ended
+unexpectedly. Markers of other windows that are still open stay locked and
+are ignored; markers older than seven days are deleted. Detection reads only
+local files and makes no network call. The interrupted request itself stays in
+the session's `interrupted.json`, not in the marker.
+
+The start screen then shows one line, for example:
+
+```text
+◆ Last session ended unexpectedly during a turn (12 min ago) · /continue to pick it up · /dismiss
+```
+
+Nothing is resumed on its own, and the line is offered once.
+
+- `/continue` resumes that session. If a turn was cut off, it runs again with
+  a note that the previous attempt was interrupted and that the agent must
+  check the workspace (files, `git status`, `git diff`) before redoing work,
+  so finished edits are not made twice. If the run ended between turns, the
+  session is only resumed.
+- `/dismiss` forgets it; the session stays in `/sessions`.
+- `crumb --continue` does the same as `/continue` straight from the shell,
+  and resumes the folder's latest session when nothing was left unfinished.
+
 ## Checks after edits
 
 When a native turn edited files (a successful `WriteWorkspace` or

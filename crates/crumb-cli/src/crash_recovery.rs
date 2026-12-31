@@ -1,0 +1,663 @@
+//! Crash recovery for the interactive terminal.
+//!
+//! Once the terminal has run an agent turn it keeps one small marker file
+//! per process in `~/.crumb/live/`: the workspace, the session, and whether
+//! a turn is running. The process holds an exclusive lock on that file for
+//! as long as it lives and removes it on a clean exit. The operating system
+//! drops the lock however the process dies, so at the next start a marker
+//! that can be locked belongs to a run that ended without cleaning up (a
+//! crash, a killed terminal, running out of memory, a power cut). A marker
+//! that cannot be locked belongs to another window that is still open, and
+//! is left alone.
+//!
+//! Nothing is resumed on its own. The start screen names what was left
+//! unfinished; `/continue` resumes that session and, when a turn was cut
+//! off, runs it again with a note to check the workspace first, so finished
+//! edits are not made twice. `/dismiss` forgets it. Detection only reads a
+//! few local files and never touches the network. The interrupted request
+//! itself is not copied here: it stays in the session's `interrupted.json`.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result};
+use crumb_agent::{InputRoute, RouteDecision, RouteReason};
+use crumb_core::{BuiltInCommand, InputEvent};
+use crumb_history::HistoryMode;
+use serde::{Deserialize, Serialize};
+
+use crate::agent_runtime::AgentRuntime;
+
+/// Under `~/.crumb`.
+const MARKER_FOLDER: &str = "live";
+/// Older markers are deleted instead of offered.
+const MAX_MARKER_AGE_SECS: u64 = 7 * 24 * 60 * 60;
+/// An unreadable marker younger than this may be one another window has
+/// just created and not yet written, so it is kept.
+const UNREADABLE_GRACE_SECS: u64 = 60 * 60;
+
+/// The request for the turn `/continue` runs. The interrupted request
+/// itself reaches the agent through the resume notes. It must not contain
+/// `@`, which would be read as an inline context reference.
+const CONTINUE_PROMPT: &str = "\
+Crumb stopped unexpectedly (a crash, a closed terminal or a power cut) while \
+it was working on the request quoted in the resume notes, so that turn never \
+finished. Continue it now. Before changing anything, check the current state \
+of the workspace: the files involved, `git status` and `git diff`, and the \
+output of anything that was running, because some steps were probably done \
+already. Do not redo or duplicate edits that are already in place. Then \
+finish the remaining work and end with a short summary of what had already \
+been done and what you completed now.";
+
+/// What one running terminal records about itself.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+struct LiveMarker {
+    pid: u32,
+    workspace: PathBuf,
+    session_id: String,
+    /// When the running turn started; `None` between turns.
+    #[serde(default)]
+    turn_started_unix: Option<u64>,
+    updated_unix: u64,
+}
+
+/// A session an earlier run left behind when it ended unexpectedly.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Unfinished {
+    pub session_id: String,
+    /// A turn was running when the run ended.
+    pub in_turn: bool,
+    /// When the run last recorded anything.
+    pub since_unix: u64,
+}
+
+/// This process's marker.
+struct Tracker {
+    path: PathBuf,
+    pid: u32,
+    /// Open and locked from the first turn until a clean exit.
+    file: Option<File>,
+    marker: Option<LiveMarker>,
+    /// Set when the marker cannot be written or locked; tracking then stops
+    /// rather than leave a marker a later start would misread.
+    disabled: bool,
+}
+
+impl Tracker {
+    fn new(directory: &Path, pid: u32, stamp: u128) -> Self {
+        Self {
+            // The stamp keeps a reused process id from overwriting the
+            // marker of an earlier run with the same id.
+            path: directory.join(format!("{pid}-{stamp}.json")),
+            pid,
+            file: None,
+            marker: None,
+            disabled: false,
+        }
+    }
+
+    fn turn_started(&mut self, workspace: &Path, session_id: &str, now: u64) {
+        self.record(LiveMarker {
+            pid: self.pid,
+            workspace: workspace.to_path_buf(),
+            session_id: session_id.to_owned(),
+            turn_started_unix: Some(now),
+            updated_unix: now,
+        });
+    }
+
+    fn turn_finished(&mut self, session_id: &str, now: u64) {
+        let Some(mut marker) = self.marker.clone() else {
+            return;
+        };
+        if marker.session_id != session_id {
+            return;
+        }
+        marker.turn_started_unix = None;
+        marker.updated_unix = now;
+        self.record(marker);
+    }
+
+    /// Writes `marker`. Failing only stops tracking: the terminal never
+    /// fails because of it.
+    fn record(&mut self, marker: LiveMarker) {
+        if self.disabled {
+            return;
+        }
+        if self.file.is_none() {
+            self.file = self.open_locked();
+        }
+        let Some(file) = self.file.as_mut() else {
+            self.disabled = true;
+            return;
+        };
+        let written = serde_json::to_vec(&marker)
+            .ok()
+            .is_some_and(|bytes| rewrite(file, &bytes).is_ok());
+        if written {
+            self.marker = Some(marker);
+        }
+    }
+
+    fn open_locked(&self) -> Option<File> {
+        if let Some(folder) = self.path.parent() {
+            fs::create_dir_all(folder).ok()?;
+        }
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(&self.path).ok()?;
+        // Without the lock a later start could not tell this window from a
+        // crashed one, so nothing is tracked.
+        file.try_lock().ok()?;
+        Some(file)
+    }
+
+    /// A clean exit: the marker goes away.
+    fn finish(&mut self) {
+        if let Some(file) = self.file.take() {
+            drop(file);
+            let _ = fs::remove_file(&self.path);
+        }
+        self.marker = None;
+    }
+}
+
+fn rewrite(file: &mut File, bytes: &[u8]) -> std::io::Result<()> {
+    file.set_len(0)?;
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(bytes)?;
+    // A power cut must still leave the marker behind.
+    file.sync_data()
+}
+
+/// The newest marker in `directory` that a run in `workspace` left behind
+/// when it ended without cleaning up. Every such marker is removed, so only
+/// one start offers it; so are unreadable and week-old ones. Markers of
+/// windows that are still open, and of other workspaces, stay.
+fn scan(directory: &Path, workspace: &Path, now: u64) -> Option<Unfinished> {
+    let mut newest: Option<LiveMarker> = None;
+    for entry in fs::read_dir(directory).ok()?.flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|extension| extension != "json") {
+            continue;
+        }
+        let Some(marker) = claim_if_left_behind(&path, workspace, now) else {
+            continue;
+        };
+        if newest
+            .as_ref()
+            .is_none_or(|kept| marker.updated_unix > kept.updated_unix)
+        {
+            newest = Some(marker);
+        }
+    }
+    newest.map(|marker| Unfinished {
+        session_id: marker.session_id,
+        in_turn: marker.turn_started_unix.is_some(),
+        since_unix: marker.updated_unix,
+    })
+}
+
+fn claim_if_left_behind(path: &Path, workspace: &Path, now: u64) -> Option<LiveMarker> {
+    let mut file = OpenOptions::new().read(true).write(true).open(path).ok()?;
+    // Held by a window that is still open, or locks are unavailable and
+    // nothing can be told apart.
+    file.try_lock().ok()?;
+    let mut text = String::new();
+    let marker = file
+        .read_to_string(&mut text)
+        .ok()
+        .and_then(|_| serde_json::from_str::<LiveMarker>(&text).ok());
+    let modified = file
+        .metadata()
+        .and_then(|metadata| metadata.modified())
+        .ok();
+    drop(file);
+    let Some(marker) = marker else {
+        let age = modified
+            .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+            .unwrap_or(Duration::MAX);
+        if age.as_secs() > UNREADABLE_GRACE_SECS {
+            let _ = fs::remove_file(path);
+        }
+        return None;
+    };
+    if now.saturating_sub(marker.updated_unix) > MAX_MARKER_AGE_SECS {
+        let _ = fs::remove_file(path);
+        return None;
+    }
+    if marker.workspace != workspace {
+        return None;
+    }
+    let _ = fs::remove_file(path);
+    Some(marker)
+}
+
+static TRACKER: Mutex<Option<Tracker>> = Mutex::new(None);
+static PENDING: Mutex<Option<Unfinished>> = Mutex::new(None);
+static CONTINUE_ON_START: AtomicBool = AtomicBool::new(false);
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+/// Whether the command line is `crumb --continue`.
+pub(crate) fn continue_requested(arguments: &[String]) -> bool {
+    matches!(arguments, [flag] if flag == "--continue")
+}
+
+/// Makes the terminal run `/continue` as soon as it starts.
+pub(crate) fn continue_on_start() {
+    CONTINUE_ON_START.store(true, Ordering::Relaxed);
+}
+
+/// Clears this run's marker on a clean exit. A panic keeps it, so the next
+/// start offers to continue.
+pub(crate) struct LiveGuard(());
+
+impl Drop for LiveGuard {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+        if let Some(tracker) = lock(&TRACKER).as_mut() {
+            tracker.finish();
+        }
+    }
+}
+
+/// Starts tracking this terminal and looks for a session an earlier run in
+/// `workspace` left unfinished, unless a session is being resumed by id.
+/// Returns the guard for a clean exit and, after `crumb --continue`, the
+/// `/continue` to run first.
+pub(crate) fn startup(
+    workspace: &Path,
+    resuming: bool,
+) -> (LiveGuard, Option<crate::ReplSubmission>) {
+    let workspace = fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    if let Ok(directory) = crate::hosted::user_crumb_path(MARKER_FOLDER) {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos());
+        *lock(&TRACKER) = Some(Tracker::new(&directory, std::process::id(), stamp));
+        if !resuming {
+            *lock(&PENDING) = scan(&directory, &workspace, now_unix());
+        }
+    }
+    let continuing = CONTINUE_ON_START.load(Ordering::Relaxed);
+    if continuing {
+        let mut pending = lock(&PENDING);
+        if pending.is_none() {
+            *pending = latest_session(&workspace);
+        }
+    }
+    let queued = continuing.then(|| {
+        crate::ReplSubmission::Input(
+            InputEvent::BuiltIn(BuiltInCommand::Reserved("/continue".to_owned())),
+            Some("/continue".to_owned()),
+        )
+    });
+    (LiveGuard(()), queued)
+}
+
+/// For `crumb --continue` without a crash: the workspace's latest session.
+fn latest_session(workspace: &Path) -> Option<Unfinished> {
+    let root = crate::agent_runtime::session_root(workspace);
+    let latest = crumb_agent::list_sessions(&root)
+        .ok()?
+        .into_iter()
+        .find(|summary| !summary.archived)?;
+    Some(Unfinished {
+        session_id: latest.id.as_str().to_owned(),
+        in_turn: false,
+        since_unix: latest.last_event_at_ms / 1_000,
+    })
+}
+
+/// Records that the terminal started a turn in `session_id`. Does nothing
+/// outside the interactive terminal.
+pub(crate) fn turn_started(workspace: &Path, session_id: &str) {
+    if let Some(tracker) = lock(&TRACKER).as_mut() {
+        tracker.turn_started(workspace, session_id, now_unix());
+    }
+}
+
+/// Records that the turn in `session_id` ended, however it ended.
+pub(crate) fn turn_finished(session_id: &str) {
+    if let Some(tracker) = lock(&TRACKER).as_mut() {
+        tracker.turn_finished(session_id, now_unix());
+    }
+}
+
+/// The start-screen line about an unfinished session, if there is one.
+pub(crate) fn startup_notice() -> Option<String> {
+    if CONTINUE_ON_START.load(Ordering::Relaxed) {
+        return None;
+    }
+    let pending = lock(&PENDING).clone()?;
+    Some(notice_text(&pending, now_unix()))
+}
+
+fn notice_text(pending: &Unfinished, now: u64) -> String {
+    let ago = ago(now.saturating_sub(pending.since_unix));
+    if pending.in_turn {
+        format!(
+            "◆ Last session ended unexpectedly during a turn ({ago}) · /continue to pick it up · /dismiss"
+        )
+    } else {
+        format!("◆ Last session ended unexpectedly ({ago}) · /continue to resume it · /dismiss")
+    }
+}
+
+fn ago(seconds: u64) -> String {
+    match seconds {
+        0..60 => "just now".to_owned(),
+        60..3_600 => format!("{} min ago", seconds / 60),
+        3_600..86_400 => format!("{} h ago", seconds / 3_600),
+        _ => {
+            let days = seconds / 86_400;
+            format!("{days} day{} ago", if days == 1 { "" } else { "s" })
+        }
+    }
+}
+
+/// `/continue` or `/dismiss`.
+pub(crate) fn handles(command: &str) -> bool {
+    matches!(command.trim(), "/continue" | "/dismiss")
+}
+
+/// Runs `/continue` or `/dismiss`. Either one uses up the offer.
+pub(crate) fn run_command(command: &str, context: &mut crate::InputContext<'_>) -> Result<()> {
+    let pending = lock(&PENDING).take();
+    if command.trim() == "/dismiss" {
+        writeln!(context.writer, "{}", dismiss_line(pending.as_ref()))?;
+        return Ok(());
+    }
+    let Some(pending) = pending else {
+        writeln!(
+            context.writer,
+            "◇ Nothing to continue · /sessions lists saved sessions"
+        )?;
+        return Ok(());
+    };
+    continue_session(&pending, context)
+}
+
+fn dismiss_line(pending: Option<&Unfinished>) -> String {
+    pending.map_or_else(
+        || "◇ Nothing to dismiss".to_owned(),
+        |pending| {
+            format!(
+                "◆ Dismissed · session {} stays in /sessions",
+                pending.session_id
+            )
+        },
+    )
+}
+
+fn continue_session(pending: &Unfinished, context: &mut crate::InputContext<'_>) -> Result<()> {
+    if context.agent_runtime.is_none() {
+        *context.agent_runtime = Some(AgentRuntime::new()?);
+    }
+    let runtime = context
+        .agent_runtime
+        .as_mut()
+        .context("agent runtime is unavailable")?;
+    let continuity = runtime.resume(context.cwd, &pending.session_id)?;
+    writeln!(
+        context.writer,
+        "◆ Resumed session {}{}",
+        pending.session_id,
+        crate::resume_continuity_suffix(continuity)
+    )?;
+    if let Some(recap) = runtime.resume_recap(context.cwd) {
+        writeln!(context.writer, "  {recap}")?;
+    }
+    let interrupted = runtime.interrupted_request(context.cwd).is_some();
+    writeln!(
+        context.writer,
+        "  {}",
+        continue_status(pending.in_turn, interrupted)
+    )?;
+    if interrupted {
+        run_continue_turn(context)?;
+    }
+    Ok(())
+}
+
+/// What `/continue` does next, once the session is resumed.
+fn continue_status(in_turn: bool, interrupted: bool) -> &'static str {
+    match (in_turn, interrupted) {
+        (_, true) => "Picking up the interrupted turn · checking the workspace first",
+        (true, false) => "The interrupted request was not saved · say what to do next",
+        (false, false) => "Nothing was running when it stopped · say what to do next",
+    }
+}
+
+fn run_continue_turn(context: &mut crate::InputContext<'_>) -> Result<()> {
+    let config = crate::load_effective_agent_config(context.cwd, context.writer)?;
+    let mut decision = RouteDecision {
+        route: InputRoute::Agent,
+        reason: RouteReason::ExplicitAgentPrefix,
+        payload: CONTINUE_PROMPT.to_owned(),
+        suggestion: None,
+    };
+    crate::prepare_agent_context(&mut decision, "", context, &config)?;
+    let decision = context.command_context.attach_to(decision, &config);
+    let terminal = crate::AgentTerminal::from_input(context);
+    crate::handle_agent_boundary(
+        &decision,
+        &config,
+        context.cwd,
+        context.agent_runtime,
+        context.renderer,
+        context.writer,
+        &terminal,
+    )?;
+    crate::record_history(
+        context.history,
+        "/continue",
+        context.cwd,
+        context.platform,
+        HistoryMode::Agent,
+        None,
+        context.writer,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read_marker(path: &Path) -> LiveMarker {
+        serde_json::from_slice(&fs::read(path).expect("marker")).expect("marker json")
+    }
+
+    /// Closes the marker the way a crash does: the lock goes, the file stays.
+    fn crash(tracker: &mut Tracker) {
+        tracker.file = None;
+    }
+
+    #[test]
+    fn marker_follows_turns_and_goes_on_a_clean_exit() {
+        let directory = tempfile::tempdir().expect("directory");
+        let mut tracker = Tracker::new(directory.path(), 41, 1);
+        assert!(!tracker.path.exists());
+
+        tracker.turn_started(Path::new("/work"), "crumb-1", 100);
+        let marker = read_marker(&tracker.path);
+        assert_eq!(marker.session_id, "crumb-1");
+        assert_eq!(marker.turn_started_unix, Some(100));
+
+        tracker.turn_finished("crumb-other", 150);
+        assert_eq!(read_marker(&tracker.path).turn_started_unix, Some(100));
+
+        tracker.turn_finished("crumb-1", 200);
+        let marker = read_marker(&tracker.path);
+        assert_eq!(marker.turn_started_unix, None);
+        assert_eq!(marker.updated_unix, 200);
+
+        tracker.finish();
+        assert!(!tracker.path.exists());
+    }
+
+    #[test]
+    fn an_open_sibling_window_is_not_a_crash() {
+        let directory = tempfile::tempdir().expect("directory");
+        let workspace = Path::new("/work");
+        let mut sibling = Tracker::new(directory.path(), 42, 1);
+        sibling.turn_started(workspace, "crumb-2", 100);
+
+        assert_eq!(scan(directory.path(), workspace, 160), None);
+        assert!(sibling.path.exists());
+    }
+
+    #[test]
+    fn a_crash_during_a_turn_is_offered_once() {
+        let directory = tempfile::tempdir().expect("directory");
+        let workspace = Path::new("/work");
+        let mut tracker = Tracker::new(directory.path(), 43, 1);
+        tracker.turn_started(workspace, "crumb-3", 100);
+        crash(&mut tracker);
+
+        let found = scan(directory.path(), workspace, 820).expect("left behind");
+        assert_eq!(
+            found,
+            Unfinished {
+                session_id: "crumb-3".to_owned(),
+                in_turn: true,
+                since_unix: 100,
+            }
+        );
+        assert!(!tracker.path.exists());
+        assert_eq!(scan(directory.path(), workspace, 820), None);
+    }
+
+    #[test]
+    fn a_crash_between_turns_offers_only_the_session() {
+        let directory = tempfile::tempdir().expect("directory");
+        let workspace = Path::new("/work");
+        let mut tracker = Tracker::new(directory.path(), 44, 1);
+        tracker.turn_started(workspace, "crumb-4", 100);
+        tracker.turn_finished("crumb-4", 130);
+        crash(&mut tracker);
+
+        let found = scan(directory.path(), workspace, 200).expect("left behind");
+        assert!(!found.in_turn);
+        assert_eq!(found.since_unix, 130);
+    }
+
+    #[test]
+    fn other_workspaces_keep_their_markers_and_old_ones_go() {
+        let directory = tempfile::tempdir().expect("directory");
+        let mut elsewhere = Tracker::new(directory.path(), 45, 1);
+        elsewhere.turn_started(Path::new("/other"), "crumb-5", 100);
+        crash(&mut elsewhere);
+        assert_eq!(scan(directory.path(), Path::new("/work"), 200), None);
+        assert!(elsewhere.path.exists());
+
+        let mut old = Tracker::new(directory.path(), 46, 1);
+        old.turn_started(Path::new("/work"), "crumb-6", 100);
+        crash(&mut old);
+        let week_later = 100 + MAX_MARKER_AGE_SECS + 1;
+        assert_eq!(scan(directory.path(), Path::new("/work"), week_later), None);
+        assert!(!old.path.exists());
+    }
+
+    #[test]
+    fn the_newest_left_behind_session_wins() {
+        let directory = tempfile::tempdir().expect("directory");
+        let workspace = Path::new("/work");
+        for (pid, session, at) in [(47, "crumb-old", 100), (48, "crumb-new", 300)] {
+            let mut tracker = Tracker::new(directory.path(), pid, 1);
+            tracker.turn_started(workspace, session, at);
+            crash(&mut tracker);
+        }
+        let found = scan(directory.path(), workspace, 400).expect("left behind");
+        assert_eq!(found.session_id, "crumb-new");
+        assert_eq!(fs::read_dir(directory.path()).expect("dir").count(), 0);
+    }
+
+    #[test]
+    fn notice_names_the_interrupted_turn_and_the_commands() {
+        let mut pending = Unfinished {
+            session_id: "crumb-7".to_owned(),
+            in_turn: true,
+            since_unix: 1_000,
+        };
+        assert_eq!(
+            notice_text(&pending, 1_000 + 12 * 60),
+            "◆ Last session ended unexpectedly during a turn (12 min ago) · /continue to pick it up · /dismiss"
+        );
+        pending.in_turn = false;
+        assert_eq!(
+            notice_text(&pending, 1_000 + 3 * 3_600),
+            "◆ Last session ended unexpectedly (3 h ago) · /continue to resume it · /dismiss"
+        );
+        assert_eq!(ago(5), "just now");
+        assert_eq!(ago(86_400), "1 day ago");
+        assert_eq!(ago(3 * 86_400), "3 days ago");
+    }
+
+    #[test]
+    fn continue_prompt_asks_to_check_the_workspace_before_redoing_work() {
+        assert!(!CONTINUE_PROMPT.contains('@'));
+        assert!(CONTINUE_PROMPT.contains("check the current state"));
+        assert!(CONTINUE_PROMPT.contains("Do not redo or duplicate edits"));
+        assert_eq!(
+            continue_status(true, true),
+            "Picking up the interrupted turn · checking the workspace first"
+        );
+        assert_eq!(
+            continue_status(false, false),
+            "Nothing was running when it stopped · say what to do next"
+        );
+        assert_eq!(
+            continue_status(true, false),
+            "The interrupted request was not saved · say what to do next"
+        );
+    }
+
+    #[test]
+    fn dismiss_and_commands_are_recognised() {
+        assert!(handles("/continue"));
+        assert!(handles("/dismiss"));
+        assert!(!handles("/continued"));
+        assert_eq!(dismiss_line(None), "◇ Nothing to dismiss");
+        let pending = Unfinished {
+            session_id: "crumb-8".to_owned(),
+            in_turn: true,
+            since_unix: 0,
+        };
+        assert_eq!(
+            dismiss_line(Some(&pending)),
+            "◆ Dismissed · session crumb-8 stays in /sessions"
+        );
+    }
+
+    #[test]
+    fn only_a_bare_continue_flag_continues() {
+        assert!(continue_requested(&["--continue".to_owned()]));
+        assert!(!continue_requested(&[]));
+        assert!(!continue_requested(&[
+            "--continue".to_owned(),
+            "extra".to_owned()
+        ]));
+        assert!(!continue_requested(&["--resume".to_owned()]));
+    }
+}

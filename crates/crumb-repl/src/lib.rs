@@ -392,6 +392,14 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         description: "stop the agent using an added directory",
     },
     SlashCommand {
+        usage: "/continue",
+        description: "resume the session that ended unexpectedly and finish its turn",
+    },
+    SlashCommand {
+        usage: "/dismiss",
+        description: "forget the session that ended unexpectedly",
+    },
+    SlashCommand {
         usage: "/rewind",
         description: "go back to before an earlier message (or press Esc twice)",
     },
