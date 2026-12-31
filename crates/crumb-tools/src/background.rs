@@ -868,8 +868,9 @@ impl ForegroundGuard {
         self.auto_after = None;
     }
 
-    /// Hands the running process to the background jobs; see
-    /// [`BackgroundJobs::adopt`].
+    /// Hands the running process to the background jobs as a new job.
+    /// `redirect` seeds its log with the output so far and sends the rest
+    /// there; on failure the process comes back, still running.
     pub(crate) fn adopt(
         &self,
         child: Child,
