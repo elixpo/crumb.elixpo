@@ -34,6 +34,10 @@ pub enum ApprovalMode {
     SensitiveOnly,
     /// Run every registered tool without prompting. The model cannot select this mode.
     FullAccess,
+    /// Like sensitive-only, but each call that would ask is first checked by
+    /// fixed rules and a separate reviewer model. Calls they clear run; every
+    /// other call still asks the user. The model cannot select this mode.
+    Auto,
 }
 
 /// Controls optional AI assistance after a native command fails.
@@ -455,6 +459,95 @@ pub struct ToolPermissions {
     /// user sets this; models cannot change it.
     #[serde(skip_serializing_if = "crate::network::NetworkPermissions::is_default")]
     pub network: crate::network::NetworkPermissions,
+    /// How auto mode reviews calls. Only the user sets this.
+    #[serde(skip_serializing_if = "AutoReviewConfig::is_default")]
+    pub auto: AutoReviewConfig,
+}
+
+/// A fixed rule that sends a tool call to the user in auto mode, whatever
+/// the reviewer model says. Rules for outward writes, leaving the sandbox,
+/// privilege changes and credentials always apply and are not listed here.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HardRule {
+    /// File writes outside the workspace and the user's added folders.
+    OutsideWorkspace,
+    /// Changes that touch Crumb's protected settings (`.crumb/…`) or git hooks.
+    ProtectedConfig,
+    /// Network destinations outside `permissions.network` when it limits hosts.
+    Network,
+    /// `git push`, in any form.
+    GitPush,
+    /// Recursive or wildcard deletes and other wide destructive commands.
+    MassDelete,
+    /// Publishing packages, images or releases.
+    Publish,
+}
+
+impl HardRule {
+    pub const ALL: [Self; 6] = [
+        Self::OutsideWorkspace,
+        Self::ProtectedConfig,
+        Self::Network,
+        Self::GitPush,
+        Self::MassDelete,
+        Self::Publish,
+    ];
+
+    /// Stable identifier, as written in the configuration.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::OutsideWorkspace => "outside-workspace",
+            Self::ProtectedConfig => "protected-config",
+            Self::Network => "network",
+            Self::GitPush => "git-push",
+            Self::MassDelete => "mass-delete",
+            Self::Publish => "publish",
+        }
+    }
+}
+
+/// `permissions.auto`: the reviewer auto mode consults and the fixed rules
+/// that always ask.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AutoReviewConfig {
+    /// Model that reviews calls. Unset, the active pack's router is used,
+    /// else the main text model.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reviewer: Option<ModelRoute>,
+    /// A review that takes longer asks the user instead.
+    pub timeout_seconds: u64,
+    /// Reviews one turn may make; later calls ask the user.
+    pub max_reviews_per_turn: u32,
+    /// Optional fixed rules in force. All of them by default.
+    pub hard_rules: BTreeSet<HardRule>,
+}
+
+impl Default for AutoReviewConfig {
+    fn default() -> Self {
+        Self {
+            reviewer: None,
+            timeout_seconds: 15,
+            max_reviews_per_turn: 40,
+            hard_rules: HardRule::ALL.into_iter().collect(),
+        }
+    }
+}
+
+impl AutoReviewConfig {
+    /// Whether this is the default, so it can be left out of saved settings.
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Whether `rule` is in force.
+    #[must_use]
+    pub fn enforces(&self, rule: HardRule) -> bool {
+        self.hard_rules.contains(&rule)
+    }
 }
 
 const fn default_true() -> bool {
@@ -472,6 +565,7 @@ impl Default for ToolPermissions {
             allow_mcp_tools: BTreeSet::new(),
             sandbox: true,
             network: crate::network::NetworkPermissions::default(),
+            auto: AutoReviewConfig::default(),
         }
     }
 }

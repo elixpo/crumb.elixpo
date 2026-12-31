@@ -1768,7 +1768,7 @@ impl Renderer {
                 &[
                     ("Enter/y", "once"),
                     ("a", "always this tool"),
-                    ("s", "auto mode"),
+                    ("s", "if risky"),
                     ("f", "unrestricted"),
                     ("n/Esc", "deny"),
                     ("PgUp/PgDn", "scroll"),
@@ -1776,7 +1776,7 @@ impl Renderer {
                 &[
                     ("y", "once"),
                     ("a", "always"),
-                    ("s", "auto"),
+                    ("s", "risky"),
                     ("f", "unrestricted"),
                     ("n", "deny"),
                 ],
@@ -2068,7 +2068,7 @@ const FOOTER_SEPARATOR: &str = " · ";
 
 /// The keys an approval prompt lists when its answer can be saved.
 const APPROVAL_KEYS_SAVING: &str =
-    "Enter/y once · a always this tool · s auto mode · f unrestricted · n/Esc deny";
+    "Enter/y once · a always this tool · s if risky · f unrestricted · n/Esc deny";
 
 /// The keys a one-shot approval prompt lists.
 const APPROVAL_KEYS_ONCE: &str = "Enter/y once · n/Esc deny";
@@ -3767,11 +3767,11 @@ mod tests {
 
         assert_eq!(
             renderer.approval_choice_bar(140, true),
-            "  Enter/y once · a always this tool · s auto mode · f unrestricted · n/Esc deny · PgUp/PgDn scroll"
+            "  Enter/y once · a always this tool · s if risky · f unrestricted · n/Esc deny · PgUp/PgDn scroll"
         );
         assert_eq!(
             renderer.approval_choice_bar(80, true),
-            "  y once · a always · s auto · f unrestricted · n deny"
+            "  y once · a always · s risky · f unrestricted · n deny"
         );
         assert_eq!(
             renderer.approval_choice_bar(40, true),
@@ -4226,7 +4226,7 @@ mod tests {
                 "0123456789abcdef",
                 None
             ),
-            "  │  ? Allow write_file · workspace write · 0123456789ab\n  │    Enter/y once · a always this tool · s auto mode · f unrestricted · n/Esc deny"
+            "  │  ? Allow write_file · workspace write · 0123456789ab\n  │    Enter/y once · a always this tool · s if risky · f unrestricted · n/Esc deny"
         );
         assert_eq!(
             renderer.agent_approval_prompt(
@@ -4235,7 +4235,7 @@ mod tests {
                 "0123456789abcdef",
                 Some("$ cargo test --workspace")
             ),
-            "  │  ? Allow run_shell · process execution · 0123456789ab\n  │    $ cargo test --workspace\n  │    Enter/y once · a always this tool · s auto mode · f unrestricted · n/Esc deny"
+            "  │  ? Allow run_shell · process execution · 0123456789ab\n  │    $ cargo test --workspace\n  │    Enter/y once · a always this tool · s if risky · f unrestricted · n/Esc deny"
         );
         assert_eq!(
             renderer.agent_tool_result("spawn_agents", true),

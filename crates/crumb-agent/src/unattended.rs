@@ -245,7 +245,8 @@ impl UnattendedApprovals {
     #[must_use]
     pub fn new(permissions: &ToolPermissions) -> Self {
         let mode = match permissions.mode {
-            ApprovalMode::FullAccess => ApprovalMode::SensitiveOnly,
+            // No reviewer runs unattended: auto mode asks like sensitive-only.
+            ApprovalMode::FullAccess | ApprovalMode::Auto => ApprovalMode::SensitiveOnly,
             other => other,
         };
         Self {
