@@ -617,3 +617,13 @@
   height: 14px;
   stroke-width: 1.2;
 }
+
+/* Copy under a reply: a plain grey, the theme's description colour faded. */
+#log .turn-actions .icon {
+  color: var(--vscode-descriptionForeground);
+  opacity: 0.6;
+}
+#log .turn-actions .icon:hover,
+#log .turn-actions .icon:focus-visible {
+  opacity: 1;
+}
