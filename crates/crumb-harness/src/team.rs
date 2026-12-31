@@ -45,6 +45,10 @@ pub struct HelperStatus {
     pub awaiting_approval: Option<String>,
     /// The user asked it to stop.
     pub stop_requested: bool,
+    /// The model it runs on, when known.
+    pub model: Option<String>,
+    /// Its `delegate` id (`d1`), for a background sub-agent.
+    pub delegate: Option<String>,
     cancel: Option<CancellationToken>,
     started: Instant,
     finished: Option<Instant>,
@@ -109,6 +113,8 @@ impl TeamRegistry {
                 report: None,
                 awaiting_approval: None,
                 stop_requested: false,
+                model: None,
+                delegate: None,
                 cancel: None,
                 started: Instant::now(),
                 finished: None,

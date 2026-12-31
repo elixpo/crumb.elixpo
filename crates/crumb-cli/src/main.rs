@@ -120,6 +120,7 @@ mod copy_command;
 mod crash_recovery;
 mod custom_agents;
 mod custom_commands;
+mod delegation;
 mod device_auth;
 mod discord;
 mod discord_inbound;
@@ -2487,7 +2488,14 @@ fn dispatch_repl_event(
         for line in runtime.new_peer_arrivals() {
             writeln!(context.writer, "{line}")?;
         }
+        delegation::write_notices(runtime.delegation(), context.writer)?;
     }
+    delegation::rearm(
+        context
+            .agent_runtime
+            .as_ref()
+            .is_some_and(|runtime| runtime.delegation().has_reports()),
+    );
     // Relay consent questions and new drafts, between commands.
     discord_relay::shell::prompt_pending(context.writer)?;
     match result {
@@ -2610,6 +2618,11 @@ fn handle_repl_event(
         {
             run_interactive_skill(&command, context)?;
             Ok(None)
+        }
+        InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
+            if delegation::is_command(&command) =>
+        {
+            delegation::run(&command, context).map(|()| None)
         }
         InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
             if init_command::parse(&command).is_some() =>
@@ -3927,7 +3940,7 @@ impl TerminalModeTracker {
 
 /// Reedline clears below the input on submit, but not for a host command.
 fn clear_inline_footer(signal: &Signal, fullscreen: bool) -> io::Result<()> {
-    if !fullscreen && matches!(signal, Signal::HostCommand(_)) {
+    if !fullscreen && matches!(signal, Signal::HostCommand(_) | Signal::ExternalBreak(_)) {
         let mut terminal = io::stderr();
         terminal.write_all(b"\x1b[J")?;
         terminal.flush()?;
@@ -4037,8 +4050,24 @@ fn read_repl_submission(
             .map_or(ReplSubmission::Retry, |row| {
                 ReplSubmission::Transcript(TranscriptAction::ToggleToolOutput(row))
             }),
+        Signal::ExternalBreak(buffer) => woken_submission(editor, buffer),
         _ => ReplSubmission::Retry,
     })
+}
+
+/// A sub-agent reported: continue the main agent unless the user is
+/// typing, whose text stays in the composer.
+fn woken_submission(editor: &mut InteractiveLineEditor, buffer: String) -> ReplSubmission {
+    if let Some(command) = delegation::on_break(&buffer) {
+        return ReplSubmission::Input(
+            crumb_repl::classify_input(command),
+            Some(command.to_owned()),
+        );
+    }
+    editor
+        .editor
+        .run_edit_commands(&[EditCommand::Clear, EditCommand::InsertString(buffer)]);
+    ReplSubmission::Retry
 }
 
 fn finish_managed_repl(
@@ -8140,13 +8169,28 @@ impl SteeringInput {
             |message| (SteeringAction::Replace, message),
         );
         self.clear_line(writer)?;
+        // A large, independent request goes to a sub-agent, and one about
+        // a sub-agent's files goes to that sub-agent.
+        let board = task.agent_map().delegation();
+        if action != SteeringAction::Replace
+            && joins_running_turn(message)
+            && let Some(note) = delegation::route_busy_request(board, message)
+        {
+            self.render_transcript(message, writer)?;
+            self.note(writer, format_args!("{note}"))?;
+            self.line.clear();
+            self.visible = false;
+            writer.flush()?;
+            return Ok(SteeringInputAction::Continue);
+        }
+        let here = delegation::kept_here(board);
         // A plain message joins the running turn; anything else waits its turn.
         if action == SteeringAction::Steer && joins_running_turn(message) {
             let (max_messages, max_bytes) = steering.limits();
             match task.add_message(message, max_messages, max_bytes) {
                 Ok(()) => {
                     self.render_transcript(message, writer)?;
-                    self.note(writer, format_args!("Added to the current work"))?;
+                    self.note(writer, format_args!("{here}Added to the current work"))?;
                 }
                 Err(error) => self.note(writer, format_args!("Follow-up rejected · {error}"))?,
             }
@@ -8165,7 +8209,7 @@ impl SteeringInput {
                 let status = if action == SteeringAction::Replace {
                     format!("Replaced follow-ups · {} waiting", steering.len())
                 } else {
-                    format!("Follow-up queued · {} waiting", steering.len())
+                    format!("{here}Follow-up queued · {} waiting", steering.len())
                 };
                 self.note(writer, format_args!("{status}"))?;
             }
@@ -16716,7 +16760,9 @@ fn create_line_editor(
         .with_completer(Box::new(CrumbCompleter::new(workspace.clone())))
         .with_menu(ReedlineMenu::EngineCompleter(Box::new(menu)))
         .with_persistent_menus(true)
-        .with_edit_mode(Box::new(edit_mode));
+        .with_edit_mode(Box::new(edit_mode))
+        // A sub-agent's report wakes the idle prompt.
+        .with_break_signal(delegation::break_signal());
     let signal = editor.repaint_signal();
     let _ = repaint.set(Box::new(move || signal.request_repaint()));
     Ok(InteractiveLineEditor {

@@ -611,6 +611,9 @@ pub struct AgentConfig {
     /// refused ones; no Crumb tool writes this list.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub additional_directories: Vec<PathBuf>,
+    /// Background sub-agents the main agent hands work to.
+    #[serde(skip_serializing_if = "DelegationSettings::is_default")]
+    pub delegation: DelegationSettings,
 }
 
 /// Commands run around agent tool calls and at the end of each turn.
@@ -697,6 +700,49 @@ impl Default for CheckSettings {
             command: None,
             timeout_secs: 120,
         }
+    }
+}
+
+/// Background sub-agents (`delegate`, `message_agent`, `stop_agent`).
+///
+/// Sub-agents run with the main agent's tools, permissions and sandbox,
+/// never wider, and cannot delegate further. Only a person changes these
+/// limits.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DelegationSettings {
+    /// Offer the delegation tools to the main agent.
+    pub enabled: bool,
+    /// Hand large, independent requests sent while the main agent is busy
+    /// to a new sub-agent instead of queueing them.
+    pub auto_assign: bool,
+    /// Sub-agents working at once; the rest wait in the queue.
+    pub max_running: u32,
+    /// Sub-agents that may wait for a free slot.
+    pub max_queued: u32,
+    /// Input plus output tokens one sub-agent may spend.
+    pub max_agent_tokens: u64,
+    /// Input plus output tokens all sub-agents of a session may spend.
+    pub max_total_tokens: u64,
+}
+
+impl Default for DelegationSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            auto_assign: true,
+            max_running: 3,
+            max_queued: 8,
+            max_agent_tokens: 400_000,
+            max_total_tokens: 2_000_000,
+        }
+    }
+}
+
+impl DelegationSettings {
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
     }
 }
 

@@ -25,11 +25,11 @@ pub use approvals::{ApprovalInbox, InteractiveApprovalBroker, PendingApproval, a
 pub use backend::{BackendDiscovery, CodingBackend};
 pub use config::{
     AgentConfig, AgentLimits, AgentMode, ApprovalMode, AutoReviewConfig, CacheRetention,
-    CheckSettings, CompatibilityFlag, CredentialReference, HardRule, HarnessConfig, HookCommand,
-    HookSettings, LiveConfig, MistakePolicy, Modality, ModelPack, ModelRoute, OptimizerConfig,
-    ProviderCompatibility, ProviderConfig, ProviderHeader, ProviderModel, ProviderProtocol,
-    ProviderRetryPolicy, ProviderTransport, SessionSettings, SkillConfig, StatusLineSettings,
-    StructuredEncoding, ToolPermissions,
+    CheckSettings, CompatibilityFlag, CredentialReference, DelegationSettings, HardRule,
+    HarnessConfig, HookCommand, HookSettings, LiveConfig, MistakePolicy, Modality, ModelPack,
+    ModelRoute, OptimizerConfig, ProviderCompatibility, ProviderConfig, ProviderHeader,
+    ProviderModel, ProviderProtocol, ProviderRetryPolicy, ProviderTransport, SessionSettings,
+    SkillConfig, StatusLineSettings, StructuredEncoding, ToolPermissions,
 };
 pub use harness::{HarnessTurnRequest, ModelCapabilities};
 pub use jobs::{

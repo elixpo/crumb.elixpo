@@ -23,6 +23,7 @@ use tokio::time::Instant;
 
 mod composition;
 mod custom_agents;
+mod delegation;
 mod parallel;
 mod team;
 mod tool_report;
@@ -31,6 +32,12 @@ mod worktree;
 pub use composition::{RequestComposition, ToolActivity};
 pub use custom_agents::{
     CustomAgent, CustomAgentSet, MAX_CUSTOM_AGENT_NAME_BYTES, narrow_tools, parse_definition,
+};
+pub use delegation::{
+    AgentReport, DELEGATE, DelegateRequest, DelegateState, DelegateStatus, DelegationBoard,
+    DelegationConfig, DelegationLimits, DelegationNotice, DelegationWaker, Intake, MESSAGE_AGENT,
+    PARENT_MESSAGE_PREFIX, REPORT_PREFIX, STOP_AGENT, mentioned_paths, register_delegation_tools,
+    triage,
 };
 pub use parallel::{
     DEFAULT_RUNNING_AGENTS, MemoryProposalRegistrar, ParallelAgentConfig, ParallelAgentLimits,
@@ -1074,6 +1081,18 @@ fn can_change_workspace(risk: RiskClass) -> bool {
 
 /// Frames a message the user sent while the turn was running.
 fn mid_turn_message(message: &str) -> String {
+    if message.starts_with(delegation::REPORT_PREFIX) {
+        return format!(
+            "A sub-agent you delegated to has finished. Use its report in your current work, check claims that matter, and cover it in your final answer.\n\n{message}"
+        );
+    }
+    if message.starts_with(delegation::PARENT_MESSAGE_PREFIX)
+        || message.starts_with("Message from Crumb:")
+    {
+        return format!(
+            "This arrived while you were working. Follow it; it may change your scope.\n\n{message}"
+        );
+    }
     format!(
         "The user sent this while you were working. Keep your current work unless it changes it, add any new task with update_tasks, and cover everything in your final answer.\n\n{message}"
     )
