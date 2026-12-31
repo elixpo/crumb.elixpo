@@ -586,6 +586,26 @@
     }
   }
 
+  /** Each helper's report as a chip that opens to the whole report; the raw output stays behind its toggle. */
+  function showReports(tool, text) {
+    const reports = steps.parseReports(text);
+    if (!reports.length) {
+      tool.reports?.remove();
+      tool.reports = null;
+      return;
+    }
+    if (!tool.reports) {
+      tool.reports = element("div", "reports");
+      tool.files.before(tool.reports);
+    }
+    const render = (markdown) => links.linkify(renderMarkdown(markdown));
+    tool.reports.replaceChildren(...reports.map((report) => steps.reportChip(document, report, render, window.crumbIcon("info"))));
+    tool.details.open = true;
+    if (!tool.outputTouched) {
+      tool.outputBox.open = false;
+    }
+  }
+
   /** Short output shows at once; longer output waits behind its toggle. */
   const SHORT_OUTPUT = 4;
 
@@ -653,6 +673,9 @@
     }
     if (update.output !== undefined || update.status) {
       showOutput(tool, tool.outputText ?? "");
+    }
+    if (update.output !== undefined && tool.details.dataset.kind === "agent") {
+      showReports(tool, update.output);
     }
     if (tool.details.dataset.status === "failed" && tool.kind !== "execute") {
       const reason = tool.output.textContent.trim().split("\n")[0];

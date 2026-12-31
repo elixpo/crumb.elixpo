@@ -57,6 +57,10 @@ as VSCodium, Cursor and Windsurf.
   (its model and the tokens in its context) and its helper agents as a tree:
   running ones first, finished ones under **N earlier agents**, each with its
   status, time and tokens. The chevron opens a helper's transcript.
+- **Helper reports.** When helpers finish, each report shows under the
+  delegating step as a chip, `Report from "<helper>": <first line> ›`.
+  Click it for the whole report, again to fold it. The raw team report
+  stays under **Output**.
 - **Stop a turn.** Press **Stop**, or Esc in the message box.
 - **New sessions.** The `+` in the view title starts a fresh conversation.
 - **Logs.** **Crumb: Show Log** shows what `crumb acp` wrote to stderr.

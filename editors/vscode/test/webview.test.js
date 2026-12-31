@@ -133,3 +133,62 @@ test("step names are short and fall back to the tool's own name", () => {
   assert.equal(steps.stepName("mcp", "mcp__github__list_issues"), "Github · list issues");
   assert.equal(steps.stepName("other", ""), "Tool");
 });
+
+const TEAM_REPORT = [
+  "Team t1 report",
+  "Objective: tidy the build",
+  "",
+  "🐼 Scout [complete]:",
+  "Found **two** stale imports.",
+  "Both in src/lib.rs.",
+  "changed files: src/lib.rs",
+  "",
+  "🦊 Fixer [failed]:",
+  "Could not run the tests.",
+  "",
+  "Notes:",
+  "one helper ran out of budget",
+  "",
+  "Parent action: reconcile agreements, conflicts, and evidence into one final response.",
+].join("\n");
+
+test("helper reports are read from a team report, notes and the parent's line left out", () => {
+  const reports = steps.parseReports(TEAM_REPORT);
+  assert.deepEqual(
+    reports.map(({ title, status }) => [title, status]),
+    [
+      ["Scout", "complete"],
+      ["Fixer", "failed"],
+    ],
+  );
+  assert.equal(reports[0].body, "Found **two** stale imports.\nBoth in src/lib.rs.\nchanged files: src/lib.rs");
+  assert.equal(reports[1].body, "Could not run the tests.");
+  assert.deepEqual(steps.parseReports("plain tool output\nnothing here"), []);
+});
+
+test("a report chip opens to the whole report and folds again", () => {
+  const [report] = steps.parseReports(TEAM_REPORT);
+  const rendered = [];
+  const chip = steps.reportChip(document, report, (text) => {
+    rendered.push(text);
+    return `<p>${text}</p>`;
+  });
+  const button = chip.find("report-chip");
+  const body = chip.find("report-body");
+  assert.equal(chip.find("report-from").textContent, 'Report from "Scout":');
+  assert.equal(chip.find("report-line").textContent, "Found **two** stale imports.");
+  assert.equal(body.hidden, true);
+  assert.equal(button.getAttribute("aria-expanded"), "false");
+  button.dispatch("click");
+  assert.equal(body.hidden, false);
+  assert.equal(button.getAttribute("aria-expanded"), "true");
+  assert.ok(chip.classList.contains("open"));
+  // Nothing is dropped: the whole report is rendered.
+  assert.deepEqual(rendered, [report.body]);
+  button.dispatch("click");
+  assert.equal(body.hidden, true);
+  assert.equal(button.getAttribute("aria-expanded"), "false");
+  assert.ok(!chip.classList.contains("open"));
+  button.dispatch("click");
+  assert.equal(rendered.length, 1, "rendered once");
+});

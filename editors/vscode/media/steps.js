@@ -244,7 +244,111 @@
     return STATUS_WORD[status] || status;
   }
 
+  /** A finding header in a `spawn_agents` team report: `<logo> <name> [complete]:`. */
+  const FINDING = /^(?:(\S+)\s+)?(.+?)\s+\[(complete|failed)\]:\s*$/;
+
+  /**
+   * The helpers' reports in a team report, as Crumb's `spawn_agents` writes it
+   * (crates/crumb-harness/src/parallel.rs `team_report`). Text in any other
+   * shape gives no reports, and the tool output stays as it is.
+   */
+  function parseReports(text) {
+    const lines = textLines(text);
+    const reports = [];
+    let open = null;
+    for (const line of lines) {
+      const header = FINDING.exec(line);
+      if (header) {
+        open = { title: header[2], logo: header[1] || "", status: header[3], lines: [] };
+        reports.push(open);
+      } else if (open) {
+        open.lines.push(line);
+      }
+    }
+    return reports.map((report) => {
+      let body = report.lines.join("\n");
+      // The team's notes and the parent's instruction follow the last finding.
+      body = body.replace(/\n+Parent action:[\s\S]*$/, "").replace(/\n+Notes:\n[\s\S]*$/, "");
+      return { title: report.title, logo: report.logo, status: report.status, body: body.trim() };
+    });
+  }
+
+  /** The first line of a report, for its chip. */
+  function firstLine(text) {
+    return (
+      String(text || "")
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .find(Boolean) || "(no report)"
+    );
+  }
+
+  /**
+   * A chip for one helper's report: `Report from "<title>": <first line> ›`.
+   * A click shows the whole report, rendered by `render` (Markdown to safe
+   * HTML); another click folds it again.
+   */
+  function reportChip(doc, report, render, infoIcon) {
+    const wrap = doc.createElement("div");
+    wrap.className = "report " + (report.status === "failed" ? "failed" : "complete");
+    const chip = doc.createElement("button");
+    chip.type = "button";
+    chip.className = "report-chip";
+    chip.setAttribute("aria-expanded", "false");
+    const info = doc.createElement("span");
+    info.className = "report-icon";
+    if (infoIcon) {
+      info.appendChild(infoIcon);
+    } else {
+      info.textContent = "i";
+    }
+    const from = doc.createElement("strong");
+    from.className = "report-from";
+    from.textContent = `Report from "${report.title}":`;
+    const line = doc.createElement("span");
+    line.className = "report-line";
+    line.textContent = firstLine(report.body);
+    const chevron = doc.createElement("span");
+    chevron.className = "report-chevron";
+    chevron.textContent = "›";
+    chip.append(info, from, line, chevron);
+    chip.title = report.status === "failed" ? `${report.title} failed` : `${report.title} finished`;
+    const body = doc.createElement("div");
+    body.className = "report-body markdown";
+    body.hidden = true;
+    chip.addEventListener("click", () => {
+      const opening = body.hidden;
+      if (opening && !body.crumbRendered) {
+        body.innerHTML = render(report.body || "(no report)");
+        body.crumbRendered = true;
+      }
+      body.hidden = !opening;
+      chip.setAttribute("aria-expanded", String(opening));
+      wrap.classList.toggle("open", opening);
+    });
+    wrap.append(chip, body);
+    return wrap;
+  }
+
+  /**
+   * What Tab puts in the message box: the suggestion when the box is empty,
+   * else nothing, so Tab keeps its usual job.
+   */
+  function acceptSuggestion(value, suggestion) {
+    return !value && suggestion ? suggestion : null;
+  }
+
+  /** The message box's classes: `focused` when typing in it, `working` while Crumb works. */
+  function composerClasses(focused, busy) {
+    return [focused && "focused", busy && "working"].filter(Boolean);
+  }
+
   const api = {
+    parseReports,
+    firstLine,
+    reportChip,
+    acceptSuggestion,
+    composerClasses,
     dotState,
     dotClass,
     dotNode,

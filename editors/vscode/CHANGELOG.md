@@ -10,6 +10,7 @@ Crumb version it needs.
   lines changed; commands in a read-only block with a copy button; long
   output folded.
 - Queued messages wait in a dashed box until Crumb picks them up.
+- Helper reports show as chips that open to the whole report.
 - An agent map with the main agent and its helpers as a tree.
 - `crumb.chat.showSteps`: `collapsed` folds a finished turn's steps into one
   line above the answer.
