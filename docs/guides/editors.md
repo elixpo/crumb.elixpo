@@ -36,10 +36,44 @@ every editor below.
 | Slash commands | Custom commands only | `available_commands_update` lists the project's custom commands. Terminal-only commands are not offered. |
 | Modes and model pickers | Yes | Session modes and config options; `session/set_mode` and `session/set_config_option` |
 | Images and audio in prompts | Yes, when the model takes them | `image` blocks (PNG, JPEG, GIF, WebP) and `audio` blocks (WAV, MP3), any number of at most 10 MiB each (50 MiB per request by default), kept under `.crumb/artifacts/`. `promptCapabilities` says what the current model takes. |
+| Context use and prompt cache | Yes | `usage_update` with `used` and `size`; at turn end and when a session opens it carries `_meta["com.elixpo.crumb/cache"]` when the session's prompt is cached (see below) |
 | MCP servers from the editor | No | Ignored with a warning. Put MCP servers in the project's `.crumb/agent.json`. |
 
 Crumb runs its own tools inside its own permissions and sandbox. It does not
 use the editor's file system or terminal methods.
+
+### Prompt cache countdown
+
+After a turn on a model whose prompt is cached, the `usage_update` Crumb sends
+at turn end (and when a session opens) carries:
+
+```json
+"_meta": {
+  "com.elixpo.crumb/cache": {
+    "expiresAt": "2027-01-01T00:05:00Z",
+    "ttlSeconds": 300,
+    "estimated": true,
+    "cachedTokens": 12345
+  }
+}
+```
+
+- `expiresAt` (RFC 3339, UTC) is the end of the last turn plus `ttlSeconds`.
+  Each request refreshes the provider's cache, so a turn sent before then
+  reads the cached prefix cheaply; after it the whole prompt is read again.
+- `ttlSeconds` comes from the provider's `cache_ttl_seconds` in
+  `.crumb/agent.json` when set (`0` turns the countdown off), from the one
+  hour `/cache long` asks for, or otherwise from Crumb's estimate of the
+  provider's usual five minutes.
+- `estimated` is `true` for that five-minute estimate. Providers do not report
+  their cache lifetime, so `false` means it was asked for or configured, not
+  confirmed.
+- `cachedTokens` is the input the last turn read from the cache; above `0`
+  confirms the cache was live.
+
+Usage updates sent during a turn leave the key out; keep the last value. The
+VS Code extension shows it as a countdown chip next to the context ring, and
+the terminal shows the same countdown in its footer (`cache 4:12`).
 
 ## Zed
 
