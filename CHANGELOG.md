@@ -7,6 +7,15 @@ releases is described in [SUPPORT.md](SUPPORT.md#compatibility).
 
 ### Added
 
+- Resumed sessions show their whole conversation again, steps included.
+  Each saved turn's tool calls go into the session's `steps.jsonl` (tool,
+  one-line detail, description, outcome, timing, changed files with line
+  counts and a redacted preview of the first and last lines of output);
+  `session/load` replays them as completed or failed tool calls between
+  each message and its answer, and resuming in the terminal prints the
+  last 10 turns with one line per step. Turn it off with
+  `sessions.save_steps`, or keep steps without output with
+  `sessions.save_step_output`.
 - Shell commands carry a short description in the model's words ("Run the
   unit tests"), sent to editors as `_meta["com.elixpo.crumb/description"]`
   on the tool call. The VS Code chat shows steps as one row each (tool,
