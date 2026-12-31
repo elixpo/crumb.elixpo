@@ -102,6 +102,7 @@ mod agent_runtime;
 mod agent_tool;
 mod agent_window;
 mod ask_dialog;
+mod auto_mode;
 mod bundled_skills;
 mod cache_command;
 mod cache_timer;
@@ -403,7 +404,7 @@ exec options:
   --resume <session-id>         Continue a saved session
   --model <provider>/<model>    Use a configured model for this turn
   --attach <file>               Send an image or audio file; repeat for more
-  --approvals always-ask|sensitive-only|full-access
+  --approvals always-ask|sensitive-only|auto|full-access
   --max-steps <n>               Stop the turn after at most n model steps
   --max-seconds <n>             Stop the turn after n seconds, keeping its text
   --max-output-tokens <n>       Stop the turn after n output tokens, keeping its text
@@ -431,12 +432,13 @@ fn parse_approval_flag(value: &str) -> Option<ApprovalMode> {
     match value {
         "always-ask" => Some(ApprovalMode::AlwaysAsk),
         "sensitive-only" => Some(ApprovalMode::SensitiveOnly),
+        "auto" => Some(ApprovalMode::Auto),
         "full-access" => Some(ApprovalMode::FullAccess),
         _ => None,
     }
 }
 
-const ACP_USAGE: &str = "usage: crumb acp [--approvals always-ask|sensitive-only|full-access]";
+const ACP_USAGE: &str = "usage: crumb acp [--approvals always-ask|sensitive-only|auto|full-access]";
 
 /// `crumb acp [--approvals <mode>]`.
 #[derive(Debug, PartialEq, Eq)]
@@ -726,7 +728,7 @@ enum ExecOutput {
 
 const EXEC_USAGE: &str = "usage: crumb exec [--json | --stream-json] [--resume <session-id>] \
                           [--model <provider>/<model>] [--attach <file>]... \
-                          [--approvals always-ask|sensitive-only|full-access] \
+                          [--approvals always-ask|sensitive-only|auto|full-access] \
                           [--max-steps <n>] [--max-seconds <n>] [--max-output-tokens <n>] \
                           [--input-format stream-json] [--approval-timeout <secs>] \
                           [--state-dir <dir>] [--allow-unconfined] \
@@ -11041,6 +11043,8 @@ fn show_agent_tools(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
                 ("●", "")
             } else if config.permissions.mode == ApprovalMode::SensitiveOnly {
                 ("◐", " · asks if sensitive")
+            } else if config.permissions.mode == ApprovalMode::Auto {
+                ("◐", " · reviewed if sensitive")
             } else {
                 ("○", "")
             };
@@ -11063,6 +11067,9 @@ fn configure_permissions(command: &str, cwd: &Path, writer: &mut dyn Write) -> R
         show_permissions(cwd, writer)?;
         return Ok(());
     }
+    if arguments.as_slice() == ["auto", "log"] {
+        return show_auto_log(writer);
+    }
     if select_permission_mode(&arguments, cwd, writer)? {
         return Ok(());
     }
@@ -11076,7 +11083,7 @@ fn configure_permissions(command: &str, cwd: &Path, writer: &mut dyn Write) -> R
     }
     let [action, tool] = arguments.as_slice() else {
         bail!(
-            "usage: /permissions [ask|auto|unrestricted|allow-network|deny-network|allow-workspace|deny-workspace|allow-execution|deny-execution <tool>|network …]"
+            "usage: /permissions [ask|sensitive|auto|auto log|unrestricted|allow-network|deny-network|allow-workspace|deny-workspace|allow-execution|deny-execution <tool>|network …]"
         );
     };
     let (scope, allow) = match *action {
@@ -11132,9 +11139,10 @@ fn configure_permissions(command: &str, cwd: &Path, writer: &mut dyn Write) -> R
 fn select_permission_mode(arguments: &[&str], cwd: &Path, writer: &mut dyn Write) -> Result<bool> {
     let selected_mode = match arguments {
         ["ask" | "always-ask"] | ["mode", "ask" | "always-ask"] => Some(ApprovalMode::AlwaysAsk),
-        ["auto" | "sensitive"] | ["mode", "auto" | "sensitive"] => {
+        ["sensitive" | "sensitive-only"] | ["mode", "sensitive" | "sensitive-only"] => {
             Some(ApprovalMode::SensitiveOnly)
         }
+        ["auto"] | ["mode", "auto"] => Some(ApprovalMode::Auto),
         ["unrestricted" | "full-access"] | ["mode", "unrestricted" | "full-access"] => {
             Some(ApprovalMode::FullAccess)
         }
@@ -11160,6 +11168,9 @@ fn select_permission_mode(arguments: &[&str], cwd: &Path, writer: &mut dyn Write
             ApprovalMode::AlwaysAsk => "Crumb asks before every privileged tool.",
             ApprovalMode::SensitiveOnly => {
                 "Crumb works on its own and asks only before risky actions."
+            }
+            ApprovalMode::Auto => {
+                "Crumb works on its own; a reviewer model and fixed rules check risky actions, and anything they do not clear asks you."
             }
             ApprovalMode::FullAccess => {
                 "All registered tools and shell commands run without prompting."
@@ -11233,6 +11244,11 @@ fn show_permissions(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
         "  MCP        {}",
         joined_or_none(&config.permissions.allow_mcp_tools)
     )?;
+    if config.permissions.mode == ApprovalMode::Auto
+        || permission_mode::current() == crumb_agent::PermissionMode::Auto
+    {
+        writeln!(writer, "  auto       {}", auto_status(&config))?;
+    }
     writeln!(writer, "  sandbox    {}", sandbox_status(&config))?;
     let dropped = crumb_tools::dropped_writable_paths(cwd);
     if !dropped.is_empty() {
@@ -11259,6 +11275,46 @@ fn show_permissions(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
     Ok(())
 }
 
+/// The reviewer and fixed rules auto mode uses, for `/permissions`.
+fn auto_status(config: &AgentConfig) -> String {
+    let reviewer = auto_mode::reviewer_route(config).map_or_else(
+        || "no reviewer model (every check asks)".to_owned(),
+        |route| format!("reviewer {}/{}", route.provider, route.model),
+    );
+    let rules = config
+        .permissions
+        .auto
+        .hard_rules
+        .iter()
+        .map(|rule| rule.id())
+        .collect::<Vec<_>>();
+    let rules = if rules.is_empty() {
+        "none".to_owned()
+    } else {
+        rules.join(", ")
+    };
+    format!(
+        "{reviewer} · fixed rules: {rules}, plus credentials, sandbox and outward writes · /permissions auto log"
+    )
+}
+
+/// `/permissions auto log`: this process's latest auto-mode decisions.
+fn show_auto_log(writer: &mut dyn Write) -> Result<()> {
+    let recent = auto_mode::recent();
+    writeln!(writer, "◆ Auto mode · latest decisions")?;
+    if recent.is_empty() {
+        writeln!(writer, "  none yet in this session")?;
+    }
+    for line in recent {
+        writeln!(writer, "  {line}")?;
+    }
+    writeln!(
+        writer,
+        "  Every decision is also in the session journal (auto_reviewed events)."
+    )?;
+    Ok(())
+}
+
 /// Whether agent commands run confined, for `/permissions`.
 fn sandbox_status(config: &AgentConfig) -> &'static str {
     if cfg!(not(any(target_os = "linux", target_os = "macos"))) {
@@ -11281,8 +11337,15 @@ fn sandbox_status(config: &AgentConfig) -> &'static str {
 /// Set when Auto would run commands with nothing confining them.
 fn unconfined_auto_warning(config: &AgentConfig) -> Option<String> {
     let status = sandbox_status(config);
-    (config.permissions.mode == ApprovalMode::SensitiveOnly && status.ends_with("run unconfined"))
-        .then(|| format!("! Auto without a sandbox: {status}. Only risky commands ask."))
+    (matches!(
+        config.permissions.mode,
+        ApprovalMode::SensitiveOnly | ApprovalMode::Auto
+    ) && status.ends_with("run unconfined"))
+    .then(|| {
+        format!(
+            "! Working on its own without a sandbox: {status}. Only risky commands are checked."
+        )
+    })
 }
 
 /// The agent mode with the permission level, so "auto" is not read as access.
@@ -11297,7 +11360,8 @@ fn mode_label(config: &AgentConfig) -> String {
 const fn approval_mode_name(mode: ApprovalMode) -> &'static str {
     match mode {
         ApprovalMode::AlwaysAsk => "Ask first",
-        ApprovalMode::SensitiveOnly => "Auto",
+        ApprovalMode::SensitiveOnly => "Ask if risky",
+        ApprovalMode::Auto => "Auto",
         ApprovalMode::FullAccess => "Unrestricted",
     }
 }

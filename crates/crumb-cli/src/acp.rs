@@ -2230,6 +2230,7 @@ fn mode_setting(current: PermissionMode) -> SessionSetting {
                     PermissionMode::Default => "Default",
                     PermissionMode::AcceptEdits => "Accept edits",
                     PermissionMode::Plan => "Plan",
+                    PermissionMode::Auto => "Auto",
                 };
                 choice(mode.id(), name, Some(mode.description()))
             })
@@ -2251,7 +2252,18 @@ fn approvals_setting(current: ApprovalMode, unconfined: bool) -> SessionSetting 
             "Ask first",
             "Asks before every write, command and network call",
         ),
-        (ApprovalMode::SensitiveOnly, "sensitive-only", "Auto", auto),
+        (
+            ApprovalMode::SensitiveOnly,
+            "sensitive-only",
+            "Ask if risky",
+            auto,
+        ),
+        (
+            ApprovalMode::Auto,
+            "auto",
+            "Auto",
+            "A reviewer model and fixed rules clear safe actions; the rest ask you",
+        ),
         (
             ApprovalMode::FullAccess,
             "full-access",
