@@ -605,3 +605,15 @@
     display: none;
   }
 }
+
+/* The copy button under a reply: a soft grey that brightens on hover. */
+#log .turn-actions .icon {
+  color: color-mix(in srgb, var(--vscode-descriptionForeground) 80%, transparent);
+  opacity: 1;
+}
+#log .turn-actions .icon .ico,
+#log .turn-actions .icon svg {
+  width: 14px;
+  height: 14px;
+  stroke-width: 1.2;
+}

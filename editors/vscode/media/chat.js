@@ -322,33 +322,11 @@
           setTimeout(() => copy.replaceChildren(window.crumbIcon("copy")), 1500);
         });
       });
-      const votes = [
-        ["thumbUp", "Good response"],
-        ["thumbDown", "Bad response"],
-      ].map(([icon, label]) =>
-        actionButton(icon, label, (button) => {
-          const on = button.getAttribute("aria-pressed") !== "true";
-          votes.forEach((other) => other.setAttribute("aria-pressed", String(on && other === button)));
-          if (user.dataset.id !== undefined) {
-            const rating = on ? button.dataset.rating : "none";
-            vscode.postMessage({ type: "vote", id: Number(user.dataset.id), rating });
-          }
-        }),
-      );
-      votes.forEach((vote, index) => {
-        vote.setAttribute("aria-pressed", "false");
-        vote.dataset.rating = index ? "down" : "up";
-      });
-      bar.append(copy, ...votes);
+      // Only Copy is offered under a reply; the time sits on the right.
+      bar.append(copy);
     }
     if (user.dataset.id !== undefined) {
       bar.dataset.turn = user.dataset.id;
-      bar.appendChild(
-        actionButton("restore", "Retry (queued if Crumb is busy, else replaces later replies)", () => {
-          const text = user.querySelector(".user-text").textContent;
-          vscode.postMessage({ type: "retry", id: Number(user.dataset.id), text });
-        }),
-      );
     }
     const stamp = element("span", "stamp", at ? clock(at) : "");
     bar.appendChild(stamp);
@@ -395,7 +373,7 @@
     }
     // The turn's cost replaces the model name; the model stays in the tooltip.
     const spent = typeof cost === "number" ? `${cost.toFixed(cost >= 1 ? 2 : 4)} ${unit}` : "";
-    stamp.textContent = [stamp.textContent, spent].filter(Boolean).join(" · ");
+    // The time stays alone; the model and the turn's cost are in the tooltip.
     stamp.title = [model, spent && `this turn cost ${spent}`].filter(Boolean).join(" · ");
   }
 
