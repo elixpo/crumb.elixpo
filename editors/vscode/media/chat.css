@@ -253,3 +253,41 @@ a.file-link {
 a.file-link:hover {
   text-decoration: underline;
 }
+
+/* After a crash: "Recovered your session … · Continue · New chat". */
+.recovered {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 4px 0;
+  padding: 3px 4px 3px 8px;
+  border-left: 2px solid var(--vscode-focusBorder);
+  border-radius: 4px;
+  background: var(--vscode-editorWidget-background, transparent);
+  font-size: 0.9em;
+}
+.recovered-text {
+  flex: 1;
+  min-width: 0;
+  color: var(--vscode-descriptionForeground);
+}
+.recovered-action,
+.recovered-close {
+  flex: none;
+  padding: 1px 6px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--vscode-textLink-foreground);
+  font: inherit;
+  cursor: pointer;
+}
+.recovered-close {
+  color: var(--vscode-descriptionForeground);
+}
+.recovered-action:hover,
+.recovered-close:hover,
+.recovered-action:focus-visible,
+.recovered-close:focus-visible {
+  background: var(--vscode-toolbar-hoverBackground, transparent);
+}

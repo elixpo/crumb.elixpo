@@ -4,6 +4,32 @@ All notable changes to the Crumb extension for VS Code. Its major and minor
 version match the Crumb release it is built for; each entry states the minimum
 Crumb version it needs.
 
+## Unreleased
+
+- Step rows in the style of Claude Code: a status dot, a short statement and
+  lines changed; commands in a read-only block with a copy button; long
+  output folded.
+- Queued messages wait in a dashed box until Crumb picks them up.
+- Helper reports show as chips that open to the whole report.
+- Helper agents show as rows with their activity and a Prompt block with
+  their brief.
+- The message box takes a next-prompt suggestion from Crumb
+  (`_meta["com.elixpo.crumb/nextPrompt"]`); Esc clears it.
+- The message box shows focus, and a moving border while Crumb works.
+- An agent map with the main agent and its helpers as a tree.
+- After a crash or an unexpected exit the chat reopens on the session that
+  was active, with its conversation and a Continue banner; a dying
+  `crumb acp` is restarted (3 tries) on the same session, and the next
+  message goes to that session when recovery did not run.
+  `crumb.recoverAfterCrash` turns it off.
+- `crumb.chat.showSteps`: `collapsed` folds a finished turn's steps into one
+  line above the answer.
+- Background sub-agents: rows for `_crumb/agent_started`, report pills with
+  changed files for `_crumb/agent_report`, both on the agent map; turns
+  Crumb starts after reports open under "Continued after reports", can be
+  stopped, and keep the message queue working. Needs a Crumb with
+  delegation; older ones ignore the opt-in.
+
 ## 2.9.2 - 2026-12-28
 
 Needs Crumb 2.9.2 or later.

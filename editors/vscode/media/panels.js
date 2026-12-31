@@ -191,17 +191,10 @@
 
   function showQueue(items) {
     queue.hidden = !items.length;
+    // Each waits in a dashed box until Crumb takes it; then it shows as a sent message.
+    queue.setAttribute("aria-label", items.length === 1 ? "1 queued message" : `${items.length} queued messages`);
     queue.replaceChildren(
-      ...items.map((item) => {
-        const row = element("li");
-        row.append(
-          badge("queued"),
-          element("span", "text", item.text),
-          button("small", "Send now", () => post({ type: "queue", action: "now", id: item.id })),
-          button("small", "Remove", () => post({ type: "queue", action: "remove", id: item.id })),
-        );
-        return row;
-      }),
+      ...items.map((item) => window.crumbSteps.queuedNode(document, item, post, window.crumbIcon("close"))),
     );
   }
 

@@ -25,10 +25,10 @@
 
   /** Crumb's mode names, shown as agent, edit and plan. */
   const MODE_NAMES = { Default: "Agent", "Accept edits": "Edit", Plan: "Plan" };
-  const MODE_ICONS = { Agent: "agent", Edit: "edit", Plan: "list" };
+  const MODE_ICONS = { Agent: "agent", Edit: "edit", Plan: "list", Auto: "spark" };
   const composer = document.getElementById("composer");
   const ICONS = { mode: "agent", model: "model", effort: "effort", context: "context", permissions: "shield", tools: "tools" };
-  const LEVEL_ICONS = { "always-ask": "shield", "sensitive-only": "bolt", "full-access": "unlock" };
+  const LEVEL_ICONS = { "always-ask": "shield", "sensitive-only": "bolt", auto: "spark", "full-access": "unlock" };
   let sandbox;
   let openMenu = null;
 
