@@ -200,3 +200,10 @@ test("Tab takes the suggestion only into an empty box", () => {
   assert.equal(steps.acceptSuggestion("", ""), null);
   assert.equal(steps.acceptSuggestion("", undefined), null);
 });
+
+test("the message box is plain when idle, focused while typing, working while Crumb works", () => {
+  assert.deepEqual(steps.composerClasses(false, false), []);
+  assert.deepEqual(steps.composerClasses(true, false), ["focused"]);
+  assert.deepEqual(steps.composerClasses(false, true), ["working"]);
+  assert.deepEqual(steps.composerClasses(true, true), ["focused", "working"]);
+});

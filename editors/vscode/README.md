@@ -68,6 +68,9 @@ as VSCodium, Cursor and Windsurf.
   `agent_message_chunk`; without one the extension falls back to a local
   guess (no model call), or the usual placeholder. Set
   `CRUMB_SUGGESTIONS=off` to turn suggestions off.
+- The message box's border takes the theme's focus colour while you type
+  in it, and moves slowly while Crumb works (a still accent border when the
+  system asks for reduced motion).
 - **Stop a turn.** Press **Stop**, or Esc in the message box.
 - **New sessions.** The `+` in the view title starts a fresh conversation.
 - **Logs.** **Crumb: Show Log** shows what `crumb acp` wrote to stderr.

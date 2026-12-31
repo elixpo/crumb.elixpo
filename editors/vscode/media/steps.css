@@ -386,8 +386,49 @@ details.steps-fold > .steps-body {
   color: var(--vscode-foreground);
 }
 
+/* Message box: plain when idle, focus colour while typing, a moving border while Crumb works */
+#composer.focused {
+  border-color: var(--vscode-focusBorder);
+}
+#composer.working {
+  border-color: transparent;
+  background:
+    linear-gradient(var(--surface), var(--surface)) padding-box,
+    linear-gradient(
+        90deg,
+        var(--line) 0%,
+        var(--vscode-focusBorder) 35%,
+        var(--vscode-progressBar-background, var(--vscode-textLink-foreground)) 50%,
+        var(--vscode-focusBorder) 65%,
+        var(--line) 100%
+      )
+      border-box;
+  background-size:
+    100% 100%,
+    300% 100%;
+  animation: composer-flow 2.6s ease-in-out infinite alternate;
+}
+@keyframes composer-flow {
+  from {
+    background-position:
+      0 0,
+      0% 0;
+  }
+  to {
+    background-position:
+      0 0,
+      100% 0;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .step-dot.running {
     animation: none;
+  }
+  /* A still accent border instead of the moving one. */
+  #composer.working {
+    animation: none;
+    background: var(--surface);
+    border-color: var(--vscode-focusBorder);
   }
 }

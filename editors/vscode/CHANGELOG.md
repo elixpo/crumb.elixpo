@@ -13,6 +13,7 @@ Crumb version it needs.
 - Helper reports show as chips that open to the whole report.
 - The message box takes a next-prompt suggestion from Crumb
   (`_meta["com.elixpo.crumb/nextPrompt"]`); Esc clears it.
+- The message box shows focus, and a moving border while Crumb works.
 - An agent map with the main agent and its helpers as a tree.
 - `crumb.chat.showSteps`: `collapsed` folds a finished turn's steps into one
   line above the answer.

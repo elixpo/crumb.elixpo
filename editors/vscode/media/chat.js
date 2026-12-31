@@ -736,8 +736,17 @@
     append(element("div", "notice " + level, text));
   }
 
+  /** The message box's border: focus colour while typing, a moving border while Crumb works. */
+  function drawComposer() {
+    form.classList.remove("focused", "working");
+    form.classList.add(...steps.composerClasses(form.contains(document.activeElement), busy));
+  }
+  form.addEventListener("focusin", drawComposer);
+  form.addEventListener("focusout", () => setTimeout(drawComposer));
+
   function setBusy(value) {
     busy = value;
+    drawComposer();
     if (busy) {
       cancelEdit?.();
     }
