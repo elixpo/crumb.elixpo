@@ -633,6 +633,11 @@
           "default": false,
           "markdownDescription": "Show the Crumb chat when the window opens."
         },
+        "crumb.shareOpenFile": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Tell Crumb which file is open in the editor, and which lines are selected, with each message, so \"this file\" works. Only the path and line numbers are sent; attach the file to send its contents."
+        },
         "crumb.recoverAfterCrash": {
           "type": "boolean",
           "default": true,

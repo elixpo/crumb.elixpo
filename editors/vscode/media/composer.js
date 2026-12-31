@@ -45,7 +45,7 @@
       label: middleTruncate(active.name, FILE_CHARS),
       title: included
         ? `${path}\nAttached to the next message. Click to take it off.`
-        : `${path}\nClick to attach this file to the next message.`,
+        : `${path}\nCrumb knows this file is open. Click to attach its contents too.`,
       ariaLabel: included ? `Open file ${active.name}, attached. Remove from context` : `Attach open file ${active.name}`,
       removeLabel: `Remove ${active.name}`,
       shown: attached ? list.filter((item) => item !== attached) : list,

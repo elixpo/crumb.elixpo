@@ -7,6 +7,10 @@ releases is described in [SUPPORT.md](SUPPORT.md#compatibility).
 
 ### Added
 
+- The VS Code chat tells Crumb which file is open in the editor, and which
+  lines are selected, with each message, so "what's in this file?" works
+  without attaching it. Only the path and line numbers are sent; turn it off
+  with `crumb.shareOpenFile`.
 - The agent checks its own work before it answers: after changing files it
   runs the project's relevant tests, build, type-check or linter, looks at
   screenshots of web and UI work, and looks up facts it is unsure of. It

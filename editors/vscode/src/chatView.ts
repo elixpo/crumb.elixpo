@@ -33,6 +33,7 @@ import {
 } from "./context";
 import { FileSuggestion, rankFiles, toSuggestion } from "./fileSuggest";
 import { canSend, messageText } from "./compose";
+import { openFileNote, withoutOpenFileNote } from "./openFile";
 import { attachMenu, mcpResources, recentFiles } from "./attach";
 import { Answer, Question as AskedQuestion, QuestionRequest, toReply } from "./ask";
 import { screenshot } from "./capture";
@@ -2273,6 +2274,27 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     void this.webview.postMessage(message);
   }
 
+  /**
+   * The note naming the editor's open file and selected lines, sent with each
+   * message unless the file is attached already or `crumb.shareOpenFile` is off.
+   */
+  private openFileNote(items: ContextItem[]): string | undefined {
+    const file = this.activeFile;
+    if (!file || !vscode.workspace.getConfiguration("crumb").get<boolean>("shareOpenFile", true)) {
+      return undefined;
+    }
+    if (items.some((item) => item.kind === "file" && item.uri.toString() === file.toString())) {
+      return undefined;
+    }
+    const editor = vscode.window.visibleTextEditors.find((shown) => shown.document.uri.toString() === file.toString());
+    const selection = editor?.selection;
+    const lines =
+      selection && !selection.isEmpty
+        ? { start: selection.start.line + 1, end: selection.end.line + (selection.end.character === 0 ? 0 : 1) }
+        : undefined;
+    return openFileNote(displayPath(file), lines && lines.end >= lines.start ? lines : undefined);
+  }
+
   /** The open-file chip: attaches the active editor's file to the next message, or takes it off again. */
   private async toggleActiveFile(): Promise<void> {
     const file = this.activeFile;
@@ -2417,7 +2439,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     });
     let sent = false;
     try {
-      const blocks = [...(text ? [{ type: "text" as const, text }] : []), ...(await contextBlocks(items))];
+      const note = this.openFileNote(items);
+      const blocks = [
+        ...(text ? [{ type: "text" as const, text }] : []),
+        ...(note ? [{ type: "text" as const, text: note }] : []),
+        ...(await contextBlocks(items)),
+      ];
       const chosen = this.sessionId ? undefined : await this.folders.choose();
       await this.creating;
       const agent = await this.agent();
@@ -2663,7 +2690,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
             this.nextPrompt = late ?? this.nextPrompt;
           }
         }
-        const text = (update.content as TextContent | undefined)?.text;
+        const raw = (update.content as TextContent | undefined)?.text;
+        const text = raw && update.sessionUpdate === "user_message_chunk" ? withoutOpenFileNote(raw) : raw;
         if (text) {
           const kind = CHUNK_KINDS[update.sessionUpdate as keyof typeof CHUNK_KINDS];
           let id: number | undefined;
