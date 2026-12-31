@@ -125,7 +125,7 @@ With `auto_assign` on, each request typed during a turn is triaged in order
    agent "<title>" (d1)`.
 2. Fewer than 30 words, a reply that starts like a follow-up (`no`,
    `also`, `actually`, `instead`, …), or a question shorter than 60 words
-   stays with the main agent: `→ handled here · Added to the current work`.
+   stays with the main agent: `↳ → handled here · added to current work · <message>`.
 3. A long request with a work verb (`implement`, `refactor`,
    `investigate`, `write tests`, …) goes to a new write sub-agent, with the
    request wrapped in a complete brief: `→ handed to agent "<title>" (d2)`
