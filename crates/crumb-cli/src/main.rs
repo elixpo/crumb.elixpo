@@ -165,6 +165,7 @@ mod rewind;
 mod running;
 mod running_panel;
 mod session_file;
+mod session_list;
 mod session_resume;
 mod session_selection;
 mod session_teleport;
@@ -2500,8 +2501,10 @@ fn resume_agent_runtime(cwd: &Path, session_id: Option<&str>) -> Result<Option<A
     let Some(session_id) = session_id else {
         return Ok(None);
     };
+    // A unique prefix or the short id `/sessions` shows works too.
+    let session_id = session_list::resolve_in(cwd, session_id)?;
     let mut runtime = AgentRuntime::new()?;
-    runtime.resume(cwd, session_id)?;
+    runtime.resume(cwd, &session_id)?;
     Ok(Some(runtime))
 }
 
@@ -2677,6 +2680,7 @@ enum PanelCommand {
     Compact,
     Mcp,
     Sessions,
+    Resume,
 }
 
 fn panel_command(command: &str) -> Option<PanelCommand> {
@@ -2696,8 +2700,10 @@ fn panel_command(command: &str) -> Option<PanelCommand> {
         Some(PanelCommand::Compact)
     } else if named("/mcp") {
         Some(PanelCommand::Mcp)
-    } else if command == "/sessions" || command == "/sessions all" {
+    } else if named("/sessions") {
         Some(PanelCommand::Sessions)
+    } else if named("/resume") {
+        Some(PanelCommand::Resume)
     } else {
         None
     }
@@ -2716,6 +2722,7 @@ fn run_panel_command(command: &str, context: &mut InputContext<'_>) -> Result<()
         Some(PanelCommand::Compact) => compaction::run_command(command, context),
         Some(PanelCommand::Mcp) => mcp_panel::handle_command(command, context),
         Some(PanelCommand::Sessions) => handle_sessions_command(command, context),
+        Some(PanelCommand::Resume) => session_list::resume_command(command, context),
         None => Ok(()),
     }
 }
@@ -2726,6 +2733,9 @@ fn handle_native_input(
     command: &str,
     context: &mut InputContext<'_>,
 ) -> Result<Option<ReplOutcome>> {
+    if crash_recovery::continue_message(command, context)? {
+        return Ok(None);
+    }
     if let Some(request) = custom_commands::expand_input(command, context.cwd)? {
         let config = load_effective_agent_config(context.cwd, context.writer)?;
         dispatch_explicit_agent_request(command, &request, &config, Vec::new(), context)?;
@@ -2787,14 +2797,15 @@ fn agent_map_text(
     }
 }
 
-/// `/sessions` opens a picker for this folder's sessions; `/sessions all`
-/// lists every folder that has sessions.
+/// `/sessions` lists this folder's sessions with their details and badges,
+/// `/sessions <id>` shows one, `/sessions pick` opens the picker to resume,
+/// rename or archive, and `/sessions all` lists every folder with sessions.
 fn handle_sessions_command(command: &str, context: &mut InputContext<'_>) -> Result<()> {
-    if command == "/sessions all" {
-        return sessions_view::show_folder_groups(context.cwd, context.writer);
-    }
-    if !context.interactive {
-        return show_session_list(&sessions_view::session_root(context.cwd), context.writer);
+    match command.strip_prefix("/sessions").unwrap_or_default().trim() {
+        "all" => return sessions_view::show_folder_groups(context.cwd, context.writer),
+        "pick" if context.interactive => {}
+        "" | "pick" => return session_list::show_list(context),
+        id => return session_list::show_session(id, context),
     }
     sessions_view::browse_sessions(
         context.cwd,
@@ -13306,6 +13317,8 @@ fn show_sessions(
         [] | ["list"] => show_session_list(&root, writer)?,
         ["inspect", id] => show_session_details(&root, id, writer)?,
         ["resume", id] => {
+            let id = session_list::resolve_id(&root, id)?;
+            let id = id.as_str();
             if runtime.is_none() {
                 *runtime = Some(AgentRuntime::new()?);
             }
@@ -13379,11 +13392,25 @@ fn write_interrupted_note(
     if let Some(recap) = runtime.and_then(|runtime| runtime.resume_recap(cwd)) {
         writeln!(writer, "  {recap}")?;
     }
-    if let Some(request) = runtime.and_then(|runtime| runtime.interrupted_request(cwd)) {
-        let request = request.lines().next().unwrap_or_default();
+    let Some(session) = runtime.and_then(AgentRuntime::active_session_id) else {
+        return Ok(());
+    };
+    if crash_recovery::sessions_open_elsewhere().contains(session) {
+        // Its unfinished turn is still running there.
         writeln!(
             writer,
-            "  Interrupted while working on: {request}\n  Say \"continue\" to pick it up where it stopped."
+            "  It is also open in another window; turns from both go into it."
+        )?;
+        return Ok(());
+    }
+    let workspace = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let folder = agent_runtime::session_root(&workspace).join(session);
+    if let Some(turn) = session_resume::interrupted_turn(&folder) {
+        crash_recovery::offer_interrupted(session, turn.started_unix);
+        let request = turn.request.lines().next().unwrap_or_default();
+        writeln!(
+            writer,
+            "  Interrupted while working on: {request}\n  Type continue or /continue to pick it up where it stopped."
         )?;
     }
     Ok(())

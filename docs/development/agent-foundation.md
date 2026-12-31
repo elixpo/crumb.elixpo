@@ -86,7 +86,7 @@ the session's `interrupted.json`, not in the marker.
 The start screen then shows one line, for example:
 
 ```text
-◆ Last session ended unexpectedly during a turn (12 min ago) · /continue to pick it up · /dismiss
+◆ Last session ended unexpectedly during a turn (12 min ago) · type continue or /continue to pick it up · /dismiss
 ```
 
 Nothing is resumed on its own, and the line is offered once.
@@ -96,9 +96,27 @@ Nothing is resumed on its own, and the line is offered once.
   check the workspace (files, `git status`, `git diff`) before redoing work,
   so finished edits are not made twice. If the run ended between turns, the
   session is only resumed.
+- A bare `continue` or `resume` typed as a message (any case, trailing
+  `.`, `!`, `?` or `…` allowed) does the same as `/continue`, and the
+  terminal names the session it picked. Without an offer it still picks up
+  the folder's latest session if that one stopped during a turn and is not
+  open in another window. Otherwise, and for anything longer such as
+  `continue with the refactor`, the message goes to the model as usual. Once
+  a new turn starts, the offer is gone.
 - `/dismiss` forgets it; the session stays in `/sessions`.
 - `crumb --continue` does the same as `/continue` straight from the shell,
   and resumes the folder's latest session when nothing was left unfinished.
+
+To pick a session by hand, `/sessions` lists the folder's sessions newest
+first, each with its short id, title, last activity, turns, model, tokens and
+badges (`latest`, `this window`, `running`, `interrupted`, `archived`). A
+session is `running` when another Crumb window still holds its marker lock,
+and `interrupted` when its `interrupted.json` is there or a crash marker said
+a turn was running. `/resume <id>` (full id, unique prefix or short id)
+resumes one; if its last turn never finished, `continue` or `/continue` picks
+it up the same way. `/sessions <id>` shows one session in full. On Windows a
+held lock also blocks reading the marker, so `running` is not shown there and
+a bare `continue` only follows an offer.
 
 ## Checks after edits
 

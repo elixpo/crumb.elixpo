@@ -13,11 +13,14 @@
 //! Nothing is resumed on its own. The start screen names what was left
 //! unfinished; `/continue` resumes that session and, when a turn was cut
 //! off, runs it again with a note to check the workspace first, so finished
-//! edits are not made twice. `/dismiss` forgets it. Detection only reads a
-//! few local files and never touches the network. The interrupted request
+//! edits are not made twice. A bare `continue` or `resume` typed as a
+//! message does the same, and also picks up the folder's latest session when
+//! it was stopped during a turn. `/dismiss` forgets it. Detection only reads
+//! a few local files and never touches the network. The interrupted request
 //! itself is not copied here: it stays in the session's `interrupted.json`.
 
-use std::fs::{self, File, OpenOptions};
+use std::collections::BTreeSet;
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -330,8 +333,10 @@ fn latest_session(workspace: &Path) -> Option<Unfinished> {
 }
 
 /// Records that the terminal started a turn in `session_id`. Does nothing
-/// outside the interactive terminal.
+/// outside the interactive terminal. A new turn also ends any offer to
+/// continue: after it, `continue` is a request for the model again.
 pub(crate) fn turn_started(workspace: &Path, session_id: &str) {
+    *lock(&PENDING) = None;
     if let Some(tracker) = lock(&TRACKER).as_mut() {
         tracker.turn_started(workspace, session_id, now_unix());
     }
@@ -357,10 +362,12 @@ fn notice_text(pending: &Unfinished, now: u64) -> String {
     let ago = ago(now.saturating_sub(pending.since_unix));
     if pending.in_turn {
         format!(
-            "◆ Last session ended unexpectedly during a turn ({ago}) · /continue to pick it up · /dismiss"
+            "◆ Last session ended unexpectedly during a turn ({ago}) · type continue or /continue to pick it up · /dismiss"
         )
     } else {
-        format!("◆ Last session ended unexpectedly ({ago}) · /continue to resume it · /dismiss")
+        format!(
+            "◆ Last session ended unexpectedly ({ago}) · type continue or /continue to resume it · /dismiss"
+        )
     }
 }
 
@@ -374,6 +381,127 @@ fn ago(seconds: u64) -> String {
             format!("{days} day{} ago", if days == 1 { "" } else { "s" })
         }
     }
+}
+
+/// The session `/continue` would pick up now, if any.
+pub(crate) fn pending_session() -> Option<Unfinished> {
+    lock(&PENDING).clone()
+}
+
+/// Offers `session_id`, just resumed with a turn that never finished, to
+/// `/continue` and a bare `continue`.
+pub(crate) fn offer_interrupted(session_id: &str, since_unix: u64) {
+    *lock(&PENDING) = Some(Unfinished {
+        session_id: session_id.to_owned(),
+        in_turn: true,
+        since_unix,
+    });
+}
+
+/// Sessions open in another terminal window that is still running, by id.
+pub(crate) fn sessions_open_elsewhere() -> BTreeSet<String> {
+    crate::hosted::user_crumb_path(MARKER_FOLDER)
+        .map(|directory| open_elsewhere(&directory, std::process::id()))
+        .unwrap_or_default()
+}
+
+fn open_elsewhere(directory: &Path, own_pid: u32) -> BTreeSet<String> {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return BTreeSet::new();
+    };
+    entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "json")
+        })
+        .filter_map(|path| held_marker(&path))
+        .filter(|marker| marker.pid != own_pid)
+        .map(|marker| marker.session_id)
+        .collect()
+}
+
+/// The marker at `path` when a live window holds its lock. Only looks:
+/// markers left behind are claimed at startup, not here. On Windows the lock
+/// also blocks reading, so open windows are not named there.
+fn held_marker(path: &Path) -> Option<LiveMarker> {
+    let file = File::open(path).ok()?;
+    // Getting the lock means no window holds it; dropping the file lets go.
+    if !matches!(file.try_lock_shared(), Err(TryLockError::WouldBlock)) {
+        return None;
+    }
+    drop(file);
+    serde_json::from_slice(&fs::read(path).ok()?).ok()
+}
+
+/// Whether `input` is a bare `continue` or `resume`, in any case, with
+/// optional trailing punctuation. `continue with the refactor` is a request
+/// for the model, not this.
+pub(crate) fn is_continue_message(input: &str) -> bool {
+    let word = input
+        .trim()
+        .trim_end_matches(['.', '!', '?', '…'])
+        .trim_end();
+    ["continue", "resume"]
+        .iter()
+        .any(|bare| word.eq_ignore_ascii_case(bare))
+}
+
+/// A bare `continue` typed as a message runs `/continue` when there is
+/// something to pick up: the pending offer, or else the folder's latest
+/// session when it stopped during a turn and is not open in another window.
+/// Returns `false`, leaving the message for the model, when there is none.
+pub(crate) fn continue_message(input: &str, context: &mut crate::InputContext<'_>) -> Result<bool> {
+    if !is_continue_message(input) {
+        return Ok(false);
+    }
+    let pending = lock(&PENDING)
+        .take()
+        .or_else(|| latest_interrupted(context.cwd));
+    let Some(pending) = pending else {
+        return Ok(false);
+    };
+    let title = crate::session_list::title_of(context.cwd, &pending.session_id);
+    writeln!(
+        context.writer,
+        "{}",
+        picked_line(&pending, title.as_deref(), now_unix())
+    )?;
+    continue_session(&pending, context)?;
+    Ok(true)
+}
+
+/// The folder's latest session not open elsewhere, when a turn in it never
+/// finished. Not on Windows, where open windows cannot be named and a turn
+/// still running in one would look interrupted.
+fn latest_interrupted(cwd: &Path) -> Option<Unfinished> {
+    if cfg!(windows) {
+        return None;
+    }
+    let workspace = fs::canonicalize(cwd).ok()?;
+    let root = crate::agent_runtime::session_root(&workspace);
+    let elsewhere = sessions_open_elsewhere();
+    let latest = crumb_agent::list_sessions(&root)
+        .ok()?
+        .into_iter()
+        .find(|summary| !summary.archived && !elsewhere.contains(summary.id.as_str()))?;
+    let turn = crate::session_resume::interrupted_turn(&root.join(latest.id.as_str()))?;
+    Some(Unfinished {
+        session_id: latest.id.as_str().to_owned(),
+        in_turn: true,
+        since_unix: turn.started_unix,
+    })
+}
+
+/// Which session a bare `continue` picked.
+fn picked_line(pending: &Unfinished, title: Option<&str>, now: u64) -> String {
+    let title = title.map_or(String::new(), |title| format!(" · {title}"));
+    let ago = ago(now.saturating_sub(pending.since_unix));
+    format!(
+        "◆ continue → session {}{title} (stopped {ago})",
+        pending.session_id
+    )
 }
 
 /// `/continue` or `/dismiss`.
@@ -602,12 +730,12 @@ mod tests {
         };
         assert_eq!(
             notice_text(&pending, 1_000 + 12 * 60),
-            "◆ Last session ended unexpectedly during a turn (12 min ago) · /continue to pick it up · /dismiss"
+            "◆ Last session ended unexpectedly during a turn (12 min ago) · type continue or /continue to pick it up · /dismiss"
         );
         pending.in_turn = false;
         assert_eq!(
             notice_text(&pending, 1_000 + 3 * 3_600),
-            "◆ Last session ended unexpectedly (3 h ago) · /continue to resume it · /dismiss"
+            "◆ Last session ended unexpectedly (3 h ago) · type continue or /continue to resume it · /dismiss"
         );
         assert_eq!(ago(5), "just now");
         assert_eq!(ago(86_400), "1 day ago");
@@ -648,6 +776,72 @@ mod tests {
             dismiss_line(Some(&pending)),
             "◆ Dismissed · session crumb-8 stays in /sessions"
         );
+    }
+
+    #[test]
+    fn a_bare_continue_message_is_recognised_and_requests_are_not() {
+        for input in [
+            "continue",
+            "Continue",
+            "  CONTINUE  ",
+            "continue.",
+            "continue!",
+            "continue?",
+            "continue…",
+            "resume",
+            "Resume.",
+        ] {
+            assert!(is_continue_message(input), "{input:?}");
+        }
+        for input in [
+            "continue with the refactor",
+            "please continue",
+            "continue please",
+            "continued",
+            "resume the build",
+            "/continue",
+            "keep going",
+            "",
+        ] {
+            assert!(!is_continue_message(input), "{input:?}");
+        }
+    }
+
+    #[test]
+    fn the_picked_session_is_named() {
+        let pending = Unfinished {
+            session_id: "crumb-9".to_owned(),
+            in_turn: true,
+            since_unix: 1_000,
+        };
+        assert_eq!(
+            picked_line(&pending, Some("Fix the login test"), 1_000 + 5 * 60),
+            "◆ continue → session crumb-9 · Fix the login test (stopped 5 min ago)"
+        );
+        assert_eq!(
+            picked_line(&pending, None, 1_030),
+            "◆ continue → session crumb-9 (stopped just now)"
+        );
+    }
+
+    // Windows locks block reading too, so open windows are not named there.
+    #[cfg(unix)]
+    #[test]
+    fn windows_still_open_elsewhere_are_found_but_not_this_one_or_crashed_ones() {
+        let directory = tempfile::tempdir().expect("directory");
+        let workspace = Path::new("/work");
+        let mut open = Tracker::new(directory.path(), 50, 1);
+        open.turn_started(workspace, "crumb-open", 100);
+        let mut crashed = Tracker::new(directory.path(), 51, 1);
+        crashed.turn_started(workspace, "crumb-crashed", 100);
+        crash(&mut crashed);
+
+        let found = open_elsewhere(directory.path(), 99);
+        assert_eq!(found, BTreeSet::from(["crumb-open".to_owned()]));
+        assert_eq!(open_elsewhere(directory.path(), 50), BTreeSet::new());
+        // Looking never claims a marker.
+        assert!(crashed.path.exists());
+        assert!(open.path.exists());
     }
 
     #[test]
