@@ -12,6 +12,7 @@
 //! `suggestions.next_prompt = false` in the agent config or
 //! `CRUMB_SUGGESTIONS=off` turns it off.
 
+use std::fmt::Write as _;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
@@ -72,7 +73,7 @@ impl TurnFacts {
         if files.is_empty() {
             files.push_str("none");
         } else if more > 0 {
-            files.push_str(&format!(" and {more} more"));
+            let _ = write!(files, " and {more} more");
         }
         let checks = if self.checks_failed {
             "failed"

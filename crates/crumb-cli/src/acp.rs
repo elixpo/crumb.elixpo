@@ -357,6 +357,8 @@ pub(crate) trait AcpBackend {
 }
 
 /// The protocol side of `crumb acp`: one editor connection.
+// Independent per-connection flags, not states of one machine.
+#[allow(clippy::struct_excessive_bools)]
 pub(crate) struct AcpServer<B: AcpBackend, W: Write> {
     backend: B,
     out: W,
@@ -2863,11 +2865,11 @@ pub(crate) fn serve(approvals: Option<ApprovalMode>, parent_pid: Option<u32>) ->
         RuntimeBackend::new(approvals, parent_pid),
         std::io::stdout(),
     );
-    let served = server.run(&incoming);
+    let outcome = server.run(&incoming);
     // Dropping the server releases every session lock before the process
     // exits.
     drop(server);
-    served
+    outcome
 }
 
 #[cfg(test)]

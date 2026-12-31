@@ -28,7 +28,7 @@ use serde_json::{Value, json};
 /// prefixes for five minutes, refreshed on every hit.
 const DEFAULT_LIFETIME: Duration = Duration::from_mins(5);
 const ONE_HOUR: Duration = Duration::from_hours(1);
-/// The shortest lifetime OpenAI documents for automatic prompt caching from
+/// The shortest lifetime `OpenAI` documents for automatic prompt caching from
 /// GPT-5.6 on (the default `30m` `prompt_cache_options.ttl`). Earlier
 /// models keep prefixes about 5 to 10 minutes idle, so they get
 /// [`DEFAULT_LIFETIME`].
@@ -55,7 +55,7 @@ pub(crate) enum TtlSource {
     OneHour,
     /// The provider's `cache_ttl_seconds`.
     Configured,
-    /// Crumb's estimate from OpenAI's documented automatic-cache retention.
+    /// Crumb's estimate from `OpenAI`'s documented automatic-cache retention.
     OpenAiAutomatic,
 }
 
@@ -182,7 +182,7 @@ pub(crate) fn route_ttl(
     }
 }
 
-/// The lifetime of a cache the provider keeps without markers, as OpenAI
+/// The lifetime of a cache the provider keeps without markers, as `OpenAI`
 /// models do, when the catalog prices cached input for the model or the
 /// turn read from the cache.
 fn automatic_ttl(
@@ -202,7 +202,7 @@ fn automatic_ttl(
     })
 }
 
-/// The major and minor version of an OpenAI `gpt-` model, such as `(6, 2)`
+/// The major and minor version of an `OpenAI` `gpt-` model, such as `(6, 2)`
 /// for `openai/gpt-6.2-sol` and `(6, 0)` for `openai/gpt-6-luna`.
 fn openai_version(model: &str) -> Option<(u32, u32)> {
     let name = model.rsplit('/').next()?.to_ascii_lowercase();
@@ -336,6 +336,8 @@ fn redraw_context_row(
 }
 
 #[cfg(test)]
+// Fixed wall-clock instants read best in seconds.
+#[allow(clippy::duration_suboptimal_units)]
 mod tests {
     use super::*;
     use crumb_agent::{CacheRetention, ProviderConfig, ProviderProtocol};

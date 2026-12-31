@@ -49,6 +49,8 @@ impl Reviewer for Scripted {
     }
 }
 
+// Shaped like a reviewer's answer, which can fail.
+#[allow(clippy::unnecessary_wraps)]
 fn allow() -> Result<Verdict, String> {
     Ok(Verdict::Allow("routine test run".to_owned()))
 }

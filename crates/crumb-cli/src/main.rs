@@ -22320,7 +22320,7 @@ mod tests {
         let mut untouched = Vec::new();
         {
             let mut off = super::CommandLineStyler::new(&mut untouched, renderer, false);
-            write!(off, "◇ plain\n").expect("write");
+            writeln!(off, "◇ plain").expect("write");
         }
         assert_eq!(untouched, b"\xe2\x97\x87 plain\n");
     }

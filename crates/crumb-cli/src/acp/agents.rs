@@ -119,7 +119,7 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
         let record = crate::next_prompt::TurnRecord::new(prompt.clone());
         let finished = match self.backend.start_turn(&session, prompt) {
             Ok(turn) => {
-                self.send_turn_notice(TURN_STARTED, started)?;
+                self.send_turn_notice(TURN_STARTED, &started)?;
                 match self.drive_turn(&session, turn, record, incoming)? {
                     Ok(result) => {
                         json!({"sessionId": session, "stopReason": result["stopReason"]})
@@ -129,10 +129,10 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
             }
             Err(error) => json!({"sessionId": session, "error": format!("{error:#}")}),
         };
-        self.send_turn_notice(TURN_FINISHED, finished)
+        self.send_turn_notice(TURN_FINISHED, &finished)
     }
 
-    fn send_turn_notice(&mut self, method: &str, params: Value) -> Result<()> {
+    fn send_turn_notice(&mut self, method: &str, params: &Value) -> Result<()> {
         self.send(&json!({"jsonrpc": "2.0", "method": method, "params": params}))
     }
 }

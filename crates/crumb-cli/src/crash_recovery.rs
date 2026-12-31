@@ -147,8 +147,7 @@ impl Tracker {
             return;
         }
         let written = serde_json::to_vec(&marker)
-            .ok()
-            .is_some_and(|bytes| write_atomically(&self.path, &bytes).is_ok());
+            .is_ok_and(|bytes| write_atomically(&self.path, &bytes).is_ok());
         if written {
             self.marker = Some(marker);
         }
@@ -205,8 +204,7 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// holds it; dropping the file lets go at once.
 fn lock_held(lock_path: &Path) -> bool {
     File::open(lock_path)
-        .ok()
-        .is_some_and(|file| matches!(file.try_lock_shared(), Err(TryLockError::WouldBlock)))
+        .is_ok_and(|file| matches!(file.try_lock_shared(), Err(TryLockError::WouldBlock)))
 }
 
 fn age_secs(path: &Path) -> u64 {
