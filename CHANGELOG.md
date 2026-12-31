@@ -5,6 +5,22 @@ releases is described in [SUPPORT.md](SUPPORT.md#compatibility).
 
 ## Unreleased
 
+### Changed
+
+- With a model pack active, every agent turn uses the pack's `coder` model, or
+  its `vision` model when the request refers to an image. The cheaper `router`
+  model is kept for work without tools, and now also writes the automatic
+  compaction summaries.
+- The `balanced` pack uses `openai/gpt-6.1-terra` for images, and the text
+  routes without a pack are `openai/gpt-6-luna` then `openai/gpt-6.2-sol`.
+  Existing installs keep their stored packs: run `/pack reset` to get the new
+  defaults.
+
+### Added
+
+- `moonshotai/kimi-k3.1-pro`, `z-ai/glm-5.3` and `z-ai/glm-5.3-flash` are
+  bundled Pollinations models, for use with `/pack set` as fallbacks.
+
 ## 2.9.2 - 2026-12-28
 
 ### Added
