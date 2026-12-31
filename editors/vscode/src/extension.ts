@@ -10,9 +10,13 @@ import { SessionUriHandler, resumePendingLink } from "./sessionLinks";
 import { DiscordInbox } from "./discordInbox";
 import { MemoryView } from "./memoryView";
 
+/** The chat, so `deactivate` can mark a clean shutdown. */
+let activeChat: ChatViewProvider | undefined;
+
 export function activate(context: vscode.ExtensionContext): void {
   const log = vscode.window.createOutputChannel("Crumb");
   const chat = new ChatViewProvider(context, log);
+  activeChat = chat;
   const inlineAsk = new InlineAsk(chat);
   const customizations = new Customizations(
     () => chat.root,
@@ -69,7 +73,10 @@ export function activate(context: vscode.ExtensionContext): void {
     new DiscordInbox(context, chat, log).register(),
     new MemoryView(chat, log),
   );
-  if (vscode.workspace.getConfiguration("crumb").get<boolean>("openOnStartup")) {
+  // After a crash or an unexpected exit, reopen the chat on the session that
+  // was active; the session itself reopens once the view is ready.
+  const recovering = chat.planRecovery();
+  if (recovering || vscode.workspace.getConfiguration("crumb").get<boolean>("openOnStartup")) {
     void vscode.commands.executeCommand("crumb.chat.focus");
   }
   // A session link that opened this window's folder continues here.
@@ -112,5 +119,8 @@ async function addFiles(chat: ChatViewProvider, uri?: vscode.Uri, uris?: vscode.
 }
 
 export function deactivate(): void {
-  // The provider is disposed with the subscriptions, which stops crumb.
+  // A normal exit: the next start does not recover. A turn still running stays
+  // marked as cut off. The provider is disposed with the subscriptions, which stops crumb.
+  activeChat?.shutdown();
+  activeChat = undefined;
 }

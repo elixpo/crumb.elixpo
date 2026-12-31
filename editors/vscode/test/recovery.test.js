@@ -1,0 +1,226 @@
+// Coming back after a crash: the session record, the recovery decision, the
+// restart backoff and where the first message goes.
+
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const test = require("node:test");
+const {
+  CONTINUE_PROMPT,
+  RECORD_KEY,
+  RESTART_DELAYS_MS,
+  RestartBudget,
+  STALE_AFTER_MS,
+  SessionRecord,
+  isContinue,
+  recoveryFor,
+  restartWithBackoff,
+  routeMessage,
+} = require("../out/recovery");
+const { bannerNode } = require("../media/recovery");
+const { document } = require("./dom-stub");
+
+/** A workspaceState stand-in. */
+function memento() {
+  const values = new Map();
+  return {
+    values,
+    get: (key) => values.get(key),
+    update: async (key, value) => {
+      if (value === undefined) {
+        values.delete(key);
+      } else {
+        values.set(key, value);
+      }
+    },
+  };
+}
+
+function tempFile(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "crumb-recovery-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return path.join(dir, "nested", "active-session.json");
+}
+
+const HOUR = 60 * 60 * 1000;
+const NOW = 1_800_000_000_000;
+
+function record(fields = {}) {
+  return { sessionId: "s1", folder: "/w", turnInProgress: false, lastActive: NOW, cleanShutdown: false, ...fields };
+}
+
+// ---- The record ------------------------------------------------------------
+
+test("the record follows a session through turns, a new chat and a clean shutdown", (t) => {
+  const store = memento();
+  const file = tempFile(t);
+  let now = NOW;
+  const kept = new SessionRecord(store, file, () => now);
+  assert.equal(kept.get(), undefined);
+
+  kept.opened("s1", "/w");
+  assert.deepEqual(kept.get(), record());
+  assert.deepEqual(store.values.get(RECORD_KEY), record());
+
+  now += 1000;
+  kept.turnStarted();
+  assert.deepEqual(kept.get(), record({ turnInProgress: true, lastActive: NOW + 1000 }));
+  kept.turnEnded();
+  assert.equal(kept.get().turnInProgress, false);
+
+  // Reopened after a crash with its turn cut off: still marked until the next turn.
+  kept.opened("s1", "/w", true);
+  assert.equal(kept.get().turnInProgress, true);
+
+  kept.closed();
+  assert.equal(kept.get(), undefined);
+  assert.equal(fs.existsSync(file), false);
+  assert.equal(store.values.has(RECORD_KEY), false);
+
+  kept.opened("s2", "/w");
+  kept.turnStarted();
+  kept.shutdown();
+  // A turn cut off by the window closing stays marked; later writes are ignored.
+  kept.turnEnded();
+  kept.closed();
+  assert.deepEqual(kept.get(), record({ sessionId: "s2", turnInProgress: true, cleanShutdown: true, lastActive: now }));
+});
+
+test("the file wins over workspaceState, which may not have been saved before a crash", (t) => {
+  const store = memento();
+  const file = tempFile(t);
+  new SessionRecord(store, file, () => NOW).opened("s1", "/w");
+  store.values.set(RECORD_KEY, record({ sessionId: "stale" }));
+  assert.equal(new SessionRecord(store, file).get().sessionId, "s1");
+  // Without a storage folder, workspaceState is the record.
+  assert.equal(new SessionRecord(store).get().sessionId, "stale");
+});
+
+test("a turn change without a session does not invent a record, and junk is ignored", () => {
+  const store = memento();
+  const kept = new SessionRecord(store);
+  kept.turnStarted();
+  assert.equal(kept.get(), undefined);
+  store.values.set(RECORD_KEY, { sessionId: 3, folder: "/w" });
+  assert.equal(kept.get(), undefined);
+});
+
+// ---- The recovery decision -------------------------------------------------
+
+const options = (fields = {}) => ({ now: NOW + HOUR, enabled: true, folders: ["/w"], ...fields });
+
+test("an exit without a clean shutdown recovers; a clean one does not", () => {
+  assert.deepEqual(recoveryFor(record(), options()), { record: record(), interrupted: false, loaded: false });
+  assert.equal(recoveryFor(record({ cleanShutdown: true }), options()), undefined);
+  assert.equal(recoveryFor(undefined, options()), undefined);
+});
+
+test("a turn still running recovers even after a clean shutdown, as interrupted", () => {
+  const recovery = recoveryFor(record({ cleanShutdown: true, turnInProgress: true }), options());
+  assert.equal(recovery.interrupted, true);
+});
+
+test("a record older than a day, a closed folder or the setting off does not recover", () => {
+  assert.equal(recoveryFor(record(), options({ now: NOW + STALE_AFTER_MS + 1 })), undefined);
+  assert.ok(recoveryFor(record(), options({ now: NOW + STALE_AFTER_MS - 1 })));
+  assert.equal(recoveryFor(record(), options({ folders: ["/other"] })), undefined);
+  assert.equal(recoveryFor(record({ turnInProgress: true }), options({ enabled: false })), undefined);
+});
+
+// ---- Restart backoff -------------------------------------------------------
+
+test("a dead crumb is restarted after growing waits, at most three times", async () => {
+  const budget = new RestartBudget();
+  const waits = [];
+  let runs = 0;
+  const outcome = await restartWithBackoff(
+    budget,
+    async () => {
+      runs++;
+      throw new Error("still down");
+    },
+    { wait: async (ms) => waits.push(ms), wanted: () => true },
+  );
+  assert.equal(outcome, "gaveUp");
+  assert.equal(runs, 3);
+  assert.deepEqual(waits, RESTART_DELAYS_MS);
+  assert.ok(RESTART_DELAYS_MS[0] < RESTART_DELAYS_MS[1] && RESTART_DELAYS_MS[1] < RESTART_DELAYS_MS[2]);
+  // The tries are shared until a turn succeeds.
+  assert.equal(await restartWithBackoff(budget, async () => {}, { wait: async () => {}, wanted: () => true }), "gaveUp");
+  budget.reset();
+  assert.equal(budget.next(), RESTART_DELAYS_MS[0]);
+});
+
+test("a restart that succeeds stops, and one no longer wanted is dropped", async () => {
+  let runs = 0;
+  const failures = [];
+  const outcome = await restartWithBackoff(
+    new RestartBudget(),
+    async () => {
+      if (++runs === 1) {
+        throw new Error("not yet");
+      }
+    },
+    { wait: async () => {}, wanted: () => true, failed: (error, attempt) => failures.push([error.message, attempt]) },
+  );
+  assert.equal(outcome, "restored");
+  assert.equal(runs, 2);
+  assert.deepEqual(failures, [["not yet", 1]]);
+
+  let ran = false;
+  const dropped = await restartWithBackoff(new RestartBudget(), async () => (ran = true), {
+    wait: async () => {},
+    wanted: () => false,
+  });
+  assert.equal(dropped, "dropped");
+  assert.equal(ran, false);
+});
+
+// ---- The first message after a crash ---------------------------------------
+
+test("the first message reopens the recorded session before it is sent", () => {
+  const pending = { record: record(), interrupted: false, loaded: false };
+  assert.deepEqual(routeMessage("fix the test", pending), { load: record(), text: "fix the test" });
+  // No recovery: the message goes where it would anyway.
+  assert.deepEqual(routeMessage("fix the test", undefined), { text: "fix the test" });
+  // Already reopened: just send it.
+  assert.deepEqual(routeMessage("continue", { ...pending, loaded: true }), { load: undefined, text: "continue" });
+});
+
+test("a bare continue after an interrupted turn becomes the continue prompt", () => {
+  const pending = { record: record({ turnInProgress: true }), interrupted: true, loaded: false };
+  for (const text of ["continue", " Continue. ", "resume", "RESUME!", "go on"]) {
+    assert.ok(isContinue(text), text);
+    assert.equal(routeMessage(text, pending).text, CONTINUE_PROMPT);
+  }
+  assert.equal(routeMessage("continue with the docs", pending).text, "continue with the docs");
+  assert.equal(routeMessage("continue", { ...pending, interrupted: false }).text, "continue");
+  assert.match(CONTINUE_PROMPT, /interrupted/);
+  assert.match(CONTINUE_PROMPT, /git status/);
+  assert.match(CONTINUE_PROMPT, /git diff/);
+});
+
+// ---- The banner ------------------------------------------------------------
+
+test("the banner offers Continue, New chat and dismiss, and sends nothing by itself", () => {
+  const posted = [];
+  const node = bannerNode(document, { text: "Recovered your session after an unexpected exit.", interrupted: true }, (m) =>
+    posted.push(m),
+  );
+  assert.equal(node.className, "recovered");
+  assert.equal(node.find("recovered-text").textContent, "Recovered your session after an unexpected exit.");
+  assert.deepEqual(posted, []);
+  const buttons = node.children.filter((child) => child.tagName === "BUTTON");
+  assert.deepEqual(
+    buttons.map((button) => button.textContent),
+    ["Continue", "New chat", "×"],
+  );
+  for (const button of buttons) {
+    button.dispatch("click");
+  }
+  assert.deepEqual(
+    posted.map((m) => m.action),
+    ["continue", "new", "dismiss"],
+  );
+});
