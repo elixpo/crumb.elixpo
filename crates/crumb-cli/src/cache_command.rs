@@ -129,6 +129,11 @@ fn describe(config: &AgentConfig) -> Vec<String> {
         let retention = provider.and_then(|provider| provider.cache_retention);
         let effect = match (provider, route_lifetime(config, route)) {
             (None, _) => "provider is not configured",
+            (Some(_), Some(PromptCacheLifetime::Unsupported))
+                if crate::model_catalog::has_cache_price(config, &route.provider, &route.model) =>
+            {
+                "cached automatically by the provider"
+            }
             (Some(_), Some(lifetime)) => lifetime_text(lifetime),
             (Some(_), None) => "passed to the provider as configured",
         };
