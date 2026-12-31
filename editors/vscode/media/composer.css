@@ -457,3 +457,15 @@
   opacity: 0.5;
   cursor: default;
 }
+
+/* Agents, Memory and Tools stand alone as icons, so they get a fixed,
+   readable size instead of following the small control font. */
+#composer .composer-context .labelled {
+  width: 26px;
+  min-width: 26px;
+  height: 24px;
+}
+#composer .composer-context .labelled svg {
+  width: 16px;
+  height: 16px;
+}
