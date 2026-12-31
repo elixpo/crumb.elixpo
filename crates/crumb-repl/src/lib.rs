@@ -236,6 +236,10 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         description: "show one helper (/agents 2) or job (/agents job 1)",
     },
     SlashCommand {
+        usage: "/reports",
+        description: "list sub-agent reports; /reports d1 shows one, /reports continue hands them to the agent",
+    },
+    SlashCommand {
         usage: "/agents defined",
         description: "list custom agent types from .crumb/agents and ~/.crumb/agents",
     },
@@ -261,7 +265,11 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     },
     SlashCommand {
         usage: "/sessions",
-        description: "browse, resume, and rename sessions in this folder",
+        description: "list this folder's sessions: state, turns, model, tokens; /sessions <id> shows one",
+    },
+    SlashCommand {
+        usage: "/sessions pick",
+        description: "pick a session to resume, rename, or archive",
     },
     SlashCommand {
         usage: "/sessions all",
@@ -390,6 +398,14 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand {
         usage: "/add-dir remove ",
         description: "stop the agent using an added directory",
+    },
+    SlashCommand {
+        usage: "/continue",
+        description: "resume the session that ended unexpectedly and finish its turn (or type continue)",
+    },
+    SlashCommand {
+        usage: "/dismiss",
+        description: "forget the session that ended unexpectedly",
     },
     SlashCommand {
         usage: "/rewind",
@@ -524,6 +540,10 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         description: "continue a paused agent turn",
     },
     SlashCommand {
+        usage: "/resume ",
+        description: "resume a saved session by id, prefix, or short id",
+    },
+    SlashCommand {
         usage: "/cancel",
         description: "cancel the active agent turn",
     },
@@ -621,7 +641,7 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     },
     SlashCommand {
         usage: "/permissions session ",
-        description: "set default, accept-edits, or plan for this session",
+        description: "set default, accept-edits, plan, or auto for this session",
     },
     SlashCommand {
         usage: "/permissions ask",
@@ -629,7 +649,15 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     },
     SlashCommand {
         usage: "/permissions auto",
-        description: "Auto: ask only before risky actions",
+        description: "Auto: a reviewer model clears safe actions; the rest ask",
+    },
+    SlashCommand {
+        usage: "/permissions auto log",
+        description: "show recent auto-mode decisions",
+    },
+    SlashCommand {
+        usage: "/permissions sensitive",
+        description: "Ask if risky: ask only before risky actions",
     },
     SlashCommand {
         usage: "/permissions unrestricted",

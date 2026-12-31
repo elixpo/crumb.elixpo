@@ -37,10 +37,84 @@ every editor below.
 | Modes and model pickers | Yes | Session modes and config options; `session/set_mode` and `session/set_config_option` |
 | Images and audio in prompts | Yes, when the model takes them | `image` blocks (PNG, JPEG, GIF, WebP) and `audio` blocks (WAV, MP3), any number of at most 10 MiB each (50 MiB per request by default), kept under `.crumb/artifacts/`. `promptCapabilities` says what the current model takes. |
 | Verification of a turn | Yes | The `session/prompt` result's `_meta["com.elixpo.crumb/verification"]`: `{status: passed\|failed\|skipped, checks: [{command, ok}], screenshots: [paths]}`. See [How Crumb finishes work](finishing-work.md). |
+| Context use and prompt cache | Yes | `usage_update` with `used` and `size`; at turn end and when a session opens it carries `_meta["com.elixpo.crumb/cache"]` when the session's prompt is cached (see below) |
 | MCP servers from the editor | No | Ignored with a warning. Put MCP servers in the project's `.crumb/agent.json`. |
 
 Crumb runs its own tools inside its own permissions and sandbox. It does not
 use the editor's file system or terminal methods.
+
+### Prompt cache countdown
+
+After a turn on a model whose prompt is cached, the `usage_update` Crumb sends
+at turn end (and when a session opens) carries:
+
+```json
+"_meta": {
+  "com.elixpo.crumb/cache": {
+    "expiresAt": "2027-01-01T00:05:00Z",
+    "ttlSeconds": 300,
+    "estimated": true,
+    "cachedTokens": 12345
+  }
+}
+```
+
+- `expiresAt` (RFC 3339, UTC) is the end of the last turn plus `ttlSeconds`.
+  Each request refreshes the provider's cache, so a turn sent before then
+  reads the cached prefix cheaply; after it the whole prompt is read again.
+- `ttlSeconds` comes from the provider's `cache_ttl_seconds` in
+  `.crumb/agent.json` when set (`0` turns the countdown off), from the one
+  hour `/cache long` asks for, or otherwise from Crumb's estimate: five
+  minutes for Claude and Nova; for OpenAI models, which cache on their own,
+  the least OpenAI documents (30 minutes from GPT-5.6, such as
+  `openai/gpt-6-luna`, and five minutes for earlier models). A model counts as
+  cached when it takes cache markers, when the model catalog prices cached
+  input for it, or when its last turn read from the cache.
+- `estimated` is `true` for those estimates. Providers do not report
+  their cache lifetime, so `false` means it was asked for or configured, not
+  confirmed.
+- `cachedTokens` is the input the last turn read from the cache; above `0`
+  confirms the cache was live.
+
+Usage updates sent during a turn leave the key out; keep the last value. The
+VS Code extension shows it as a countdown chip next to the context ring, and
+the terminal shows the same countdown in its footer (`cache 4:12`).
+## Lifetime and session locks
+
+`crumb acp` stops when its standard input ends, which happens when the editor
+closes the pipe or exits. A running turn is cancelled first and the session is
+saved. If the editor's process can die while the pipe stays open (for example
+because a child process inherited it), pass the editor's process id with
+`--parent-pid <pid>` or the `CRUMB_ACP_PARENT_PID` environment variable.
+`crumb acp` then checks that process every 2 seconds and stops the same way
+once it is gone.
+
+| Platform | How the editor's exit is noticed |
+| --- | --- |
+| Linux | End of input, or the process in `/proc/<pid>` ending. Its start time is compared, so a reused process id does not count. |
+| macOS and other Unix | End of input, or the process ending when it is `crumb acp`'s direct parent. |
+| Windows | End of input only. |
+
+While a session is open, `crumb acp` holds an exclusive lock on `acp.lock` in
+the session's folder (`.crumb/sessions/crumb/<session>/`). The file names the
+holder: `{"pid", "parentPid", "startedAt"}`. The operating system releases the
+lock when the process ends, however it ends, so a leftover file never blocks.
+
+A `session/load` or `session/resume` for a session another live `crumb acp`
+holds waits up to 10 seconds for it to stop. If it is still held, the request
+fails with code `-32011` and:
+
+```json
+{
+  "code": -32011,
+  "message": "session is open in another Crumb process (pid 4242)",
+  "data": {"_meta": {"com.elixpo.crumb/error": "session_busy", "pid": 4242}}
+}
+```
+
+`pid` is `null` when the holder could not be read (always on Windows). An
+editor can retry a little later, or open a new session. On file systems
+without file locks, sessions open unguarded, as before.
 
 ## Zed
 

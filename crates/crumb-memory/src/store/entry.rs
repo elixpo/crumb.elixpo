@@ -177,7 +177,9 @@ pub enum Writer {
 }
 
 impl Writer {
-    const fn as_str(self) -> &'static str {
+    /// `user` or `agent`, as in front matter.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::User => "user",
             Self::Agent => "agent",
@@ -211,7 +213,10 @@ pub enum Surface {
 }
 
 impl Surface {
-    fn render(&self) -> String {
+    /// The surface as written in front matter, such as `vscode` or
+    /// `mcp:<client>`.
+    #[must_use]
+    pub fn render(&self) -> String {
         match self {
             Self::Terminal => "terminal".to_owned(),
             Self::Vscode => "vscode".to_owned(),

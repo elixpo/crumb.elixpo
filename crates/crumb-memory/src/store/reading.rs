@@ -230,6 +230,9 @@ impl TurnMemory {
             returned.push(id.clone());
             text.push_str(&block);
         }
+        drop(state);
+        // Usage is a hint for the stale check; it never fails a recall.
+        let _ = self.store.record_recall(&returned);
         RecallResult {
             is_error: returned.is_empty(),
             text,
