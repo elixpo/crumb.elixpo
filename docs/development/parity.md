@@ -59,7 +59,8 @@ PR.
 | Prompt-cache control | 🟡 | ➕ | ❌ | `/cache`, a warm-time countdown and a cost split (#519) |
 | Clear the conversation | ✅ | ✅ | ✅ | `/clear`; a new session in the extension |
 | Resume sessions | ✅ | ✅ | ✅ (ACP) | `/sessions`, `crumb --resume` |
-| Rewind conversation and files | ✅ | ✅ | 🟡 | `/rewind`, Esc Esc; the extension rewinds files only |
+| Rewind conversation and files | ✅ | ✅ | ✅ | `/rewind`, Esc Esc; the extension rewinds from a sent message's menu |
+| Fork a conversation | ✅ | ✅ | ✅ | `/fork [N]`; "Fork from here" on a sent message in the extension |
 | Export a session | ✅ | ✅ | ❌ | `/export` |
 | Extra working directories | ✅ | ✅ | ❌ | `/add-dir` |
 

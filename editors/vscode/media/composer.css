@@ -617,3 +617,59 @@
   height: 14px;
   stroke-width: 1.2;
 }
+
+/* Rewind and fork: a grey curved arrow left of a sent message, shown on hover. */
+#log .message.user {
+  position: relative;
+}
+#log .message.user .branch {
+  position: absolute;
+  top: 50%;
+  right: calc(100% + 4px);
+  min-width: 22px;
+  height: 22px;
+  transform: translateY(-50%);
+  color: var(--vscode-descriptionForeground);
+  opacity: 0;
+  transition: opacity 0.12s;
+}
+#log .message.user .branch .ico,
+#log .message.user .branch svg {
+  width: 13px;
+  height: 13px;
+}
+#log .message.user:hover .branch,
+#log .message.user .branch:focus-visible,
+#log .message.user .branch[aria-expanded="true"] {
+  opacity: 0.75;
+}
+#log .message.user .branch:hover,
+#log .message.user .branch:focus-visible {
+  color: var(--vscode-foreground);
+  opacity: 1;
+}
+#log.busy .message.user .branch,
+#log.no-branching .message.user .branch,
+#log .message.user.steered .branch {
+  display: none;
+}
+#log .message.user .branch-menu {
+  top: calc(100% + 4px);
+  right: 0;
+  bottom: auto;
+  left: auto;
+  width: max-content;
+  min-width: 220px;
+  max-width: min(320px, 90vw);
+  white-space: normal;
+  cursor: default;
+}
+#log .message.user .branch-menu.up {
+  top: auto;
+  bottom: calc(100% + 4px);
+}
+#log .message.user .branch-menu .ico {
+  width: 14px;
+  height: 14px;
+  color: var(--vscode-descriptionForeground);
+}

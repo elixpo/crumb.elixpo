@@ -7,6 +7,17 @@ releases is described in [SUPPORT.md](SUPPORT.md#compatibility).
 
 ### Added
 
+- Rewind and fork from any sent message in the VS Code chat: a grey curved
+  arrow beside the message opens "Rewind to here" (the conversation goes
+  back and the message returns to the box to edit), "Rewind conversation and
+  code" (also puts back the files Crumb changed since) and "Fork from here"
+  (continues in a new session from that reply; the original stays as it
+  was).
+- `/fork [N]` in the terminal copies the conversation into a new session,
+  leaving out the newest `N` messages, and switches to it.
+- ACP: `_crumb/conversation/fork` (`com.elixpo.crumb/fork`), and
+  `restoreFiles` on `_crumb/conversation/rewind`
+  (`com.elixpo.crumb/rewind-code`).
 - The agent checks its own work before it answers: after changing files it
   runs the project's relevant tests, build, type-check or linter, looks at
   screenshots of web and UI work, and looks up facts it is unsure of. It

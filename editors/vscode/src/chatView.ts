@@ -60,6 +60,7 @@ import { CommandLists, PlanEntry, SlashCommand, planEntries, slashCommands } fro
 import { announceTurnEnd, latestSession, openSession, pickSession } from "./sessions";
 import { canEditHistory, HistoryFolder, loadHistory, workspacePaths } from "./history";
 import { AgentReport, AgentTurns, StartedAgent, delegationEvent, runningStatus, withDelegated } from "./delegation";
+import { BranchMenu, branchMenu, droppedMessages, restoredSummary } from "./branching";
 import { loadTranscript, Saved, saveFeedback, saveTranscript, stillCurrent, suggestNext } from "./transcripts";
 import {
   BUSY_WAITING_TEXT,
@@ -86,6 +87,10 @@ type ToWebview =
     }
   | { type: "settings"; showSteps: "all" | "collapsed" }
   | { type: "truncate"; id: number }
+  /** Which items a sent message's rewind and fork menu offers. */
+  | ({ type: "branching" } & BranchMenu)
+  /** Puts text in the message box, replacing what is there, and focuses it. */
+  | { type: "fill"; text: string }
   | { type: "chunk"; kind: "message" | "thought" | "user"; text: string; id?: number }
   | {
       type: "tool";
@@ -170,6 +175,8 @@ type FromWebview =
   | { type: "retry"; id: number; text: string }
   | { type: "vote"; id: number; rating: Rating }
   | { type: "edit"; id: number; text: string }
+  | { type: "rewind"; id: number; text: string; code?: boolean }
+  | { type: "fork"; id: number }
   | { type: "queue"; action: "now" | "remove"; id: number }
   | { type: "attach" }
   | { type: "image"; data: string; mimeType: string }
@@ -1196,7 +1203,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       return;
     }
     // Failed and stopped turns were never kept, so they are not listed.
-    const later = [...this.sentTexts].filter(([key]) => key >= id).sort(([a], [b]) => a - b);
+    const later = droppedMessages(this.sentTexts, id, "rewind");
     if (later.length && this.connection && this.sessionId) {
       if (this.agentMeta["com.elixpo.crumb/edit-message"] !== true) {
         this.notice("Update Crumb to edit sent messages.");
@@ -1206,7 +1213,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       try {
         await this.connection.extension("_crumb/conversation/rewind", {
           sessionId: this.sessionId,
-          messages: later.map(([, text]) => text),
+          messages: later,
         });
       } catch (error) {
         this.notice(describe(error));
@@ -1225,6 +1232,96 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     this.transcript.length = at;
     this.post({ type: "truncate", id });
     await this.prompt(raw, items);
+  }
+
+  /**
+   * "Rewind to here": takes the conversation back to before message `id`
+   * and puts `raw` in the message box to edit and send again. With `code`,
+   * Crumb also puts back the files its write tools changed since.
+   */
+  private async rewindTo(id: number, raw: string, code: boolean): Promise<void> {
+    const at = this.transcript.findIndex(
+      (past) => (past.type === "user" || (past.type === "chunk" && past.kind === "user")) && past.id === id,
+    );
+    const connection = this.connection;
+    const sessionId = this.sessionId;
+    if (this.busy || this.sideBusy || at < 0) {
+      return;
+    }
+    const later = droppedMessages(this.sentTexts, id, "rewind");
+    let restored: string | undefined;
+    if (later.length && connection && sessionId) {
+      const menu = branchMenu(this.agentMeta);
+      if (!menu.rewind || (code && !menu.rewindCode)) {
+        this.notice("Update Crumb to rewind from a sent message.");
+        return;
+      }
+      this.setBusy(true);
+      try {
+        const result = (await connection.extension("_crumb/conversation/rewind", {
+          sessionId,
+          messages: later,
+          ...(code ? { restoreFiles: true } : {}),
+        })) as { files?: unknown } | undefined;
+        if (code) {
+          restored = restoredSummary(result?.files);
+        }
+      } catch (error) {
+        this.notice(describe(error));
+        return;
+      } finally {
+        this.setBusy(false);
+      }
+    }
+    for (const key of [...this.sentTexts.keys(), ...this.sentItems.keys()]) {
+      if (key >= id) {
+        this.sentTexts.delete(key);
+        this.sentItems.delete(key);
+      }
+    }
+    this.transcript.length = at;
+    this.post({ type: "truncate", id });
+    if (restored) {
+      this.notice(restored);
+    }
+    this.post({ type: "fill", text: raw });
+  }
+
+  /**
+   * "Fork from here": a new session whose conversation is this one up to and
+   * including the reply to message `id`; this session stays as it is and the
+   * chat switches to the new one.
+   */
+  private async forkFrom(id: number): Promise<void> {
+    const connection = this.connection;
+    const sessionId = this.sessionId;
+    const cwd = this.sessionCwd;
+    if (this.busy || this.sideBusy || !connection || !sessionId || !cwd) {
+      return;
+    }
+    if (!branchMenu(this.agentMeta).fork) {
+      this.notice("Update Crumb to fork a conversation.");
+      return;
+    }
+    let forked: string | undefined;
+    this.setBusy(true);
+    try {
+      const result = (await connection.extension("_crumb/conversation/fork", {
+        sessionId,
+        messages: droppedMessages(this.sentTexts, id, "fork"),
+      })) as { sessionId?: unknown } | undefined;
+      forked = typeof result?.sessionId === "string" ? result.sessionId : undefined;
+    } catch (error) {
+      this.notice(describe(error));
+      return;
+    } finally {
+      this.setBusy(false);
+    }
+    if (!forked) {
+      this.notice("Crumb did not name the forked session.");
+      return;
+    }
+    await this.openSessionById(forked, cwd);
   }
 
   private queueAction(action: "now" | "remove", id: number): void {
@@ -2068,6 +2165,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         this.showActiveFile();
         this.showPickers();
         this.showQueue();
+        this.post({ type: "branching", ...branchMenu(this.agentMeta) });
         if (this.usage) {
           this.post({ type: "usage", ...this.usage });
         }
@@ -2106,6 +2204,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         break;
       case "edit":
         void this.editMessage(message.id, message.text);
+        break;
+      case "rewind":
+        if (typeof message.id === "number" && typeof message.text === "string") {
+          void this.rewindTo(message.id, message.text, message.code === true);
+        }
+        break;
+      case "fork":
+        if (typeof message.id === "number") {
+          void this.forkFrom(message.id);
+        }
         break;
       case "attach":
         void this.attachMore();
@@ -2548,6 +2656,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       const version = String(this.context.extension.packageJSON.version ?? "0.0.0");
       const info = await connection.initialize(version);
       this.agentMeta = info.agentCapabilities?._meta ?? {};
+      this.post({ type: "branching", ...branchMenu(this.agentMeta) });
       this.canSendImages =
         (info.agentCapabilities as { promptCapabilities?: { image?: boolean } } | undefined)?.promptCapabilities?.image === true;
       void this.showRunning(connection);
