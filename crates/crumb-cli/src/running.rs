@@ -16,7 +16,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Result, bail};
 use crumb_agent::{JobState, JobStore, JobSummary};
 use crumb_harness::{HelperState, HelperStatus, TeamRegistry};
-use crumb_tools::{BackgroundJobs, JobRecord, JobStatus};
+use crumb_tools::{BackgroundJobs, ForegroundShell, JobRecord, JobStatus};
 use serde::Serialize;
 
 /// The active session's id and its background commands, shared between an
@@ -29,7 +29,8 @@ pub(crate) type SessionJobsSlot = Arc<Mutex<Option<(String, BackgroundJobs)>>>;
 pub(crate) enum RunningKind {
     /// A helper agent from `spawn_agents`, including custom agent types.
     Agent,
-    /// A shell command the agent started with `start_background`.
+    /// A shell command the agent started with `start_background`, moved
+    /// to the background from `run_shell`, or running in the foreground.
     Command,
     /// A local agent job (`/jobs`, `/background`).
     Job,
@@ -127,6 +128,9 @@ pub(crate) struct RunningItem {
     /// The model an agent runs on.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// A foreground `run_shell` command that can move to the background.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub backgroundable: bool,
 }
 
 /// Everything on a board at one moment, most urgent first.
@@ -170,6 +174,11 @@ pub(crate) trait RunningSource: Send + Sync {
     fn stop(&self, id: &str) -> Option<Result<()>>;
     /// Item `id`'s transcript or output; `None` when this source does not own it.
     fn output(&self, id: &str) -> Option<String>;
+    /// Moves item `id`, a foreground command, to the background; `None`
+    /// when this source does not own it.
+    fn background(&self, _id: &str) -> Option<Result<()>> {
+        None
+    }
 }
 
 /// The sources one view reads, joined into one snapshot.
@@ -215,8 +224,52 @@ impl RunningBoard {
     /// Returns an error when the item is unknown, belongs to another
     /// session, has finished, or cannot be stopped.
     pub(crate) fn stop_owned(&self, id: &str, sessions: &[String]) -> Result<()> {
+        let item = self.owned_item(id, sessions)?;
+        if !item.status.is_active() {
+            bail!(
+                "`{id}` is {}; there is nothing to stop",
+                item.status.label()
+            );
+        }
+        self.stop(id)
+    }
+
+    /// Moves item `id`, a foreground `run_shell` command, to the
+    /// background: it keeps running as a job.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when no source owns `id`, it is not a foreground
+    /// command, or it has already finished.
+    pub(crate) fn background(&self, id: &str) -> Result<()> {
+        self.sources
+            .iter()
+            .find_map(|source| source.background(id))
+            .unwrap_or_else(|| {
+                Err(anyhow::anyhow!(
+                    "`{id}` is not a running command that can move to the background"
+                ))
+            })
+    }
+
+    /// [`Self::background`] for a client that owns only `sessions`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the item is unknown, belongs to another
+    /// session, or cannot move to the background.
+    pub(crate) fn background_owned(&self, id: &str, sessions: &[String]) -> Result<()> {
+        let item = self.owned_item(id, sessions)?;
+        if !item.backgroundable {
+            bail!("`{id}` is not a foreground command; only those move to the background");
+        }
+        self.background(id)
+    }
+
+    /// Item `id`, when one of `sessions` started it.
+    fn owned_item(&self, id: &str, sessions: &[String]) -> Result<RunningItem> {
         let snapshot = self.snapshot();
-        let Some(item) = snapshot.items.iter().find(|item| item.id == id) else {
+        let Some(item) = snapshot.items.into_iter().find(|item| item.id == id) else {
             bail!("nothing running has the id `{id}`");
         };
         if !item
@@ -226,13 +279,7 @@ impl RunningBoard {
         {
             bail!("`{id}` was not started by this connection's sessions");
         }
-        if !item.status.is_active() {
-            bail!(
-                "`{id}` is {}; there is nothing to stop",
-                item.status.label()
-            );
-        }
-        self.stop(id)
+        Ok(item)
     }
 
     pub(crate) fn output(&self, id: &str) -> Option<String> {
@@ -340,6 +387,7 @@ impl RunningSource for HelperSource {
                 title: Some(helper.name.clone()),
                 brief: Some(helper.task.clone()),
                 model: helper.model.clone(),
+                backgroundable: false,
             })
             .collect()
     }
@@ -415,6 +463,50 @@ impl CommandSource {
             .ok()?;
         Some((number, jobs))
     }
+
+    /// The foreground command number of `id` (`shell:<session>:<n>`) when
+    /// it belongs to the active session.
+    fn foreground_number(&self, id: &str) -> Option<(u64, BackgroundJobs)> {
+        let (session, jobs) = active_session(&self.slot)?;
+        let number = id
+            .strip_prefix("shell:")?
+            .strip_prefix(session.as_str())?
+            .strip_prefix(':')?
+            .parse()
+            .ok()?;
+        Some((number, jobs))
+    }
+}
+
+/// A command shortened to one readable line for notes and lists.
+pub(crate) fn short_command(command: &str) -> String {
+    const MAX: usize = 60;
+    let line = command.lines().next().unwrap_or_default().trim();
+    if line.chars().count() <= MAX && !command.trim().contains('\n') {
+        return line.to_owned();
+    }
+    let mut short = line.chars().take(MAX - 1).collect::<String>();
+    short.push('…');
+    short
+}
+
+/// A `run_shell` command running in the foreground of the active turn.
+fn foreground_item(session: &str, shell: &ForegroundShell) -> RunningItem {
+    RunningItem {
+        id: format!("shell:{session}:{}", shell.id),
+        kind: RunningKind::Command,
+        name: short_command(&shell.command),
+        status: RunningStatus::Running,
+        activity: "running in the foreground".to_owned(),
+        elapsed_ms: duration_ms(shell.elapsed),
+        tokens: None,
+        session_id: Some(session.to_owned()),
+        approval: None,
+        title: None,
+        brief: None,
+        model: None,
+        backgroundable: true,
+    }
 }
 
 fn command_item(session: &str, jobs: &BackgroundJobs, record: JobRecord) -> RunningItem {
@@ -422,12 +514,12 @@ fn command_item(session: &str, jobs: &BackgroundJobs, record: JobRecord) -> Runn
     let finished = record.finished_unix.unwrap_or(now);
     let status = command_status(&record.status);
     let activity = match &record.status {
-        JobStatus::Stopped { by: Some(_), .. } => record.status.describe(),
-        JobStatus::Stopped { reason, by: None } => reason.clone(),
-        JobStatus::Interrupted => "interrupted when Crumb last exited".to_owned(),
-        _ => jobs
+        JobStatus::Running => jobs
             .last_output_line(record.id)
             .unwrap_or_else(|| record.command.clone()),
+        JobStatus::Interrupted => "interrupted when Crumb last exited".to_owned(),
+        // How it ended: who stopped it or its exit, and its last line.
+        _ => ended_activity(&record),
     };
     RunningItem {
         id: format!("command:{session}:{}", record.id),
@@ -444,7 +536,22 @@ fn command_item(session: &str, jobs: &BackgroundJobs, record: JobRecord) -> Runn
         title: None,
         brief: None,
         model: None,
+        backgroundable: false,
     }
+}
+
+/// `stopped by you (signal 9) · last: ready`, for a job that ended.
+fn ended_activity(record: &JobRecord) -> String {
+    let mut activity = record.status.describe();
+    if matches!(record.status, JobStatus::Stopped { .. })
+        && let Some(exit) = &record.exit
+    {
+        let _ = write!(activity, " ({exit})");
+    }
+    if let Some(last) = record.last_lines.last() {
+        let _ = write!(activity, " · last: {last}");
+    }
+    activity
 }
 
 impl RunningSource for CommandSource {
@@ -452,28 +559,64 @@ impl RunningSource for CommandSource {
         let Some((session, jobs)) = active_session(&self.slot) else {
             return Vec::new();
         };
-        jobs.records()
-            .into_iter()
-            .map(|record| command_item(&session, &jobs, record))
-            .collect()
+        let mut items = jobs
+            .foreground_commands()
+            .iter()
+            .map(|shell| foreground_item(&session, shell))
+            .collect::<Vec<_>>();
+        items.extend(
+            jobs.records()
+                .into_iter()
+                .map(|record| command_item(&session, &jobs, record)),
+        );
+        items
     }
 
     fn stop(&self, id: &str) -> Option<Result<()>> {
+        if self.foreground_number(id).is_some() {
+            return Some(Err(anyhow::anyhow!(
+                "a foreground command stops with its turn: cancel the turn, or move it to the background first"
+            )));
+        }
         let (number, jobs) = self.number(id)?;
         Some(jobs.stop_by_user(number).map(|_| ()))
     }
 
+    fn background(&self, id: &str) -> Option<Result<()>> {
+        let (number, jobs) = self.foreground_number(id)?;
+        Some(if jobs.move_to_background(Some(number)) > 0 {
+            Ok(())
+        } else {
+            Err(anyhow::anyhow!("that command has already finished"))
+        })
+    }
+
     fn output(&self, id: &str) -> Option<String> {
+        if let Some((number, jobs)) = self.foreground_number(id) {
+            let shell = jobs
+                .foreground_commands()
+                .into_iter()
+                .find(|shell| shell.id == number)?;
+            return Some(format!(
+                "command: {}\nrunning in the foreground for {}\n\nIts output shows when it finishes. Move it to the background to follow it here.",
+                shell.command,
+                crate::elapsed_label(shell.elapsed)
+            ));
+        }
         let (number, jobs) = self.number(id)?;
         let record = jobs
             .records()
             .into_iter()
             .find(|record| record.id == number)?;
         let tail = jobs.output_tail(number, 400).unwrap_or_default();
+        let status = match record.status {
+            JobStatus::Running => "running".to_owned(),
+            _ => ended_activity(&record),
+        };
         Some(format!(
             "command: {}\n{}\n\n{}",
             record.command,
-            command_status(&record.status).label(),
+            status,
             if tail.trim().is_empty() {
                 "(no output yet)"
             } else {
@@ -526,6 +669,7 @@ fn local_job_item(job: &JobSummary) -> RunningItem {
         title: None,
         brief: None,
         model: None,
+        backgroundable: false,
     }
 }
 
@@ -590,6 +734,7 @@ pub(crate) mod tests {
     pub(crate) struct FakeSource {
         pub items: Mutex<Vec<RunningItem>>,
         pub stopped: Mutex<Vec<String>>,
+        pub backgrounded: Mutex<Vec<String>>,
     }
 
     impl RunningSource for FakeSource {
@@ -613,6 +758,16 @@ pub(crate) mod tests {
                 .any(|item| item.id == id)
                 .then(|| format!("output of {id}"))
         }
+
+        fn background(&self, id: &str) -> Option<Result<()>> {
+            let mut items = self.items.lock().unwrap();
+            let index = items
+                .iter()
+                .position(|item| item.id == id && item.backgroundable)?;
+            items.remove(index);
+            self.backgrounded.lock().unwrap().push(id.to_owned());
+            Some(Ok(()))
+        }
     }
 
     pub(crate) fn item(id: &str, status: RunningStatus, session: Option<&str>) -> RunningItem {
@@ -629,6 +784,7 @@ pub(crate) mod tests {
             title: None,
             brief: None,
             model: None,
+            backgroundable: false,
         }
     }
 
@@ -636,6 +792,7 @@ pub(crate) mod tests {
         Arc::new(FakeSource {
             items: Mutex::new(items),
             stopped: Mutex::default(),
+            backgrounded: Mutex::default(),
         })
     }
 
@@ -799,6 +956,89 @@ pub(crate) mod tests {
         assert_eq!(*source.stopped.lock().unwrap(), ["agent:mine"]);
         // The terminal owns everything it shows.
         board.stop("agent:theirs").expect("terminal stop");
+    }
+
+    /// A foreground `run_shell` command of session `session`.
+    pub(crate) fn shell_item(id: &str, session: &str) -> RunningItem {
+        RunningItem {
+            kind: RunningKind::Command,
+            name: "cargo build".to_owned(),
+            activity: "running in the foreground".to_owned(),
+            tokens: None,
+            backgroundable: true,
+            ..item(id, RunningStatus::Running, Some(session))
+        }
+    }
+
+    #[test]
+    fn a_client_can_move_only_its_own_foreground_commands_to_the_background() {
+        let source = fake(vec![
+            shell_item("shell:s1:1", "s1"),
+            shell_item("shell:s9:1", "s9"),
+            item("agent:mine", RunningStatus::Running, Some("s1")),
+        ]);
+        let mut board = RunningBoard::default();
+        board.register(Arc::clone(&source) as Arc<dyn RunningSource>);
+        let json = serde_json::to_value(&board.snapshot().items).unwrap();
+        assert_eq!(json[0]["backgroundable"], true);
+        assert!(json[2].get("backgroundable").is_none(), "{json}");
+
+        let mine = ["s1".to_owned()];
+        board
+            .background_owned("shell:s1:1", &mine)
+            .expect("own command moves");
+        let agent = board.background_owned("agent:mine", &mine).unwrap_err();
+        assert!(
+            agent.to_string().contains("not a foreground command"),
+            "{agent}"
+        );
+        let theirs = board.background_owned("shell:s9:1", &mine).unwrap_err();
+        assert!(
+            theirs
+                .to_string()
+                .contains("not started by this connection"),
+            "{theirs}"
+        );
+        assert!(board.background_owned("shell:s1:1", &mine).is_err(), "gone");
+        assert_eq!(*source.backgrounded.lock().unwrap(), ["shell:s1:1"]);
+        assert!(board.background("agent:mine").is_err());
+    }
+
+    #[test]
+    fn commands_are_shortened_to_one_line() {
+        assert_eq!(super::short_command("  cargo build  "), "cargo build");
+        assert_eq!(super::short_command("make\nmake test"), "make…");
+        let long = "x".repeat(80);
+        let short = super::short_command(&long);
+        assert_eq!(short.chars().count(), 60);
+        assert!(short.ends_with('…'));
+    }
+
+    #[test]
+    fn a_stopped_command_says_who_stopped_it_and_its_last_line() {
+        let record = crumb_tools::JobRecord {
+            id: 2,
+            label: "dev server".to_owned(),
+            command: "npm run dev".to_owned(),
+            started_unix: 100,
+            finished_unix: Some(165),
+            status: JobStatus::Stopped {
+                reason: "stopped by the user".to_owned(),
+                by: Some(crumb_tools::StoppedBy::User),
+            },
+            log: std::path::PathBuf::from("job-2.log"),
+            exit: Some("signal 9".to_owned()),
+            last_lines: vec!["compiled".to_owned(), "ready on :3000".to_owned()],
+            moved: true,
+        };
+        assert_eq!(
+            super::ended_activity(&record),
+            "stopped by you (signal 9) · last: ready on :3000"
+        );
+        assert_eq!(
+            record.status_line(),
+            "job 2 · dev server · stopped by you after 1m 05s (signal 9) · last: ready on :3000"
+        );
     }
 
     #[test]

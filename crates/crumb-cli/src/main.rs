@@ -6092,10 +6092,28 @@ fn observe_agent_turn(
     if terminal.interactive {
         input.redraw(writer)?;
     }
+    let mut jobs_checked = std::time::Instant::now();
     while !task.is_finished() {
         if abandon_cancelled_turn(&task, &mut input, &mut activity, &mut render_state, writer)? {
             drop((enhanced_keys, raw_mode));
             return Ok(TurnObservation::Abandoned);
+        }
+        // Background jobs that end during the turn get one status line each.
+        if jobs_checked.elapsed() >= JOB_NOTES_INTERVAL {
+            jobs_checked = std::time::Instant::now();
+            for text in task.agent_map().take_job_notes() {
+                render_observed_activity(
+                    &HarnessActivity::Notice { text },
+                    &mut input,
+                    &mut activity,
+                    &mut render_state,
+                    renderer,
+                    writer,
+                    terminal,
+                    context.workspace,
+                    context.live_context_tokens,
+                )?;
+            }
         }
         handle_pending_prompts(
             &task,
@@ -7766,6 +7784,9 @@ fn is_background_key(code: TerminalKeyCode, modifiers: TerminalModifiers) -> boo
         && modifiers.contains(TerminalModifiers::CONTROL)
 }
 
+/// How often a running turn checks for background jobs that ended.
+const JOB_NOTES_INTERVAL: Duration = Duration::from_secs(1);
+
 /// How long a cancelled turn may take to stop before the prompt comes back
 /// without it.
 const CANCEL_GRACE: Duration = Duration::from_secs(5);
@@ -7846,6 +7867,23 @@ impl SteeringInput {
         self.line.clear();
         self.clear_line(writer)?;
         Ok(SteeringInputAction::Background)
+    }
+
+    /// Ctrl+B: moves the `run_shell` command the turn is waiting on to the
+    /// background, where it keeps running as a job while the turn goes on.
+    /// With no command running, it backgrounds the whole turn as before.
+    fn background_key(
+        &mut self,
+        task: &agent_runtime::AgentTurnTask,
+        writer: &mut dyn Write,
+    ) -> Result<SteeringInputAction> {
+        let Some(note) = task.agent_map().move_shell_to_background() else {
+            return self.request_background(writer);
+        };
+        self.note(writer, format_args!("{note}"))?;
+        writer.flush()?;
+        self.redraw(writer)?;
+        Ok(SteeringInputAction::Continue)
     }
 
     fn handle_key_and_sync(
@@ -8028,7 +8066,7 @@ impl SteeringInput {
             return self.request_cancel(task, steering, writer);
         }
         if is_background_key(code, modifiers) {
-            return self.request_background(writer);
+            return self.background_key(task, writer);
         }
         let newline = modifiers.intersects(TerminalModifiers::SHIFT | TerminalModifiers::ALT);
         match code {

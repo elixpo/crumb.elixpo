@@ -910,6 +910,31 @@ impl AgentMapSource {
             .map(|(_, jobs)| jobs.clone())
     }
 
+    /// Moves the active session's foreground `run_shell` commands to the
+    /// background. Returns the note to show, or `None` when none runs.
+    pub(crate) fn move_shell_to_background(&self) -> Option<String> {
+        let jobs = self.jobs()?;
+        let command = jobs.foreground_commands().into_iter().next()?;
+        if jobs.move_to_background(None) == 0 {
+            return None;
+        }
+        Some(format!(
+            "Moving `{}` to the background · it keeps running as a job; /running shows it",
+            crate::running::short_command(&command.command)
+        ))
+    }
+
+    /// One `Background job N · …` line for each background job that ended
+    /// since the last call.
+    pub(crate) fn take_job_notes(&self) -> Vec<String> {
+        self.jobs()
+            .map(|jobs| jobs.take_status_notes())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|line| format!("Background {line}"))
+            .collect()
+    }
+
     /// Read-only views of this runtime's helpers and background commands
     /// for the running view; see [`crate::running`].
     pub(crate) fn running_sources(&self) -> Vec<Arc<dyn crate::running::RunningSource>> {
@@ -2711,6 +2736,7 @@ impl AgentRuntime {
             && self.background_confined == confined
         {
             jobs.set_additional_directories(crate::add_dir::effective(config));
+            jobs.set_auto_background_after(config.background.auto_after_seconds);
             return Ok(jobs.clone());
         }
         let jobs = crumb_tools::BackgroundJobs::new(
@@ -2723,6 +2749,7 @@ impl AgentRuntime {
                 .join(session_id.as_str())
                 .join("jobs"),
         )?;
+        jobs.set_auto_background_after(config.background.auto_after_seconds);
         *self
             .jobs_slot
             .lock()
@@ -2731,6 +2758,25 @@ impl AgentRuntime {
         self.background = Some((session_id, jobs.clone()));
         self.background_confined = confined;
         Ok(jobs)
+    }
+
+    /// Gives the turn's tools the session's background jobs (so a long
+    /// `run_shell` command can move there) and tells the user about jobs
+    /// that ended since the last turn.
+    fn attach_background_jobs(
+        &mut self,
+        tools: &mut ToolHost,
+        (workspace, config): (&Path, &AgentConfig),
+        on_activity: &mut impl FnMut(HarnessActivity) -> Result<()>,
+    ) -> Result<crumb_tools::BackgroundJobs> {
+        let background = self.background_jobs(workspace, config)?;
+        crumb_tools::register_background_tools(tools, background.clone())?;
+        for line in background.take_status_notes() {
+            on_activity(HarnessActivity::Notice {
+                text: format!("Background {line}"),
+            })?;
+        }
+        Ok(background)
     }
 
     /// Makes every later turn of this runtime unattended: its tools are
@@ -2930,8 +2976,8 @@ impl AgentRuntime {
             self.approvals_for_turn(config, interaction.interactive, (&workspace, request));
         let mut on_activity = crate::auto_mode::with_notes(on_activity, auto.clone());
         self.pin_session_models(&workspace, application.profile.is_some(), &selected)?;
-        let background = self.background_jobs(&workspace, config)?;
-        crumb_tools::register_background_tools(&mut tools, background.clone())?;
+        let background =
+            self.attach_background_jobs(&mut tools, (&workspace, config), &mut on_activity)?;
         let route = select_request_route(config, request)
             .context("agent config has no text model route")?;
         let effort = config.reasoning_effort_for(route).map(str::to_owned);
