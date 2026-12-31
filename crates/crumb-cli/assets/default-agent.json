@@ -136,6 +136,59 @@
           }
         },
         {
+          "id": "moonshotai/kimi-k3.1-pro",
+          "display_name": null,
+          "input": [
+            "text",
+            "image"
+          ],
+          "tool_calling": true,
+          "context_window": 1048576,
+          "max_output_tokens": 8192,
+          "reasoning_efforts": {},
+          "compatibility": {
+            "flags": {},
+            "max_tokens_field": null,
+            "thinking_format": null,
+            "cache_control_format": null
+          }
+        },
+        {
+          "id": "z-ai/glm-5.3",
+          "display_name": null,
+          "input": [
+            "text"
+          ],
+          "tool_calling": true,
+          "context_window": 1048576,
+          "max_output_tokens": 8192,
+          "reasoning_efforts": {},
+          "compatibility": {
+            "flags": {},
+            "max_tokens_field": null,
+            "thinking_format": null,
+            "cache_control_format": null
+          }
+        },
+        {
+          "id": "z-ai/glm-5.3-flash",
+          "display_name": null,
+          "input": [
+            "text",
+            "image"
+          ],
+          "tool_calling": true,
+          "context_window": 1048576,
+          "max_output_tokens": 8192,
+          "reasoning_efforts": {},
+          "compatibility": {
+            "flags": {},
+            "max_tokens_field": null,
+            "thinking_format": null,
+            "cache_control_format": null
+          }
+        },
+        {
           "id": "perplexity",
           "display_name": null,
           "input": [
@@ -319,12 +372,12 @@
     "text": [
       {
         "provider": "pollinations",
-        "model": "openai/gpt-5.4-nano",
+        "model": "openai/gpt-6-luna",
         "effort": null
       },
       {
         "provider": "pollinations",
-        "model": "openai/gpt-5.3-codex",
+        "model": "openai/gpt-6.2-sol",
         "effort": null
       }
     ],

@@ -3126,7 +3126,7 @@ impl AgentRuntime {
             label: "Summarising earlier turns".to_owned(),
             id: None,
         });
-        let summariser = self.summariser(config, route, workspace);
+        let summariser = self.summariser(config, summary_route(config, route), workspace);
         self.compaction_notice = self.compact_conversation(
             summariser.as_ref(),
             (AUTO_KEEP_TURNS, None, true),
@@ -4096,54 +4096,39 @@ fn short_peer_digest(value: &str) -> Option<String> {
         .then(|| format!("sha256:{}", value[..12].to_ascii_lowercase()))
 }
 
+/// The model that writes compaction summaries: the cheap text route
+/// (`router` with a pack active), or the turn's own route when there is none.
+fn summary_route<'a>(
+    config: &'a AgentConfig,
+    turn: &'a crumb_agent::ModelRoute,
+) -> &'a crumb_agent::ModelRoute {
+    crate::selected_text_route(config).unwrap_or(turn)
+}
+
+/// The model for an agent turn.
+///
+/// Every agent turn can use tools, so with a pack active it goes to the
+/// pack's `coder`, or to its `vision` model when a native turn references an
+/// image. The cheaper `router` is kept for work without tools: summaries,
+/// compaction, memory distillation and peer replies. Without a pack the first
+/// text route is used.
 fn select_request_route<'a>(
     config: &'a AgentConfig,
     request: &str,
 ) -> Option<&'a crumb_agent::ModelRoute> {
-    if matches!(config.harness, Some(HarnessConfig::Native))
-        && request_has_image_reference(request)
-        && let Some(pack) = config
-            .active_model_pack
-            .as_ref()
-            .and_then(|id| config.model_packs.get(id))
-    {
-        return Some(&pack.vision);
-    }
     if let Some(pack) = config
         .active_model_pack
         .as_ref()
         .and_then(|id| config.model_packs.get(id))
     {
-        return Some(if request_needs_coder(request) {
-            &pack.coder
-        } else {
-            &pack.router
-        });
+        let vision = matches!(config.harness, Some(HarnessConfig::Native))
+            && request_has_image_reference(request);
+        return Some(if vision { &pack.vision } else { &pack.coder });
     }
     config
         .models
         .get(&Modality::Text)
         .and_then(|routes| routes.first())
-}
-
-fn request_needs_coder(request: &str) -> bool {
-    let request = request.to_ascii_lowercase();
-    [
-        "implement",
-        "refactor",
-        "debug",
-        "fix ",
-        "fix the test",
-        "fix this test",
-        "compile",
-        "write code",
-        "edit code",
-        "patch code",
-        "run the tests",
-        "run tests",
-    ]
-    .iter()
-    .any(|term| request.contains(term))
 }
 
 fn request_has_image_reference(request: &str) -> bool {
@@ -5300,7 +5285,7 @@ mod tests {
         apply_profile_effort, apply_profile_model, apply_profile_selection, apply_profile_skills,
         attach_profile_context, attach_skill_context, ignore_crumb_folder,
         load_enabled_skill_context, load_request_images, peer_task_state_label,
-        request_needs_coder, select_request_route, short_peer_digest, validate_skill_path,
+        select_request_route, short_peer_digest, summary_route, validate_skill_path,
     };
 
     #[test]
@@ -5789,7 +5774,7 @@ mod tests {
     }
 
     #[test]
-    fn active_pack_routes_code_and_images_to_specialists() {
+    fn agent_turns_use_the_coder_and_images_use_vision() {
         let mut config = AgentConfig {
             harness: Some(crumb_agent::HarnessConfig::Native),
             active_model_pack: Some("balanced".to_owned()),
@@ -5812,31 +5797,41 @@ mod tests {
             },
         );
 
-        assert_eq!(
-            select_request_route(&config, "hello")
-                .expect("router")
-                .model,
-            "router"
-        );
-        assert_eq!(
-            select_request_route(&config, "explain this Rust code")
-                .expect("cheap router")
-                .model,
-            "router"
-        );
-        assert_eq!(
-            select_request_route(&config, "fix this Rust code")
-                .expect("coder")
-                .model,
-            "coder"
-        );
+        for request in ["hello", "explain this Rust code", "fix this Rust code"] {
+            assert_eq!(
+                select_request_route(&config, request).expect("coder").model,
+                "coder",
+                "{request}"
+            );
+        }
         assert_eq!(
             select_request_route(&config, "describe @file:screenshot.png")
                 .expect("vision")
                 .model,
             "vision"
         );
-        assert!(request_needs_coder("implement the parser"));
+        // Only the native harness sends images, so others keep the coder.
+        config.harness = None;
+        assert_eq!(
+            select_request_route(&config, "describe @file:screenshot.png")
+                .expect("coder")
+                .model,
+            "coder"
+        );
+        assert_eq!(summary_route(&config, &route("coder")).model, "router");
+        config.active_model_pack = None;
+        assert_eq!(summary_route(&config, &route("coder")).model, "fallback");
+        config.models.clear();
+        assert_eq!(summary_route(&config, &route("coder")).model, "coder");
+        config
+            .models
+            .insert(Modality::Text, vec![route("fallback")]);
+        assert_eq!(
+            select_request_route(&config, "fix this Rust code")
+                .expect("first text route")
+                .model,
+            "fallback"
+        );
     }
 
     #[test]
