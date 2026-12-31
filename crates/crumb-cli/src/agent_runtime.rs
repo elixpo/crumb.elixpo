@@ -2805,6 +2805,9 @@ impl AgentRuntime {
                 .join("jobs"),
         )?;
         jobs.set_auto_background_after(config.background.auto_after_seconds);
+        // The agent sees turns the user moved to the background next to its jobs.
+        jobs.set_background_turns(Arc::new(crate::background_turns::TurnSource));
+        crate::background_turns::watch(&self.jobs_slot);
         *self
             .jobs_slot
             .lock()

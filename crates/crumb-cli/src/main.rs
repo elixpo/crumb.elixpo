@@ -103,6 +103,7 @@ mod agent_tool;
 mod agent_window;
 mod ask_dialog;
 mod auto_mode;
+mod background_turns;
 mod bundled_skills;
 mod cache_command;
 mod cache_timer;
@@ -2401,6 +2402,7 @@ fn run_managed_repl(resume_session: Option<&str>) -> Result<ReplOutcome> {
         let footer_shown = fullscreen || !renderer.is_screen_reader();
         let status = permission_mode::decorate_status(repl_prompt_status(&cwd, footer_shown));
         let prompt = render_repl_prompt(renderer, &cwd, platform, last_exit_code);
+        show_idle_notices(renderer, line_editor.as_ref(), &mut transcript, &stdout)?;
         transcript.prepare_composer(agent_runtime.as_ref())?;
         let submission = match queued.take() {
             Some(submission) => submission,
@@ -2468,6 +2470,49 @@ fn run_managed_repl(resume_session: Option<&str>) -> Result<ReplOutcome> {
             None => {}
         }
     }
+}
+
+/// Notices waiting for the inline prompt at most; more wait for the next one.
+const IDLE_NOTICE_CAPACITY: usize = 64;
+
+/// Shows the notices that arrived while the prompt was idle, such as a
+/// background turn or job that ended: above the inline prompt, or in the
+/// full-screen transcript.
+fn show_idle_notices(
+    renderer: Renderer,
+    editor: Option<&InteractiveLineEditor>,
+    transcript: &mut FullscreenTranscript,
+    stdout: &io::Stdout,
+) -> Result<()> {
+    let notices = background_turns::take_notices();
+    if notices.is_empty() {
+        return Ok(());
+    }
+    let mut unsent = Vec::new();
+    for notice in notices {
+        let block = renderer.agent_notice_block(&notice);
+        match editor.and_then(|editor| editor.notices.as_ref()) {
+            Some(printer) if !transcript.enabled => {
+                if let Err(std::sync::mpsc::TrySendError::Full(block)) = printer.try_send(block) {
+                    unsent.push(block);
+                }
+            }
+            _ => unsent.push(block),
+        }
+    }
+    if unsent.is_empty() {
+        return Ok(());
+    }
+    let mut text = unsent.join("\n");
+    text.push('\n');
+    if transcript.enabled {
+        transcript.record_output(text.as_bytes(), None)?;
+    } else {
+        let mut writer = stdout.lock();
+        writer.write_all(text.as_bytes())?;
+        writer.flush()?;
+    }
+    Ok(())
 }
 
 fn render_repl_prompt(
@@ -5384,7 +5429,9 @@ fn initialize_optional_peer_runtime(
         match AgentRuntime::new() {
             Ok(created) => *runtime = Some(created),
             Err(error) => {
-                writeln!(writer, "warning: local A2A is unavailable: {error}")?;
+                if let Some(notice) = peer_runtime_notice(&error) {
+                    writeln!(writer, "{notice}")?;
+                }
                 return Ok(());
             }
         }
@@ -5397,10 +5444,23 @@ fn initialize_optional_peer_runtime(
             .context("agent runtime is unavailable")?
             .initialize_peer_runtime(&workspace, &bus_root)
     })();
-    if let Err(error) = setup {
-        writeln!(writer, "warning: local A2A is unavailable: {error}")?;
+    if let Err(error) = setup
+        && let Some(notice) = peer_runtime_notice(&error)
+    {
+        writeln!(writer, "{notice}")?;
     }
     Ok(())
+}
+
+/// Local A2A could not start: said once, quietly, and not at all while a
+/// background turn runs, since its runtime holds this instance's A2A
+/// runtime until it ends. Agent turns work either way.
+fn peer_runtime_notice(error: &anyhow::Error) -> Option<String> {
+    static TOLD: AtomicBool = AtomicBool::new(false);
+    if background_turns::any_running() || TOLD.swap(true, Ordering::Relaxed) {
+        return None;
+    }
+    Some(format!("  ◇ Local A2A is off for this run · {error}"))
 }
 
 fn warn_if_instance_unavailable(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
@@ -5705,8 +5765,10 @@ fn execute_agent_sequence(
                         session_id.clone(),
                     ) {
                         Ok(id) => {
-                            let note =
-                                format!("Agent turn continues as background job {}", id.as_str());
+                            let note = format!(
+                                "Turn moved to the background as {} · its reply shows here when it ends",
+                                id.as_str()
+                            );
                             record_turn_notice(&note, renderer, writer, terminal)?;
                             return Ok(());
                         }
@@ -6040,6 +6102,7 @@ fn promote_agent_turn(
     };
     let id = created.id.clone();
     let worker_id = id.as_str().to_owned();
+    background_turns::started(&worker_id, request);
     drop(thread::spawn(move || {
         while !task.is_finished() {
             if let Ok(job) = store.inspect(&worker_id)
@@ -6053,11 +6116,13 @@ fn promote_agent_turn(
             let _ = task.recv_timeout(Duration::from_millis(50));
         }
         while task.recv_timeout(Duration::ZERO).is_ok() {}
-        let error = match task.finish() {
-            Ok((_, result)) => result.err().map(|error| error.to_string()),
-            Err(error) => Some(error.to_string()),
+        let outcome = match task.finish() {
+            Ok((_, Ok(result))) => Ok(crumb_ui::visible_agent_text(&result.final_response)),
+            Ok((_, Err(error))) | Err(error) => Err(error.to_string()),
         };
-        let _ = store.finish(&worker_id, error.as_deref());
+        let _ = store.finish(&worker_id, outcome.as_ref().err().map(String::as_str));
+        // The prompt says it ended, with the reply.
+        background_turns::finished(&worker_id, outcome);
     }));
     Ok(id)
 }
@@ -6115,6 +6180,7 @@ fn observe_agent_turn(
 ) -> Result<TurnObservation> {
     let terminal = context.terminal;
     let _agents = ActiveAgentsGuard::start();
+    let _foreground = background_turns::ForegroundTurn::start();
     refresh_active_footer(renderer, terminal.fullscreen)?;
     sync_queue_stack(steering, renderer, terminal)?;
     let mut activity = Some(start_activity(
@@ -6138,7 +6204,8 @@ fn observe_agent_turn(
         // Background jobs that end during the turn get one status line each.
         if jobs_checked.elapsed() >= JOB_NOTES_INTERVAL {
             jobs_checked = std::time::Instant::now();
-            for text in task.agent_map().take_job_notes() {
+            let notes = task.agent_map().take_job_notes();
+            for text in notes.into_iter().chain(background_turns::take_notices()) {
                 render_observed_activity(
                     &HarnessActivity::Notice { text },
                     &mut input,
@@ -16180,6 +16247,9 @@ struct InteractiveLineEditor {
     dock: Option<ComposerDock>,
     paste_artifacts: Arc<Mutex<PendingComposerArtifacts>>,
     composer_input_rows: Arc<AtomicU16>,
+    /// Prints notices above the inline prompt while it waits for input.
+    /// `None` in full screen, where notices go to the transcript.
+    notices: Option<std::sync::mpsc::SyncSender<String>>,
 }
 
 impl InteractiveLineEditor {
@@ -16856,6 +16926,13 @@ fn create_line_editor(
         .with_edit_mode(Box::new(edit_mode))
         // A sub-agent's report wakes the idle prompt.
         .with_break_signal(delegation::break_signal());
+    // Inline, notices print above the prompt without disturbing the line.
+    let mut notices = None;
+    if !fullscreen {
+        let printer = reedline::ExternalPrinter::<String>::new(IDLE_NOTICE_CAPACITY);
+        notices = Some(printer.sender());
+        editor = editor.with_external_printer(printer);
+    }
     let signal = editor.repaint_signal();
     let _ = repaint.set(Box::new(move || signal.request_repaint()));
     Ok(InteractiveLineEditor {
@@ -16864,6 +16941,7 @@ fn create_line_editor(
         dock: composer_dock,
         paste_artifacts,
         composer_input_rows,
+        notices,
     })
 }
 

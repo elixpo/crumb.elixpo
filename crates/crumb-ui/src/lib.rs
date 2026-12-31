@@ -1431,6 +1431,26 @@ impl Renderer {
         )
     }
 
+    /// A notice of several lines: the first as [`Self::agent_notice`], the
+    /// rest indented under it on the same rail.
+    #[must_use]
+    pub fn agent_notice_block(&self, message: &str) -> String {
+        let mut lines = message.lines();
+        let mut block = self.agent_notice(lines.next().unwrap_or_default());
+        for line in lines {
+            block.push('\n');
+            if self.settings.output == OutputMode::ScreenReader {
+                block.push_str(line.trim_start());
+            } else {
+                block.push_str("  ");
+                block.push_str(&self.paint("│", Role::Accent));
+                block.push_str("    ");
+                block.push_str(&self.paint(line.trim_start(), Role::Muted));
+            }
+        }
+        block
+    }
+
     /// Renders one edited-file activity with semantic diff colors.
     #[must_use]
     pub fn agent_file_change(&self, path: &str, additions: u64, deletions: u64) -> String {
@@ -3853,6 +3873,23 @@ mod tests {
             branding: BrandingMode::Disabled,
         });
         assert_eq!(reader.command_output(output), output);
+    }
+
+    #[test]
+    fn a_notice_block_keeps_every_line_on_the_rail() {
+        let plain = Renderer::new(UiSettings {
+            color: false,
+            output: OutputMode::Plain,
+            motion: MotionMode::Reduced,
+            branding: BrandingMode::Disabled,
+        });
+        assert_eq!(
+            plain.agent_notice_block("Background turn finished\n  done"),
+            format!(
+                "{}\n  │    done",
+                plain.agent_notice("Background turn finished")
+            )
+        );
     }
 
     #[test]

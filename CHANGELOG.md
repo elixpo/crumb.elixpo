@@ -83,6 +83,16 @@ releases is described in [SUPPORT.md](SUPPORT.md#compatibility).
   full-width bar with an empty `◇` line above it. A message the turn did
   not read before its last step says so and runs next, once, instead of
   looking like it was answered twice.
+- A turn moved to the background now says when it ends, with its reply (or
+  the first lines and `/jobs reattach <id>`), and a background job that ends
+  while you are at the prompt prints its status line above the prompt right
+  away instead of at the next turn.
+- The agent sees turns you moved to the background, with their ids and
+  states, and `check_background` reads one with `turn`; asking for a job
+  that does not exist lists the jobs and turns that do.
+- The next turn no longer prints a raw `warning: local A2A is unavailable`
+  while a background turn holds the A2A runtime; any A2A notice is one quiet
+  line, once.
 
 ## 2.9.2 - 2026-12-28
 
