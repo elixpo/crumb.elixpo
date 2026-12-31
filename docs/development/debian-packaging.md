@@ -36,6 +36,7 @@ default. The Debian profile instead:
 
 - links to Debian's system SQLite;
 - reads provider credentials from environment variables;
+- leaves out dictation (the `dictation` feature);
 - retains the bundled, audited skill catalogue; and
 - refuses remote Sigstore verification because that verifier is not compiled
   into the Debian build.

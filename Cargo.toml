@@ -53,6 +53,8 @@ arboard = { version = "3.6.1", features = ["wayland-data-control"] }
 base64 = "0.22.1"
 bytes = "1.11"
 chrono = "0.4.45"
+# Dictation on macOS and Windows. Stay on 0.16: later versions need macOS 14.2.
+cpal = "0.16.0"
 crossterm = "0.29.0"
 crumb-a2a = { path = "crates/crumb-a2a" }
 crumb-a2a-exchanges = { path = "crates/crumb-a2a-exchanges" }
