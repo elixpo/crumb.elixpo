@@ -412,6 +412,10 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         description: "go back to before an earlier message (or press Esc twice)",
     },
     SlashCommand {
+        usage: "/fork [N]",
+        description: "copy this conversation into a new session (leave out the newest N messages)",
+    },
+    SlashCommand {
         usage: "/compact",
         description: "summarise earlier turns to free context (add a focus to steer it)",
     },
