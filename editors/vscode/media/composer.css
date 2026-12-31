@@ -469,3 +469,21 @@
   width: 16px;
   height: 16px;
 }
+
+/* The agent map button takes the accent colour, with a soft pulse, while sub-agents work. */
+#composer #agentMap.agents-working {
+  color: var(--vscode-charts-blue, var(--accent));
+}
+#composer #agentMap.agents-working svg {
+  animation: agents-working-pulse 1.6s ease-in-out infinite;
+}
+@keyframes agents-working-pulse {
+  50% {
+    opacity: 0.55;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  #composer #agentMap.agents-working svg {
+    animation: none;
+  }
+}
