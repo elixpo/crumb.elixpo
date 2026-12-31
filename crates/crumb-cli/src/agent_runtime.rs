@@ -778,6 +778,8 @@ pub struct AgentRuntime {
     pending_brief: Option<String>,
     /// Helper agents of this runtime, for the agent map.
     team: crumb_harness::TeamRegistry,
+    /// Background sub-agents the main agent delegated to.
+    delegation: crumb_harness::DelegationBoard,
     /// Messages for the running turn.
     inbox: crumb_agent::TurnInbox,
     /// Model changes for the running turn.
@@ -866,9 +868,21 @@ pub struct AgentMapSource {
     main: String,
     team: crumb_harness::TeamRegistry,
     jobs: crate::running::SessionJobsSlot,
+    delegation: crumb_harness::DelegationBoard,
 }
 
 impl AgentMapSource {
+    /// The runtime's background sub-agents, readable while a turn runs.
+    pub(crate) const fn delegation(&self) -> &crumb_harness::DelegationBoard {
+        &self.delegation
+    }
+
+    /// The `_meta["com.elixpo.crumb/agents"]` entries for helpers and
+    /// sub-agents registered since `since`.
+    pub(crate) fn agents_since(&self, since: Instant) -> Vec<serde_json::Value> {
+        crate::delegation::agents_meta(&self.team, since)
+    }
+
     fn jobs(&self) -> Option<crumb_tools::BackgroundJobs> {
         self.jobs
             .lock()
@@ -1347,6 +1361,7 @@ impl AgentRuntime {
             hooked_session: None,
             pending_brief: None,
             team: crumb_harness::TeamRegistry::default(),
+            delegation: crate::delegation::new_board(),
             inbox: crumb_agent::TurnInbox::default(),
             live: LiveSettings::default(),
             jobs_slot: std::sync::Arc::default(),
@@ -2387,7 +2402,13 @@ impl AgentRuntime {
             main,
             team: self.team.clone(),
             jobs: Arc::clone(&self.jobs_slot),
+            delegation: self.delegation.clone(),
         }
+    }
+
+    /// The runtime's background sub-agents.
+    pub(crate) const fn delegation(&self) -> &crumb_harness::DelegationBoard {
+        &self.delegation
     }
 
     /// Runs a turn off the terminal input thread and emits only bounded,
@@ -3535,7 +3556,11 @@ impl AgentRuntime {
             },
             helper_context.into_iter().collect(),
         )?;
+        if self.unattended.is_none() && self.research.is_none() && config.delegation.enabled {
+            self.register_delegation(&mut tools, config, route, &workspace, harness_limits)?;
+        }
         self.restrict_tools(&mut tools);
+        let parent_approvals = Arc::clone(&approvals);
         let harness = with_turn_checks(
             NativeHarness::new(provider, tools, approvals, harness_limits)
                 .with_inbox(self.inbox.clone())
@@ -3592,6 +3617,9 @@ impl AgentRuntime {
         let rewind =
             crate::rewind::begin_turn(&self.turn_checkpoints, &workspace, &folder, conversation);
         let committed = conversation.committed();
+        // Sub-agents report into this turn and ask the user through it.
+        self.delegation
+            .attach_parent(self.inbox.clone(), parent_approvals);
         let outcome = runtime.block_on(
             harness.run_turn(
                 self.session
@@ -3603,6 +3631,7 @@ impl AgentRuntime {
                 &mut events,
             ),
         );
+        self.delegation.detach_parent();
         crate::session_resume::mark_turn_finished(&folder);
         let recorded = conversation.committed() > committed;
         rewind.finish(recorded, conversation);
@@ -3646,6 +3675,54 @@ impl AgentRuntime {
             events: Vec::new(),
             notifications: Vec::new(),
         })
+    }
+
+    /// Offers `delegate`, `message_agent` and `stop_agent`. Sub-agents get a
+    /// provider of their own, the tools registered so far, and the session's
+    /// policy without its prompt for when no turn runs.
+    fn register_delegation(
+        &self,
+        tools: &mut ToolHost,
+        config: &AgentConfig,
+        route: &crumb_agent::ModelRoute,
+        workspace: &Path,
+        harness_limits: HarnessLimits,
+    ) -> Result<()> {
+        let provider_config = config
+            .providers
+            .get(&route.provider)
+            .with_context(|| crate::chat_elixpo::missing_provider(&route.provider))?;
+        self.delegation.configure(
+            crate::delegation::limits(&config.delegation),
+            config.delegation.auto_assign,
+        );
+        let session_id = self
+            .session
+            .as_ref()
+            .map(|session| session.id().as_str().to_owned())
+            .unwrap_or_default();
+        crumb_harness::register_delegation_tools(
+            tools,
+            &self.delegation,
+            crumb_harness::DelegationConfig {
+                provider: native_route_provider(config, route, provider_config)?,
+                idle_approvals: crate::permission_mode::guard(
+                    Arc::new(configured_approvals(config)),
+                    workspace,
+                    crate::add_dir::effective(config),
+                ),
+                workspace: workspace.to_path_buf(),
+                journal_root: session_root(workspace).join("agents"),
+                model: route.model.clone(),
+                max_output_tokens: configured_max_output_tokens(config, route),
+                harness_limits: parallel_harness_limits(harness_limits, &config.limits),
+                project_instructions: crate::project_instructions::load(workspace),
+                trusted_context: Vec::new(),
+                registry: Some(self.team.clone()),
+                hooks: crate::hooks::tool_hooks(config, workspace),
+                record_usage: Some(usage_recorder(workspace, &session_id, &route.provider)),
+            },
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5652,6 +5729,7 @@ mod tests {
             hooked_session: None,
             pending_brief: None,
             team: crumb_harness::TeamRegistry::default(),
+            delegation: crumb_harness::DelegationBoard::default(),
             inbox: crumb_agent::TurnInbox::default(),
             live: LiveSettings::default(),
             jobs_slot: std::sync::Arc::default(),

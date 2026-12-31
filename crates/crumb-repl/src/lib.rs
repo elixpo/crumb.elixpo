@@ -236,6 +236,10 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         description: "show one helper (/agents 2) or job (/agents job 1)",
     },
     SlashCommand {
+        usage: "/reports",
+        description: "list sub-agent reports; /reports d1 shows one, /reports continue hands them to the agent",
+    },
+    SlashCommand {
         usage: "/agents defined",
         description: "list custom agent types from .crumb/agents and ~/.crumb/agents",
     },
