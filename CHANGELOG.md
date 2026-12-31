@@ -78,6 +78,11 @@ releases is described in [SUPPORT.md](SUPPORT.md#compatibility).
   restated request or closing offer of more help; greetings and small talk
   get one short line and no emoji unless you use them. An output style you
   picked still decides length and tone.
+- A message typed during a turn shows as one compact line, such as
+  `↳ queued · fix the test` or `↳ added to current work · …`, instead of a
+  full-width bar with an empty `◇` line above it. A message the turn did
+  not read before its last step says so and runs next, once, instead of
+  looking like it was answered twice.
 
 ## 2.9.2 - 2026-12-28
 

@@ -5725,12 +5725,19 @@ fn execute_agent_sequence(
             record_turn_notice(&note, renderer, writer, terminal)?;
         }
         live_context_tokens = active_runtime.token_usage().0;
-        // Messages the turn never read run next, ahead of queued ones.
-        for message in active_runtime.take_unread_messages().iter().rev() {
-            if let Err(error) = steering.submit(SteeringAction::Steer, message) {
-                let note = format!("Follow-up rejected · {error}");
-                record_turn_notice(&note, renderer, writer, terminal)?;
-            }
+        // Messages the turn never read run next, ahead of queued ones; read
+        // ones are gone from the inbox, so each message is answered once.
+        let width = size().map_or(80, |(columns, _)| columns);
+        for line in requeue_unread(&mut steering, active_runtime.take_unread_messages()) {
+            let line = match line {
+                Ok(message) => renderer.steering_message(
+                    "came after the last step · runs next",
+                    &message,
+                    width,
+                ),
+                Err(error) => renderer.agent_notice(&format!("Follow-up rejected · {error}")),
+            };
+            record_turn_line(&line, renderer, writer, terminal)?;
         }
         notify::turn_finished(turn_started, result.is_ok(), config, workspace);
         let quiet = terminal.interactive && steering.is_empty();
@@ -5763,12 +5770,42 @@ fn execute_agent_sequence(
         let Some(queued) = steering.pop() else {
             break;
         };
-        let note = format!("Running queued follow-up · {} remaining", steering.len());
-        record_turn_notice(&note, renderer, writer, terminal)?;
+        let state = match steering.len() {
+            0 => "running now".to_owned(),
+            waiting => format!("running now · {waiting} more queued"),
+        };
+        let width = size().map_or(80, |(columns, _)| columns);
+        record_turn_line(
+            &renderer.steering_message(&state, &queued, width),
+            renderer,
+            writer,
+            terminal,
+        )?;
         request = queued;
     }
     *runtime = Some(active_runtime);
     Ok(())
+}
+
+/// Puts the messages a turn never read at the front of the follow-up queue,
+/// in the order they were typed. Returns each message as queued, or why the
+/// queue refused it.
+fn requeue_unread(
+    steering: &mut SteeringQueue,
+    unread: Vec<String>,
+) -> Vec<std::result::Result<String, String>> {
+    let mut lines = unread
+        .into_iter()
+        .rev()
+        .map(|message| {
+            steering
+                .submit(SteeringAction::Steer, &message)
+                .map(|()| message)
+                .map_err(|error| error.to_string())
+        })
+        .collect::<Vec<_>>();
+    lines.reverse();
+    lines
 }
 
 /// Offers the model suggestion after a clean turn with nothing queued.
@@ -7991,13 +8028,12 @@ impl SteeringInput {
         writer: &mut dyn Write,
     ) -> Result<SteeringInputAction> {
         if let Some(message) = steering.get(0) {
-            self.render_transcript(message, writer)?;
+            self.render_transcript(message, "steering now", writer)?;
         }
         // A finished turn runs it next anyway, and still prints its answer.
         if !task.is_finished() {
             self.interruption = TurnInterruption::Steered;
             task.cancel();
-            self.note(writer, format_args!("Steering active turn"))?;
         }
         writer.flush()?;
         Ok(SteeringInputAction::Continue)
@@ -8205,7 +8241,6 @@ impl SteeringInput {
             task.cancel();
             self.interruption = TurnInterruption::Paused;
             self.clear_line(writer)?;
-            self.render_transcript(&input, writer)?;
             self.line.clear();
             self.visible = false;
             self.note(writer, format_args!("Pausing active agent turn safely"))?;
@@ -8230,7 +8265,7 @@ impl SteeringInput {
             && joins_running_turn(message)
             && let Some(note) = delegation::route_busy_request(board, message)
         {
-            self.render_transcript(message, writer)?;
+            self.render_transcript(message, "routed", writer)?;
             self.note(writer, format_args!("{note}"))?;
             self.line.clear();
             self.visible = false;
@@ -8243,8 +8278,8 @@ impl SteeringInput {
             let (max_messages, max_bytes) = steering.limits();
             match task.add_message(message, max_messages, max_bytes) {
                 Ok(()) => {
-                    self.render_transcript(message, writer)?;
-                    self.note(writer, format_args!("{here}Added to the current work"))?;
+                    let state = format!("{here}added to current work");
+                    self.render_transcript(message, &state, writer)?;
                 }
                 Err(error) => self.note(writer, format_args!("Follow-up rejected · {error}"))?,
             }
@@ -8259,13 +8294,12 @@ impl SteeringInput {
         };
         match steering.submit(action, message) {
             Ok(()) => {
-                self.render_transcript(message, writer)?;
-                let status = if action == SteeringAction::Replace {
-                    format!("Replaced follow-ups · {} waiting", steering.len())
-                } else {
-                    format!("{here}Follow-up queued · {} waiting", steering.len())
+                let state = match (action, steering.len()) {
+                    (SteeringAction::Replace, _) => "replaced the queue".to_owned(),
+                    (_, 0 | 1) => format!("{here}queued · runs next"),
+                    (_, waiting) => format!("{here}queued · {waiting} waiting"),
                 };
-                self.note(writer, format_args!("{status}"))?;
+                self.render_transcript(message, &state, writer)?;
             }
             Err(error) => self.note(writer, format_args!("Follow-up rejected · {error}"))?,
         }
@@ -8275,20 +8309,15 @@ impl SteeringInput {
         Ok(SteeringInputAction::Continue)
     }
 
-    fn render_transcript(&self, message: &str, writer: &mut dyn Write) -> Result<()> {
-        self.note(
-            writer,
-            format_args!(
-                "{}",
-                self.renderer.transcript_input_at(
-                    &terminal_username(),
-                    message,
-                    Some(&Local::now().format("%H:%M").to_string()),
-                    size().map_or(80, |(columns, _)| columns),
-                )
-            ),
-        )?;
-        Ok(())
+    /// One compact `↳ state · message` line for a message typed during the
+    /// turn, on the turn's rail.
+    fn render_transcript(&self, message: &str, state: &str, writer: &mut dyn Write) -> Result<()> {
+        let line = self.renderer.steering_message(
+            state,
+            message,
+            size().map_or(80, |(columns, _)| columns),
+        );
+        record_turn_line(&line, self.renderer, writer, &self.terminal)
     }
 
     fn clear_line(&mut self, writer: &mut dyn Write) -> Result<()> {
@@ -8602,7 +8631,7 @@ impl SteeringInput {
             QueueInput::SendNow => {
                 let message = steering.pop();
                 if let Some(message) = &message {
-                    self.render_transcript(message, writer)?;
+                    self.render_transcript(message, "steering now", writer)?;
                 }
                 return Ok(message.map(PausedTurnAction::Steer));
             }
@@ -8616,7 +8645,7 @@ impl SteeringInput {
         }
         let submission = parse_paused_submission(&input, requested_action);
         self.clear_line(writer)?;
-        self.render_transcript(&input, writer)?;
+        self.render_transcript(&input, "sent", writer)?;
         self.line.clear();
         self.visible = false;
         match submission {
@@ -22111,6 +22140,34 @@ mod tests {
             enabled: false,
         });
         assert!(!should_auto_enable_rtk(&config));
+    }
+
+    #[test]
+    fn a_follow_up_goes_to_the_turn_or_the_queue_never_both() {
+        use crumb_agent::TurnInbox;
+
+        let inbox = TurnInbox::default();
+        let mut steering = super::SteeringQueue::new(8, 4096).expect("queue");
+        steering
+            .submit(SteeringAction::Queue, "queued earlier")
+            .expect("queue");
+        // The turn read "helloo" between steps: nothing is left to run again.
+        inbox.push("helloo", 8, 4096).expect("push");
+        let read_by_turn = inbox.take();
+        assert_eq!(read_by_turn, ["helloo"]);
+        let lines = super::requeue_unread(&mut steering, inbox.take());
+        assert_eq!(lines.len(), 0);
+        assert_eq!(steering.iter().collect::<Vec<_>>(), ["queued earlier"]);
+        // Messages the turn never read run once, first, in the order typed.
+        inbox.push("first", 8, 4096).expect("push");
+        inbox.push("second", 8, 4096).expect("push");
+        let lines = super::requeue_unread(&mut steering, inbox.take());
+        assert_eq!(lines, [Ok("first".to_owned()), Ok("second".to_owned())]);
+        assert_eq!(
+            steering.iter().collect::<Vec<_>>(),
+            ["first", "second", "queued earlier"]
+        );
+        assert_eq!(inbox.take().len(), 0);
     }
 
     #[test]
