@@ -966,7 +966,12 @@ impl AgentMapSource {
                             format!("failed ({code})")
                         }
                         crumb_tools::JobStatus::Exited { code: None } => "ended".to_owned(),
-                        crumb_tools::JobStatus::Stopped { reason } => format!("stopped: {reason}"),
+                        crumb_tools::JobStatus::Stopped { by: Some(_), .. } => {
+                            record.status.describe()
+                        }
+                        crumb_tools::JobStatus::Stopped { reason, by: None } => {
+                            format!("stopped: {reason}")
+                        }
                         crumb_tools::JobStatus::Interrupted => "interrupted".to_owned(),
                     },
                     label: record.label,

@@ -1,9 +1,10 @@
 use std::ffi::OsString;
 use std::fmt::Write as _;
-use std::io::{self, Read};
+use std::fs::File;
+use std::io::{self, Read, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -16,11 +17,12 @@ use crumb_core::{UndoLedger, redact_sensitive_text};
 use crumb_optimize::{OptimizationPipeline, OptimizationResult};
 use serde_json::{Value, json};
 
+use crate::background::{ForegroundGuard, MoveReason, duration_label, handoff_target, log_tail};
 use crate::bounded_text;
 use crate::network_proxy::{CommandNetwork, NetworkProxy, Refusal, proxy_environment};
 use crate::sandbox::NetworkAccess;
 
-const RUN_SHELL: &str = "run_shell";
+pub(crate) const RUN_SHELL: &str = "run_shell";
 /// The same shell without the OS sandbox; every call needs the user's
 /// approval, so the model cannot widen its own access.
 pub const RUN_SHELL_OUTSIDE_SANDBOX: &str = "run_shell_outside_sandbox";
@@ -312,6 +314,7 @@ fn run_shell(
         bail!("command cannot be empty");
     }
     let timeout = requested_timeout(arguments, config.timeout)?;
+    let auto_background = requested_auto_background(arguments)?;
     let started_at = SystemTime::now();
     let proxy = command_proxy(config)?;
     let refusal_mark = proxy.as_deref().map(NetworkProxy::refusal_mark);
@@ -325,43 +328,32 @@ fn run_shell(
     apply_proxy_environment(&mut process, proxy.as_deref());
     configure_process_group(&mut process);
     let sandboxed = config.sandbox.is_some();
-    let mut child = process
-        .spawn()
-        .context("failed to start isolated agent shell")?;
-    let stdout = child
-        .stdout
-        .take()
-        .context("agent shell stdout unavailable")?;
-    let stderr = child
-        .stderr
-        .take()
-        .context("agent shell stderr unavailable")?;
-    let stdout_reader = capture(stdout, config.max_output_bytes, CapturePosition::Head);
-    let stderr_reader = capture(stderr, config.max_output_bytes, CapturePosition::Tail);
+    let (child, stdout_reader, stderr_reader) =
+        spawn_captured(&mut process, config.max_output_bytes)?;
     let started = Instant::now();
-
-    let outcome = loop {
-        if cancellation.is_cancelled() {
-            terminate(&mut child);
-            child
-                .wait()
-                .context("failed to reap cancelled agent shell")?;
-            break ProcessOutcome::Cancelled;
+    let foreground =
+        handoff_target().map(|jobs| jobs.register_foreground(command, started, auto_background));
+    let (mut child, outcome, move_note) = match wait_in_foreground(
+        child,
+        [&stdout_reader, &stderr_reader],
+        (started, timeout),
+        cancellation,
+        foreground,
+    )? {
+        Waited::Finished {
+            child,
+            outcome,
+            note,
+        } => (child, outcome, note),
+        Waited::Moved(output) => {
+            return Ok(ShellRunResult {
+                output,
+                exit_status: "background".to_owned(),
+                stdout_text: String::new(),
+                stderr_text: String::new(),
+                started_at,
+            });
         }
-        if started.elapsed() >= timeout {
-            terminate(&mut child);
-            child
-                .wait()
-                .context("failed to reap timed-out agent shell")?;
-            break ProcessOutcome::TimedOut;
-        }
-        if let Some(status) = child
-            .try_wait()
-            .context("failed to inspect agent shell status")?
-        {
-            break ProcessOutcome::Exited(status);
-        }
-        thread::sleep(POLL_INTERVAL);
     };
 
     let stopped_leftovers =
@@ -383,6 +375,10 @@ fn run_shell(
         output.text.push('\n');
         output.text.push_str(STOPPED_LEFTOVERS_NOTE);
     }
+    if let Some(note) = move_note {
+        output.text.push('\n');
+        output.text.push_str(&note);
+    }
     if sandboxed {
         append_sandbox_notes(
             &mut output,
@@ -399,6 +395,27 @@ fn run_shell(
         stderr_text,
         started_at,
     })
+}
+
+/// Starts the agent shell with a reader on each output stream: the head of
+/// standard output and the tail of standard error are kept.
+fn spawn_captured(process: &mut Command, limit: usize) -> Result<(Child, Capture, Capture)> {
+    let mut child = process
+        .spawn()
+        .context("failed to start isolated agent shell")?;
+    let stdout = child
+        .stdout
+        .take()
+        .context("agent shell stdout unavailable")?;
+    let stderr = child
+        .stderr
+        .take()
+        .context("agent shell stderr unavailable")?;
+    Ok((
+        child,
+        capture(stdout, limit, CapturePosition::Head),
+        capture(stderr, limit, CapturePosition::Tail),
+    ))
 }
 
 /// How one experiment command ended, for a research loop.
@@ -762,6 +779,131 @@ fn classify_output(command: &str) -> OutputKind {
     }
 }
 
+/// How a foreground command's wait ended.
+enum Waited {
+    Finished {
+        child: Child,
+        outcome: ProcessOutcome,
+        /// Why a requested move to the background did not happen.
+        note: Option<String>,
+    },
+    /// It moved to the background; this is the `run_shell` result.
+    Moved(ToolOutput),
+}
+
+/// Waits for the command to end, time out or be cancelled, and moves it to
+/// the background jobs when the user asks or the automatic threshold
+/// passes. A move keeps the process, its process group and its output.
+fn wait_in_foreground(
+    mut child: Child,
+    streams: [&Capture; 2],
+    (started, timeout): (Instant, Duration),
+    cancellation: &CancellationToken,
+    mut foreground: Option<ForegroundGuard>,
+) -> Result<Waited> {
+    let mut note = None;
+    loop {
+        let outcome = if cancellation.is_cancelled() {
+            terminate(&mut child);
+            child
+                .wait()
+                .context("failed to reap cancelled agent shell")?;
+            Some(ProcessOutcome::Cancelled)
+        } else if started.elapsed() >= timeout {
+            terminate(&mut child);
+            child
+                .wait()
+                .context("failed to reap timed-out agent shell")?;
+            Some(ProcessOutcome::TimedOut)
+        } else {
+            child
+                .try_wait()
+                .context("failed to inspect agent shell status")?
+                .map(ProcessOutcome::Exited)
+        };
+        if let Some(outcome) = outcome {
+            return Ok(Waited::Finished {
+                child,
+                outcome,
+                note,
+            });
+        }
+        if let Some(guard) = foreground.as_mut()
+            && let Some(reason) = guard.move_reason()
+        {
+            match guard.adopt(child, &|log| redirect_output(log, streams)) {
+                Ok(record) => {
+                    return Ok(Waited::Moved(moved_output(
+                        record.id,
+                        &record.log,
+                        reason,
+                        started.elapsed(),
+                    )));
+                }
+                Err((returned, error)) => {
+                    child = returned;
+                    guard.decline();
+                    note = Some(format!(
+                        "note: this command could not move to the background ({error:#}), so it kept running here"
+                    ));
+                }
+            }
+        }
+        thread::sleep(POLL_INTERVAL);
+    }
+}
+
+/// Seeds a background job's log with what the command printed so far and
+/// sends the rest of both streams there.
+fn redirect_output(log: &File, streams: [&Capture; 2]) -> Result<()> {
+    let mut stdout = lock_sink(&streams[0].sink);
+    let mut stderr = lock_sink(&streams[1].sink);
+    let mut writer = log;
+    for sink in [&*stdout, &*stderr] {
+        writer.write_all(&sink.captured)?;
+        if sink.truncated {
+            writer.write_all(b"\n[output cut here]\n")?;
+        }
+    }
+    writer.flush()?;
+    stdout.log = Some(log.try_clone()?);
+    stderr.log = Some(log.try_clone()?);
+    Ok(())
+}
+
+/// The `run_shell` result for a command that moved to background job `id`.
+fn moved_output(id: u32, log: &Path, reason: MoveReason, elapsed: Duration) -> ToolOutput {
+    let why = match reason {
+        MoveReason::User => "at the user's request".to_owned(),
+        MoveReason::Auto(after) => format!(
+            "because it passed the {}s limit for foreground commands",
+            after.as_secs()
+        ),
+    };
+    let mut text = format!(
+        "Still running after {}; moved to background {why} as job {id}. Use check_background {id} for output or stop_background {id} to stop it. Do not start it again; keep working and check back.",
+        duration_label(elapsed)
+    );
+    let tail = log_tail(log, 10);
+    if !tail.trim().is_empty() {
+        let _ = write!(text, "\noutput so far (last lines):\n{tail}");
+    }
+    ToolOutput::text(text)
+}
+
+/// `background_after_seconds`: the model may move its command to the
+/// background sooner than the user's threshold, or (with 0) not at all.
+fn requested_auto_background(arguments: &Value) -> Result<Option<u64>> {
+    arguments
+        .get("background_after_seconds")
+        .map(|seconds| {
+            seconds
+                .as_u64()
+                .context("background_after_seconds must be a whole number of seconds")
+        })
+        .transpose()
+}
+
 fn requested_timeout(arguments: &Value, ceiling: Duration) -> Result<Duration> {
     let Some(seconds) = arguments.get("timeout_seconds") else {
         return Ok(ceiling);
@@ -792,39 +934,70 @@ struct CapturedStream {
     truncated: bool,
 }
 
+/// What one output stream's reader collected, and where the rest goes once
+/// the command moved to the background.
+#[derive(Default)]
+struct OutputSink {
+    captured: Vec<u8>,
+    truncated: bool,
+    /// The background job's log, after a move.
+    log: Option<File>,
+}
+
+impl OutputSink {
+    fn push(&mut self, bytes: &[u8], limit: usize, position: CapturePosition) {
+        match position {
+            CapturePosition::Head => {
+                let remaining = limit.saturating_sub(self.captured.len());
+                self.captured
+                    .extend_from_slice(&bytes[..bytes.len().min(remaining)]);
+                self.truncated |= bytes.len() > remaining;
+            }
+            CapturePosition::Tail => {
+                self.captured.extend_from_slice(bytes);
+                if self.captured.len() > limit {
+                    self.truncated = true;
+                    self.captured.drain(..self.captured.len() - limit);
+                }
+            }
+        }
+    }
+}
+
+/// A stream's reader thread and what it has collected so far.
+struct Capture {
+    reader: JoinHandle<io::Result<()>>,
+    sink: Arc<Mutex<OutputSink>>,
+}
+
+fn lock_sink(sink: &Mutex<OutputSink>) -> MutexGuard<'_, OutputSink> {
+    sink.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 fn capture(
     mut reader: impl Read + Send + 'static,
     limit: usize,
     position: CapturePosition,
-) -> JoinHandle<io::Result<CapturedStream>> {
-    thread::spawn(move || {
-        let mut captured = Vec::new();
-        let mut truncated = false;
+) -> Capture {
+    let sink = Arc::new(Mutex::new(OutputSink::default()));
+    let shared = Arc::clone(&sink);
+    let reader = thread::spawn(move || {
         let mut buffer = [0_u8; 8192];
         loop {
             let read = reader.read(&mut buffer)?;
             if read == 0 {
-                return Ok(CapturedStream {
-                    bytes: captured,
-                    truncated,
-                });
+                return Ok(());
             }
-            match position {
-                CapturePosition::Head => {
-                    let remaining = limit.saturating_sub(captured.len());
-                    captured.extend_from_slice(&buffer[..read.min(remaining)]);
-                    truncated |= read > remaining;
-                }
-                CapturePosition::Tail => {
-                    captured.extend_from_slice(&buffer[..read]);
-                    if captured.len() > limit {
-                        truncated = true;
-                        captured.drain(..captured.len() - limit);
-                    }
-                }
+            let mut sink = lock_sink(&shared);
+            if let Some(log) = sink.log.as_mut() {
+                // The job owns the output now; a full disk must not stop it.
+                let _ = log.write_all(&buffer[..read]);
+            } else {
+                sink.push(&buffer[..read], limit, position);
             }
         }
-    })
+    });
+    Capture { reader, sink }
 }
 
 /// After the shell exits, background processes it started (`server &`) can
@@ -835,12 +1008,12 @@ fn capture(
 /// group) is abandoned. Returns whether leftover processes were stopped.
 fn wait_for_output(
     child: &mut Child,
-    readers: [&JoinHandle<io::Result<CapturedStream>>; 2],
+    readers: [&Capture; 2],
     cancellation: &CancellationToken,
 ) -> bool {
     let started = Instant::now();
     let mut stopped_at: Option<Instant> = None;
-    while !readers.iter().all(|reader| reader.is_finished()) {
+    while !readers.iter().all(|capture| capture.reader.is_finished()) {
         if stopped_at.is_none()
             && (cancellation.is_cancelled() || started.elapsed() >= OUTPUT_DRAIN_GRACE)
         {
@@ -859,24 +1032,22 @@ const OUTPUT_DRAIN_GRACE: Duration = Duration::from_secs(2);
 const ABANDON_GRACE: Duration = Duration::from_millis(500);
 const STOPPED_LEFTOVERS_NOTE: &str = "note: background processes started by this command kept its output open and were stopped; use start_background for long-running processes";
 
-/// Joins a reader that finished; one still blocked is left behind with
-/// whatever it had not yet handed over.
-fn finish_capture(reader: JoinHandle<io::Result<CapturedStream>>) -> Result<CapturedStream> {
-    if reader.is_finished() {
-        join_capture(reader)
-    } else {
-        Ok(CapturedStream {
-            bytes: Vec::new(),
-            truncated: true,
-        })
+/// Joins a reader that finished and takes what it collected; one still
+/// blocked is left behind, and what it had collected counts as truncated.
+fn finish_capture(capture: Capture) -> Result<CapturedStream> {
+    let finished = capture.reader.is_finished();
+    if finished {
+        capture
+            .reader
+            .join()
+            .map_err(|_| anyhow::anyhow!("agent shell output reader panicked"))?
+            .context("failed to read agent shell output")?;
     }
-}
-
-fn join_capture(reader: JoinHandle<io::Result<CapturedStream>>) -> Result<CapturedStream> {
-    reader
-        .join()
-        .map_err(|_| anyhow::anyhow!("agent shell output reader panicked"))?
-        .context("failed to read agent shell output")
+    let mut sink = lock_sink(&capture.sink);
+    Ok(CapturedStream {
+        bytes: std::mem::take(&mut sink.captured),
+        truncated: sink.truncated || !finished,
+    })
 }
 
 fn render_output(
@@ -994,13 +1165,14 @@ pub(crate) fn terminate(child: &mut Child) {
 fn descriptor() -> ToolDescriptor {
     ToolDescriptor {
         name: RUN_SHELL.to_owned(),
-        description: "Run bounded Bash from the workspace. Parent/absolute paths, pipelines, installed programs, authenticated CLIs, builds, tests, Git, system inspection, and bounded wait/watch polling are supported; user policy gates approval."
+        description: "Run bounded Bash from the workspace. Parent/absolute paths, pipelines, installed programs, authenticated CLIs, builds, tests, Git, system inspection, and bounded wait/watch polling are supported; user policy gates approval. A command still running after the user's threshold (or when the user asks) moves to the background as a job and the call returns with its number."
             .to_owned(),
         input_schema: json!({
             "type":"object",
             "properties":{
                 "command":{"type":"string","minLength":1},
-                "timeout_seconds":{"type":"integer","minimum":1}
+                "timeout_seconds":{"type":"integer","minimum":1},
+                "background_after_seconds":{"type":"integer","minimum":0,"description":BACKGROUND_AFTER_HELP}
             },
             "required":["command"],
             "additionalProperties":false
@@ -1009,6 +1181,8 @@ fn descriptor() -> ToolDescriptor {
         transport: ToolTransport::Native,
     }
 }
+const BACKGROUND_AFTER_HELP: &str = "Move the command to the background if it is still running after this many seconds; only shortens the user's threshold. 0 keeps it in the foreground until it ends or times out.";
+
 fn outside_sandbox_descriptor() -> ToolDescriptor {
     ToolDescriptor {
         name: RUN_SHELL_OUTSIDE_SANDBOX.to_owned(),
@@ -1018,7 +1192,8 @@ fn outside_sandbox_descriptor() -> ToolDescriptor {
             "type":"object",
             "properties":{
                 "command":{"type":"string","minLength":1},
-                "timeout_seconds":{"type":"integer","minimum":1}
+                "timeout_seconds":{"type":"integer","minimum":1},
+                "background_after_seconds":{"type":"integer","minimum":0,"description":BACKGROUND_AFTER_HELP}
             },
             "required":["command"],
             "additionalProperties":false

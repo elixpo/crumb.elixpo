@@ -422,7 +422,8 @@ fn command_item(session: &str, jobs: &BackgroundJobs, record: JobRecord) -> Runn
     let finished = record.finished_unix.unwrap_or(now);
     let status = command_status(&record.status);
     let activity = match &record.status {
-        JobStatus::Stopped { reason } => reason.clone(),
+        JobStatus::Stopped { by: Some(_), .. } => record.status.describe(),
+        JobStatus::Stopped { reason, by: None } => reason.clone(),
         JobStatus::Interrupted => "interrupted when Crumb last exited".to_owned(),
         _ => jobs
             .last_output_line(record.id)
@@ -734,7 +735,8 @@ pub(crate) mod tests {
         );
         assert_eq!(
             command_status(&JobStatus::Stopped {
-                reason: "x".to_owned()
+                reason: "x".to_owned(),
+                by: None
             }),
             RunningStatus::Cancelled
         );

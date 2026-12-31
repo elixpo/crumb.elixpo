@@ -6,12 +6,22 @@
 //! ends it. Output goes to a log file in the session folder, and a manifest
 //! records every job so a resumed session knows what ran. Jobs still running
 //! when Crumb exits are stopped with it.
+//!
+//! A foreground `run_shell` command can also become a job without being
+//! restarted: when the user asks (Ctrl+B, `/running`, `_crumb/background`)
+//! or once it has run for `background.auto_after_seconds`, its process
+//! group keeps running and its output goes on into a new job log, seeded
+//! with what it printed so far. The command keeps the sandbox it started
+//! in. Jobs record who stopped them, how they ended, how long they ran and
+//! their last lines, for the user's status notes and the agent's context.
 
+use std::cell::RefCell;
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
+use std::process::{Child, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -24,7 +34,9 @@ use crumb_core::redact_sensitive_text;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::shell::{AgentShellConfig, configure_process_group, terminate};
+use crate::shell::{
+    AgentShellConfig, RUN_SHELL, RUN_SHELL_OUTSIDE_SANDBOX, configure_process_group, terminate,
+};
 
 /// Tool names, for labels and permission listings.
 pub const START_BACKGROUND: &str = "start_background";
@@ -40,6 +52,11 @@ const MAX_WAIT: Duration = Duration::from_secs(120);
 const DEFAULT_TAIL_LINES: usize = 40;
 const MAX_TAIL_LINES: usize = 200;
 const POLL: Duration = Duration::from_millis(200);
+/// `background.auto_after_seconds` when the setting is left out.
+pub const DEFAULT_AUTO_BACKGROUND_SECONDS: u64 = 120;
+/// Output lines a finished job keeps in its record.
+const LAST_LINES: usize = 3;
+const MAX_LINE_CHARS: usize = 200;
 
 /// Where a background job stands.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -51,20 +68,69 @@ pub enum JobStatus {
     },
     Stopped {
         reason: String,
+        /// Who asked for the stop; `None` when Crumb stopped it on its own
+        /// (on exit, or when its output grew too large).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<StoppedBy>,
     },
     /// It was running when a previous Crumb process ended.
     Interrupted,
 }
 
+/// Who stopped a background job.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StoppedBy {
+    /// The user, from `/running`, the editor or `_crumb/stop`.
+    User,
+    /// The agent, with `stop_background`.
+    Agent,
+}
+
+impl StoppedBy {
+    const fn reason(self) -> &'static str {
+        match self {
+            Self::User => "stopped by the user",
+            Self::Agent => "stopped by the agent",
+        }
+    }
+}
+
 impl JobStatus {
-    fn describe(&self) -> String {
+    /// How the job stands, for the user.
+    #[must_use]
+    pub fn describe(&self) -> String {
         match self {
             Self::Running => "running".to_owned(),
             Self::Exited { code: Some(0) } => "succeeded (exit 0)".to_owned(),
             Self::Exited { code: Some(code) } => format!("failed (exit {code})"),
             Self::Exited { code: None } => "ended by a signal".to_owned(),
-            Self::Stopped { reason } => format!("stopped: {reason}"),
+            Self::Stopped {
+                by: Some(StoppedBy::User),
+                ..
+            } => "stopped by you".to_owned(),
+            Self::Stopped {
+                by: Some(StoppedBy::Agent),
+                ..
+            } => "stopped by Crumb".to_owned(),
+            Self::Stopped { reason, by: None } => format!("stopped: {reason}"),
             Self::Interrupted => "interrupted when Crumb last exited".to_owned(),
+        }
+    }
+
+    /// How the job stands, for the agent's context: a stop by the user is
+    /// spelled out so the agent does not take the job for a success.
+    fn describe_for_agent(&self) -> String {
+        match self {
+            Self::Stopped {
+                by: Some(StoppedBy::User),
+                ..
+            } => "stopped by the user".to_owned(),
+            Self::Stopped {
+                by: Some(StoppedBy::Agent),
+                ..
+            } => "stopped by you with stop_background".to_owned(),
+            other => other.describe(),
         }
     }
 }
@@ -80,12 +146,104 @@ pub struct JobRecord {
     pub finished_unix: Option<u64>,
     pub status: JobStatus,
     pub log: PathBuf,
+    /// How it ended: `exit 0`, `exit 3` or `signal 9`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit: Option<String>,
+    /// Its last few output lines when it ended, secrets redacted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub last_lines: Vec<String>,
+    /// It started as a foreground `run_shell` command and was moved here.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub moved: bool,
+}
+
+impl JobRecord {
+    /// How long it ran, once it has ended.
+    #[must_use]
+    pub fn runtime(&self) -> Option<Duration> {
+        self.finished_unix
+            .map(|finished| Duration::from_secs(finished.saturating_sub(self.started_unix)))
+    }
+
+    /// One line for the user, such as
+    /// `job 3 · dev server · stopped by you after 2m 05s · last: ready`.
+    #[must_use]
+    pub fn status_line(&self) -> String {
+        let mut line = format!(
+            "job {} · {} · {}",
+            self.id,
+            self.label,
+            self.status.describe()
+        );
+        self.append_details(&mut line);
+        line
+    }
+
+    /// The agent's line for this job in each turn's context.
+    fn agent_line(&self) -> String {
+        let mut line = format!(
+            "- job {}: {} · {}",
+            self.id,
+            self.label,
+            self.status.describe_for_agent()
+        );
+        self.append_details(&mut line);
+        if matches!(
+            self.status,
+            JobStatus::Stopped {
+                by: Some(StoppedBy::User),
+                ..
+            }
+        ) {
+            line.push_str(" · it did not finish, so do not assume it succeeded");
+        }
+        if self.moved {
+            line.push_str(" · moved from run_shell");
+        }
+        let _ = write!(line, " (`{}`)", self.command);
+        line
+    }
+
+    fn append_details(&self, line: &mut String) {
+        if let Some(runtime) = self.runtime() {
+            let _ = write!(line, " after {}", duration_label(runtime));
+        }
+        if matches!(self.status, JobStatus::Stopped { .. })
+            && let Some(exit) = &self.exit
+        {
+            let _ = write!(line, " ({exit})");
+        }
+        if let Some(last) = self.last_lines.last() {
+            let _ = write!(line, " · last: {last}");
+        }
+    }
 }
 
 struct Job {
     record: JobRecord,
     child: Option<Child>,
     started: Instant,
+    /// The user has had a status note about how it ended.
+    announced: bool,
+}
+
+/// A `run_shell` command running in the foreground, as the registry keeps it.
+struct ForegroundEntry {
+    id: u64,
+    command: String,
+    started: Instant,
+    requested: Arc<AtomicBool>,
+}
+
+/// A `run_shell` command running in the foreground, which the user can move
+/// to the background.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ForegroundShell {
+    /// Stable while it runs; pass it to [`BackgroundJobs::move_to_background`].
+    pub id: u64,
+    /// The command, secrets redacted.
+    pub command: String,
+    pub elapsed: Duration,
 }
 
 struct Inner {
@@ -95,6 +253,10 @@ struct Inner {
     additional_directories: Mutex<Vec<PathBuf>>,
     folder: PathBuf,
     jobs: Mutex<Vec<Job>>,
+    foreground: Mutex<Vec<ForegroundEntry>>,
+    next_foreground: AtomicU64,
+    /// `background.auto_after_seconds`; 0 keeps commands in the foreground.
+    auto_after_seconds: AtomicU64,
 }
 
 impl Drop for Inner {
@@ -109,6 +271,7 @@ impl Drop for Inner {
                 let _ = child.wait();
                 job.record.status = JobStatus::Stopped {
                     reason: "Crumb exited".to_owned(),
+                    by: None,
                 };
             }
         }
@@ -145,6 +308,7 @@ impl BackgroundJobs {
                     record,
                     child: None,
                     started: Instant::now(),
+                    announced: true,
                 }
             })
             .collect();
@@ -155,8 +319,162 @@ impl BackgroundJobs {
                 shell,
                 folder,
                 jobs: Mutex::new(jobs),
+                foreground: Mutex::new(Vec::new()),
+                next_foreground: AtomicU64::new(1),
+                auto_after_seconds: AtomicU64::new(DEFAULT_AUTO_BACKGROUND_SECONDS),
             }),
         })
+    }
+
+    /// Sets `background.auto_after_seconds`: foreground `run_shell` commands
+    /// still running after this many seconds move to the background; 0
+    /// keeps them in the foreground until they end or time out.
+    pub fn set_auto_background_after(&self, seconds: u64) {
+        self.inner
+            .auto_after_seconds
+            .store(seconds, Ordering::Relaxed);
+    }
+
+    /// The `run_shell` commands running in the foreground right now.
+    #[must_use]
+    pub fn foreground_commands(&self) -> Vec<ForegroundShell> {
+        self.foreground()
+            .iter()
+            .map(|entry| ForegroundShell {
+                id: entry.id,
+                command: entry.command.clone(),
+                elapsed: entry.started.elapsed(),
+            })
+            .collect()
+    }
+
+    /// Asks foreground command `id` (or, with `None`, every one) to move to
+    /// the background. It moves within a moment, and its `run_shell` call
+    /// returns with the new job number. Returns how many were asked.
+    #[must_use]
+    pub fn move_to_background(&self, id: Option<u64>) -> usize {
+        let foreground = self.foreground();
+        let mut asked = 0;
+        for entry in foreground
+            .iter()
+            .filter(|entry| id.is_none_or(|id| entry.id == id))
+        {
+            entry.requested.store(true, Ordering::SeqCst);
+            asked += 1;
+        }
+        asked
+    }
+
+    /// Status notes for jobs that ended since the last call, one line each,
+    /// such as `job 2 · build · failed (exit 101) after 1m 10s · last: …`.
+    /// Jobs the user stopped are left out: they saw the stop.
+    #[must_use]
+    pub fn take_status_notes(&self) -> Vec<String> {
+        let mut jobs = self.lock();
+        refresh(&mut jobs);
+        jobs.iter_mut()
+            .filter(|job| !job.announced && job.record.status != JobStatus::Running)
+            .map(|job| {
+                job.announced = true;
+                job.record.status_line()
+            })
+            .collect()
+    }
+
+    fn foreground(&self) -> MutexGuard<'_, Vec<ForegroundEntry>> {
+        self.inner
+            .foreground
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Lists a `run_shell` command that just started in the foreground. It
+    /// moves to the background when the user asks or after `auto_after`,
+    /// the configured threshold or the shorter one `requested` by the
+    /// model (0 turns it off for this command).
+    pub(crate) fn register_foreground(
+        &self,
+        command: &str,
+        started: Instant,
+        requested: Option<u64>,
+    ) -> ForegroundGuard {
+        let id = self.inner.next_foreground.fetch_add(1, Ordering::Relaxed);
+        let requested_flag = Arc::new(AtomicBool::new(false));
+        self.foreground().push(ForegroundEntry {
+            id,
+            command: redact_sensitive_text(command).0.trim().to_owned(),
+            started,
+            requested: Arc::clone(&requested_flag),
+        });
+        ForegroundGuard {
+            jobs: self.clone(),
+            id,
+            command: command.to_owned(),
+            started,
+            auto_after: auto_after(
+                self.inner.auto_after_seconds.load(Ordering::Relaxed),
+                requested,
+            ),
+            requested: requested_flag,
+        }
+    }
+
+    /// Takes over a foreground command's running process as a new job.
+    /// `redirect` seeds the job's log with the output so far and sends the
+    /// rest there. On failure the process is handed back, still running.
+    fn adopt(
+        &self,
+        command: &str,
+        started: Instant,
+        child: Child,
+        redirect: &dyn Fn(&File) -> Result<()>,
+    ) -> Result<JobRecord, (Child, anyhow::Error)> {
+        let mut jobs = self.lock();
+        refresh(&mut jobs);
+        let prepared = self
+            .new_log(&jobs)
+            .and_then(|(id, log, file)| redirect(&file).map(|()| (id, log)));
+        let (id, log) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => return Err((child, error)),
+        };
+        let record = JobRecord {
+            id,
+            label: job_label(command),
+            command: command.to_owned(),
+            started_unix: unix_now().saturating_sub(started.elapsed().as_secs()),
+            finished_unix: None,
+            status: JobStatus::Running,
+            log,
+            exit: None,
+            last_lines: Vec::new(),
+            moved: true,
+        };
+        jobs.push(Job {
+            record: record.clone(),
+            child: Some(child),
+            started,
+            announced: false,
+        });
+        // The job runs either way; a later save records it.
+        let _ = save_manifest(&self.inner.folder, &jobs);
+        Ok(record)
+    }
+
+    /// A new job's number and its empty log file.
+    fn new_log(&self, jobs: &[Job]) -> Result<(u32, PathBuf, File)> {
+        let running = jobs
+            .iter()
+            .filter(|job| job.record.status == JobStatus::Running)
+            .count();
+        if running >= MAX_JOBS {
+            bail!("{MAX_JOBS} jobs are already running; stop one first");
+        }
+        let id = jobs.iter().map(|job| job.record.id).max().unwrap_or(0) + 1;
+        fs::create_dir_all(&self.inner.folder).context("failed to create the job folder")?;
+        let log = self.inner.folder.join(format!("job-{id}.log"));
+        let file = File::create(&log).context("failed to create the job log")?;
+        Ok((id, log, file))
     }
 
     /// Replaces the directories the user added with `/add-dir`. Jobs started
@@ -205,7 +523,7 @@ impl BackgroundJobs {
     /// Returns an error when there is no such job or the manifest cannot be
     /// saved.
     pub fn stop_by_user(&self, id: u32) -> Result<JobRecord> {
-        self.stop(id, "stopped by the user")
+        self.stop(id, StoppedBy::User)
     }
 
     /// One line per job for the agent's runtime context; `None` when there
@@ -218,15 +536,7 @@ impl BackgroundJobs {
         }
         let lines = records
             .iter()
-            .map(|record| {
-                format!(
-                    "- job {}: {} · {} (`{}`)",
-                    record.id,
-                    record.label,
-                    record.status.describe(),
-                    record.command
-                )
-            })
+            .map(JobRecord::agent_line)
             .collect::<Vec<_>>()
             .join("\n");
         Some(format!(
@@ -244,17 +554,7 @@ impl BackgroundJobs {
     fn start(&self, command: &str, label: &str, interactive: bool) -> Result<JobRecord> {
         let mut jobs = self.lock();
         refresh(&mut jobs);
-        let running = jobs
-            .iter()
-            .filter(|job| job.record.status == JobStatus::Running)
-            .count();
-        if running >= MAX_JOBS {
-            bail!("{MAX_JOBS} jobs are already running; stop one first");
-        }
-        let id = jobs.iter().map(|job| job.record.id).max().unwrap_or(0) + 1;
-        fs::create_dir_all(&self.inner.folder).context("failed to create the job folder")?;
-        let log = self.inner.folder.join(format!("job-{id}.log"));
-        let output = File::create(&log).context("failed to create the job log")?;
+        let (id, log, output) = self.new_log(&jobs)?;
         let shell = &AgentShellConfig {
             additional_directories: self
                 .inner
@@ -291,11 +591,15 @@ impl BackgroundJobs {
             finished_unix: None,
             status: JobStatus::Running,
             log,
+            exit: None,
+            last_lines: Vec::new(),
+            moved: false,
         };
         jobs.push(Job {
             record: record.clone(),
             child: Some(child),
             started: Instant::now(),
+            announced: false,
         });
         save_manifest(&self.inner.folder, &jobs)?;
         Ok(record)
@@ -335,7 +639,7 @@ impl BackgroundJobs {
         Ok(())
     }
 
-    fn stop(&self, id: u32, reason: &str) -> Result<JobRecord> {
+    fn stop(&self, id: u32, by: StoppedBy) -> Result<JobRecord> {
         let mut jobs = self.lock();
         refresh(&mut jobs);
         let job = jobs
@@ -344,11 +648,16 @@ impl BackgroundJobs {
             .with_context(|| format!("no job {id}"))?;
         if let Some(mut child) = job.child.take() {
             terminate(&mut child);
-            let _ = child.wait();
+            let status = child.wait().ok();
             job.record.status = JobStatus::Stopped {
-                reason: reason.to_owned(),
+                reason: by.reason().to_owned(),
+                by: Some(by),
             };
+            job.record.exit = status.map(exit_label);
             job.record.finished_unix = Some(unix_now());
+            job.record.last_lines = last_lines(&job.record.log);
+            // The user sees their own stop; a stop by the agent gets a note.
+            job.announced = by == StoppedBy::User;
         }
         let record = job.record.clone();
         save_manifest(&self.inner.folder, &jobs)?;
@@ -403,8 +712,10 @@ fn refresh(jobs: &mut [Job]) {
             job.child = None;
             job.record.status = JobStatus::Stopped {
                 reason: format!("output passed {} MB", MAX_LOG_BYTES / (1024 * 1024)),
+                by: None,
             };
             job.record.finished_unix = Some(unix_now());
+            job.record.last_lines = last_lines(&job.record.log);
             continue;
         }
         if let Ok(Some(status)) = child.try_wait() {
@@ -412,7 +723,9 @@ fn refresh(jobs: &mut [Job]) {
             job.record.status = JobStatus::Exited {
                 code: status.code(),
             };
+            job.record.exit = Some(exit_label(status));
             job.record.finished_unix = Some(unix_now());
+            job.record.last_lines = last_lines(&job.record.log);
         }
     }
 }
@@ -440,7 +753,7 @@ fn unix_now() -> u64 {
 }
 
 /// The last `lines` lines of a log, reading at most its final 256 KB.
-fn log_tail(path: &Path, lines: usize) -> String {
+pub(crate) fn log_tail(path: &Path, lines: usize) -> String {
     log_tail_window(path, lines, 256 * 1024)
 }
 
@@ -459,7 +772,186 @@ fn log_tail_window(path: &Path, lines: usize, window: u64) -> String {
     redact_sensitive_text(&tail).0
 }
 
-fn duration_label(duration: Duration) -> String {
+/// The last few non-empty lines of a log, secrets redacted and shortened.
+fn last_lines(path: &Path) -> Vec<String> {
+    let mut lines = log_tail_window(path, LAST_LINES * 4, 16 * 1024)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            if line.chars().count() > MAX_LINE_CHARS {
+                let mut short = line.chars().take(MAX_LINE_CHARS - 1).collect::<String>();
+                short.push('…');
+                short
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect::<Vec<_>>();
+    lines.split_off(lines.len().saturating_sub(LAST_LINES))
+}
+
+/// `exit 0`, `exit 3`, or `signal 9`.
+#[cfg(unix)]
+fn exit_label(status: ExitStatus) -> String {
+    use std::os::unix::process::ExitStatusExt;
+
+    match (status.code(), status.signal()) {
+        (Some(code), _) => format!("exit {code}"),
+        (None, Some(signal)) => format!("signal {signal}"),
+        (None, None) => "ended".to_owned(),
+    }
+}
+
+#[cfg(not(unix))]
+fn exit_label(status: ExitStatus) -> String {
+    status
+        .code()
+        .map_or_else(|| "ended".to_owned(), |code| format!("exit {code}"))
+}
+
+/// A job's label from its command: at most 80 characters, secrets redacted.
+fn job_label(command: &str) -> String {
+    redact_sensitive_text(command.trim())
+        .0
+        .chars()
+        .take(80)
+        .collect()
+}
+
+/// When a foreground command moves to the background on its own: after
+/// the `configured` seconds, or the shorter time the model `requested`.
+/// Either one at 0 keeps it in the foreground; the model cannot lengthen
+/// the user's threshold or turn it on when the user turned it off.
+fn auto_after(configured: u64, requested: Option<u64>) -> Option<Duration> {
+    match (configured, requested) {
+        (0, _) | (_, Some(0)) => None,
+        (configured, Some(requested)) => Some(Duration::from_secs(configured.min(requested))),
+        (configured, None) => Some(Duration::from_secs(configured)),
+    }
+}
+
+/// Why a foreground command is moving to the background.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum MoveReason {
+    /// The user asked: Ctrl+B, `/running`, or the editor.
+    User,
+    /// It ran past the automatic threshold.
+    Auto(Duration),
+}
+
+/// A foreground `run_shell` command's place in the registry; dropping it
+/// takes the command off the list.
+pub(crate) struct ForegroundGuard {
+    jobs: BackgroundJobs,
+    id: u64,
+    command: String,
+    started: Instant,
+    auto_after: Option<Duration>,
+    requested: Arc<AtomicBool>,
+}
+
+impl ForegroundGuard {
+    /// Whether, and why, the command should move to the background now.
+    pub(crate) fn move_reason(&self) -> Option<MoveReason> {
+        if self.requested.load(Ordering::SeqCst) {
+            return Some(MoveReason::User);
+        }
+        self.auto_after
+            .filter(|after| self.started.elapsed() >= *after)
+            .map(MoveReason::Auto)
+    }
+
+    /// Keeps the command in the foreground after a failed move.
+    pub(crate) fn decline(&mut self) {
+        self.requested.store(false, Ordering::SeqCst);
+        self.auto_after = None;
+    }
+
+    /// Hands the running process to the background jobs; see
+    /// [`BackgroundJobs::adopt`].
+    pub(crate) fn adopt(
+        &self,
+        child: Child,
+        redirect: &dyn Fn(&File) -> Result<()>,
+    ) -> Result<JobRecord, (Child, anyhow::Error)> {
+        self.jobs
+            .adopt(&self.command, self.started, child, redirect)
+    }
+}
+
+impl Drop for ForegroundGuard {
+    fn drop(&mut self) {
+        self.jobs.foreground().retain(|entry| entry.id != self.id);
+    }
+}
+
+thread_local! {
+    /// The jobs a `run_shell` call on this thread may move its command to.
+    static HANDOFF: RefCell<Option<BackgroundJobs>> = const { RefCell::new(None) };
+}
+
+/// The background jobs the current `run_shell` call can hand its command
+/// to, when the shell runs inside a session that has them.
+pub(crate) fn handoff_target() -> Option<BackgroundJobs> {
+    HANDOFF.with(|slot| slot.borrow().clone())
+}
+
+/// Restores the previous handoff target when a wrapped call ends.
+struct HandoffScope(Option<BackgroundJobs>);
+
+impl HandoffScope {
+    fn enter(jobs: &BackgroundJobs) -> Self {
+        Self(HANDOFF.with(|slot| slot.replace(Some(jobs.clone()))))
+    }
+}
+
+impl Drop for HandoffScope {
+    fn drop(&mut self) {
+        let previous = self.0.take();
+        HANDOFF.with(|slot| *slot.borrow_mut() = previous);
+    }
+}
+
+/// `run_shell` (and its outside-the-sandbox variant) with this session's
+/// background jobs at hand, so a long command can move there. Everything
+/// else, approval included, is the wrapped tool's.
+struct HandoffShell {
+    inner: Arc<dyn ToolHandler>,
+    jobs: BackgroundJobs,
+}
+
+impl ToolHandler for HandoffShell {
+    fn access_request(&self, arguments: &Value) -> Option<Value> {
+        self.inner.access_request(arguments)
+    }
+
+    fn access_decided(&self, access: &Value, allowed: bool) {
+        self.inner.access_decided(access, allowed);
+    }
+
+    fn prepare(&self, arguments: &Value, cancellation: &CancellationToken) -> Result<Value> {
+        self.inner.prepare(arguments, cancellation)
+    }
+
+    fn call(&self, arguments: &Value, cancellation: &CancellationToken) -> Result<ToolOutput> {
+        let _scope = HandoffScope::enter(&self.jobs);
+        self.inner.call(arguments, cancellation)
+    }
+
+    fn call_with_progress(
+        &self,
+        arguments: &Value,
+        cancellation: &CancellationToken,
+        progress: &mut dyn FnMut(&str),
+    ) -> Result<ToolOutput> {
+        let _scope = HandoffScope::enter(&self.jobs);
+        self.inner
+            .call_with_progress(arguments, cancellation, progress)
+    }
+}
+
+pub(crate) fn duration_label(duration: Duration) -> String {
     let seconds = duration.as_secs();
     if seconds >= 60 {
         format!("{}m {:02}s", seconds / 60, seconds % 60)
@@ -468,12 +960,27 @@ fn duration_label(duration: Duration) -> String {
     }
 }
 
-/// Registers `start_background`, `check_background`, and `stop_background`.
+/// Registers `start_background`, `check_background`, and `stop_background`,
+/// and lets the host's `run_shell` move long commands to these jobs.
 ///
 /// # Errors
 ///
 /// Returns an error if a tool name is already registered.
 pub fn register_background_tools(host: &mut ToolHost, jobs: BackgroundJobs) -> Result<()> {
+    *host = host.narrowed(|descriptor, handler| {
+        if matches!(
+            descriptor.name.as_str(),
+            RUN_SHELL | RUN_SHELL_OUTSIDE_SANDBOX
+        ) {
+            let wrapped: Arc<dyn ToolHandler> = Arc::new(HandoffShell {
+                inner: Arc::clone(handler),
+                jobs: jobs.clone(),
+            });
+            Some(wrapped)
+        } else {
+            Some(Arc::clone(handler))
+        }
+    });
     host.register(start_descriptor(), Arc::new(StartBackground(jobs.clone())))?;
     host.register(check_descriptor(), Arc::new(CheckBackground(jobs.clone())))?;
     host.register(
@@ -604,7 +1111,7 @@ impl ToolHandler for CheckBackground {
             "job {} · {} · {} after {}\ncommand: {}",
             record.id,
             record.label,
-            record.status.describe(),
+            record.status.describe_for_agent(),
             duration_label(self.0.elapsed(id).unwrap_or_default()),
             record.command
         );
@@ -631,9 +1138,17 @@ impl ToolHandler for StopBackground {
         else {
             return Ok(ToolOutput::error("job must be a job number"));
         };
-        Ok(match self.0.stop(id, "stopped by the agent") {
+        Ok(match self.0.stop(id, StoppedBy::Agent) {
             Ok(record) => {
-                ToolOutput::text(format!("job {} · {}", record.id, record.status.describe()))
+                let mut text =
+                    format!("job {} · {}", record.id, record.status.describe_for_agent());
+                if let Some(runtime) = record.runtime() {
+                    let _ = write!(text, " after {}", duration_label(runtime));
+                }
+                if !record.last_lines.is_empty() {
+                    let _ = write!(text, "\nlast output:\n{}", record.last_lines.join("\n"));
+                }
+                ToolOutput::text(text)
             }
             Err(error) => ToolOutput::error(error.to_string()),
         })
@@ -700,27 +1215,34 @@ mod tests {
     use crumb_agent::{AgentMode, CancellationToken, DenyAllApprovals, ToolHost};
     use serde_json::{Value, json};
 
-    use super::{BackgroundJobs, JobStatus, register_background_tools};
+    use super::{BackgroundJobs, JobStatus, StoppedBy, auto_after, register_background_tools};
     use crate::AgentShellConfig;
 
+    fn shell_config() -> AgentShellConfig {
+        AgentShellConfig {
+            program: PathBuf::from("/bin/sh"),
+            arguments: vec!["-c".into()],
+            path: std::env::var_os("PATH"),
+            command_rewriter: None,
+            inherit_environment: false,
+            sandbox: None,
+            additional_directories: Vec::new(),
+            network: crate::CommandNetwork::Any,
+            max_output_bytes: 4096,
+            timeout: Duration::from_secs(30),
+        }
+    }
+
     fn jobs(workspace: &std::path::Path, folder: PathBuf) -> BackgroundJobs {
-        BackgroundJobs::new(
-            workspace,
-            AgentShellConfig {
-                program: PathBuf::from("/bin/sh"),
-                arguments: vec!["-c".into()],
-                path: std::env::var_os("PATH"),
-                command_rewriter: None,
-                inherit_environment: false,
-                sandbox: None,
-                additional_directories: Vec::new(),
-                network: crate::CommandNetwork::Any,
-                max_output_bytes: 4096,
-                timeout: Duration::from_secs(30),
-            },
-            folder,
-        )
-        .expect("jobs")
+        BackgroundJobs::new(workspace, shell_config(), folder).expect("jobs")
+    }
+
+    /// `run_shell` and the background tools, as a session registers them.
+    fn session_host(workspace: &std::path::Path, board: &BackgroundJobs) -> ToolHost {
+        let mut host = ToolHost::default();
+        crate::register_shell_tool(&mut host, workspace, shell_config()).expect("shell");
+        register_background_tools(&mut host, board.clone()).expect("tools");
+        host
     }
 
     struct AllowAll;
@@ -791,6 +1313,11 @@ mod tests {
             "{}",
             listing.text
         );
+        let notes = board.take_status_notes();
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(notes[0].contains("last: done"), "{}", notes[0]);
+        assert!(notes[1].contains("failed (exit 3) after"), "{}", notes[1]);
+        assert_eq!(board.take_status_notes().len(), 0, "each job is told once");
     }
 
     #[test]
@@ -808,10 +1335,22 @@ mod tests {
             );
             let stopped = call(&host, "stop_background", &json!({"job": 1}));
             assert!(
-                stopped.text.contains("stopped: stopped by the agent"),
+                stopped.text.contains("stopped by you with stop_background"),
                 "{}",
                 stopped.text
             );
+            let record = &board.records()[0];
+            assert!(matches!(
+                record.status,
+                JobStatus::Stopped {
+                    by: Some(StoppedBy::Agent),
+                    ..
+                }
+            ));
+            assert_eq!(record.exit.as_deref(), Some("signal 9"));
+            let notes = board.take_status_notes();
+            assert_eq!(notes.len(), 1);
+            assert!(notes[0].contains("stopped by Crumb after"), "{}", notes[0]);
             call(
                 &host,
                 "start_background",
@@ -823,7 +1362,7 @@ mod tests {
         let records = restored.records();
         assert_eq!(records.len(), 2);
         assert!(
-            matches!(records[1].status, JobStatus::Stopped { ref reason } if reason == "Crumb exited")
+            matches!(records[1].status, JobStatus::Stopped { ref reason, by: None } if reason == "Crumb exited")
         );
         assert!(
             restored
@@ -850,10 +1389,130 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         let stopped = board.stop_by_user(1).expect("stop");
+        assert!(matches!(
+            stopped.status,
+            JobStatus::Stopped { ref reason, by: Some(StoppedBy::User) } if reason == "stopped by the user"
+        ));
+        assert_eq!(stopped.last_lines, ["first", "second"]);
+        assert!(stopped.runtime().is_some());
+        let line = stopped.status_line();
         assert!(
-            matches!(stopped.status, JobStatus::Stopped { ref reason } if reason == "stopped by the user")
+            line.starts_with("job 1 · echo first; echo second; sleep 30 · stopped by you after"),
+            "{line}"
         );
+        assert!(line.ends_with("(signal 9) · last: second"), "{line}");
+        // The user saw the stop; the agent learns of it in its next turn.
+        assert_eq!(board.take_status_notes().len(), 0);
+        let summary = board.context_summary().expect("summary");
+        assert!(
+            summary
+                .contains("job 1: echo first; echo second; sleep 30 · stopped by the user after"),
+            "{summary}"
+        );
+        assert!(summary.contains("do not assume it succeeded"), "{summary}");
         assert!(board.stop_by_user(7).is_err());
+    }
+
+    #[test]
+    fn a_long_run_shell_command_moves_to_the_background_with_its_process_and_output() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let board = jobs(workspace.path(), workspace.path().join("j"));
+        let host = session_host(workspace.path(), &board);
+        let marker = workspace.path().join("finished");
+        let moved = call(
+            &host,
+            "run_shell",
+            &json!({
+                "command": format!("echo before; sleep 2; echo after; touch '{}'", marker.display()),
+                "background_after_seconds": 1
+            }),
+        );
+        assert!(!moved.is_error, "{}", moved.text);
+        assert!(
+            moved.text.contains("because it passed the 1s limit"),
+            "{}",
+            moved.text
+        );
+        assert!(moved.text.contains("as job 1."), "{}", moved.text);
+        assert!(moved.text.contains("check_background 1"), "{}", moved.text);
+        assert!(moved.text.contains("before"), "{}", moved.text);
+        let records = board.records();
+        assert_eq!(records.len(), 1);
+        assert!(records[0].moved);
+        assert_eq!(records[0].status, JobStatus::Running, "not restarted");
+        assert_eq!(board.foreground_commands().len(), 0);
+
+        let finished = call(
+            &host,
+            "check_background",
+            &json!({"job": 1, "wait_seconds": 30}),
+        );
+        assert!(
+            finished.text.contains("succeeded (exit 0)"),
+            "{}",
+            finished.text
+        );
+        assert!(finished.text.contains("before\nafter"), "{}", finished.text);
+        assert!(marker.exists(), "the same process carried on");
+    }
+
+    #[test]
+    fn the_user_can_move_a_running_command_when_the_automatic_move_is_off() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let board = jobs(workspace.path(), workspace.path().join("j"));
+        board.set_auto_background_after(0);
+        let host = session_host(workspace.path(), &board);
+        assert_eq!(board.move_to_background(None), 0, "nothing runs yet");
+        let mover = {
+            let board = board.clone();
+            std::thread::spawn(move || {
+                let deadline = std::time::Instant::now() + Duration::from_secs(20);
+                while board.foreground_commands().is_empty() {
+                    assert!(std::time::Instant::now() < deadline, "never started");
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                let listed = board.foreground_commands();
+                assert_eq!(listed[0].command, "echo started; sleep 30");
+                assert_eq!(board.move_to_background(Some(listed[0].id)), 1);
+            })
+        };
+        let moved = call(
+            &host,
+            "run_shell",
+            &json!({"command": "echo started; sleep 30"}),
+        );
+        mover.join().expect("mover");
+        assert!(
+            moved
+                .text
+                .contains("moved to background at the user's request as job 1"),
+            "{}",
+            moved.text
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while board.last_output_line(1).as_deref() != Some("started") {
+            assert!(std::time::Instant::now() < deadline, "no output");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let stopped = board.stop_by_user(1).expect("stop");
+        assert_eq!(stopped.last_lines, ["started"]);
+        assert!(
+            board
+                .context_summary()
+                .expect("summary")
+                .contains("moved from run_shell")
+        );
+    }
+
+    #[test]
+    fn the_model_can_only_shorten_or_turn_off_the_automatic_move() {
+        let seconds = Duration::from_secs;
+        assert_eq!(auto_after(120, None), Some(seconds(120)));
+        assert_eq!(auto_after(120, Some(5)), Some(seconds(5)));
+        assert_eq!(auto_after(120, Some(600)), Some(seconds(120)));
+        assert_eq!(auto_after(120, Some(0)), None);
+        assert_eq!(auto_after(0, None), None);
+        assert_eq!(auto_after(0, Some(5)), None);
     }
 
     #[test]

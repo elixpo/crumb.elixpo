@@ -30,8 +30,9 @@ pub use a2a::{
     SendPeerMessageTool, SharePeerFileTool, register_a2a_tools, short_peer_id,
 };
 pub use background::{
-    BackgroundJobs, CHECK_BACKGROUND, JobRecord, JobStatus, SEND_BACKGROUND_INPUT,
-    START_BACKGROUND, STOP_BACKGROUND, register_background_tools,
+    BackgroundJobs, CHECK_BACKGROUND, DEFAULT_AUTO_BACKGROUND_SECONDS, ForegroundShell, JobRecord,
+    JobStatus, SEND_BACKGROUND_INPUT, START_BACKGROUND, STOP_BACKGROUND, StoppedBy,
+    register_background_tools,
 };
 pub use checkpoint::{
     CheckpointDecision, CheckpointFile, CheckpointStatus, CheckpointStore, WorkspaceCheckpoint,
