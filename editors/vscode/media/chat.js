@@ -212,6 +212,146 @@
     });
   }
 
+  // ---- Rewind and fork from a sent message ------------------------------------
+
+  /** What the connected Crumb supports, from the extension's `branching` message. */
+  let branching = { rewind: false, rewindCode: false, fork: false };
+  /** The open rewind/fork menu and the button that opened it. */
+  let branchOpen = null;
+
+  function drawBranching(next) {
+    branching = { rewind: !!next.rewind, rewindCode: !!next.rewindCode, fork: !!next.fork };
+    log.classList.toggle("no-branching", !branching.rewind && !branching.fork);
+    closeBranchMenu();
+  }
+
+  function closeBranchMenu() {
+    if (!branchOpen) {
+      return false;
+    }
+    branchOpen.menu.remove();
+    branchOpen.button.setAttribute("aria-expanded", "false");
+    branchOpen = null;
+    return true;
+  }
+  window.crumbPopups.push(() => {
+    const owner = branchOpen?.button;
+    const open = closeBranchMenu();
+    owner?.focus();
+    return open;
+  });
+  document.addEventListener("click", (event) => {
+    if (branchOpen && !branchOpen.menu.contains(event.target) && !branchOpen.button.contains(event.target)) {
+      closeBranchMenu();
+    }
+  });
+
+  // Hidden until the connected Crumb says what it supports.
+  log.classList.add("no-branching");
+
+  /** The rows of a sent message's menu; each makes the message to post. */
+  function branchItems(node) {
+    const id = Number(node.dataset.id);
+    const text = () => node.querySelector(".user-text")?.textContent ?? "";
+    const items = [];
+    if (branching.rewind) {
+      items.push({
+        icon: "undo",
+        label: "Rewind to here",
+        detail: "Go back to before this message and edit it",
+        message: () => ({ type: "rewind", id, text: text() }),
+      });
+    }
+    if (branching.rewindCode) {
+      items.push({
+        icon: "restore",
+        label: "Rewind conversation and code",
+        detail: "Also put back the files Crumb changed since",
+        message: () => ({ type: "rewind", id, text: text(), code: true }),
+      });
+    }
+    if (branching.fork) {
+      items.push({
+        icon: "fork",
+        label: "Fork from here",
+        detail: "Continue from this reply in a new session",
+        message: () => ({ type: "fork", id }),
+      });
+    }
+    return items;
+  }
+
+  function openBranchMenu(node, button) {
+    const same = branchOpen?.button === button;
+    closeBranchMenu();
+    const items = branchItems(node);
+    if (same || busy || !items.length) {
+      return;
+    }
+    const menu = element("div", "menu branch-menu");
+    menu.setAttribute("role", "menu");
+    menu.setAttribute("aria-label", "Rewind or fork");
+    for (const item of items) {
+      const row = element("button");
+      row.type = "button";
+      row.setAttribute("role", "menuitem");
+      row.append(window.crumbIcon(item.icon), element("span", "label", item.label), element("small", "", item.detail));
+      row.addEventListener("click", (event) => {
+        event.stopPropagation();
+        closeBranchMenu();
+        if (!busy) {
+          vscode.postMessage(item.message());
+        }
+      });
+      menu.appendChild(row);
+    }
+    menu.addEventListener("keydown", (event) => {
+      const rows = [...menu.querySelectorAll("button")];
+      const at = rows.indexOf(document.activeElement);
+      const step = { ArrowDown: 1, ArrowUp: -1 }[event.key];
+      if (step) {
+        event.preventDefault();
+        rows[(at + step + rows.length) % rows.length]?.focus();
+      } else if (event.key === "Home" || event.key === "End") {
+        event.preventDefault();
+        rows[event.key === "Home" ? 0 : rows.length - 1]?.focus();
+      } else if (event.key === "Tab") {
+        closeBranchMenu();
+      }
+    });
+    // Open upwards when the message sits near the bottom of the chat.
+    const room = log.getBoundingClientRect().bottom - node.getBoundingClientRect().bottom;
+    menu.classList.toggle("up", room < 150);
+    node.appendChild(menu);
+    button.setAttribute("aria-expanded", "true");
+    branchOpen = { menu, button };
+    menu.querySelector("button")?.focus();
+  }
+
+  /** The curved arrow beside a sent message that opens its rewind and fork menu. */
+  function branchButton(node) {
+    const button = element("button", "icon branch");
+    button.type = "button";
+    button.title = "Rewind or fork from here";
+    button.setAttribute("aria-label", "Rewind or fork from this message");
+    button.setAttribute("aria-haspopup", "menu");
+    button.setAttribute("aria-expanded", "false");
+    button.appendChild(window.crumbIcon("undo"));
+    button.addEventListener("click", (event) => {
+      event.stopPropagation();
+      openBranchMenu(node, button);
+    });
+    node.appendChild(button);
+  }
+
+  /** Puts text in the message box to edit, replacing what was there. */
+  function fillInput(text) {
+    input.value = text;
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.focus();
+    input.setSelectionRange(input.value.length, input.value.length);
+  }
+
   function editMessage(node) {
     if (busy || node.classList.contains("editing")) {
       return;
@@ -418,6 +558,9 @@
     window.crumbMentionText(body, text);
     node.appendChild(body);
     editable(node, id);
+    if (id !== undefined && !steered) {
+      branchButton(node);
+    }
     if (attachments && attachments.length) {
       const list = element("div", "attached");
       for (const item of attachments) {
@@ -950,8 +1093,10 @@
     busy = value;
     drawComposer();
     drawSend();
+    log.classList.toggle("busy", busy);
     if (busy) {
       cancelEdit?.();
+      closeBranchMenu();
     }
     stop.hidden = !value;
     send.title = value
@@ -1137,6 +1282,12 @@
         break;
       case "truncate":
         truncate(message.id);
+        break;
+      case "branching":
+        drawBranching(message);
+        break;
+      case "fill":
+        fillInput(String(message.text ?? ""));
         break;
       case "context":
         setChips(message.items);

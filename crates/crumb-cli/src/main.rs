@@ -131,6 +131,7 @@ mod discord_rules;
 mod exec_hosted;
 mod export_command;
 mod folded_output;
+mod fork;
 mod hooks;
 mod hosted;
 mod init_command;
@@ -2789,6 +2790,12 @@ fn handle_repl_event(
         }
         InputEvent::BuiltIn(BuiltInCommand::Reserved(command)) if command == "/rewind" => {
             rewind::handle_rewind_command(context)?;
+            Ok(None)
+        }
+        InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
+            if command == "/fork" || command.starts_with("/fork ") =>
+        {
+            fork::handle_fork_command(&command, context)?;
             Ok(None)
         }
         InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
@@ -9584,6 +9591,7 @@ const HELP_GROUPS: &[(&str, &[&str])] = &[
             "/continue",
             "/dismiss",
             "/rewind",
+            "/fork",
             "/compact",
             "/review",
             "/jobs",

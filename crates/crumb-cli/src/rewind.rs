@@ -181,6 +181,38 @@ pub(crate) fn truncate_snapshot(
     message
 }
 
+/// Restores the files Crumb's write tools changed in the newest `back`
+/// messages, as `/rewind` does, and reports them as `{restored, removed,
+/// skipped: [{path, reason}]}` for the ACP `_crumb/conversation/rewind`.
+/// Call it before the conversation is cut: the cut changes which turns
+/// count as the newest messages.
+///
+/// # Errors
+///
+/// Returns an error when the session's checkpoints cannot be read.
+pub(crate) fn restore_files(
+    workspace: &Path,
+    session_folder: &Path,
+    back: usize,
+) -> Result<serde_json::Value> {
+    let report = crumb_tools::restore_code(workspace, session_folder, back)?;
+    let paths = |paths: &[std::path::PathBuf]| {
+        paths
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+    };
+    Ok(serde_json::json!({
+        "restored": paths(&report.restored),
+        "removed": paths(&report.moved_aside),
+        "skipped": report
+            .skipped
+            .iter()
+            .map(|(path, reason)| serde_json::json!({"path": path.display().to_string(), "reason": reason}))
+            .collect::<Vec<_>>(),
+    }))
+}
+
 /// What the user chose to restore.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum RewindChoice {
@@ -421,6 +453,21 @@ mod tests {
         assert_eq!(turns_since(&saved, &sent(&["hi"])), Some(1));
         assert_eq!(turns_since(&saved, &sent(&["read it", "hi"])), Some(2));
         assert_eq!(turns_since(&saved, &sent(&["gone", "hi"])), None);
+    }
+
+    #[test]
+    fn files_of_the_newest_messages_are_restored_and_reported() {
+        let fixture = super::api::tests::fixture();
+        let folder = crate::agent_runtime::session_root(&fixture.workspace).join("s1");
+        let report = super::restore_files(&fixture.workspace, &folder, 1).expect("restored");
+        assert_eq!(report["restored"], serde_json::json!(["a.txt"]));
+        assert_eq!(report["removed"], serde_json::json!(["new.txt"]));
+        assert_eq!(report["skipped"], serde_json::json!([]));
+        assert_eq!(
+            std::fs::read_to_string(fixture.workspace.join("a.txt")).expect("read"),
+            "one\n"
+        );
+        assert!(!fixture.workspace.join("new.txt").exists());
     }
 
     #[test]

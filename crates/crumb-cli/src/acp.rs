@@ -307,8 +307,15 @@ pub(crate) trait AcpBackend {
     fn compact(&mut self, _session: &str, _focus: Option<&str>) -> Result<String> {
         bail!("this agent cannot compact a conversation")
     }
-    /// Drops the turns from the first of these sent messages on.
-    fn drop_messages(&mut self, _session: &str, _sent: &[String]) -> Result<()> {
+    /// Drops the turns from the first of these sent messages on. With
+    /// `restore_files` it first puts back the files Crumb's write tools
+    /// changed in those turns and returns what it did.
+    fn drop_messages(
+        &mut self,
+        _session: &str,
+        _sent: &[String],
+        _restore_files: bool,
+    ) -> Result<Option<Value>> {
         bail!("this agent cannot edit a sent message")
     }
     /// Context used and available, in estimated tokens, between turns.
@@ -449,6 +456,8 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
         result["agentCapabilities"]["_meta"][extras::CONTEXT_CAPABILITY] = Value::Bool(true);
         result["agentCapabilities"]["_meta"][extras::TOOLS_CAPABILITY] = Value::Bool(true);
         result["agentCapabilities"]["_meta"][extras::EDIT_CAPABILITY] = Value::Bool(true);
+        result["agentCapabilities"]["_meta"][extras::REWIND_CODE_CAPABILITY] = Value::Bool(true);
+        result["agentCapabilities"]["_meta"][extras::FORK_CAPABILITY] = Value::Bool(true);
         self.can_ask = extras::can_ask(params);
         self.auto_wake = agents::advertise(&mut result, params);
         result
@@ -567,10 +576,23 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
         }
         if method == extras::EDIT_METHOD {
             let sent = extras::sent_messages(params)?;
-            self.backend
-                .drop_messages(&session, &sent)
+            let restore = extras::restore_files(params)?;
+            let files = self
+                .backend
+                .drop_messages(&session, &sent, restore)
                 .map_err(|error| internal(&error))?;
-            return Ok(json!({}));
+            return Ok(files.map_or_else(|| json!({}), |files| json!({"files": files})));
+        }
+        if method == extras::FORK_METHOD {
+            let after = extras::fork_messages(params)?;
+            let cwd = self
+                .backend
+                .session_cwd(&session)
+                .ok_or_else(|| (INVALID_PARAMS, format!("unknown session `{session}`")))?;
+            let forked = crate::fork::messages_back(&cwd, &session, &after)
+                .and_then(|back| crate::fork::fork_session(&cwd, &session, back))
+                .map_err(|error| internal(&error))?;
+            return Ok(json!({"sessionId": forked}));
         }
         if method == extras::CONTEXT_METHOD {
             return self
@@ -2344,7 +2366,12 @@ impl AcpBackend for RuntimeBackend {
         Some(runtime.take_verification()?.to_json())
     }
 
-    fn drop_messages(&mut self, session: &str, sent: &[String]) -> Result<()> {
+    fn drop_messages(
+        &mut self,
+        session: &str,
+        sent: &[String],
+        restore_files: bool,
+    ) -> Result<Option<Value>> {
         let open = self
             .sessions
             .get_mut(session)
@@ -2356,8 +2383,18 @@ impl AcpBackend for RuntimeBackend {
         let saved = runtime.rewind_messages(&open.cwd);
         let back = crate::rewind::turns_since(&saved, sent)
             .ok_or_else(|| anyhow!("Crumb no longer holds that message, so it cannot be edited"))?;
+        // Files first: cutting the conversation changes which checkpoints
+        // count as the newest messages.
+        let files = if restore_files {
+            let folder = runtime
+                .rewind_session_folder(&open.cwd)
+                .context("no active agent session")?;
+            Some(crate::rewind::restore_files(&open.cwd, &folder, back)?)
+        } else {
+            None
+        };
         runtime.rewind_conversation(&open.cwd, back)?;
-        Ok(())
+        Ok(files)
     }
 
     fn compact(&mut self, session: &str, focus: Option<&str>) -> Result<String> {
@@ -4306,6 +4343,49 @@ mod tests {
         });
         assert_eq!(changed[0]["toolCallId"], "call-1");
         assert_eq!(changed[0]["locations"], json!([{"path": path}]));
+    }
+
+    #[test]
+    fn editors_fork_a_conversation_and_ask_for_files_back() {
+        let (_dir, workspace) = crate::fork::tests::source();
+        let editor = Editor::start(FakeBackend {
+            cwd: Some(workspace.clone()),
+            ..FakeBackend::default()
+        });
+        editor.request(0, "initialize", json!({"protocolVersion": 1}));
+        let meta = editor.next()["result"]["agentCapabilities"]["_meta"].clone();
+        assert_eq!(meta["com.elixpo.crumb/fork"], true);
+        assert_eq!(meta["com.elixpo.crumb/rewind-code"], true);
+        editor.request(
+            1,
+            "_crumb/conversation/fork",
+            json!({"sessionId": "src", "messages": ["three"]}),
+        );
+        let forked = editor.next()["result"]["sessionId"].clone();
+        let forked = forked.as_str().expect("new session id").to_owned();
+        let root = crate::agent_runtime::session_root(&workspace);
+        assert_eq!(
+            crate::fork::tests::users(&root.join(&forked)),
+            ["one", "two"]
+        );
+        assert_eq!(
+            crate::fork::tests::users(&root.join("src")),
+            ["one", "two", "three"]
+        );
+        editor.request(2, "_crumb/conversation/fork", json!({"sessionId": "src"}));
+        let whole = editor.next()["result"]["sessionId"].clone();
+        assert_eq!(
+            crate::fork::tests::users(&root.join(whole.as_str().expect("id"))).len(),
+            3
+        );
+        editor.request(
+            3,
+            "_crumb/conversation/rewind",
+            json!({"sessionId": "src", "messages": ["three"], "restoreFiles": "yes"}),
+        );
+        let refused = editor.next();
+        editor.close();
+        assert_eq!(refused["error"]["code"], INVALID_PARAMS);
     }
 
     #[test]

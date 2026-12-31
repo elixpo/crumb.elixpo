@@ -13,8 +13,15 @@
 //!   `_crumb/session/archive {cwd, sessionId, archived}` → `{}`;
 //! - `_crumb/context {sessionId}` → `{used, size, reserved, rows, tokens,
 //!   cost}`;
-//! - `_crumb/conversation/rewind {sessionId, messages}` → `{}` drops the turns
-//!   from the first of those sent messages on; files are not touched;
+//! - `_crumb/conversation/rewind {sessionId, messages, restoreFiles?}` → `{}`
+//!   drops the turns from the first of those sent messages on; files are not
+//!   touched unless `restoreFiles` is true, when the files Crumb's write tools
+//!   changed in those turns are put back as `/rewind` does and the result is
+//!   `{files: {restored, removed, skipped: [{path, reason}]}}`;
+//! - `_crumb/conversation/fork {sessionId, messages}` → `{sessionId}` copies
+//!   the conversation into a new session, leaving out the turns from the
+//!   first of those sent messages on (none: the whole conversation); the
+//!   editor then opens the new session with `session/load`;
 //! - `_crumb/tools/list {sessionId}` → `{tools: [{name, description,
 //!   enabled}]}` and `_crumb/tools/set {sessionId, disabled: [name]}` → `{}`.
 //!
@@ -46,6 +53,10 @@ pub(crate) const TOOLS_SET_METHOD: &str = "_crumb/tools/set";
 pub(crate) const TOOLS_CAPABILITY: &str = "com.elixpo.crumb/tools";
 pub(crate) const EDIT_METHOD: &str = "_crumb/conversation/rewind";
 pub(crate) const EDIT_CAPABILITY: &str = "com.elixpo.crumb/edit-message";
+/// Advertises `restoreFiles` on [`EDIT_METHOD`].
+pub(crate) const REWIND_CODE_CAPABILITY: &str = "com.elixpo.crumb/rewind-code";
+pub(crate) const FORK_METHOD: &str = "_crumb/conversation/fork";
+pub(crate) const FORK_CAPABILITY: &str = "com.elixpo.crumb/fork";
 
 pub(crate) fn handles(method: &str) -> bool {
     method == COMPACT_METHOD
@@ -53,6 +64,7 @@ pub(crate) fn handles(method: &str) -> bool {
         || method == TOOLS_LIST_METHOD
         || method == TOOLS_SET_METHOD
         || method == EDIT_METHOD
+        || method == FORK_METHOD
         || method.starts_with(MCP_PREFIX)
         || method.starts_with(SESSIONS_PREFIX)
 }
@@ -70,6 +82,25 @@ pub(crate) fn sent_messages(params: &Value) -> Result<Vec<String>, (i64, String)
         })
         .filter(|messages| !messages.is_empty())
         .ok_or_else(|| (INVALID_PARAMS, "missing `messages`".to_owned()))
+}
+
+/// The sent `messages` of `_crumb/conversation/fork`, oldest first; none
+/// when the list is missing or empty.
+pub(crate) fn fork_messages(params: &Value) -> Result<Vec<String>, (i64, String)> {
+    match params.get("messages") {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(messages)) if messages.is_empty() => Ok(Vec::new()),
+        Some(_) => sent_messages(params),
+    }
+}
+
+/// The `restoreFiles` flag of `_crumb/conversation/rewind`.
+pub(crate) fn restore_files(params: &Value) -> Result<bool, (i64, String)> {
+    match params.get("restoreFiles") {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(restore)) => Ok(*restore),
+        Some(_) => Err((INVALID_PARAMS, "restoreFiles must be a boolean".to_owned())),
+    }
 }
 
 /// The `disabled` names of `_crumb/tools/set`.
