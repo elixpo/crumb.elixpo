@@ -59,11 +59,24 @@
       const copy = document.createElement("button");
       copy.type = "button";
       copy.className = "copy";
-      copy.textContent = "Copy";
+      copy.title = "Copy";
+      copy.setAttribute("aria-label", "Copy code");
+      const show = (copied) => {
+        if (window.crumbIcon) {
+          copy.replaceChildren(window.crumbIcon(copied ? "check" : "copy"));
+        } else {
+          copy.textContent = copied ? "Copied" : "Copy";
+        }
+      };
+      show(false);
       copy.addEventListener("click", () => {
         navigator.clipboard.writeText(text).then(() => {
-          copy.textContent = "Copied";
-          setTimeout(() => (copy.textContent = "Copy"), 1500);
+          show(true);
+          copy.classList.add("copied");
+          setTimeout(() => {
+            show(false);
+            copy.classList.remove("copied");
+          }, 1500);
         });
       });
       pre.appendChild(copy);

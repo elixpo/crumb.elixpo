@@ -749,3 +749,72 @@
   height: 14px;
   color: var(--vscode-descriptionForeground);
 }
+
+/* A command step: one card with "$ command", an icon to copy it, and the
+   output below a line. */
+#log .command-block .command {
+  padding: 6px 34px 6px 10px;
+  max-height: 160px;
+}
+#log .command-block .command code::before {
+  content: "$ ";
+  color: var(--muted);
+  user-select: none;
+}
+#log .command-block > details.tool-output {
+  margin: 0;
+  border-top: 1px solid var(--line);
+}
+#log .command-block > details.tool-output > summary {
+  display: none;
+}
+#log .command-block > details.tool-output .output {
+  margin: 0;
+  padding: 6px 10px;
+  max-height: 200px;
+  overflow: auto;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 0.95em;
+}
+
+/* Copy on commands and code blocks: the reply's grey copy icon. */
+#log .copy-button,
+#log pre .copy {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  top: 4px;
+  right: 4px;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--vscode-descriptionForeground);
+  opacity: 0.6;
+}
+#log .copy-button:hover,
+#log .copy-button:focus-visible,
+#log pre .copy:hover,
+#log pre .copy:focus-visible {
+  opacity: 1;
+  background: var(--vscode-toolbar-hoverBackground);
+}
+#log pre:hover .copy {
+  opacity: 0.6;
+}
+#log .copy-button .ico,
+#log pre .copy .ico {
+  width: 14px;
+  height: 14px;
+  stroke-width: 1.2;
+}
+#log .copy-button.copied,
+#log pre .copy.copied {
+  color: var(--vscode-testing-iconPassed, var(--vscode-charts-green, #4caf78));
+  opacity: 1;
+}

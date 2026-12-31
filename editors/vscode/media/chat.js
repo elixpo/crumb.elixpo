@@ -541,7 +541,22 @@
     steering.clear();
   }
 
+  /**
+   * Lets go of finished steps when a new message starts a turn. Agents may
+   * reuse tool ids across turns (Crumb numbers them from call-1 each turn), so
+   * a kept step would be overwritten by a later turn's step with the same id.
+   * Running steps stay: a command moved to the background still reports.
+   */
+  function forgetFinishedTools() {
+    for (const [id, tool] of tools) {
+      if (!["pending", "in_progress"].includes(tool.details.dataset.status)) {
+        tools.delete(id);
+      }
+    }
+  }
+
   function addUser(text, attachments, id, at, steered) {
+    forgetFinishedTools();
     suggest("");
     // A steering message lands mid-turn; the reply streaming above it carries on.
     if (!steered) {
@@ -736,6 +751,10 @@
       if (!tool.command) {
         tool.command = steps.commandBlock(document, target, (text) => navigator.clipboard.writeText(text));
         tool.files.before(tool.command);
+        // One card: the command, then its output under a line.
+        tool.command.append(tool.outputBox);
+        tool.outputBox.open = true;
+        tool.outputTouched = true;
         // The command shows without a click; long output stays folded.
         tool.details.open = true;
       }

@@ -154,19 +154,30 @@
     const button = doc.createElement("button");
     button.type = "button";
     button.className = "copy-button";
-    button.textContent = COPY;
     button.title = "Copy command";
     button.setAttribute("aria-label", "Copy command");
+    // In the webview it shows the same copy icon as under a reply; elsewhere, words.
+    const icon = typeof window !== "undefined" && window.crumbIcon;
+    const show = (copied) => {
+      if (icon) {
+        button.replaceChildren(icon(copied ? "check" : "copy"));
+      } else {
+        button.textContent = copied ? COPIED : COPY;
+      }
+    };
+    show(false);
     let timer = null;
     button.addEventListener("click", (event) => {
       event?.stopPropagation?.();
       return Promise.resolve(write(button.crumbText ?? text)).then(() => {
-        button.textContent = COPIED;
+        show(true);
         button.classList.add("copied");
+        button.title = COPIED;
         clearTimeout(timer);
         timer = setTimeout(() => {
-          button.textContent = COPY;
+          show(false);
           button.classList.remove("copied");
+          button.title = "Copy command";
         }, delay ?? 1500);
       });
     });
