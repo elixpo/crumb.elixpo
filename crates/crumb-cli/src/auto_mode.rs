@@ -401,13 +401,12 @@ fn clip_chars(text: &str, max: usize) -> String {
 /// The workspace with the home folder written as `~`.
 fn display_path(path: &Path) -> String {
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
-    match home
-        .as_deref()
+    home.as_deref()
         .and_then(|home| path.strip_prefix(home).ok())
-    {
-        Some(relative) => format!("~/{}", relative.display()),
-        None => path.display().to_string(),
-    }
+        .map_or_else(
+            || path.display().to_string(),
+            |relative| format!("~/{}", relative.display()),
+        )
 }
 
 static RECENT: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());

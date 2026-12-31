@@ -119,7 +119,7 @@ fn optional(
     (texts, shell): (&[String], Option<&str>),
     context: &RuleContext,
 ) -> Option<Hit> {
-    let on = |rule| context.enabled.contains(&rule);
+    let on = |rule: HardRule| context.enabled.contains(&rule);
     if on(HardRule::OutsideWorkspace) && writes_outside(request, arguments, context) {
         return Some(hit(
             HardRule::OutsideWorkspace.id(),
