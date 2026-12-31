@@ -375,8 +375,15 @@ body {
 #composer #permission button,
 #composer #pickers button {
   gap: 3px;
-  padding: 4px;
-  font-size: 0.9em;
+  padding: 3px 4px;
+  font-size: 0.82em;
+}
+/* `#composer button` above would otherwise keep these at full size. */
+#composer .context-add,
+#composer .chips .chip,
+#composer #usage,
+#composer .cache-chip {
+  font-size: 0.82em;
 }
 /* A narrow sidebar keeps the words and drops the decoration. */
 @media (max-width: 440px) {
