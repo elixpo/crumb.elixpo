@@ -28,6 +28,7 @@ PR.
 | Shell commands | ✅ | ✅ | ✅ (runtime) | `run_shell`, sandboxed |
 | Background shell tasks | ✅ | ✅ | ✅ | `start_background`; the extension's Running view |
 | Background your own running turn (Ctrl+B) | ✅ | ✅ | ❌ | |
+| Move a running shell command to the background | ✅ | ✅ | ✅ | Ctrl+B, `b` in `/running`, Move to background; automatic after `background.auto_after_seconds` |
 | Task list the model keeps | ✅ | ✅ | ✅ | `update_tasks` |
 | Task list panel (Ctrl+T) | ✅ | ❌ | ✅ | terminal: #486 |
 | Sub-agents, in parallel | ✅ | ✅ | ✅ | `spawn_agents`; `/agents`, Running view |
