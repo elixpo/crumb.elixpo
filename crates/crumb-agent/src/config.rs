@@ -34,6 +34,10 @@ pub enum ApprovalMode {
     SensitiveOnly,
     /// Run every registered tool without prompting. The model cannot select this mode.
     FullAccess,
+    /// Like sensitive-only, but each call that would ask is first checked by
+    /// fixed rules and a separate reviewer model. Calls they clear run; every
+    /// other call still asks the user. The model cannot select this mode.
+    Auto,
 }
 
 /// Controls optional AI assistance after a native command fails.
@@ -244,6 +248,12 @@ pub struct ProviderConfig {
     pub thinking_budgets: BTreeMap<String, u64>,
     #[serde(default)]
     pub cache_retention: Option<CacheRetention>,
+    /// How long, in seconds, the provider keeps a prompt cache warm after a
+    /// request. Crumb cannot read this from the provider, so the footer's
+    /// countdown uses this when set and its own estimate otherwise; `0`
+    /// hides the countdown for this provider.
+    #[serde(default)]
+    pub cache_ttl_seconds: Option<u64>,
     #[serde(default)]
     pub transport: Option<ProviderTransport>,
     #[serde(default)]
@@ -284,6 +294,7 @@ impl ProviderConfig {
             reasoning: None,
             thinking_budgets: BTreeMap::new(),
             cache_retention: None,
+            cache_ttl_seconds: None,
             transport: None,
             timeout_ms: None,
             websocket_connect_timeout_ms: None,
@@ -448,6 +459,95 @@ pub struct ToolPermissions {
     /// user sets this; models cannot change it.
     #[serde(skip_serializing_if = "crate::network::NetworkPermissions::is_default")]
     pub network: crate::network::NetworkPermissions,
+    /// How auto mode reviews calls. Only the user sets this.
+    #[serde(skip_serializing_if = "AutoReviewConfig::is_default")]
+    pub auto: AutoReviewConfig,
+}
+
+/// A fixed rule that sends a tool call to the user in auto mode, whatever
+/// the reviewer model says. Rules for outward writes, leaving the sandbox,
+/// privilege changes and credentials always apply and are not listed here.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HardRule {
+    /// File writes outside the workspace and the user's added folders.
+    OutsideWorkspace,
+    /// Changes that touch Crumb's protected settings (`.crumb/…`) or git hooks.
+    ProtectedConfig,
+    /// Network destinations outside `permissions.network` when it limits hosts.
+    Network,
+    /// `git push`, in any form.
+    GitPush,
+    /// Recursive or wildcard deletes and other wide destructive commands.
+    MassDelete,
+    /// Publishing packages, images or releases.
+    Publish,
+}
+
+impl HardRule {
+    pub const ALL: [Self; 6] = [
+        Self::OutsideWorkspace,
+        Self::ProtectedConfig,
+        Self::Network,
+        Self::GitPush,
+        Self::MassDelete,
+        Self::Publish,
+    ];
+
+    /// Stable identifier, as written in the configuration.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::OutsideWorkspace => "outside-workspace",
+            Self::ProtectedConfig => "protected-config",
+            Self::Network => "network",
+            Self::GitPush => "git-push",
+            Self::MassDelete => "mass-delete",
+            Self::Publish => "publish",
+        }
+    }
+}
+
+/// `permissions.auto`: the reviewer auto mode consults and the fixed rules
+/// that always ask.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AutoReviewConfig {
+    /// Model that reviews calls. Unset, the active pack's router is used,
+    /// else the main text model.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reviewer: Option<ModelRoute>,
+    /// A review that takes longer asks the user instead.
+    pub timeout_seconds: u64,
+    /// Reviews one turn may make; later calls ask the user.
+    pub max_reviews_per_turn: u32,
+    /// Optional fixed rules in force. All of them by default.
+    pub hard_rules: BTreeSet<HardRule>,
+}
+
+impl Default for AutoReviewConfig {
+    fn default() -> Self {
+        Self {
+            reviewer: None,
+            timeout_seconds: 15,
+            max_reviews_per_turn: 40,
+            hard_rules: HardRule::ALL.into_iter().collect(),
+        }
+    }
+}
+
+impl AutoReviewConfig {
+    /// Whether this is the default, so it can be left out of saved settings.
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Whether `rule` is in force.
+    #[must_use]
+    pub fn enforces(&self, rule: HardRule) -> bool {
+        self.hard_rules.contains(&rule)
+    }
 }
 
 const fn default_true() -> bool {
@@ -465,6 +565,7 @@ impl Default for ToolPermissions {
             allow_mcp_tools: BTreeSet::new(),
             sandbox: true,
             network: crate::network::NetworkPermissions::default(),
+            auto: AutoReviewConfig::default(),
         }
     }
 }
@@ -502,7 +603,13 @@ pub struct AgentConfig {
     pub sessions: SessionSettings,
     pub status_line: StatusLineSettings,
     pub checks: CheckSettings,
+    /// Suggestions offered after a turn, such as the likely next prompt.
+    #[serde(skip_serializing_if = "SuggestionSettings::is_default")]
+    pub suggestions: SuggestionSettings,
     pub hooks: HookSettings,
+    /// What the `screenshot` tool may capture and which browser it uses.
+    #[serde(skip_serializing_if = "ScreenshotSettings::is_default")]
+    pub screenshots: ScreenshotSettings,
     /// Directories outside the workspace the agent may use like the
     /// workspace, for every session in this project (`/add-dir` adds more
     /// for one session). Relative entries are relative to the folder that
@@ -510,6 +617,9 @@ pub struct AgentConfig {
     /// refused ones; no Crumb tool writes this list.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub additional_directories: Vec<PathBuf>,
+    /// Background sub-agents the main agent hands work to.
+    #[serde(skip_serializing_if = "DelegationSettings::is_default")]
+    pub delegation: DelegationSettings,
 }
 
 /// Commands run around agent tool calls and at the end of each turn.
@@ -587,6 +697,9 @@ pub struct CheckSettings {
     /// Seconds before the check is abandoned; an abandoned check never fails
     /// the turn.
     pub timeout_secs: u64,
+    /// Most times the check runs in one turn. A check that still fails on
+    /// the last run ends the turn with an answer that says what fails.
+    pub max_rounds: u32,
 }
 
 impl Default for CheckSettings {
@@ -595,7 +708,93 @@ impl Default for CheckSettings {
             after_edit: true,
             command: None,
             timeout_secs: 120,
+            max_rounds: 3,
         }
+    }
+}
+
+/// Suggestions Crumb offers after a turn.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SuggestionSettings {
+    /// After each agent turn, suggest the user's likely next prompt: from
+    /// local rules when they fit, otherwise with one small call to the
+    /// router model. `CRUMB_SUGGESTIONS=off` also turns it off.
+    pub next_prompt: bool,
+}
+
+impl Default for SuggestionSettings {
+    fn default() -> Self {
+        Self { next_prompt: true }
+    }
+}
+
+impl SuggestionSettings {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Background sub-agents (`delegate`, `message_agent`, `stop_agent`).
+///
+/// Sub-agents run with the main agent's tools, permissions and sandbox,
+/// never wider, and cannot delegate further. Only a person changes these
+/// limits.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DelegationSettings {
+    /// Offer the delegation tools to the main agent.
+    pub enabled: bool,
+    /// Hand large, independent requests sent while the main agent is busy
+    /// to a new sub-agent instead of queueing them.
+    pub auto_assign: bool,
+    /// Sub-agents working at once; the rest wait in the queue.
+    pub max_running: u32,
+    /// Sub-agents that may wait for a free slot.
+    pub max_queued: u32,
+    /// Input plus output tokens one sub-agent may spend.
+    pub max_agent_tokens: u64,
+    /// Input plus output tokens all sub-agents of a session may spend.
+    pub max_total_tokens: u64,
+}
+
+impl Default for DelegationSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            auto_assign: true,
+            max_running: 3,
+            max_queued: 8,
+            max_agent_tokens: 400_000,
+            max_total_tokens: 2_000_000,
+        }
+    }
+}
+
+impl DelegationSettings {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// The agent's `screenshot` tool.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ScreenshotSettings {
+    /// Let the agent capture the whole screen, not only web pages and
+    /// workspace files. Off by default; models cannot turn it on.
+    pub screen: bool,
+    /// Browser to take page screenshots with, instead of looking for
+    /// Chromium, Chrome, Edge, Brave or Firefox.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub browser: Option<PathBuf>,
+}
+
+impl ScreenshotSettings {
+    /// Whether nothing is set, so it can be left out of the saved file.
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
     }
 }
 
@@ -1296,6 +1495,19 @@ mod tests {
             Some("~/.crumb/status.sh")
         );
         assert!(serde_json::from_str::<AgentConfig>(r#"{"status_line":{"cmd":"x"}}"#).is_err());
+    }
+
+    #[test]
+    fn next_prompt_suggestions_default_on_and_can_be_turned_off() {
+        let default = AgentConfig::default();
+        assert!(default.suggestions.next_prompt);
+        let encoded = serde_json::to_value(&default).expect("config encodes");
+        assert!(encoded.get("suggestions").is_none());
+        let config =
+            serde_json::from_str::<AgentConfig>(r#"{"suggestions":{"next_prompt":false}}"#)
+                .expect("suggestions parse");
+        assert!(!config.suggestions.next_prompt);
+        assert!(serde_json::from_str::<AgentConfig>(r#"{"suggestions":{"next":1}}"#).is_err());
     }
 
     #[test]

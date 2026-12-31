@@ -18,6 +18,7 @@ mod notebook;
 mod outside;
 mod rewind;
 mod sandbox;
+mod screenshot;
 mod shell;
 mod stack_detection;
 mod wait;
@@ -73,6 +74,7 @@ pub use sandbox::{
     restrict_current_thread_with, sandbox_available, sandboxed_command, sandboxed_command_with,
     seatbelt_profile, seatbelt_profile_with, writable_paths, writable_paths_with,
 };
+pub use screenshot::{SCREENSHOT, SCREENSHOT_DIR, ScreenshotConfig, register_screenshot_tool};
 pub use shell::{
     AgentShellConfig, ExperimentRun, RUN_SHELL_OUTSIDE_SANDBOX, register_shell_tool,
     register_shell_tool_with_optimizer, remove_credential_variables, run_experiment_command,

@@ -3,12 +3,14 @@
 //! The prediction appears as ghost text in the empty composer; Tab fills it
 //! in and Enter sends it. It never calls a model, reads the network, or
 //! blocks the prompt: every rule is a few string checks or one bounded scan
-//! of the already-loaded history. `CRUMB_SUGGESTIONS=off` disables it, and
-//! `CRUMB_SUGGESTIONS=model` adds an opt-in model fallback for agent turns the
-//! rules cannot predict (see `next_reply_model`).
+//! of the already-loaded history. `CRUMB_SUGGESTIONS=off` disables it. Agent
+//! turns the rules cannot predict fall back to one small router-model call
+//! unless `suggestions.next_prompt` is off (see `next_reply_model`).
 
 use std::path::Path;
 use std::sync::RwLock;
+
+use crate::next_prompt::TurnFacts;
 
 /// How many recent history entries the successor rule scans.
 const SUCCESSOR_SCAN: usize = 500;
@@ -24,6 +26,7 @@ enum Prediction {
 }
 
 static NEXT_REPLY: RwLock<Option<Prediction>> = RwLock::new(None);
+static LAST_TURN: RwLock<Option<TurnFacts>> = RwLock::new(None);
 
 fn enabled() -> bool {
     crumb_ui::env_flag_enabled(std::env::var("CRUMB_SUGGESTIONS").ok().as_deref(), true)
@@ -60,8 +63,20 @@ pub(crate) fn after_shell_command(command: &str, exit_code: i32) {
 }
 
 /// Records a finished agent turn.
-pub(crate) fn after_agent_turn(answer: Option<&str>, edited_files: bool, workspace: &Path) {
-    store(answer.and_then(|answer| predict_after_agent(answer, edited_files, workspace)));
+pub(crate) fn after_agent_turn(answer: Option<&str>, facts: &TurnFacts, workspace: &Path) {
+    store(answer.and_then(|answer| predict_after_agent(answer, facts, workspace)));
+    if let Ok(mut last) = LAST_TURN.write() {
+        *last = answer.map(|_| facts.clone());
+    }
+}
+
+/// What the last finished agent turn did, for the model suggestion.
+pub(crate) fn last_turn_facts() -> TurnFacts {
+    LAST_TURN
+        .read()
+        .ok()
+        .and_then(|last| last.clone())
+        .unwrap_or_default()
 }
 
 /// The current suggestion, resolving history-based rules with `successor`.
@@ -106,19 +121,23 @@ fn quote_command(command: &str) -> String {
     format!("{}…", kept.trim_end())
 }
 
-fn predict_after_agent(answer: &str, edited_files: bool, workspace: &Path) -> Option<Prediction> {
+fn predict_after_agent(answer: &str, facts: &TurnFacts, workspace: &Path) -> Option<Prediction> {
+    if facts.checks_failed {
+        return Some(Prediction::Ready("fix the failing checks".to_owned()));
+    }
     if asks_for_go_ahead(answer) {
         return Some(Prediction::Ready("yes, go ahead".to_owned()));
     }
-    if edited_files {
+    if !facts.changed_files.is_empty() {
         return project_test_command(workspace)
             .map(|command| Prediction::Ready(command.to_owned()));
     }
     None
 }
 
-/// Whether the answer ends by asking permission to continue.
-fn asks_for_go_ahead(answer: &str) -> bool {
+/// Whether the answer ends by asking permission to continue with something
+/// a suggestion may approve: never a push, publish, merge or permission.
+pub(crate) fn asks_for_go_ahead(answer: &str) -> bool {
     let Some(last) = answer
         .trim_end()
         .rsplit(['\n', '.', '!'])
@@ -127,7 +146,7 @@ fn asks_for_go_ahead(answer: &str) -> bool {
     else {
         return false;
     };
-    if !last.ends_with('?') {
+    if !last.ends_with('?') || !crate::next_prompt::allowed(last) {
         return false;
     }
     // Markdown emphasis would hide the opening words.
@@ -154,7 +173,7 @@ fn asks_for_go_ahead(answer: &str) -> bool {
 }
 
 /// The conventional test command for the workspace, if one is obvious.
-fn project_test_command(workspace: &Path) -> Option<&'static str> {
+pub(crate) fn project_test_command(workspace: &Path) -> Option<&'static str> {
     if workspace.join("Cargo.toml").is_file() {
         return Some("cargo test");
     }
@@ -278,14 +297,19 @@ mod tests {
             "**Would you like me to** run the tests?",
         ] {
             assert_eq!(
-                predict_after_agent(answer, false, workspace),
+                predict_after_agent(answer, &TurnFacts::default(), workspace),
                 ready("yes, go ahead"),
                 "{answer}"
             );
         }
-        for answer in ["What does this function do?", "Fixed it.", ""] {
+        for answer in [
+            "What does this function do?",
+            "Fixed it.",
+            "",
+            "Committed. Should I push it?",
+        ] {
             assert_eq!(
-                predict_after_agent(answer, false, workspace),
+                predict_after_agent(answer, &TurnFacts::default(), workspace),
                 None,
                 "{answer}"
             );
@@ -293,25 +317,44 @@ mod tests {
     }
 
     #[test]
+    fn failed_checks_suggest_fixing_them() {
+        let failed = TurnFacts {
+            changed_files: vec!["src/lib.rs".to_owned()],
+            checks_failed: true,
+        };
+        assert_eq!(
+            predict_after_agent("Should I go on?", &failed, Path::new("/nonexistent")),
+            ready("fix the failing checks")
+        );
+    }
+
+    #[test]
     fn edits_suggest_the_project_test_command() {
         let dir = tempfile::tempdir().expect("tempdir");
-        assert_eq!(predict_after_agent("Done.", true, dir.path()), None);
+        let edited = TurnFacts {
+            changed_files: vec!["src/lib.rs".to_owned()],
+            checks_failed: false,
+        };
+        assert_eq!(predict_after_agent("Done.", &edited, dir.path()), None);
         std::fs::write(dir.path().join("package.json"), r#"{"name":"x"}"#).expect("write");
-        assert_eq!(predict_after_agent("Done.", true, dir.path()), None);
+        assert_eq!(predict_after_agent("Done.", &edited, dir.path()), None);
         std::fs::write(
             dir.path().join("package.json"),
             r#"{"scripts":{"test":"vitest"}}"#,
         )
         .expect("write");
         assert_eq!(
-            predict_after_agent("Done.", true, dir.path()),
+            predict_after_agent("Done.", &edited, dir.path()),
             ready("npm test")
         );
         std::fs::write(dir.path().join("Cargo.toml"), "[package]").expect("write");
         assert_eq!(
-            predict_after_agent("Done.", true, dir.path()),
+            predict_after_agent("Done.", &edited, dir.path()),
             ready("cargo test")
         );
-        assert_eq!(predict_after_agent("Done.", false, dir.path()), None);
+        assert_eq!(
+            predict_after_agent("Done.", &TurnFacts::default(), dir.path()),
+            None
+        );
     }
 }

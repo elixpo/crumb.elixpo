@@ -366,7 +366,9 @@ impl ApprovalBroker for ConfiguredApprovals {
         match self.mode {
             ApprovalMode::AlwaysAsk => ApprovalDecision::Deny,
             ApprovalMode::FullAccess => ApprovalDecision::AllowOnce,
-            ApprovalMode::SensitiveOnly => {
+            // Auto mode's reviewer sits in front of the user, not here: on
+            // its own this policy asks exactly what sensitive-only asks.
+            ApprovalMode::SensitiveOnly | ApprovalMode::Auto => {
                 if sensitive_request(request, arguments) {
                     ApprovalDecision::Deny
                 } else {
@@ -467,7 +469,8 @@ fn sensitive_shell_command(original: &str) -> bool {
 }
 
 /// Downloads that run what they fetch, and uploads. Plain downloads are fine.
-fn risky_download(command: &str) -> bool {
+#[must_use]
+pub fn risky_download(command: &str) -> bool {
     if !command.contains("curl") && !command.contains("wget") {
         return false;
     }
@@ -557,6 +560,16 @@ const CREDENTIAL_MARKERS: &[&str] = &[
     "find-generic-password",
     "find-internet-password",
 ];
+
+/// Whether `text` names a credential store or a command that prints
+/// secrets, such as `~/.ssh` or `gh auth token`.
+#[must_use]
+pub fn mentions_credentials(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    CREDENTIAL_MARKERS
+        .iter()
+        .any(|marker| text.contains(marker))
+}
 
 /// Approval name for reaching a folder outside the workspace.
 pub const OUTSIDE_ACCESS: &str = "outside_access";

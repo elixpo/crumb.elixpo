@@ -24,9 +24,9 @@ A pack names a model for each job:
 
 | Role | Used for |
 | --- | --- |
-| `router` | Requests that no other role takes |
-| `coder` | Requests to implement, fix, debug or refactor code |
-| `vision` | Requests that refer to an image |
+| `router` | Work without tools: summaries, compaction, memory distillation, peer replies |
+| `coder` | Every agent turn, since every turn can use tools |
+| `vision` | Agent turns that refer to an image |
 | `image` | Image generation |
 | `transcription`, `speech`, `voice` | Audio |
 
@@ -34,6 +34,8 @@ A pack names a model for each job:
 pack, for example `/pack set coder pollinations/openai/gpt-6.3-astra high`.
 `/pack reset` restores the built-in `quick`, `balanced` and `deep` packs, which
 is also how a saved `.crumb/agent.json` picks up the packs of a newer release.
+Packs are stored once installed, so an existing install keeps its old packs
+until you run `/pack reset`.
 `/model use <provider>/<model>` turns packs off and uses one model for
 everything.
 
