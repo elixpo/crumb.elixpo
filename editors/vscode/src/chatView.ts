@@ -236,10 +236,22 @@ const UNRESTRICTED: Question = {
   action: "Turn On Unrestricted",
   danger: true,
 };
-const AUTO: Question = {
-  title: "Switch to Auto?",
+const RISKY_ONLY: Question = {
+  title: "Ask only if risky?",
   body: "Crumb will write files and run commands on its own.",
   points: ["It asks only before risky actions.", THIS_SESSION],
+  action: "Ask Only If Risky",
+  danger: false,
+};
+const AUTO: Question = {
+  title: "Switch to Auto?",
+  body: "Crumb will check actions that would need your approval with fixed rules and a reviewer model, and run the ones it clears.",
+  points: [
+    "Pushes, publishing, credentials, mass deletes and anything outside the workspace always ask.",
+    "If the reviewer is unsure, fails or times out, it asks you.",
+    "Every decision is logged; see /permissions auto log in the terminal.",
+    THIS_SESSION,
+  ],
   action: "Switch to Auto",
   danger: false,
 };
@@ -1507,8 +1519,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       value === "full-access"
         ? UNRESTRICTED
         : value === "sensitive-only"
-          ? AUTO
-          : id === "sandbox" && value === "off"
+          ? RISKY_ONLY
+          : value === "auto"
+            ? AUTO
+            : id === "sandbox" && value === "off"
             ? SANDBOX_OFF
             : undefined;
     if (warning && !(await this.confirm(warning))) {
