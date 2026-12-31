@@ -1265,7 +1265,9 @@ fn stream_event(event: &HarnessActivity) -> serde_json::Value {
         HarnessActivity::Notice { text } => {
             json!({"type": "notice", "code": "hook", "message": text})
         }
-        HarnessActivity::ToolStarted { name, detail, id } => with_id(
+        HarnessActivity::ToolStarted {
+            name, detail, id, ..
+        } => with_id(
             json!({"type": "tool_started", "name": name, "detail": detail}),
             id.as_deref(),
         ),

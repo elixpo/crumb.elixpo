@@ -1747,7 +1747,12 @@ impl ToolCalls {
                     &format!("\n\n**Corrected answer:**\n\n{text}"),
                 )]
             }
-            HarnessActivity::ToolStarted { name, detail, .. } => {
+            HarnessActivity::ToolStarted {
+                name,
+                detail,
+                description,
+                ..
+            } => {
                 let (id, kind) = match Self::take(&mut self.announced, name) {
                     Some(id) => (id, "tool_call_update"),
                     None => (self.new_id(), "tool_call"),
@@ -1757,13 +1762,19 @@ impl ToolCalls {
                     .as_deref()
                     .filter(|detail| !detail.is_empty())
                     .map_or_else(|| name.clone(), |detail| format!("{name}: {detail}"));
-                vec![json!({
+                let mut update = json!({
                     "sessionUpdate": kind,
                     "toolCallId": id,
                     "title": title,
                     "kind": tool_kind(name),
                     "status": "in_progress",
-                })]
+                });
+                if let Some(description) = description {
+                    let mut meta = serde_json::Map::new();
+                    meta.insert(DESCRIPTION_META.to_owned(), json!(description));
+                    update["_meta"] = Value::Object(meta);
+                }
+                vec![update]
             }
             HarnessActivity::ToolOutput {
                 name,
@@ -1826,6 +1837,9 @@ fn chunk(kind: &str, text: &str) -> Value {
 }
 
 /// ACP's tool kind for a Crumb tool name, used by editors to pick an icon.
+/// The `_meta` key for a step's description, in the model's words.
+const DESCRIPTION_META: &str = "com.elixpo.crumb/description";
+
 pub(crate) fn tool_kind(name: &str) -> &'static str {
     let name = name.to_ascii_lowercase();
     let has = |words: &[&str]| words.iter().any(|word| name.contains(word));
@@ -3404,6 +3418,7 @@ mod tests {
                     name: "read_file".to_owned(),
                     detail: Some("src/lib.rs".to_owned()),
                     id: None,
+                    description: None,
                 }),
                 TurnSignal::Activity(HarnessActivity::ToolOutput {
                     name: "read_file".to_owned(),
@@ -3952,6 +3967,29 @@ mod tests {
     }
 
     #[test]
+    fn a_command_step_carries_its_description() {
+        let mut tools = ToolCalls::default();
+        let started = tools.updates(&HarnessActivity::ToolStarted {
+            name: "run_shell".to_owned(),
+            detail: Some("cargo test".to_owned()),
+            id: None,
+            description: Some("Run the unit tests".to_owned()),
+        });
+        assert_eq!(started[0]["title"], "run_shell: cargo test");
+        assert_eq!(
+            started[0]["_meta"][super::DESCRIPTION_META],
+            "Run the unit tests"
+        );
+        let plain = tools.updates(&HarnessActivity::ToolStarted {
+            name: "run_shell".to_owned(),
+            detail: Some("ls".to_owned()),
+            id: None,
+            description: None,
+        });
+        assert!(plain[0].get("_meta").is_none());
+    }
+
+    #[test]
     fn approval_before_start_keeps_one_call_id() {
         let mut tools = ToolCalls::default();
         let (asked, announce) = tools.permission_call("run_command", &json!({}));
@@ -3960,6 +3998,7 @@ mod tests {
             name: "run_command".to_owned(),
             detail: None,
             id: None,
+            description: None,
         });
         assert_eq!(started[0]["sessionUpdate"], "tool_call_update");
         assert_eq!(started[0]["toolCallId"], asked["toolCallId"]);
@@ -3984,6 +4023,7 @@ mod tests {
             name: "run_shell".to_owned(),
             detail: None,
             id: None,
+            description: None,
         });
         let shell = tools.updates(&HarnessActivity::ToolFinished {
             name: "run_shell".to_owned(),
@@ -4180,6 +4220,7 @@ mod tests {
             name: crumb_agent::UPDATE_TASKS.to_owned(),
             detail: None,
             id: None,
+            description: None,
         });
         tools.updates(&HarnessActivity::ToolFinished {
             name: crumb_agent::UPDATE_TASKS.to_owned(),
@@ -4307,6 +4348,7 @@ mod tests {
             name: "write_file".to_owned(),
             detail: Some("notes.txt".to_owned()),
             id: None,
+            description: None,
         });
         assert_eq!(started[0]["sessionUpdate"], "tool_call");
         assert_eq!(started[0]["kind"], "edit");
@@ -4752,6 +4794,7 @@ mod tests {
                     name: "delegate".to_owned(),
                     detail: None,
                     id: None,
+                    description: None,
                 }),
                 TurnSignal::Activity(HarnessActivity::ToolFinished {
                     name: "delegate".to_owned(),

@@ -205,6 +205,9 @@ pub enum HarnessEvent {
         id: String,
         name: String,
         detail: Option<String>,
+        /// What the call is for, in the model's words: a shell command's
+        /// `description`, shown beside the step.
+        description: Option<String>,
     },
     ToolProgress {
         id: String,
@@ -1549,6 +1552,7 @@ impl NativeHarness {
             id: id.clone(),
             name: VERIFY_TOOL_NAME.to_owned(),
             detail: Some(label.clone()),
+            description: None,
         });
         let token = cancellation.clone();
         let failure = tokio::task::spawn_blocking(move || verifier.verify(&token))
@@ -1759,6 +1763,7 @@ impl NativeHarness {
             id: call.id.clone(),
             name: call.name.clone(),
             detail: tool_request_detail(&call.name, &arguments),
+            description: tool_request_description(&call.name, &arguments),
         });
         if let Some(blocked) =
             self.blocked_by_hook(session, call, &arguments, cancellation, sink)?
@@ -3160,6 +3165,7 @@ fn emit_invalid_call(sink: &mut dyn EventSink, call: &ToolCall) {
         id: call.id.clone(),
         name: call.name.clone(),
         detail: None,
+        description: None,
     });
     sink.emit(HarnessEvent::ToolFinished {
         id: call.id.clone(),
@@ -3934,6 +3940,33 @@ fn search_terms(input: &str) -> std::collections::BTreeSet<String> {
             (term.chars().count() > 1 && !STOP_WORDS.contains(&term.as_str())).then_some(term)
         })
         .collect()
+}
+
+/// A shell command's `description`, on one line and at most 120 characters.
+fn tool_request_description(name: &str, arguments: &serde_json::Value) -> Option<String> {
+    if !matches!(
+        name,
+        "run_shell" | "run_shell_outside_sandbox" | "start_background"
+    ) {
+        return None;
+    }
+    let raw = arguments.get("description")?.as_str()?.trim();
+    let mut description = String::new();
+    for character in raw.chars() {
+        if description.chars().count() >= 120 {
+            description.push('…');
+            break;
+        }
+        if character.is_whitespace() {
+            if !description.ends_with(' ') {
+                description.push(' ');
+            }
+        } else if !character.is_control() {
+            description.push(character);
+        }
+    }
+    let description = description.trim_end().to_owned();
+    (!description.is_empty()).then_some(description)
 }
 
 fn tool_request_detail(name: &str, arguments: &serde_json::Value) -> Option<String> {
@@ -5824,6 +5857,28 @@ mod tests {
             event,
             HarnessEvent::ToolFinished { name, success: true, .. } if name == super::VERIFY_TOOL_NAME
         )));
+    }
+
+    #[test]
+    fn shell_calls_carry_a_one_line_description() {
+        let arguments = serde_json::json!({
+            "command": "cargo test",
+            "description": "  Run the\n unit tests  ",
+        });
+        assert_eq!(
+            super::tool_request_description("run_shell", &arguments).as_deref(),
+            Some("Run the unit tests")
+        );
+        assert_eq!(
+            super::tool_request_description("read_file", &arguments),
+            None
+        );
+        let blank = serde_json::json!({"command": "ls", "description": "   "});
+        assert_eq!(super::tool_request_description("run_shell", &blank), None);
+        let long = serde_json::json!({"command": "ls", "description": "x".repeat(300)});
+        let cut = super::tool_request_description("start_background", &long).expect("kept");
+        assert_eq!(cut.chars().count(), 121);
+        assert!(cut.ends_with('…'));
     }
 
     #[test]

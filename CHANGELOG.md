@@ -7,6 +7,11 @@ releases is described in [SUPPORT.md](SUPPORT.md#compatibility).
 
 ### Added
 
+- Shell commands carry a short description in the model's words ("Run the
+  unit tests"), sent to editors as `_meta["com.elixpo.crumb/description"]`
+  on the tool call. The VS Code chat shows steps as one row each (tool,
+  description, line count) that open to the command and its output, folded
+  to the first and last lines; failed commands show their exit code.
 - The VS Code chat tells Crumb which file is open in the editor, and which
   lines are selected, with each message, so "what's in this file?" works
   without attaching it. Only the path and line numbers are sent; turn it off

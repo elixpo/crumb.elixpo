@@ -45,6 +45,7 @@ fn tool_started(id: &str, name: &str, detail: &str) -> HarnessActivity {
         name: name.to_owned(),
         detail: Some(detail.to_owned()),
         id: Some(id.to_owned()),
+        description: None,
     }
 }
 
@@ -255,6 +256,7 @@ fn events_without_a_tool_id_keep_their_older_fields() {
             name: "read_file".to_owned(),
             detail: None,
             id: None,
+            description: None,
         }),
         json!({"type": "tool_started", "name": "read_file", "detail": null})
     );

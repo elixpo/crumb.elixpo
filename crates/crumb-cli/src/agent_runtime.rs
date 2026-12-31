@@ -516,13 +516,17 @@ impl EventSink for NativeEventBridge<'_> {
             HarnessEvent::ReasoningDelta(text) => Some(HarnessActivity::ReasoningDelta { text }),
             HarnessEvent::ResponseRevised => Some(HarnessActivity::ResponseRevised),
             HarnessEvent::Correction(text) => Some(HarnessActivity::ResponseCorrected { text }),
-            HarnessEvent::ToolRequested { id, name, detail } => {
-                Some(HarnessActivity::ToolStarted {
-                    name,
-                    detail,
-                    id: Some(id),
-                })
-            }
+            HarnessEvent::ToolRequested {
+                id,
+                name,
+                detail,
+                description,
+            } => Some(HarnessActivity::ToolStarted {
+                name,
+                detail,
+                id: Some(id),
+                description,
+            }),
             HarnessEvent::ToolProgress { id, label, .. } => Some(HarnessActivity::Progress {
                 label,
                 id: Some(id),
@@ -4102,6 +4106,7 @@ impl EventSink for PeerEventBridge {
                 name,
                 detail: None,
                 id: None,
+                description: None,
             }),
             HarnessEvent::ToolFinished { name, success, .. } => {
                 Some(HarnessActivity::ToolFinished {
@@ -5607,6 +5612,7 @@ mod tests {
             id: "call_1".to_owned(),
             name: "read_file".to_owned(),
             detail: Some("private/path".to_owned()),
+            description: None,
         });
         bridge.emit(HarnessEvent::ToolOutput {
             id: "call_1".to_owned(),
@@ -5630,6 +5636,7 @@ mod tests {
                     name: "read_file".to_owned(),
                     detail: None,
                     id: None,
+                    description: None,
                 },
                 HarnessActivity::ToolFinished {
                     name: "read_file".to_owned(),

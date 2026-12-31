@@ -1266,6 +1266,7 @@ fn start_descriptor() -> ToolDescriptor {
             "type": "object",
             "properties": {
                 "command": {"type": "string", "minLength": 1},
+                "description": {"type": "string", "description": crate::shell::DESCRIPTION_HELP},
                 "label": {"type": "string", "description": "Short name shown to the user."},
                 "interactive": {"type": "boolean", "description": "Keep stdin open for send_background_input."}
             },

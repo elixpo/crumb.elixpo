@@ -1171,6 +1171,7 @@ fn descriptor() -> ToolDescriptor {
             "type":"object",
             "properties":{
                 "command":{"type":"string","minLength":1},
+                "description":{"type":"string","description":DESCRIPTION_HELP},
                 "timeout_seconds":{"type":"integer","minimum":1},
                 "background_after_seconds":{"type":"integer","minimum":0,"description":BACKGROUND_AFTER_HELP}
             },
@@ -1181,6 +1182,8 @@ fn descriptor() -> ToolDescriptor {
         transport: ToolTransport::Native,
     }
 }
+/// The optional `description` of a shell command, shown beside the step.
+pub(crate) const DESCRIPTION_HELP: &str = "What the command does in 3 to 8 words, shown to the user beside the step, such as \"Run the unit tests\".";
 const BACKGROUND_AFTER_HELP: &str = "Move the command to the background if it is still running after this many seconds; only shortens the user's threshold. 0 keeps it in the foreground until it ends or times out.";
 
 fn outside_sandbox_descriptor() -> ToolDescriptor {
@@ -1192,6 +1195,7 @@ fn outside_sandbox_descriptor() -> ToolDescriptor {
             "type":"object",
             "properties":{
                 "command":{"type":"string","minLength":1},
+                "description":{"type":"string","description":DESCRIPTION_HELP},
                 "timeout_seconds":{"type":"integer","minimum":1},
                 "background_after_seconds":{"type":"integer","minimum":0,"description":BACKGROUND_AFTER_HELP}
             },
