@@ -16,6 +16,7 @@
 //! The protocol loop is written against [`AcpBackend`] so that it can be
 //! tested without a model; [`RuntimeBackend`] runs real Crumb turns.
 
+mod agents;
 pub(crate) mod diff;
 pub(crate) mod discord;
 mod extras;
@@ -316,6 +317,20 @@ pub(crate) trait AcpBackend {
     fn discord_drafts(&mut self) -> Option<&mut dyn discord::DraftStore> {
         None
     }
+    /// Sub-agent starts and reports not yet sent, as `(method, params)`.
+    fn agent_notices(&mut self) -> Vec<(&'static str, Value)> {
+        Vec::new()
+    }
+    /// An idle session with sub-agent reports waiting, and the prompt that
+    /// hands them to its main agent.
+    fn take_wake(&mut self) -> Option<(String, String)> {
+        None
+    }
+    /// `_meta["com.elixpo.crumb/agents"]` entries for helpers and
+    /// sub-agents a session started since `since`.
+    fn agents_since(&self, _session: &str, _since: std::time::Instant) -> Vec<Value> {
+        Vec::new()
+    }
 }
 
 /// The protocol side of `crumb acp`: one editor connection.
@@ -328,6 +343,9 @@ pub(crate) struct AcpServer<B: AcpBackend, W: Write> {
     discord_notify: bool,
     /// Whether the editor can show the agent's questions.
     can_ask: bool,
+    /// Whether the editor shows turns the agent starts itself, when a
+    /// sub-agent reports to an idle session.
+    auto_wake: bool,
 }
 
 impl<B: AcpBackend, W: Write> AcpServer<B, W> {
@@ -339,6 +357,7 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
             running: running::RunningWatch::default(),
             discord_notify: false,
             can_ask: false,
+            auto_wake: false,
         }
     }
 
@@ -354,6 +373,8 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
             }
             self.notify_running()?;
             self.notify_discord_drafts()?;
+            self.notify_agents()?;
+            self.wake_idle_session(incoming)?;
         }
     }
 
@@ -389,6 +410,7 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
         result["agentCapabilities"]["_meta"][extras::TOOLS_CAPABILITY] = Value::Bool(true);
         result["agentCapabilities"]["_meta"][extras::EDIT_CAPABILITY] = Value::Bool(true);
         self.can_ask = extras::can_ask(params);
+        self.auto_wake = agents::advertise(&mut result, params);
         result
     }
 
@@ -703,11 +725,25 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
             let turn = self.start_prompt(&session, params)?;
             Ok((session, turn))
         });
-        let (session, mut turn) = match started {
+        let (session, turn) = match started {
             Ok(started) => started,
             Err(error) => return self.reply(id, Err(error)),
         };
+        let reply = self.drive_turn(&session, turn, incoming)?;
+        self.reply(id, reply)
+    }
+
+    /// Streams one turn to the editor until it ends and returns the
+    /// `session/prompt` reply.
+    fn drive_turn(
+        &mut self,
+        session: &str,
+        mut turn: B::Turn,
+        incoming: &Receiver<Incoming>,
+    ) -> Result<Result<Value, (i64, String)>> {
+        let session = session.to_owned();
         let mut tools = ToolCalls::new(self.backend.session_cwd(&session));
+        let mut delegating = agents::DelegatingCalls::default();
         let mut approvals: BTreeMap<u64, ApprovalPrompt> = BTreeMap::new();
         let mut questions: BTreeMap<u64, PendingQuestion> = BTreeMap::new();
         let mut cancelled = false;
@@ -741,6 +777,7 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
             }
             self.notify_running()?;
             self.notify_discord_drafts()?;
+            self.notify_agents()?;
             match turn.poll(TURN_POLL) {
                 TurnSignal::Activity(activity) => {
                     if let HarnessActivity::Usage {
@@ -752,7 +789,8 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
                         let used = input_tokens.saturating_add(*output_tokens);
                         self.update(&session, &usage_update(used, size))?;
                     }
-                    for update in tools.updates(&activity) {
+                    for mut update in tools.updates(&activity) {
+                        self.mark_delegating(&session, &activity, &mut delegating, &mut update);
                         self.update(&session, &update)?;
                     }
                 }
@@ -790,7 +828,7 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
             TurnEnd::Error(message) => Err((INTERNAL_ERROR, message)),
         };
         self.notify_context(&session)?;
-        self.reply(id, reply)
+        Ok(reply)
     }
 
     /// Handles what the editor sends while a turn runs, other than a cancel.
@@ -2196,6 +2234,34 @@ impl AcpBackend for RuntimeBackend {
 
     fn session_ids(&self) -> Vec<String> {
         self.sessions.keys().cloned().collect()
+    }
+
+    fn agent_notices(&mut self) -> Vec<(&'static str, Value)> {
+        self.sessions
+            .iter()
+            .flat_map(|(session, open)| {
+                agents::notices(session, open.map.delegation().take_notices())
+            })
+            .collect()
+    }
+
+    fn take_wake(&mut self) -> Option<(String, String)> {
+        let (session, open) = self
+            .sessions
+            .iter()
+            .find(|(_, open)| open.runtime.is_some() && open.map.delegation().has_reports())?;
+        let reports = open.map.delegation().take_reports();
+        Some((
+            session.clone(),
+            crate::delegation::follow_up_request(&reports),
+        ))
+    }
+
+    fn agents_since(&self, session: &str, since: std::time::Instant) -> Vec<Value> {
+        self.sessions
+            .get(session)
+            .map(|open| open.map.agents_since(since))
+            .unwrap_or_default()
     }
 }
 
