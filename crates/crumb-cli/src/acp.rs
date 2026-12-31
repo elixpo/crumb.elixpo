@@ -1200,6 +1200,33 @@ fn stop_reply(reason: &str, verification: Option<Value>) -> Value {
     reply
 }
 
+/// What a session's recorded tokens cost on the bundled models, summed over
+/// every model its turns used; `None` when none of them is priced.
+fn catalog_session_cost(
+    config: &crumb_agent::AgentConfig,
+    cwd: &std::path::Path,
+    session: &str,
+) -> Option<f64> {
+    let workspace = std::fs::canonicalize(cwd).ok()?;
+    let root = crate::agent_runtime::session_root(&workspace);
+    let usage = crumb_agent::usage::session_usage(&root, session).ok()?;
+    usage
+        .iter()
+        .filter_map(|((provider, model), totals)| {
+            crate::model_catalog::token_cost(
+                config,
+                provider,
+                model,
+                (
+                    totals.input_tokens,
+                    totals.cached_input_tokens,
+                    totals.output_tokens,
+                ),
+            )
+        })
+        .reduce(|total, cost| total + cost)
+}
+
 /// A choice as an ACP mode (`id`) or config option value (`value`).
 fn choice_json(choice: &SettingChoice, id_key: &str) -> Value {
     let mut entry = Map::new();
@@ -2405,10 +2432,14 @@ impl AcpBackend for RuntimeBackend {
         let (input, cached, output) = runtime.provider_token_usage();
         let route = crate::selected_text_route(&config);
         let model = route.map(|route| format!("{}/{}", route.provider, route.model));
-        let cost = route
-            .and_then(|route| config.providers.get(&route.provider))
-            .and_then(|provider| crate::usage_cost::split(&provider.pricing, input, cached, output))
-            .map(crate::usage_cost::CostSplit::total);
+        let cost = catalog_session_cost(&config, &open.cwd, session).or_else(|| {
+            route
+                .and_then(|route| config.providers.get(&route.provider))
+                .and_then(|provider| {
+                    crate::usage_cost::split(&provider.pricing, input, cached, output)
+                })
+                .map(crate::usage_cost::CostSplit::total)
+        });
         let last = runtime.last_request();
         let counts = last.map(|last| {
             let (tools, calls, references) = last.counts();

@@ -393,10 +393,10 @@
     if (!stamp) {
       return;
     }
+    // The turn's cost replaces the model name; the model stays in the tooltip.
     const spent = typeof cost === "number" ? `${cost.toFixed(cost >= 1 ? 2 : 4)} ${unit}` : "";
-    const name = model ? model.slice(model.lastIndexOf("/") + 1) : "";
-    stamp.textContent = [stamp.textContent, spent, name].filter(Boolean).join(" · ");
-    stamp.title = model || "";
+    stamp.textContent = [stamp.textContent, spent].filter(Boolean).join(" · ");
+    stamp.title = [model, spent && `this turn cost ${spent}`].filter(Boolean).join(" · ");
   }
 
   const placeholder = input.placeholder;
