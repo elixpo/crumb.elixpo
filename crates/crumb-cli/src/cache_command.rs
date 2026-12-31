@@ -44,7 +44,15 @@ pub(crate) fn run(command: &str, context: &mut crate::InputContext<'_>) -> Resul
     match parsed {
         CacheCommand::Show => {
             let config = crate::load_effective_agent_config(context.cwd, context.writer)?;
-            for line in describe(&config) {
+            let session = context
+                .agent_runtime
+                .as_ref()
+                .and_then(crate::agent_runtime::AgentRuntime::cache_window)
+                .map_or_else(
+                    || vec!["◇ Nothing from this session is cached yet".to_owned()],
+                    |window| window.details(std::time::Instant::now()),
+                );
+            for line in describe(&config).into_iter().chain(session) {
                 writeln!(context.writer, "{line}")?;
             }
         }
@@ -121,6 +129,11 @@ fn describe(config: &AgentConfig) -> Vec<String> {
         let retention = provider.and_then(|provider| provider.cache_retention);
         let effect = match (provider, route_lifetime(config, route)) {
             (None, _) => "provider is not configured",
+            (Some(_), Some(PromptCacheLifetime::Unsupported))
+                if crate::model_catalog::has_cache_price(config, &route.provider, &route.model) =>
+            {
+                "cached automatically by the provider"
+            }
             (Some(_), Some(lifetime)) => lifetime_text(lifetime),
             (Some(_), None) => "passed to the provider as configured",
         };

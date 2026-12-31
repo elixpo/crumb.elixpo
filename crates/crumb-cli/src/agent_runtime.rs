@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use crumb_a2a_exchanges::{ExchangeDirection, ExchangeRecord, ExchangeState};
@@ -767,8 +767,8 @@ pub struct AgentRuntime {
     provider_input_tokens: u64,
     provider_cached_input_tokens: u64,
     provider_output_tokens: u64,
-    /// When the prompt cache written by the latest native turn goes cold.
-    cache_warm_until: Option<Instant>,
+    /// The prompt cache written by the latest native turn.
+    cache_window: Option<crate::cache_timer::CacheWindow>,
     last_response: Option<String>,
     compactions: u32,
     /// What the last automatic compaction did, until the terminal shows it.
@@ -1345,7 +1345,7 @@ impl AgentRuntime {
             provider_input_tokens: 0,
             provider_cached_input_tokens: 0,
             provider_output_tokens: 0,
-            cache_warm_until: None,
+            cache_window: None,
             last_response: None,
             compactions: 0,
             compaction_notice: None,
@@ -2385,11 +2385,11 @@ impl AgentRuntime {
         )
     }
 
-    /// When the prompt cache written by the latest native turn goes cold,
-    /// if that turn's model caches prompts.
+    /// The prompt cache written by the latest native turn, if that turn's
+    /// model caches prompts.
     #[must_use]
-    pub const fn cache_warm_until(&self) -> Option<Instant> {
-        self.cache_warm_until
+    pub(crate) const fn cache_window(&self) -> Option<crate::cache_timer::CacheWindow> {
+        self.cache_window
     }
 
     /// Notes the prompt cache a finished native turn wrote or refreshed.
@@ -2401,12 +2401,17 @@ impl AgentRuntime {
         (config, route): (&AgentConfig, &crumb_agent::ModelRoute),
         result: Option<&RunResult>,
     ) {
-        if !native || result.is_none_or(|result| result.input_tokens == 0) {
+        let Some(result) = result.filter(|result| native && result.input_tokens > 0) else {
             return;
-        }
-        self.cache_warm_until = crate::cache_command::route_lifetime(config, route)
-            .and_then(crate::cache_timer::warm_time)
-            .map(|lifetime| Instant::now() + lifetime);
+        };
+        self.cache_window = crate::cache_timer::route_ttl(
+            config,
+            route,
+            result.cached_input_tokens,
+        )
+        .map(|(ttl, source)| {
+            crate::cache_timer::CacheWindow::starting_now(ttl, source, result.cached_input_tokens)
+        });
     }
 
     /// Returns provider-reported input and output tokens for the active session.
@@ -5670,7 +5675,7 @@ mod tests {
             provider_input_tokens: 0,
             provider_cached_input_tokens: 0,
             provider_output_tokens: 0,
-            cache_warm_until: None,
+            cache_window: None,
             last_response: None,
             compactions: 0,
             compaction_notice: None,

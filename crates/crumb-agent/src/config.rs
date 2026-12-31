@@ -248,6 +248,12 @@ pub struct ProviderConfig {
     pub thinking_budgets: BTreeMap<String, u64>,
     #[serde(default)]
     pub cache_retention: Option<CacheRetention>,
+    /// How long, in seconds, the provider keeps a prompt cache warm after a
+    /// request. Crumb cannot read this from the provider, so the footer's
+    /// countdown uses this when set and its own estimate otherwise; `0`
+    /// hides the countdown for this provider.
+    #[serde(default)]
+    pub cache_ttl_seconds: Option<u64>,
     #[serde(default)]
     pub transport: Option<ProviderTransport>,
     #[serde(default)]
@@ -288,6 +294,7 @@ impl ProviderConfig {
             reasoning: None,
             thinking_budgets: BTreeMap::new(),
             cache_retention: None,
+            cache_ttl_seconds: None,
             transport: None,
             timeout_ms: None,
             websocket_connect_timeout_ms: None,
