@@ -149,6 +149,7 @@ mod memory_serve;
 mod model_catalog;
 mod model_policy;
 mod network_permissions;
+mod next_prompt;
 mod next_reply;
 mod next_reply_model;
 mod notify;
@@ -5759,7 +5760,7 @@ fn execute_agent_sequence(
     Ok(())
 }
 
-/// Offers the opt-in model suggestion after a clean turn with nothing queued.
+/// Offers the model suggestion after a clean turn with nothing queued.
 fn suggest_next_reply(
     result: &Result<crumb_harness_dsh::RunResult>,
     interruption: TurnInterruption,
@@ -5906,6 +5907,8 @@ struct HarnessRenderState {
     /// Inline: preview lines now on screen, above the activity line.
     preview: Vec<String>,
     writing_since: Option<Instant>,
+    /// Changed files and the check verdict, for the next-reply suggestion.
+    facts: next_prompt::TurnFacts,
 }
 
 /// Replaces the preview, rewriting only from the first changed line. The
@@ -6034,7 +6037,8 @@ impl Drop for ActiveAgentsGuard {
     }
 }
 
-fn record_agent_activity(event: &HarnessActivity) {
+fn record_agent_activity(event: &HarnessActivity, facts: &mut next_prompt::TurnFacts) {
+    facts.observe(event);
     match event {
         HarnessActivity::Progress { label, .. } => {
             if let Some((active, _)) = crumb_harness::parse_team_progress(label) {
@@ -6177,7 +6181,7 @@ fn record_turn_prediction(
         result
             .filter(|_| interruption == TurnInterruption::None)
             .map(|result| result.final_response.as_str()),
-        !render_state.file_edits.is_empty(),
+        &render_state.facts,
         workspace,
     );
 }
@@ -6449,7 +6453,7 @@ fn render_observed_activity(
     workspace: &Path,
     live_context_tokens: &mut u64,
 ) -> Result<()> {
-    record_agent_activity(event);
+    record_agent_activity(event, &mut render_state.facts);
     match event {
         HarnessActivity::ReasoningDelta { text } if reasoning::enabled() => {
             render_state.reasoning.push(text);

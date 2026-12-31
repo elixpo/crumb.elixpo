@@ -116,10 +116,11 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
             return Ok(());
         };
         let started = json!({"sessionId": session, "reason": "agent_report"});
+        let record = crate::next_prompt::TurnRecord::new(prompt.clone());
         let finished = match self.backend.start_turn(&session, prompt) {
             Ok(turn) => {
                 self.send_turn_notice(TURN_STARTED, started)?;
-                match self.drive_turn(&session, turn, incoming)? {
+                match self.drive_turn(&session, turn, record, incoming)? {
                     Ok(result) => {
                         json!({"sessionId": session, "stopReason": result["stopReason"]})
                     }

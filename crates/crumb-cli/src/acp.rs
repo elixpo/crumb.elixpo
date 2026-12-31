@@ -327,6 +327,14 @@ pub(crate) trait AcpBackend {
     fn discord_drafts(&mut self) -> Option<&mut dyn discord::DraftStore> {
         None
     }
+    /// The user's likely next prompt after a finished turn, if any.
+    fn next_prompt(
+        &mut self,
+        _session: &str,
+        _record: &crate::next_prompt::TurnRecord,
+    ) -> Option<crate::next_prompt::Suggestion> {
+        None
+    }
     /// Sub-agent starts and reports not yet sent, as `(method, params)`.
     fn agent_notices(&mut self) -> Vec<(&'static str, Value)> {
         Vec::new()
@@ -353,6 +361,8 @@ pub(crate) struct AcpServer<B: AcpBackend, W: Write> {
     discord_notify: bool,
     /// Whether the editor can show the agent's questions.
     can_ask: bool,
+    /// Next-prompt suggestions still being made, by session.
+    late: Vec<(String, crate::next_prompt::Pending)>,
     /// Whether the editor shows turns the agent starts itself, when a
     /// sub-agent reports to an idle session.
     auto_wake: bool,
@@ -369,6 +379,7 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
             running: running::RunningWatch::default(),
             discord_notify: false,
             can_ask: false,
+            late: Vec::new(),
             auto_wake: false,
             hung_up: false,
         }
@@ -390,8 +401,27 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
             }
             self.notify_running()?;
             self.notify_discord_drafts()?;
-            self.notify_agents()?;
-            self.wake_idle_session(incoming)?;
+            let (session, turn, request) = match started {
+                Ok(started) => started,
+                Err(error) => return self.reply(id, Err(error)),
+            };
+            // A new prompt makes the last turn's suggestion moot.
+            self.late.retain(|(waiting, _)| *waiting != session);
+            let record = crate::next_prompt::TurnRecord::new(request);
+            let reply = self.drive_turn(&session, turn, record, incoming)?;
+            self.reply(id, reply)
+        }
+
+        /// Streams one turn to the editor until it ends and returns the
+        /// `session/prompt` reply.
+        fn drive_turn(
+            &mut self,
+            session: &str,
+            mut turn: B::Turn,
+            mut record: crate::next_prompt::TurnRecord,
+            incoming: &Receiver<Incoming>,
+        ) -> Result<Result<Value, (i64, String)>> {
+            let session = session.to_owned();
         }
     }
 
@@ -686,6 +716,55 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
         memory::request(&store, &project, method, params)
     }
 
+    /// Sends next-prompt suggestions that arrived after their turn ended, as
+    /// an empty `agent_message_chunk` carrying the `_meta`; late ones are
+    /// dropped.
+    fn notify_next_prompts(&mut self) -> Result<()> {
+        use crate::next_prompt::Poll;
+        let mut ready = Vec::new();
+        self.late.retain(|(session, pending)| match pending.poll() {
+            Poll::Waiting => true,
+            Poll::Ready(text) => {
+                ready.push((session.clone(), text));
+                false
+            }
+            Poll::Gone => false,
+        });
+        for (session, text) in ready {
+            self.update(&session, &crate::next_prompt::late_update(&text))?;
+        }
+        Ok(())
+    }
+
+    /// Ends a turn, with the next-prompt suggestion when it is ready.
+    fn end_turn(
+        &mut self,
+        session: &str,
+        turn: B::Turn,
+        cancelled: bool,
+        record: &crate::next_prompt::TurnRecord,
+    ) -> Result<Value, (i64, String)> {
+        use crate::next_prompt::Suggestion;
+        match self.backend.finish_turn(session, turn, cancelled) {
+            TurnEnd::Stop(reason) => {
+                let mut result = json!({"stopReason": reason});
+                if reason == "end_turn" {
+                    match self.backend.next_prompt(session, record) {
+                        Some(Suggestion::Ready(text)) => {
+                            result["_meta"] = crate::next_prompt::meta(&text);
+                        }
+                        Some(Suggestion::Later(pending)) => {
+                            self.late.push((session.to_owned(), pending));
+                        }
+                        None => {}
+                    }
+                }
+                Ok(result)
+            }
+            TurnEnd::Error(message) => Err((INTERNAL_ERROR, message)),
+        }
+    }
+
     /// Tells the editor when the pending Discord drafts changed.
     fn notify_discord_drafts(&mut self) -> Result<()> {
         let changed = self.discord_notify
@@ -726,7 +805,11 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
 
     /// Turns a prompt's blocks into a request, keeping its images and audio
     /// in the workspace, and starts the turn.
-    fn start_prompt(&mut self, session: &str, params: &Value) -> Result<B::Turn, (i64, String)> {
+    fn start_prompt(
+        &mut self,
+        session: &str,
+        params: &Value,
+    ) -> Result<(B::Turn, String), (i64, String)> {
         let invalid = |error: anyhow::Error| (INVALID_PARAMS, format!("{error:#}"));
         let (text, media) = prompt_text(params.get("prompt").unwrap_or(&Value::Null))?;
         let mut text = self.expand_command(session, text)?;
@@ -741,14 +824,25 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
                 crate::media::append_reference(&mut text, &reference);
             }
         }
-        self.backend.start_turn(session, text).map_err(invalid)
+        let turn = self
+            .backend
+            .start_turn(session, text.clone())
+            .map_err(invalid)?;
+        Ok((turn, text))
     }
 
     fn prompt(&mut self, id: &Value, params: &Value, incoming: &Receiver<Incoming>) -> Result<()> {
         let started = session_param(params).and_then(|session| {
-            let turn = self.start_prompt(&session, params)?;
-            Ok((session, turn))
+            let (turn, request) = self.start_prompt(&session, params)?;
+            Ok((session, turn, request))
         });
+        let (session, mut turn, request) = match started {
+            Ok(started) => started,
+            Err(error) => return self.reply(id, Err(error)),
+        };
+        // A new prompt makes the last turn's suggestion moot.
+        self.late.retain(|(waiting, _)| *waiting != session);
+        let mut record = crate::next_prompt::TurnRecord::new(request);
         let (session, turn) = match started {
             Ok(started) => started,
             Err(error) => return self.reply(id, Err(error)),
@@ -805,6 +899,7 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
             self.notify_agents()?;
             match turn.poll(TURN_POLL) {
                 TurnSignal::Activity(activity) => {
+                    record.observe(&activity);
                     if let HarnessActivity::Usage {
                         input_tokens,
                         output_tokens,
@@ -848,10 +943,7 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
         }
         drop(approvals);
         drop(questions);
-        let reply = match self.backend.finish_turn(&session, turn, cancelled) {
-            TurnEnd::Stop(reason) => Ok(json!({"stopReason": reason})),
-            TurnEnd::Error(message) => Err((INTERNAL_ERROR, message)),
-        };
+        let reply = self.end_turn(&session, turn, cancelled, &record);
         self.notify_context(&session)?;
         Ok(reply)
     }
@@ -2190,6 +2282,21 @@ impl AcpBackend for RuntimeBackend {
         })
     }
 
+    fn next_prompt(
+        &mut self,
+        session: &str,
+        record: &crate::next_prompt::TurnRecord,
+    ) -> Option<crate::next_prompt::Suggestion> {
+        let open = self.sessions.get(session)?;
+        crate::next_prompt::suggest(
+            &open.config,
+            record.request(),
+            record.answer(),
+            &record.facts,
+            &open.cwd,
+        )
+    }
+
     fn finish_turn(&mut self, session: &str, turn: RuntimeTurn, cancelled: bool) -> TurnEnd {
         let (mut runtime, result) = match turn.task.finish() {
             Ok(finished) => finished,
@@ -2808,6 +2915,10 @@ mod tests {
         board: crate::running::RunningBoard,
         session_ids: Vec<String>,
         drafts: Option<FakeDrafts>,
+        /// Next-prompt suggestions handed out after turns, in order.
+        suggestions: VecDeque<crate::next_prompt::Suggestion>,
+        /// The request, answer and facts each suggestion was asked for.
+        records: Arc<Mutex<Vec<SeenTurn>>>,
         /// Sub-agent notices, sent once.
         notices: Vec<(&'static str, Value)>,
         /// A wake-up for an idle session, taken once.
@@ -2815,6 +2926,9 @@ mod tests {
         /// What a delegating call's `_meta` lists.
         agents: Vec<Value>,
     }
+
+    /// The request, answer and facts of a turn, as a suggestion saw them.
+    type SeenTurn = (String, String, crate::next_prompt::TurnFacts);
 
     fn fake_setting(
         id: &'static str,
@@ -2983,6 +3097,19 @@ mod tests {
 
         fn finish_turn(&mut self, _session: &str, _turn: ScriptedTurn, cancelled: bool) -> TurnEnd {
             turn_end(Ok(None), cancelled)
+        }
+
+        fn next_prompt(
+            &mut self,
+            _session: &str,
+            record: &crate::next_prompt::TurnRecord,
+        ) -> Option<crate::next_prompt::Suggestion> {
+            self.records.lock().unwrap().push((
+                record.request().to_owned(),
+                record.answer().to_owned(),
+                record.facts.clone(),
+            ));
+            self.suggestions.pop_front()
         }
 
         fn running(&self) -> crate::running::RunningBoard {
@@ -3237,6 +3364,118 @@ mod tests {
         assert_eq!(updates[3]["status"], "completed");
         assert_eq!(updates[4]["content"]["text"], "done");
         assert_eq!(out.last().unwrap()["result"]["stopReason"], "end_turn");
+    }
+
+    fn answered_turn(suggestion: crate::next_prompt::Suggestion) -> FakeBackend {
+        let mut backend = script(
+            vec![
+                TurnSignal::Activity(HarnessActivity::FileChanged {
+                    path: "src/lib.rs".to_owned(),
+                    additions: 2,
+                    deletions: 1,
+                }),
+                TurnSignal::Activity(HarnessActivity::ResponseDelta {
+                    text: "Fixed the parser.".to_owned(),
+                }),
+            ],
+            false,
+        );
+        backend.suggestions.push_back(suggestion);
+        backend
+    }
+
+    #[test]
+    fn a_ready_next_prompt_rides_on_the_prompt_response() {
+        let backend = answered_turn(crate::next_prompt::Suggestion::Ready(
+            "Run the tests".to_owned(),
+        ));
+        let records = Arc::clone(&backend.records);
+        let editor = Editor::start(backend);
+        editor.request(
+            0,
+            "session/new",
+            json!({"cwd": work_dir(), "mcpServers": []}),
+        );
+        editor.next();
+        editor.request(1, "session/prompt", text_prompt("s1", "fix the parser"));
+        let out = editor.until_response(1);
+        editor.close();
+        let result = &out.last().unwrap()["result"];
+        assert_eq!(result["stopReason"], "end_turn");
+        assert_eq!(
+            result["_meta"][crate::next_prompt::META_KEY],
+            "Run the tests"
+        );
+        let records = records.lock().unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].0, "fix the parser");
+        assert_eq!(records[0].1, "Fixed the parser.");
+        assert_eq!(records[0].2.changed_files, ["src/lib.rs"]);
+    }
+
+    #[test]
+    fn a_late_next_prompt_follows_as_an_empty_message_chunk() {
+        let pending = crate::next_prompt::Pending::spawn(Duration::from_secs(5), || {
+            std::thread::sleep(Duration::from_millis(50));
+            Some("Commit these changes".to_owned())
+        })
+        .expect("thread");
+        let backend = answered_turn(crate::next_prompt::Suggestion::Later(pending));
+        let editor = Editor::start(backend);
+        editor.request(
+            0,
+            "session/new",
+            json!({"cwd": work_dir(), "mcpServers": []}),
+        );
+        editor.next();
+        editor.request(1, "session/prompt", text_prompt("s1", "fix the parser"));
+        let out = editor.until_response(1);
+        assert!(out.last().unwrap()["result"].get("_meta").is_none());
+        let late = loop {
+            let message = editor.next();
+            if message["params"]["update"]["_meta"].is_object() {
+                break message;
+            }
+        };
+        editor.close();
+        assert_eq!(late["method"], "session/update");
+        assert_eq!(late["params"]["sessionId"], "s1");
+        let update = &late["params"]["update"];
+        assert_eq!(update["sessionUpdate"], "agent_message_chunk");
+        assert_eq!(update["content"]["text"], "");
+        assert_eq!(
+            update["_meta"][crate::next_prompt::META_KEY],
+            "Commit these changes"
+        );
+    }
+
+    #[test]
+    fn a_cancelled_turn_asks_for_no_next_prompt() {
+        let mut backend = script(Vec::new(), true);
+        backend
+            .suggestions
+            .push_back(crate::next_prompt::Suggestion::Ready(
+                "Run the tests".to_owned(),
+            ));
+        let records = Arc::clone(&backend.records);
+        let editor = Editor::start(backend);
+        editor.request(
+            0,
+            "session/new",
+            json!({"cwd": work_dir(), "mcpServers": []}),
+        );
+        editor.next();
+        editor.request(1, "session/prompt", text_prompt("s1", "go"));
+        editor.send(Incoming::Notification {
+            method: "session/cancel".to_owned(),
+            params: json!({"sessionId": "s1"}),
+        });
+        let out = editor.until_response(1);
+        editor.close();
+        let result = &out.last().unwrap()["result"];
+        assert_eq!(result["stopReason"], "cancelled");
+        assert!(result.get("_meta").is_none());
+        assert_eq!(records.lock().unwrap().len(), 0);
     }
 
     fn approval_turn(allow: bool) -> (Value, Option<PermissionChoice>) {
