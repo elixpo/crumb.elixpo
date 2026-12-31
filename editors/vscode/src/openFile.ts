@@ -28,3 +28,37 @@ export function withoutOpenFileNote(text: string): string {
     offset === 0 || offset + match.length === whole.length ? "" : "\n\n",
   );
 }
+
+/** Attached file contents, as Crumb joins them onto the message it saves. */
+const CONTEXT_BLOCK = /\n*<context uri="([^"]*)">\n[\s\S]*?\n<\/context>/g;
+/** Attached files sent as links, at the end of the saved message. */
+const TRAILING_LINKS = /(?:\n\n\[[^\]\n]+\]\((?:file|untitled|vscode-[a-z-]+):[^)\s]*\))+\s*$/;
+
+/**
+ * A replayed user message as the user typed it, plus the names of the files
+ * that were attached to it: Crumb saves attachments inside the message text.
+ */
+export function replayedUserMessage(raw: string): { text: string; files: string[] } {
+  const files: string[] = [];
+  let text = withoutOpenFileNote(raw).replace(CONTEXT_BLOCK, (_match, uri: string) => {
+    files.push(fileName(uri));
+    return "";
+  });
+  const links = TRAILING_LINKS.exec(text);
+  if (links) {
+    for (const match of links[0].matchAll(/\[([^\]\n]+)\]/g)) {
+      files.push(fileName(match[1]));
+    }
+    text = text.slice(0, links.index);
+  }
+  return { text: text.trim(), files: [...new Set(files)] };
+}
+
+function fileName(uri: string): string {
+  const clean = uri.replace(/[?#].*$/, "").replace(/\/+$/, "");
+  try {
+    return decodeURIComponent(clean.slice(clean.lastIndexOf("/") + 1)) || clean;
+  } catch {
+    return clean.slice(clean.lastIndexOf("/") + 1) || clean;
+  }
+}

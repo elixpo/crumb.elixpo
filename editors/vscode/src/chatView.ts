@@ -34,7 +34,7 @@ import {
 } from "./context";
 import { FileSuggestion, rankFiles, toSuggestion } from "./fileSuggest";
 import { canSend, messageText } from "./compose";
-import { openFileNote, withoutOpenFileNote } from "./openFile";
+import { openFileNote, replayedUserMessage } from "./openFile";
 import { attachMenu, mcpResources, recentFiles } from "./attach";
 import { Answer, Question as AskedQuestion, QuestionRequest, toReply } from "./ask";
 import { screenshot } from "./capture";
@@ -93,7 +93,14 @@ type ToWebview =
   | ({ type: "branching" } & BranchMenu)
   /** Puts text in the message box, replacing what is there, and focuses it. */
   | { type: "fill"; text: string }
-  | { type: "chunk"; kind: "message" | "thought" | "user"; text: string; id?: number }
+  | {
+      type: "chunk";
+      kind: "message" | "thought" | "user";
+      text: string;
+      id?: number;
+      /** Files attached to a replayed user message. */
+      attachments?: { label: string }[];
+    }
   | {
       type: "tool";
       id: string;
@@ -2803,7 +2810,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
           }
         }
         const raw = (update.content as TextContent | undefined)?.text;
-        const text = raw && update.sessionUpdate === "user_message_chunk" ? withoutOpenFileNote(raw) : raw;
+        const replayed = raw && update.sessionUpdate === "user_message_chunk" ? replayedUserMessage(raw) : undefined;
+        const text = replayed ? replayed.text : raw;
+        const attachments = replayed?.files.length ? replayed.files.map((label) => ({ label })) : undefined;
         if (text) {
           const kind = CHUNK_KINDS[update.sessionUpdate as keyof typeof CHUNK_KINDS];
           let id: number | undefined;
@@ -2812,7 +2821,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
             id = last?.type === "chunk" && last.kind === "user" ? last.id! : this.nextMessage++;
             this.sentTexts.set(id, (this.sentTexts.get(id) ?? "") + text);
           }
-          this.post({ type: "chunk", kind, text, id });
+          this.post({ type: "chunk", kind, text, id, attachments });
         }
         break;
       }

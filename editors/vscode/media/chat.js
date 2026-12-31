@@ -595,11 +595,12 @@
     append(node);
     if (body.scrollHeight > body.clientHeight + 4) {
       body.classList.add("clipped");
-      const more = element("button", "link", "Show more");
+      const more = element("button", "show-more", "Show more");
       more.type = "button";
       more.addEventListener("click", () => {
         const open = body.classList.toggle("open");
         more.textContent = open ? "Show less" : "Show more";
+        more.classList.toggle("less", open);
       });
       body.after(more);
     }
@@ -651,9 +652,9 @@
     }
   }
 
-  function addChunk(kind, text, id) {
+  function addChunk(kind, text, id, attachments) {
     if (kind === "user") {
-      addUserChunk(text, id);
+      addUserChunk(text, id, attachments);
       return;
     }
     if (!current || current.kind !== kind) {
@@ -684,7 +685,7 @@
   }
 
   /** A replayed user message; consecutive chunks join into one bubble. */
-  function addUserChunk(text, id) {
+  function addUserChunk(text, id, attachments) {
     if (current && current.kind === "user") {
       current.text += text;
       window.crumbMentionText(current.body.querySelector(".user-text"), current.text);
@@ -692,7 +693,7 @@
     }
     // Replayed turns have no end of their own.
     closeTurn();
-    const node = addUser(text, undefined, id);
+    const node = addUser(text, attachments, id);
     current = { kind: "user", body: node, text };
   }
 
@@ -1396,7 +1397,7 @@
         input.focus();
         break;
       case "chunk":
-        addChunk(message.kind, message.text, message.id);
+        addChunk(message.kind, message.text, message.id, message.attachments);
         break;
       case "revised":
         // Crumb is reworking this answer: it stays, faded, until the new one
