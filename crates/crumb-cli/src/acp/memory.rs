@@ -4,9 +4,10 @@
 //! scoped to global memory and the session's project. Every request is the
 //! user's own action in the editor; no model tool reaches these methods.
 //!
-//! - `_crumb/memory/list {sessionId, all?}` → `{proposals, entries, others,
-//!   staleAfterDays, now}`; `others` (other projects' active entries, read
-//!   only) is filled only with `all: true`, which the memory map sends;
+//! - `_crumb/memory/list {sessionId, all?}` →
+//!   `{proposals, entries, others, staleAfterDays, now}`; `others` (other
+//!   projects' active entries, read only) is filled only with `all: true`,
+//!   which the memory map sends;
 //! - `_crumb/memory/accept {sessionId, id, confirmed?}` → `{id}` of the new entry;
 //! - `_crumb/memory/edit {sessionId, id, summary, body?}` → `{}`, a proposal only;
 //! - `_crumb/memory/update {sessionId, id, summary, body?, type?, tags?}` →

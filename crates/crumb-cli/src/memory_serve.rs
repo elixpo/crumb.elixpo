@@ -489,7 +489,7 @@ impl MemoryServer {
                     }
                     used += block.len();
                     out.push_str(&block);
-                    recalled.push(entry.id.clone());
+                    recalled.push(entry.id);
                 }
                 Ok(None) => {
                     let _ = writeln!(out, "[{id}: not found in this project or global memory]");
