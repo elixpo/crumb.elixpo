@@ -24,6 +24,11 @@ Crumb version it needs.
   `crumb.recoverAfterCrash` turns it off.
 - `crumb.chat.showSteps`: `collapsed` folds a finished turn's steps into one
   line above the answer.
+- Background sub-agents: rows for `_crumb/agent_started`, report pills with
+  changed files for `_crumb/agent_report`, both on the agent map; turns
+  Crumb starts after reports open under "Continued after reports", can be
+  stopped, and keep the message queue working. Needs a Crumb with
+  delegation; older ones ignore the opt-in.
 
 ## 2.9.2 - 2026-12-28
 

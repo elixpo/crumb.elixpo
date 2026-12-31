@@ -8,6 +8,10 @@
   const DOT = {
     pending: "running",
     in_progress: "running",
+    // A delegated sub-agent: queued, working, done, failed or stopped.
+    queued: "running",
+    working: "running",
+    stopped: "stopped",
     running: "running",
     waiting_for_approval: "waiting",
     completed: "done",
@@ -240,6 +244,7 @@
     done: "finished",
     failed: "failed",
     cancelled: "stopped",
+    stopped: "stopped",
   };
 
   function statusWord(status) {
@@ -288,7 +293,8 @@
   /**
    * A chip for one helper's report: `Report from "<title>": <first line> ›`.
    * A click shows the whole report, rendered by `render` (Markdown to safe
-   * HTML); another click folds it again.
+   * HTML); another click folds it again. `report.files`, when given, lists
+   * the files the helper changed as links under the chip.
    */
   function reportChip(doc, report, render, infoIcon) {
     const wrap = doc.createElement("div");
@@ -329,6 +335,21 @@
       wrap.classList.toggle("open", opening);
     });
     wrap.append(chip, body);
+    if (Array.isArray(report.files) && report.files.length) {
+      const files = doc.createElement("ul");
+      files.className = "files report-files";
+      for (const file of report.files) {
+        const item = doc.createElement("li");
+        const link = doc.createElement("a");
+        link.className = "file-link";
+        link.href = "#";
+        link.dataset.path = file;
+        link.textContent = file;
+        item.appendChild(link);
+        files.appendChild(item);
+      }
+      wrap.appendChild(files);
+    }
     return wrap;
   }
 

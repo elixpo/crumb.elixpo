@@ -526,3 +526,21 @@ details.steps-fold > .steps-body {
     border-color: var(--vscode-focusBorder);
   }
 }
+
+/* Delegated sub-agents outside a step, and a turn Crumb started after their reports */
+.subagents.standalone,
+.reports.standalone {
+  margin: 6px 0;
+}
+.report-files {
+  margin: 2px 0 0 22px;
+}
+.agent-turn {
+  width: fit-content;
+  margin: 10px 0 2px;
+  padding: 1px 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  color: var(--muted);
+  font-size: 0.85em;
+}

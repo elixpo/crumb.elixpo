@@ -272,7 +272,8 @@
   /** The actions and details under the last turn's reply, added once. */
   function closeTurn(at) {
     // A message that steered the turn is part of it, not the start of another.
-    const user = [...log.querySelectorAll(".message.user:not(.steered)")].pop();
+    // A turn Crumb started itself begins at its "Continued after reports" label.
+    const user = [...log.querySelectorAll(".message.user:not(.steered), .agent-turn")].pop();
     if (!user) {
       return;
     }
@@ -667,6 +668,73 @@
     }
   }
 
+  /** The card of a delegated sub-agent, by its id or title. */
+  function findAgentCard(agent) {
+    return agentCards.get(agent.id) || agentCards.get(agent.title);
+  }
+
+  /**
+   * `_crumb/agent_started`: the delegating step's card is updated; else the
+   * helper joins the running delegating step, or gets a row of its own.
+   */
+  function agentStarted(agent) {
+    const card = findAgentCard(agent);
+    if (card) {
+      card.crumbUpdate(agent);
+      agentCards.set(agent.id, card);
+      return;
+    }
+    const live = [...tools.values()].filter(
+      (tool) => tool.details.dataset.kind === "agent" && ["pending", "in_progress"].includes(tool.details.dataset.status),
+    );
+    if (live.length) {
+      addAgentCard(live[live.length - 1], agent);
+      return;
+    }
+    const box = element("div", "subagents standalone");
+    const added = steps.agentCard(document, agent);
+    box.appendChild(added);
+    for (const key of [agent.id, agent.title].filter(Boolean)) {
+      agentCards.set(key, added);
+    }
+    setCurrent(null);
+    append(box);
+  }
+
+  /** `_crumb/agent_report`: the helper's row turns done or failed, and its report shows as a pill. */
+  function agentReport(report) {
+    findAgentCard(report)?.crumbUpdate({
+      status: report.status,
+      activity: report.firstLine,
+      tokens: report.tokens,
+      model: report.model,
+      elapsedMs: report.elapsedMs,
+    });
+    const render = (markdown) => links.linkify(renderMarkdown(markdown));
+    const box = element("div", "reports standalone");
+    box.appendChild(
+      steps.reportChip(
+        document,
+        { title: report.title, status: report.status, body: report.report || report.firstLine || "", files: report.changedFiles },
+        render,
+        window.crumbIcon("info"),
+      ),
+    );
+    setCurrent(null);
+    append(box);
+  }
+
+  /** A turn Crumb started itself after reports came in: it opens under its own label. */
+  function agentTurn() {
+    setCurrent(null);
+    closeTurn();
+    suggest("");
+    log.querySelector(".welcome")?.remove();
+    const label = element("div", "agent-turn", "Continued after reports");
+    label.title = "Crumb read its sub-agents' reports and carried on";
+    append(label);
+  }
+
   /** Short output shows at once; longer output waits behind its toggle. */
   const SHORT_OUTPUT = 4;
 
@@ -1059,6 +1127,15 @@
         break;
       case "running":
         syncAgents(message.items || []);
+        break;
+      case "agentStarted":
+        agentStarted(message.agent);
+        break;
+      case "agentReport":
+        agentReport(message.report);
+        break;
+      case "agentTurn":
+        agentTurn();
         break;
       case "settings":
         showSteps = message.showSteps === "collapsed" ? "collapsed" : "all";
