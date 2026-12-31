@@ -606,6 +606,67 @@
     }
   }
 
+  /** The helper agents a delegating step started, keyed by id or title. */
+  const agentCards = new Map();
+
+  function agentsBox(tool) {
+    if (!tool.agents) {
+      tool.agents = element("div", "subagents");
+      tool.files.before(tool.agents);
+      tool.details.open = true;
+    }
+    return tool.agents;
+  }
+
+  function addAgentCard(tool, agent) {
+    const card = steps.agentCard(document, agent);
+    agentsBox(tool).appendChild(card);
+    for (const key of [agent.id, agent.title].filter(Boolean)) {
+      agentCards.set(key, card);
+    }
+    return card;
+  }
+
+  function showAgents(tool, agents) {
+    for (const agent of agents) {
+      const card = agentCards.get(agent.id) || agentCards.get(agent.title);
+      if (card && tool.agents?.contains(card)) {
+        card.crumbUpdate(agent);
+      } else {
+        addAgentCard(tool, agent);
+      }
+    }
+  }
+
+  /** Live status from `_crumb/running`: helpers update their card; a new one joins the running delegating step. */
+  function syncAgents(items) {
+    const live = [...tools.values()].filter(
+      (tool) => tool.details.dataset.kind === "agent" && ["pending", "in_progress"].includes(tool.details.dataset.status),
+    );
+    for (const item of items) {
+      if (item.kind !== "agent") {
+        continue;
+      }
+      const agent = {
+        id: item.id,
+        title: item.title || item.name,
+        brief: item.brief,
+        status: item.status,
+        activity: item.activity,
+        tokens: item.tokens,
+        model: item.model,
+        elapsedMs: item.elapsedMs,
+      };
+      const card = agentCards.get(item.id) || agentCards.get(agent.title) || agentCards.get(item.name);
+      if (card) {
+        card.crumbUpdate(agent);
+        agentCards.set(item.id, card);
+      } else if (item.active && live.length) {
+        addAgentCard(live[live.length - 1], agent);
+      }
+    }
+  }
+
   /** Short output shows at once; longer output waits behind its toggle. */
   const SHORT_OUTPUT = 4;
 
@@ -676,6 +737,9 @@
     }
     if (update.output !== undefined && tool.details.dataset.kind === "agent") {
       showReports(tool, update.output);
+    }
+    if (update.agents) {
+      showAgents(tool, update.agents);
     }
     if (tool.details.dataset.status === "failed" && tool.kind !== "execute") {
       const reason = tool.output.textContent.trim().split("\n")[0];
@@ -767,6 +831,7 @@
     suggest("");
     current = null;
     tools.clear();
+    agentCards.clear();
     dirty.clear();
     log.replaceChildren();
     firstTime = false;
@@ -970,6 +1035,9 @@
         if (!message.busy) {
           pickedUp();
         }
+        break;
+      case "running":
+        syncAgents(message.items || []);
         break;
       case "settings":
         showSteps = message.showSteps === "collapsed" ? "collapsed" : "all";

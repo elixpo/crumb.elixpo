@@ -23,7 +23,7 @@ import { Answer, Question as AskedQuestion, QuestionRequest, toReply } from "./a
 import { screenshot } from "./capture";
 import { ACTIONS, expandPrompt, parseSlash, PROMPTS } from "./slash";
 import { AuthState, authState, runAuth } from "./auth";
-import { CHANGED, RUNNING, STOP, describeItem, isActive, parseSnapshot, runningMethods } from "./running";
+import { AgentBrief, CHANGED, RUNNING, STOP, describeItem, toolAgents, isActive, parseSnapshot, runningMethods } from "./running";
 import { FolderChoice, folderOf } from "./folder";
 import { linkTarget, openLink } from "./links";
 import { PickerView, SessionPickers } from "./pickers";
@@ -56,6 +56,8 @@ type ToWebview =
       output?: string;
       files?: string[];
       diffs?: { path: string; oldText?: string; newText: string }[];
+      /** Helper agents this call started. */
+      agents?: AgentBrief[];
     }
   | { type: "auth"; state: AuthState | "checking"; detail?: string }
   | { type: "usage"; used: number; size: number }
@@ -153,6 +155,9 @@ interface RunningCard {
   active: boolean;
   elapsedMs: number;
   tokens?: number;
+  title?: string;
+  brief?: string;
+  model?: string;
 }
 
 const SKIP_SIGN_IN = "crumb.skipSignIn";
@@ -1198,6 +1203,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       active: isActive(item.status),
       elapsedMs: item.elapsedMs,
       tokens: item.tokens,
+      title: item.title,
+      brief: item.brief,
+      model: item.model,
     }));
     this.post({ type: "running", items });
   }
@@ -2107,6 +2115,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
           output: content ? toolOutput(content) : undefined,
           files: files.length ? [...new Set(files)] : undefined,
           diffs: content && toolDiffs(content),
+          agents: toolAgents(update),
         });
         this.approvals.toolUpdate(update);
         break;
@@ -2156,6 +2165,7 @@ ${styles}
 <div class="actions">
 <button type="button" class="icon" id="attach" title="Add context" aria-label="Add context">${icon('<path d="M8 3v10M3 8h10"/>')}</button>
 <span class="spacer"></span>
+<span id="footerSlot" class="footer-slot"></span>
 <span id="usage" hidden><svg viewBox="0 0 36 36" aria-hidden="true"><circle cx="18" cy="18" r="15.9"/><circle class="ring-fill" cx="18" cy="18" r="15.9" pathLength="100"/></svg><span></span></span>
 <button type="button" class="icon" id="configure" title="Configure tools" aria-label="Configure tools">${icon('<path d="M2 5h7m3 0h2M2 11h2m3 0h7M10.500 3.500v3M5.500 9.500v3"/>')}</button>
 <button type="button" class="icon" id="agentMap" title="Agent map" aria-label="Agent map">${icon('<path d="M5 6h6v6H5zM8 3v3M2.500 9H5m6 0h2.500"/>')}</button>

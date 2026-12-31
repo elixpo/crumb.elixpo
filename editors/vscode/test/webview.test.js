@@ -207,3 +207,33 @@ test("the message box is plain when idle, focused while typing, working while Cr
   assert.deepEqual(steps.composerClasses(false, true), ["working"]);
   assert.deepEqual(steps.composerClasses(true, true), ["focused", "working"]);
 });
+
+test("a helper agent shows its title, activity and a two-line brief that expands", () => {
+  const brief = ["Map the memory store.", "List every public function.", "Note the tests.", "Report sizes."].join("\n");
+  const card = steps.agentCard(document, {
+    title: "Memory scout",
+    brief,
+    status: "in_progress",
+    activity: "Bash · ls crates/crumb-memory/src/store && wc -l",
+  });
+  assert.equal(card.find("subagent-kind").textContent, "Agent");
+  assert.equal(card.find("subagent-title").textContent, "Memory scout");
+  assert.equal(card.find("subagent-activity").textContent, "Bash · ls crates/crumb-memory/src/store && wc -l");
+  assert.equal(card.find("step-dot").className, "step-dot running");
+  const text = card.find("subagent-brief");
+  const more = card.find("subagent-more");
+  assert.equal(text.textContent, "Map the memory store.\nList every public function.");
+  assert.equal(more.textContent, "2 more lines ⌄");
+  more.dispatch("click");
+  assert.equal(text.textContent, brief);
+  assert.equal(more.textContent, "Show less ⌃");
+  more.dispatch("click");
+  assert.equal(more.textContent, "2 more lines ⌄");
+  // A later report keeps what it does not repeat.
+  card.crumbUpdate({ status: "done", tokens: 12400, elapsedMs: 41000, model: "pollinations/openai" });
+  assert.equal(card.find("step-dot").className, "step-dot done");
+  assert.equal(card.find("subagent-title").textContent, "Memory scout");
+  assert.equal(card.find("subagent-meta").textContent, "openai · 12.4k tokens · 41s");
+  const short = steps.agentCard(document, { title: "Quick", brief: "one line" });
+  assert.equal(short.find("subagent-more").hidden, true);
+});

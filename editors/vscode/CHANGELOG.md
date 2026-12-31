@@ -11,6 +11,8 @@ Crumb version it needs.
   output folded.
 - Queued messages wait in a dashed box until Crumb picks them up.
 - Helper reports show as chips that open to the whole report.
+- Helper agents show as rows with their activity and a Prompt block with
+  their brief.
 - The message box takes a next-prompt suggestion from Crumb
   (`_meta["com.elixpo.crumb/nextPrompt"]`); Esc clears it.
 - The message box shows focus, and a moving border while Crumb works.

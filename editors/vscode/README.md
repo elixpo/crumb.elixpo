@@ -57,6 +57,13 @@ as VSCodium, Cursor and Windsurf.
   (its model and the tokens in its context) and its helper agents as a tree:
   running ones first, finished ones under **N earlier agents**, each with its
   status, time and tokens. The chevron opens a helper's transcript.
+- **Helper agents.** Each helper a step starts shows as a row: a status
+  dot, `Agent`, its title and what it is doing now, then its brief in a
+  **Prompt** block (two lines, then **N more lines** to expand), with its
+  model, tokens and time when Crumb sends them. Crumb can name them in
+  `_meta["com.elixpo.crumb/agents"]` on the tool call (each entry with
+  `title`, `brief`, `status`, `activity`, `tokens`, `model`, `elapsedMs`);
+  the chat also reads `spawn_agents`' own input and the Running data.
 - **Helper reports.** When helpers finish, each report shows under the
   delegating step as a chip, `Report from "<helper>": <first line> ›`.
   Click it for the whole report, again to fold it. The raw team report

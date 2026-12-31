@@ -11,6 +11,8 @@
     running: "running",
     waiting_for_approval: "waiting",
     completed: "done",
+    complete: "done",
+    finished: "done",
     done: "done",
     failed: "failed",
     cancelled: "stopped",
@@ -343,7 +345,113 @@
     return [focused && "focused", busy && "working"].filter(Boolean);
   }
 
+  /** The brief's first `shown` lines, and how many more it has. */
+  function briefPreview(brief, shown) {
+    const lines = textLines(brief);
+    const keep = shown ?? 2;
+    return { head: lines.slice(0, keep).join("\n"), more: Math.max(0, lines.length - keep), full: lines.join("\n") };
+  }
+
+  /** `model · 12.4k tokens · 41s`, from whatever the agent reported. */
+  function agentMeta(agent) {
+    return [
+      agent.model ? agent.model.slice(agent.model.lastIndexOf("/") + 1) : "",
+      typeof agent.tokens === "number" ? `${tokens(agent.tokens)} tokens` : "",
+      typeof agent.elapsedMs === "number" ? elapsed(agent.elapsedMs) : "",
+    ]
+      .filter(Boolean)
+      .join(" · ");
+  }
+
+  /**
+   * A helper agent in the chat: a row with its status dot, `Agent`, its title,
+   * a chevron and its current activity; below it the brief in a "Prompt"
+   * block, two lines first and the rest behind `N more lines`. `update` takes
+   * a newer report; fields it lacks keep their last value.
+   */
+  function agentCard(doc, agent) {
+    const state = {};
+    const card = doc.createElement("div");
+    card.className = "subagent";
+    const head = doc.createElement("div");
+    head.className = "subagent-head";
+    const dot = dotNode(doc, "running");
+    const kind = doc.createElement("span");
+    kind.className = "subagent-kind";
+    kind.textContent = "Agent";
+    const title = doc.createElement("strong");
+    title.className = "subagent-title";
+    const toggle = doc.createElement("button");
+    toggle.type = "button";
+    toggle.className = "subagent-toggle";
+    toggle.textContent = "⌄";
+    toggle.setAttribute("aria-expanded", "true");
+    toggle.setAttribute("aria-label", "Show or hide the prompt");
+    const activity = doc.createElement("span");
+    activity.className = "subagent-activity";
+    head.append(dot, kind, title, toggle, activity);
+
+    const prompt = doc.createElement("div");
+    prompt.className = "subagent-prompt";
+    const label = doc.createElement("div");
+    label.className = "subagent-prompt-head";
+    const name = doc.createElement("span");
+    name.textContent = "Prompt";
+    const meta = doc.createElement("span");
+    meta.className = "subagent-meta";
+    label.append(name, meta);
+    const text = doc.createElement("pre");
+    text.className = "subagent-brief";
+    const more = doc.createElement("button");
+    more.type = "button";
+    more.className = "subagent-more";
+    more.setAttribute("aria-expanded", "false");
+    prompt.append(label, text, more);
+    card.append(head, prompt);
+
+    let expanded = false;
+    const drawBrief = () => {
+      const preview = briefPreview(state.brief);
+      prompt.hidden = !preview.full || toggle.getAttribute("aria-expanded") === "false";
+      text.textContent = expanded ? preview.full : preview.head;
+      more.hidden = !preview.more;
+      more.textContent = expanded ? "Show less ⌃" : `${preview.more} more ${preview.more === 1 ? "line" : "lines"} ⌄`;
+      more.setAttribute("aria-expanded", String(expanded));
+    };
+    more.addEventListener("click", () => {
+      expanded = !expanded;
+      drawBrief();
+    });
+    toggle.addEventListener("click", () => {
+      const open = toggle.getAttribute("aria-expanded") !== "true";
+      toggle.setAttribute("aria-expanded", String(open));
+      card.classList.toggle("folded", !open);
+      drawBrief();
+    });
+
+    card.crumbUpdate = (next) => {
+      for (const [key, value] of Object.entries(next || {})) {
+        if (value !== undefined && value !== null && value !== "") {
+          state[key] = value;
+        }
+      }
+      setDot(dot, state.status || "running");
+      title.textContent = state.title || "Agent";
+      title.title = state.title || "";
+      activity.textContent = state.activity || "";
+      activity.title = state.activity || "";
+      meta.textContent = agentMeta(state);
+      drawBrief();
+    };
+    card.crumbState = state;
+    card.crumbUpdate(agent);
+    return card;
+  }
+
   const api = {
+    briefPreview,
+    agentMeta,
+    agentCard,
     parseReports,
     firstLine,
     reportChip,
