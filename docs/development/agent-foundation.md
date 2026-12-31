@@ -70,6 +70,57 @@ interrupted, and gives the next turn a brief of the interrupted request, open
 tasks, and earlier jobs. Project memory and the code graph are read again each
 turn.
 
+### Crash recovery
+
+Once the interactive terminal has run an agent turn, it keeps a marker in
+`~/.crumb/live/` as two owner-only files: `<pid>-<stamp>.json` naming the
+workspace, the session, and whether a turn is running (replaced atomically
+through a temporary file and a rename), and an empty `<pid>-<stamp>.lock`
+that the process holds an exclusive file lock on while it lives. The data is
+never locked, so it can be read on every platform; liveness is only probed on
+the `.lock`. Both are deleted on a clean exit (`/exit`, Ctrl+D, Ctrl+C
+twice). The operating system releases the lock however the process dies, so
+at the next start in the same folder a marker whose `.lock` can be locked
+means the last run ended unexpectedly. Markers of other windows that are
+still open stay locked and are ignored; markers older than seven days are
+deleted, and so is half a marker (a `.json` without its `.lock`, or a `.lock`
+alone older than an hour). Detection reads only
+local files and makes no network call. The interrupted request itself stays in
+the session's `interrupted.json`, not in the marker.
+
+The start screen then shows one line, for example:
+
+```text
+◆ Last session ended unexpectedly during a turn (12 min ago) · type continue or /continue to pick it up · /dismiss
+```
+
+Nothing is resumed on its own, and the line is offered once.
+
+- `/continue` resumes that session. If a turn was cut off, it runs again with
+  a note that the previous attempt was interrupted and that the agent must
+  check the workspace (files, `git status`, `git diff`) before redoing work,
+  so finished edits are not made twice. If the run ended between turns, the
+  session is only resumed.
+- A bare `continue` or `resume` typed as a message (any case, trailing
+  `.`, `!`, `?` or `…` allowed) does the same as `/continue`, and the
+  terminal names the session it picked. Without an offer it still picks up
+  the folder's latest session if that one stopped during a turn and is not
+  open in another window. Otherwise, and for anything longer such as
+  `continue with the refactor`, the message goes to the model as usual. Once
+  a new turn starts, the offer is gone.
+- `/dismiss` forgets it; the session stays in `/sessions`.
+- `crumb --continue` does the same as `/continue` straight from the shell,
+  and resumes the folder's latest session when nothing was left unfinished.
+
+To pick a session by hand, `/sessions` lists the folder's sessions newest
+first, each with its short id, title, last activity, turns, model, tokens and
+badges (`latest`, `this window`, `running`, `interrupted`, `archived`). A
+session is `running` when another Crumb window still holds its marker lock,
+and `interrupted` when its `interrupted.json` is there or a crash marker said
+a turn was running. `/resume <id>` (full id, unique prefix or short id)
+resumes one; if its last turn never finished, `continue` or `/continue` picks
+it up the same way. `/sessions <id>` shows one session in full.
+
 ## Checks after edits
 
 When a native turn edited files (a successful `WriteWorkspace` or

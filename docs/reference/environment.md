@@ -63,6 +63,7 @@ two is an error.
 | --- | --- | --- | --- | --- |
 | `CRUMB_CORDIS_CONFIG` | Path to the harness composition file. A relative path is resolved against the workspace. A path passed in code takes priority over this variable. | A file path. | `config/harness/crumb.cordis.yml` | `crates/crumb-cli/src/agent_runtime.rs` (`resolve_composition`) |
 | `CRUMB_STATE_DIR` | Turns hosted mode on, like `--state-dir`. The flag wins over the variable. | A folder. Empty counts as unset. | Unset. | `crates/crumb-cli/src/hosted.rs` (`requested_state_dir`) |
+| `CRUMB_ACP_PARENT_PID` | The editor's process id for `crumb acp`, like `--parent-pid`: `crumb acp` stops when that process ends. The flag wins over the variable. See [Lifetime and session locks](../guides/editors.md#lifetime-and-session-locks). | A positive process id. Anything else is ignored with a warning. Blank counts as unset. | Unset: only the end of standard input stops `crumb acp`. | `crates/crumb-cli/src/acp/lifecycle.rs` (`PARENT_PID_ENV`) |
 
 ### Folder trust
 

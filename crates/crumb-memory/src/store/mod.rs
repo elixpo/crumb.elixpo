@@ -28,6 +28,8 @@
 //!
 //! Turns read the store through [`TurnMemory`]: a small index of summaries
 //! in each turn and bodies on demand, under fixed byte budgets.
+//! `usage.json` records when each entry was last recalled (see
+//! [`MemoryUsage`]); it drives the stale hint and the recently-used order.
 //! [`EntryStore::plan_export`] renders a project's active rules, decisions
 //! and facts as a fenced section of `AGENTS.md` or `CLAUDE.md`.
 //!
@@ -43,6 +45,7 @@ mod migrate;
 mod project;
 mod reading;
 mod review;
+mod usage;
 
 #[cfg(test)]
 mod export_tests;
@@ -93,6 +96,7 @@ pub use review::{
     AUTO_ACCEPT_TYPES, AUTO_APPROVER, MemorySettings, ProposalOutcome, auto_accepts,
     needs_second_confirmation,
 };
+pub use usage::{DEFAULT_STALE_AFTER_DAYS, EntryUsage, MAX_STALE_AFTER_DAYS, MemoryUsage};
 
 use entry::{MAX_ENTRY_FILE_BYTES, now_utc};
 
@@ -416,6 +420,7 @@ impl EntryStore {
             let _ = fs::remove_file(&new_path);
             return Err(error).context("failed to mark the old memory entry superseded");
         }
+        self.carry_usage(old_id, &entry.id);
         Ok(())
     }
 
@@ -458,7 +463,11 @@ impl EntryStore {
 
     /// The global scope plus every project area that exists on disk, from
     /// either `projects/` or `proposals/`.
-    pub(crate) fn scopes(&self) -> Result<Vec<EntryScope>> {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a store folder cannot be read.
+    pub fn scopes(&self) -> Result<Vec<EntryScope>> {
         let mut scopes = vec![EntryScope::Global];
         for parent in [self.root.join(PROJECTS_DIR), self.root.join(PROPOSALS_DIR)] {
             if !parent.is_dir() {

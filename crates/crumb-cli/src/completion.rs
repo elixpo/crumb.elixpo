@@ -314,7 +314,7 @@ fn slash_suggestions(prefix: &str, pos: usize, workspace: &Path) -> Vec<Suggesti
     commands.extend(configured_skill_actions(workspace));
     commands.extend(crate::custom_commands::completion_entries(workspace));
     if prefix.starts_with("/permissions session ") {
-        commands.extend(["default", "accept-edits", "plan"].map(|mode| {
+        commands.extend(["default", "accept-edits", "plan", "auto"].map(|mode| {
             (
                 format!("/permissions session {mode}"),
                 "permission mode for this session".to_owned(),

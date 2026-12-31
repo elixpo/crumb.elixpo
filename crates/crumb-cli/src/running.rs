@@ -118,6 +118,15 @@ pub(crate) struct RunningItem {
     /// The tool it waits on the user to approve.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub approval: Option<String>,
+    /// An agent's title, without its logo.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// The complete brief or task an agent was given.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub brief: Option<String>,
+    /// The model an agent runs on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 /// Everything on a board at one moment, most urgent first.
@@ -328,6 +337,9 @@ impl RunningSource for HelperSource {
                 tokens: Some(helper.tokens),
                 session_id: session.clone(),
                 approval: helper.awaiting_approval.clone(),
+                title: Some(helper.name.clone()),
+                brief: Some(helper.task.clone()),
+                model: helper.model.clone(),
             })
             .collect()
     }
@@ -428,6 +440,9 @@ fn command_item(session: &str, jobs: &BackgroundJobs, record: JobRecord) -> Runn
         tokens: None,
         session_id: Some(session.to_owned()),
         approval: None,
+        title: None,
+        brief: None,
+        model: None,
     }
 }
 
@@ -507,6 +522,9 @@ fn local_job_item(job: &JobSummary) -> RunningItem {
         // A local job runs its own session; no session of a client owns it.
         session_id: None,
         approval: None,
+        title: None,
+        brief: None,
+        model: None,
     }
 }
 
@@ -607,6 +625,9 @@ pub(crate) mod tests {
             tokens: Some(1_200),
             session_id: session.map(str::to_owned),
             approval: (status == RunningStatus::WaitingForApproval).then(|| "edit_file".to_owned()),
+            title: None,
+            brief: None,
+            model: None,
         }
     }
 

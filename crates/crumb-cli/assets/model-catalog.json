@@ -44,6 +44,21 @@
       "description": "Solve long-running reasoning tasks with image inputs and tool calls.",
       "input": 6, "output": 30, "cache_read": 0.3, "cache_write": 7.5,
       "long": { "input": 12, "output": 45, "cache_read": 0.6, "cache_write": 15 }
+    },
+    "moonshotai/kimi-k3.1-pro": {
+      "title": "Kimi K3.1 Pro",
+      "description": "Code and reason over images with tools, as a second opinion from another vendor.",
+      "input": 1.725, "output": 8.625, "cache_read": 0.1725
+    },
+    "z-ai/glm-5.3": {
+      "title": "GLM-5.3",
+      "description": "Write and fix code with tools at a lower price, for text only.",
+      "input": 1.05, "output": 3.3, "cache_read": 0.105
+    },
+    "z-ai/glm-5.3-flash": {
+      "title": "GLM-5.3 Flash",
+      "description": "Answer, route and summarise quickly and cheaply, with text or images.",
+      "input": 0.112, "output": 0.375, "cache_read": 0.0225
     }
   }
 }

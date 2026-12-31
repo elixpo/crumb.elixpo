@@ -102,6 +102,7 @@ mod agent_runtime;
 mod agent_tool;
 mod agent_window;
 mod ask_dialog;
+mod auto_mode;
 mod bundled_skills;
 mod cache_command;
 mod cache_timer;
@@ -116,8 +117,10 @@ mod connectors_command;
 mod context;
 mod context_breakdown;
 mod copy_command;
+mod crash_recovery;
 mod custom_agents;
 mod custom_commands;
+mod delegation;
 mod device_auth;
 mod discord;
 mod discord_inbound;
@@ -165,6 +168,7 @@ mod rewind;
 mod running;
 mod running_panel;
 mod session_file;
+mod session_list;
 mod session_resume;
 mod session_selection;
 mod session_teleport;
@@ -238,10 +242,15 @@ fn main() -> Result<()> {
     theme_command::load();
     reasoning::load();
     let mut resume_session = resume_session_argument()?;
-    if resume_session.is_none() {
+    let continue_last =
+        crash_recovery::continue_requested(&std::env::args().skip(1).collect::<Vec<_>>());
+    if continue_last {
+        crash_recovery::continue_on_start();
+    }
+    if resume_session.is_none() && !continue_last {
         resume_session = session_teleport::from_command_line()?;
     }
-    if resume_session.is_none() && run_command_line_action()? {
+    if resume_session.is_none() && !continue_last && run_command_line_action()? {
         return Ok(());
     }
     if run_managed_repl(resume_session.as_deref())? == ReplOutcome::LaunchNativeShell {
@@ -349,6 +358,8 @@ Your terminal, with an AI agent built in.
 Usage:
   crumb                         Start the interactive terminal
   crumb --resume <session-id>   Resume a saved session
+  crumb --continue              Pick up the session that ended unexpectedly,
+                                or else the latest one
   crumb session checkpoints <session-id>
                                 List a session's rewind checkpoints (JSON)
   crumb session rewind <session-id> <checkpoint-id> [--force] [--dry-run]
@@ -404,7 +415,7 @@ exec options:
   --resume <session-id>         Continue a saved session
   --model <provider>/<model>    Use a configured model for this turn
   --attach <file>               Send an image or audio file; repeat for more
-  --approvals always-ask|sensitive-only|full-access
+  --approvals always-ask|sensitive-only|auto|full-access
   --max-steps <n>               Stop the turn after at most n model steps
   --max-seconds <n>             Stop the turn after n seconds, keeping its text
   --max-output-tokens <n>       Stop the turn after n output tokens, keeping its text
@@ -432,17 +443,21 @@ fn parse_approval_flag(value: &str) -> Option<ApprovalMode> {
     match value {
         "always-ask" => Some(ApprovalMode::AlwaysAsk),
         "sensitive-only" => Some(ApprovalMode::SensitiveOnly),
+        "auto" => Some(ApprovalMode::Auto),
         "full-access" => Some(ApprovalMode::FullAccess),
         _ => None,
     }
 }
 
-const ACP_USAGE: &str = "usage: crumb acp [--approvals always-ask|sensitive-only|full-access]";
+const ACP_USAGE: &str =
+    "usage: crumb acp [--approvals always-ask|sensitive-only|full-access] [--parent-pid <pid>]";
 
-/// `crumb acp [--approvals <mode>]`.
-#[derive(Debug, PartialEq, Eq)]
+/// `crumb acp [--approvals <mode>] [--parent-pid <pid>]`.
+#[derive(Debug, Default, PartialEq, Eq)]
 struct AcpCommand {
     approvals: Option<ApprovalMode>,
+    /// The editor's process; `crumb acp` stops when it ends.
+    parent_pid: Option<u32>,
 }
 
 /// Parses `crumb acp`; `None` when the command is something else.
@@ -453,19 +468,23 @@ fn parse_acp_command(arguments: &[std::ffi::OsString]) -> Result<Option<AcpComma
     if command != "acp" {
         return Ok(None);
     }
-    match rest {
-        [] => Ok(Some(AcpCommand { approvals: None })),
-        [flag, value] if flag == "--approvals" => value
-            .to_str()
-            .and_then(parse_approval_flag)
-            .map(|mode| {
-                Some(AcpCommand {
-                    approvals: Some(mode),
-                })
-            })
-            .with_context(|| format!("unknown approval mode; {ACP_USAGE}")),
-        _ => bail!("{ACP_USAGE}"),
+    let mut parsed = AcpCommand::default();
+    let mut flags = rest.iter();
+    while let Some(flag) = flags.next() {
+        let value = flags.next().and_then(|value| value.to_str());
+        if flag == "--approvals" && parsed.approvals.is_none() {
+            let mode = value.and_then(parse_approval_flag);
+            parsed.approvals =
+                Some(mode.with_context(|| format!("unknown approval mode; {ACP_USAGE}"))?);
+        } else if flag == "--parent-pid" && parsed.parent_pid.is_none() {
+            let pid = value.and_then(acp::parse_parent_pid);
+            parsed.parent_pid =
+                Some(pid.with_context(|| format!("invalid process id; {ACP_USAGE}"))?);
+        } else {
+            bail!("{ACP_USAGE}");
+        }
     }
+    Ok(Some(parsed))
 }
 
 /// The usage line for each command word that takes a fixed set of actions.
@@ -542,7 +561,7 @@ fn run_server_command(arguments: &[OsString]) -> Result<bool> {
         // Routed Discord mentions (`discord.receive`); returns at once.
         discord_relay::shell::start_user_role("acp", false);
         workspace_trust::enforce(hosted::WorkspaceTrust::None);
-        acp::serve(command.approvals)?;
+        acp::serve(command.approvals, command.parent_pid)?;
         return Ok(true);
     }
     if matches!(arguments, [group, action] if group == "mcp" && action == "serve") {
@@ -727,7 +746,7 @@ enum ExecOutput {
 
 const EXEC_USAGE: &str = "usage: crumb exec [--json | --stream-json] [--resume <session-id>] \
                           [--model <provider>/<model>] [--attach <file>]... \
-                          [--approvals always-ask|sensitive-only|full-access] \
+                          [--approvals always-ask|sensitive-only|auto|full-access] \
                           [--max-steps <n>] [--max-seconds <n>] [--max-output-tokens <n>] \
                           [--input-format stream-json] [--approval-timeout <secs>] \
                           [--state-dir <dir>] [--allow-unconfined] \
@@ -2331,6 +2350,8 @@ fn run_managed_repl(resume_session: Option<&str>) -> Result<ReplOutcome> {
     }
     config_guard::set_interactive(interactive);
     warn_if_instance_unavailable(&initial_cwd, &mut stdout.lock())?;
+    // Clears this run's crash marker on a clean exit.
+    let (_live, mut queued) = crash_recovery::startup(&initial_cwd, resume_session.is_some());
     let command_catalog = native_command_catalog(platform);
     let (mut session, mut agent_runtime) =
         (None, resume_agent_runtime(&initial_cwd, resume_session)?);
@@ -2370,15 +2391,18 @@ fn run_managed_repl(resume_session: Option<&str>) -> Result<ReplOutcome> {
         let status = permission_mode::decorate_status(repl_prompt_status(&cwd, footer_shown));
         let prompt = render_repl_prompt(renderer, &cwd, platform, last_exit_code);
         transcript.prepare_composer(agent_runtime.as_ref())?;
-        let submission = read_repl_submission(
-            line_editor.as_mut(),
-            &stdin,
-            &stdout,
-            &cwd,
-            &prompt,
-            &status,
-            fullscreen,
-        )?;
+        let submission = match queued.take() {
+            Some(submission) => submission,
+            None => read_repl_submission(
+                line_editor.as_mut(),
+                &stdin,
+                &stdout,
+                &cwd,
+                &prompt,
+                &status,
+                fullscreen,
+            )?,
+        };
         let (event, submitted_input) = match next_repl_action(submission, &mut exit_gesture) {
             ReplLoopAction::Input(event, input) => (event, input),
             ReplLoopAction::Transcript(TranscriptAction::ToggleLatestToolOutput) if !fullscreen => {
@@ -2465,7 +2489,14 @@ fn dispatch_repl_event(
         for line in runtime.new_peer_arrivals() {
             writeln!(context.writer, "{line}")?;
         }
+        delegation::write_notices(runtime.delegation(), context.writer)?;
     }
+    delegation::rearm(
+        context
+            .agent_runtime
+            .as_ref()
+            .is_some_and(|runtime| runtime.delegation().has_reports()),
+    );
     // Relay consent questions and new drafts, between commands.
     discord_relay::shell::prompt_pending(context.writer)?;
     match result {
@@ -2488,8 +2519,10 @@ fn resume_agent_runtime(cwd: &Path, session_id: Option<&str>) -> Result<Option<A
     let Some(session_id) = session_id else {
         return Ok(None);
     };
+    // A unique prefix or the short id `/sessions` shows works too.
+    let session_id = session_list::resolve_in(cwd, session_id)?;
     let mut runtime = AgentRuntime::new()?;
-    runtime.resume(cwd, session_id)?;
+    runtime.resume(cwd, &session_id)?;
     Ok(Some(runtime))
 }
 
@@ -2588,6 +2621,11 @@ fn handle_repl_event(
             Ok(None)
         }
         InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
+            if delegation::is_command(&command) =>
+        {
+            delegation::run(&command, context).map(|()| None)
+        }
+        InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
             if init_command::parse(&command).is_some() =>
         {
             init_command::run(&command, context).map(|()| None)
@@ -2611,6 +2649,11 @@ fn handle_repl_event(
             if clear_command::is_clear(&command) =>
         {
             clear_command::run(&command, context).map(|()| None)
+        }
+        InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
+            if crash_recovery::handles(&command) =>
+        {
+            crash_recovery::run_command(&command, context).map(|()| None)
         }
         InputEvent::BuiltIn(BuiltInCommand::Reserved(command)) if command == "/rewind" => {
             rewind::handle_rewind_command(context)?;
@@ -2660,6 +2703,7 @@ enum PanelCommand {
     Compact,
     Mcp,
     Sessions,
+    Resume,
 }
 
 fn panel_command(command: &str) -> Option<PanelCommand> {
@@ -2679,8 +2723,10 @@ fn panel_command(command: &str) -> Option<PanelCommand> {
         Some(PanelCommand::Compact)
     } else if named("/mcp") {
         Some(PanelCommand::Mcp)
-    } else if command == "/sessions" || command == "/sessions all" {
+    } else if named("/sessions") {
         Some(PanelCommand::Sessions)
+    } else if named("/resume") {
+        Some(PanelCommand::Resume)
     } else {
         None
     }
@@ -2699,6 +2745,7 @@ fn run_panel_command(command: &str, context: &mut InputContext<'_>) -> Result<()
         Some(PanelCommand::Compact) => compaction::run_command(command, context),
         Some(PanelCommand::Mcp) => mcp_panel::handle_command(command, context),
         Some(PanelCommand::Sessions) => handle_sessions_command(command, context),
+        Some(PanelCommand::Resume) => session_list::resume_command(command, context),
         None => Ok(()),
     }
 }
@@ -2709,6 +2756,9 @@ fn handle_native_input(
     command: &str,
     context: &mut InputContext<'_>,
 ) -> Result<Option<ReplOutcome>> {
+    if crash_recovery::continue_message(command, context)? {
+        return Ok(None);
+    }
     if let Some(request) = custom_commands::expand_input(command, context.cwd)? {
         let config = load_effective_agent_config(context.cwd, context.writer)?;
         dispatch_explicit_agent_request(command, &request, &config, Vec::new(), context)?;
@@ -2770,14 +2820,15 @@ fn agent_map_text(
     }
 }
 
-/// `/sessions` opens a picker for this folder's sessions; `/sessions all`
-/// lists every folder that has sessions.
+/// `/sessions` lists this folder's sessions with their details and badges,
+/// `/sessions <id>` shows one, `/sessions pick` opens the picker to resume,
+/// rename or archive, and `/sessions all` lists every folder with sessions.
 fn handle_sessions_command(command: &str, context: &mut InputContext<'_>) -> Result<()> {
-    if command == "/sessions all" {
-        return sessions_view::show_folder_groups(context.cwd, context.writer);
-    }
-    if !context.interactive {
-        return show_session_list(&sessions_view::session_root(context.cwd), context.writer);
+    match command.strip_prefix("/sessions").unwrap_or_default().trim() {
+        "all" => return sessions_view::show_folder_groups(context.cwd, context.writer),
+        "pick" if context.interactive => {}
+        "" | "pick" => return session_list::show_list(context),
+        id => return session_list::show_session(id, context),
     }
     sessions_view::browse_sessions(
         context.cwd,
@@ -3258,7 +3309,7 @@ impl FullscreenTranscript {
         runtime: Option<&AgentRuntime>,
     ) -> Result<()> {
         status_line::refresh_soon(runtime.and_then(AgentRuntime::active_session_id));
-        cache_timer::set_deadline(runtime.and_then(AgentRuntime::cache_warm_until));
+        cache_timer::set_window(runtime.and_then(AgentRuntime::cache_window));
         refresh_context_footer(
             self.renderer,
             platform,
@@ -3890,7 +3941,7 @@ impl TerminalModeTracker {
 
 /// Reedline clears below the input on submit, but not for a host command.
 fn clear_inline_footer(signal: &Signal, fullscreen: bool) -> io::Result<()> {
-    if !fullscreen && matches!(signal, Signal::HostCommand(_)) {
+    if !fullscreen && matches!(signal, Signal::HostCommand(_) | Signal::ExternalBreak(_)) {
         let mut terminal = io::stderr();
         terminal.write_all(b"\x1b[J")?;
         terminal.flush()?;
@@ -4000,8 +4051,24 @@ fn read_repl_submission(
             .map_or(ReplSubmission::Retry, |row| {
                 ReplSubmission::Transcript(TranscriptAction::ToggleToolOutput(row))
             }),
+        Signal::ExternalBreak(buffer) => woken_submission(editor, buffer),
         _ => ReplSubmission::Retry,
     })
+}
+
+/// A sub-agent reported: continue the main agent unless the user is
+/// typing, whose text stays in the composer.
+fn woken_submission(editor: &mut InteractiveLineEditor, buffer: String) -> ReplSubmission {
+    if let Some(command) = delegation::on_break(&buffer) {
+        return ReplSubmission::Input(
+            crumb_repl::classify_input(command),
+            Some(command.to_owned()),
+        );
+    }
+    editor
+        .editor
+        .run_edit_commands(&[EditCommand::Clear, EditCommand::InsertString(buffer)]);
+    ReplSubmission::Retry
 }
 
 fn finish_managed_repl(
@@ -4126,9 +4193,12 @@ fn initialize_transcript(
     if fullscreen {
         status_line::enable();
     }
-    let warning = read_agent_config(cwd)
+    let warnings = read_agent_config(cwd)
         .ok()
-        .and_then(|config| unconfined_auto_warning(&config));
+        .and_then(|config| unconfined_auto_warning(&config))
+        .into_iter()
+        .chain(crash_recovery::startup_notice())
+        .collect::<Vec<_>>();
     let (header_rows, startup_transcript) = if fullscreen {
         let mut startup = Vec::new();
         let header_rows = render_startup(
@@ -4139,7 +4209,7 @@ fn initialize_transcript(
             context_tokens,
             &mut startup,
         )?;
-        if let Some(warning) = &warning {
+        for warning in &warnings {
             writeln!(startup, "  {warning}")?;
         }
         writer.write_all(&startup)?;
@@ -4160,8 +4230,10 @@ fn initialize_transcript(
             None,
         )
     };
-    if !fullscreen && let Some(warning) = &warning {
-        writeln!(writer, "  {warning}")?;
+    if !fullscreen {
+        for warning in &warnings {
+            writeln!(writer, "  {warning}")?;
+        }
     }
     let footer_items =
         context_footer_items(platform, cwd, FooterUsage::context_only(context_tokens));
@@ -8101,13 +8173,28 @@ impl SteeringInput {
             |message| (SteeringAction::Replace, message),
         );
         self.clear_line(writer)?;
+        // A large, independent request goes to a sub-agent, and one about
+        // a sub-agent's files goes to that sub-agent.
+        let board = task.agent_map().delegation();
+        if action != SteeringAction::Replace
+            && joins_running_turn(message)
+            && let Some(note) = delegation::route_busy_request(board, message)
+        {
+            self.render_transcript(message, writer)?;
+            self.note(writer, format_args!("{note}"))?;
+            self.line.clear();
+            self.visible = false;
+            writer.flush()?;
+            return Ok(SteeringInputAction::Continue);
+        }
+        let here = delegation::kept_here(board);
         // A plain message joins the running turn; anything else waits its turn.
         if action == SteeringAction::Steer && joins_running_turn(message) {
             let (max_messages, max_bytes) = steering.limits();
             match task.add_message(message, max_messages, max_bytes) {
                 Ok(()) => {
                     self.render_transcript(message, writer)?;
-                    self.note(writer, format_args!("Added to the current work"))?;
+                    self.note(writer, format_args!("{here}Added to the current work"))?;
                 }
                 Err(error) => self.note(writer, format_args!("Follow-up rejected · {error}"))?,
             }
@@ -8126,7 +8213,7 @@ impl SteeringInput {
                 let status = if action == SteeringAction::Replace {
                     format!("Replaced follow-ups · {} waiting", steering.len())
                 } else {
-                    format!("Follow-up queued · {} waiting", steering.len())
+                    format!("{here}Follow-up queued · {} waiting", steering.len())
                 };
                 self.note(writer, format_args!("{status}"))?;
             }
@@ -9267,6 +9354,8 @@ const HELP_GROUPS: &[(&str, &[&str])] = &[
             "/peer",
             "/session",
             "/sessions",
+            "/continue",
+            "/dismiss",
             "/rewind",
             "/compact",
             "/review",
@@ -11045,6 +11134,8 @@ fn show_agent_tools(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
                 ("●", "")
             } else if config.permissions.mode == ApprovalMode::SensitiveOnly {
                 ("◐", " · asks if sensitive")
+            } else if config.permissions.mode == ApprovalMode::Auto {
+                ("◐", " · reviewed if sensitive")
             } else {
                 ("○", "")
             };
@@ -11067,6 +11158,9 @@ fn configure_permissions(command: &str, cwd: &Path, writer: &mut dyn Write) -> R
         show_permissions(cwd, writer)?;
         return Ok(());
     }
+    if arguments.as_slice() == ["auto", "log"] {
+        return show_auto_log(writer);
+    }
     if select_permission_mode(&arguments, cwd, writer)? {
         return Ok(());
     }
@@ -11080,7 +11174,7 @@ fn configure_permissions(command: &str, cwd: &Path, writer: &mut dyn Write) -> R
     }
     let [action, tool] = arguments.as_slice() else {
         bail!(
-            "usage: /permissions [ask|auto|unrestricted|allow-network|deny-network|allow-workspace|deny-workspace|allow-execution|deny-execution <tool>|network …]"
+            "usage: /permissions [ask|sensitive|auto|auto log|unrestricted|allow-network|deny-network|allow-workspace|deny-workspace|allow-execution|deny-execution <tool>|network …]"
         );
     };
     let (scope, allow) = match *action {
@@ -11136,9 +11230,10 @@ fn configure_permissions(command: &str, cwd: &Path, writer: &mut dyn Write) -> R
 fn select_permission_mode(arguments: &[&str], cwd: &Path, writer: &mut dyn Write) -> Result<bool> {
     let selected_mode = match arguments {
         ["ask" | "always-ask"] | ["mode", "ask" | "always-ask"] => Some(ApprovalMode::AlwaysAsk),
-        ["auto" | "sensitive"] | ["mode", "auto" | "sensitive"] => {
+        ["sensitive" | "sensitive-only"] | ["mode", "sensitive" | "sensitive-only"] => {
             Some(ApprovalMode::SensitiveOnly)
         }
+        ["auto"] | ["mode", "auto"] => Some(ApprovalMode::Auto),
         ["unrestricted" | "full-access"] | ["mode", "unrestricted" | "full-access"] => {
             Some(ApprovalMode::FullAccess)
         }
@@ -11164,6 +11259,9 @@ fn select_permission_mode(arguments: &[&str], cwd: &Path, writer: &mut dyn Write
             ApprovalMode::AlwaysAsk => "Crumb asks before every privileged tool.",
             ApprovalMode::SensitiveOnly => {
                 "Crumb works on its own and asks only before risky actions."
+            }
+            ApprovalMode::Auto => {
+                "Crumb works on its own; a reviewer model and fixed rules check risky actions, and anything they do not clear asks you."
             }
             ApprovalMode::FullAccess => {
                 "All registered tools and shell commands run without prompting."
@@ -11237,6 +11335,11 @@ fn show_permissions(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
         "  MCP        {}",
         joined_or_none(&config.permissions.allow_mcp_tools)
     )?;
+    if config.permissions.mode == ApprovalMode::Auto
+        || permission_mode::current() == crumb_agent::PermissionMode::Auto
+    {
+        writeln!(writer, "  auto       {}", auto_status(&config))?;
+    }
     writeln!(writer, "  sandbox    {}", sandbox_status(&config))?;
     let dropped = crumb_tools::dropped_writable_paths(cwd);
     if !dropped.is_empty() {
@@ -11263,6 +11366,46 @@ fn show_permissions(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
     Ok(())
 }
 
+/// The reviewer and fixed rules auto mode uses, for `/permissions`.
+fn auto_status(config: &AgentConfig) -> String {
+    let reviewer = auto_mode::reviewer_route(config).map_or_else(
+        || "no reviewer model (every check asks)".to_owned(),
+        |route| format!("reviewer {}/{}", route.provider, route.model),
+    );
+    let rules = config
+        .permissions
+        .auto
+        .hard_rules
+        .iter()
+        .map(|rule| rule.id())
+        .collect::<Vec<_>>();
+    let rules = if rules.is_empty() {
+        "none".to_owned()
+    } else {
+        rules.join(", ")
+    };
+    format!(
+        "{reviewer} · fixed rules: {rules}, plus credentials, sandbox and outward writes · /permissions auto log"
+    )
+}
+
+/// `/permissions auto log`: this process's latest auto-mode decisions.
+fn show_auto_log(writer: &mut dyn Write) -> Result<()> {
+    let recent = auto_mode::recent();
+    writeln!(writer, "◆ Auto mode · latest decisions")?;
+    if recent.is_empty() {
+        writeln!(writer, "  none yet in this session")?;
+    }
+    for line in recent {
+        writeln!(writer, "  {line}")?;
+    }
+    writeln!(
+        writer,
+        "  Every decision is also in the session journal (auto_reviewed events)."
+    )?;
+    Ok(())
+}
+
 /// Whether agent commands run confined, for `/permissions`.
 fn sandbox_status(config: &AgentConfig) -> &'static str {
     if cfg!(not(any(target_os = "linux", target_os = "macos"))) {
@@ -11285,8 +11428,15 @@ fn sandbox_status(config: &AgentConfig) -> &'static str {
 /// Set when Auto would run commands with nothing confining them.
 fn unconfined_auto_warning(config: &AgentConfig) -> Option<String> {
     let status = sandbox_status(config);
-    (config.permissions.mode == ApprovalMode::SensitiveOnly && status.ends_with("run unconfined"))
-        .then(|| format!("! Auto without a sandbox: {status}. Only risky commands ask."))
+    (matches!(
+        config.permissions.mode,
+        ApprovalMode::SensitiveOnly | ApprovalMode::Auto
+    ) && status.ends_with("run unconfined"))
+    .then(|| {
+        format!(
+            "! Working on its own without a sandbox: {status}. Only risky commands are checked."
+        )
+    })
 }
 
 /// The agent mode with the permission level, so "auto" is not read as access.
@@ -11301,7 +11451,8 @@ fn mode_label(config: &AgentConfig) -> String {
 const fn approval_mode_name(mode: ApprovalMode) -> &'static str {
     match mode {
         ApprovalMode::AlwaysAsk => "Ask first",
-        ApprovalMode::SensitiveOnly => "Auto",
+        ApprovalMode::SensitiveOnly => "Ask if risky",
+        ApprovalMode::Auto => "Auto",
         ApprovalMode::FullAccess => "Unrestricted",
     }
 }
@@ -12183,6 +12334,7 @@ fn set_provider_field(
             "base-url" => value.clone_into(&mut provider.base_url),
             "transport" => provider.transport = parse_provider_transport(value)?,
             "cache-retention" => provider.cache_retention = parse_cache_retention(value)?,
+            "cache-ttl-seconds" => provider.cache_ttl_seconds = parse_optional_u64(value, field)?,
             "optimizer" => provider.optimizer = parse_optional_string(value),
             "reasoning" => provider.reasoning = parse_optional_string(value),
             "timeout-ms" => provider.timeout_ms = parse_optional_u64(value, field)?,
@@ -12203,7 +12355,7 @@ fn set_provider_field(
             }
             _ => {
                 return Err(anyhow!(
-                    "provider field must be display-name, protocol, base-url, transport, cache-retention, optimizer, reasoning, timeout-ms, websocket-connect-timeout-ms, stream-idle-timeout-ms, max-request-image-bytes, default-context-window, or default-max-output-tokens"
+                    "provider field must be display-name, protocol, base-url, transport, cache-retention, cache-ttl-seconds, optimizer, reasoning, timeout-ms, websocket-connect-timeout-ms, stream-idle-timeout-ms, max-request-image-bytes, default-context-window, or default-max-output-tokens"
                 ));
             }
         }
@@ -13285,6 +13437,8 @@ fn show_sessions(
         [] | ["list"] => show_session_list(&root, writer)?,
         ["inspect", id] => show_session_details(&root, id, writer)?,
         ["resume", id] => {
+            let id = session_list::resolve_id(&root, id)?;
+            let id = id.as_str();
             if runtime.is_none() {
                 *runtime = Some(AgentRuntime::new()?);
             }
@@ -13358,11 +13512,25 @@ fn write_interrupted_note(
     if let Some(recap) = runtime.and_then(|runtime| runtime.resume_recap(cwd)) {
         writeln!(writer, "  {recap}")?;
     }
-    if let Some(request) = runtime.and_then(|runtime| runtime.interrupted_request(cwd)) {
-        let request = request.lines().next().unwrap_or_default();
+    let Some(session) = runtime.and_then(AgentRuntime::active_session_id) else {
+        return Ok(());
+    };
+    if crash_recovery::sessions_open_elsewhere().contains(session) {
+        // Its unfinished turn is still running there.
         writeln!(
             writer,
-            "  Interrupted while working on: {request}\n  Say \"continue\" to pick it up where it stopped."
+            "  It is also open in another window; turns from both go into it."
+        )?;
+        return Ok(());
+    }
+    let workspace = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let folder = agent_runtime::session_root(&workspace).join(session);
+    if let Some(turn) = session_resume::interrupted_turn(&folder) {
+        crash_recovery::offer_interrupted(session, turn.started_unix);
+        let request = turn.request.lines().next().unwrap_or_default();
+        writeln!(
+            writer,
+            "  Interrupted while working on: {request}\n  Type continue or /continue to pick it up where it stopped."
         )?;
     }
     Ok(())
@@ -16596,7 +16764,9 @@ fn create_line_editor(
         .with_completer(Box::new(CrumbCompleter::new(workspace.clone())))
         .with_menu(ReedlineMenu::EngineCompleter(Box::new(menu)))
         .with_persistent_menus(true)
-        .with_edit_mode(Box::new(edit_mode));
+        .with_edit_mode(Box::new(edit_mode))
+        // A sub-agent's report wakes the idle prompt.
+        .with_break_signal(delegation::break_signal());
     let signal = editor.repaint_signal();
     let _ = repaint.set(Box::new(move || signal.request_repaint()));
     Ok(InteractiveLineEditor {
@@ -19120,6 +19290,7 @@ mod tests {
             "crumb discord",
             "--version",
             "--resume",
+            "--continue",
         ] {
             assert!(help.contains(command), "help lacks {command}");
         }
@@ -19211,20 +19382,29 @@ mod tests {
     }
 
     #[test]
-    fn acp_arguments_take_only_an_approval_override() {
+    fn acp_arguments_take_an_approval_override_and_a_parent_pid() {
         fn parse(arguments: &[&str]) -> anyhow::Result<Option<AcpCommand>> {
             parse_acp_command(&arguments.iter().map(OsString::from).collect::<Vec<_>>())
         }
-        assert_eq!(
-            parse(&["acp"]).unwrap(),
-            Some(AcpCommand { approvals: None })
-        );
+        assert_eq!(parse(&["acp"]).unwrap(), Some(AcpCommand::default()));
         assert_eq!(
             parse(&["acp", "--approvals", "sensitive-only"]).unwrap(),
             Some(AcpCommand {
-                approvals: Some(ApprovalMode::SensitiveOnly)
+                approvals: Some(ApprovalMode::SensitiveOnly),
+                parent_pid: None,
             })
         );
+        assert_eq!(
+            parse(&["acp", "--parent-pid", "4242", "--approvals", "full-access"]).unwrap(),
+            Some(AcpCommand {
+                approvals: Some(ApprovalMode::FullAccess),
+                parent_pid: Some(4242),
+            })
+        );
+        assert!(parse(&["acp", "--parent-pid", "0"]).is_err());
+        assert!(parse(&["acp", "--parent-pid", "me"]).is_err());
+        assert!(parse(&["acp", "--parent-pid"]).is_err());
+        assert!(parse(&["acp", "--parent-pid", "1", "--parent-pid", "2"]).is_err());
         assert!(parse(&["acp", "--approvals", "yolo"]).is_err());
         assert!(parse(&["acp", "--approvals"]).is_err());
         assert!(parse(&["acp", "extra"]).is_err());

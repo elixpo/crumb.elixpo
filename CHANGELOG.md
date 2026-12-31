@@ -5,6 +5,35 @@ releases is described in [SUPPORT.md](SUPPORT.md#compatibility).
 
 ## Unreleased
 
+### Added
+
+- Auto mode: `/permissions auto`, `--approvals auto`, or the `auto` session
+  mode (Shift+Tab, ACP mode `auto`). Each action that would ask is checked by
+  fixed rules and a separate reviewer model first; cleared actions run with a
+  one-line note, the rest still ask. Settings are in `permissions.auto`;
+  `/permissions auto log` lists recent decisions. See
+  `docs/design/auto-mode.md`.
+
+### Changed
+
+- The `sensitive-only` level is now shown as "Ask if risky" and selected with
+  `/permissions sensitive`; `/permissions auto` selects auto mode.
+### Changed
+
+- With a model pack active, every agent turn uses the pack's `coder` model, or
+  its `vision` model when the request refers to an image. The cheaper `router`
+  model is kept for work without tools, and now also writes the automatic
+  compaction summaries.
+- The `balanced` pack uses `openai/gpt-6.1-terra` for images, and the text
+  routes without a pack are `openai/gpt-6-luna` then `openai/gpt-6.2-sol`.
+  Existing installs keep their stored packs: run `/pack reset` to get the new
+  defaults.
+
+### Added
+
+- `moonshotai/kimi-k3.1-pro`, `z-ai/glm-5.3` and `z-ai/glm-5.3-flash` are
+  bundled Pollinations models, for use with `/pack set` as fallbacks.
+
 ## 2.9.2 - 2026-12-28
 
 ### Added
