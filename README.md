@@ -190,7 +190,7 @@ terminal), the text model or model pack, and the reasoning effort; model and
 effort belong to that session, as with `/model use` and
 `/effort use`. The agent's task list shows as the editor's plan, and your
 [custom commands](docs/guides/custom-commands.md) are offered as `/` commands.
-Add `--approvals always-ask|sensitive-only|full-access`
+Add `--approvals always-ask|sensitive-only|auto|full-access`
 to `args` to override the workspace's approval policy. Crumb speaks ACP v1;
 image and audio prompts, and MCP servers offered by the editor, are not
 supported yet.
@@ -201,7 +201,7 @@ it needs a key; `CRUMB_EXEC_PROTOCOL=openai_responses` for the Responses API)
 and pass `--model exec/<model-id>`. The key is read from the environment when
 the request is sent and is never written to config, sessions or logs.
 Whoever launches Crumb can set the turn's approval policy with
-`--approvals always-ask|sensitive-only|full-access`; the model cannot change it.
+`--approvals always-ask|sensitive-only|auto|full-access`; the model cannot change it.
 
 To have Crumb answer issue and pull request comments that mention `@crumb`,
 add the [Crumb GitHub Action](docs/guides/github-action.md)

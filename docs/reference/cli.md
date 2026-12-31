@@ -41,7 +41,47 @@ Starts the interactive terminal. To continue a saved session:
 crumb --resume <session-id>
 ```
 
-`--resume=<session-id>` works too.
+`--resume=<session-id>` works too, and so does a unique prefix of the id or
+the short id `/sessions` shows.
+
+Inside the terminal, `/sessions` lists this folder's sessions, newest first:
+
+```text
+◆ Sessions in this folder · 3
+  ▸ 86400000  Fix the flaky login test  [latest] [interrupted]
+      12 min ago (2026-12-31 14:02) · 7 turns · gpt-5 · 48.2k tokens
+    90000000  Add release notes  [running]
+      3 h ago (2026-12-31 11:10) · 3 turns · gpt-5 · 4.1k tokens
+    00000000  Release prep  [archived]
+      2 d ago (2026-12-29 18:45) · 12 turns · gpt-5 · 210.4k tokens
+  /resume <id> to continue one · /sessions all for other folders
+```
+
+Each row shows the short id, the label or first request, when the session
+was last active, its turns, main model and tokens. Badges: `latest` (the most
+recent session here), `this window`, `running` (open in another Crumb window
+that is still running), `interrupted` (stopped in the middle of a turn) and
+`archived`.
+
+- `/resume <id>` resumes one by full id, unique prefix or short id. If its
+  last turn never finished, type `continue` or `/continue` to pick it up.
+- `/sessions <id>` shows one session in full: workspace, created and last
+  active times, turns, models and tokens, and the interrupted request
+  (redacted) if there is one.
+- `/sessions pick` opens the picker to resume, rename or archive.
+- `/sessions all` lists the other folders with sessions.
+
+To pick up after Crumb ended unexpectedly (a crash, a closed terminal, a
+power cut):
+
+```bash
+crumb --continue
+```
+
+It resumes the session the last run in this folder left unfinished and, if a
+turn was cut off, runs it again; with nothing left unfinished it resumes the
+folder's latest session. Inside the terminal, typing `continue` does the
+same. See [crash recovery](../development/agent-foundation.md#crash-recovery).
 
 ## `crumb exec`
 
