@@ -166,6 +166,7 @@ mod queue_command;
 mod queue_panel;
 mod reasoning;
 mod research;
+mod resume_history;
 mod rewind;
 mod running;
 mod running_panel;
@@ -2386,6 +2387,13 @@ fn run_managed_repl(resume_session: Option<&str>) -> Result<ReplOutcome> {
         runtime_context_tokens(agent_runtime.as_ref()),
         &mut stdout.lock(),
     )?;
+    show_resumed_history(
+        agent_runtime.as_ref(),
+        &initial_cwd,
+        renderer,
+        (fullscreen, header_rows),
+        &transcript_state,
+    )?;
     let mut line_editor = optional_line_editor(
         interactive,
         history.as_ref(),
@@ -4321,6 +4329,32 @@ fn render_startup(
         )?;
     }
     Ok(0)
+}
+
+/// `crumb --resume`: the resumed session's recent turns under the startup
+/// header, in the transcript when it is full screen.
+fn show_resumed_history(
+    runtime: Option<&AgentRuntime>,
+    cwd: &Path,
+    renderer: Renderer,
+    (fullscreen, header_rows): (bool, u16),
+    transcript: &Arc<Mutex<TranscriptState>>,
+) -> Result<()> {
+    let width = size().map_or(80, |(columns, _)| columns);
+    let Some(history) = runtime.and_then(|runtime| runtime.resume_history(cwd, renderer, width))
+    else {
+        return Ok(());
+    };
+    if fullscreen {
+        let mut state = transcript
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.append(&history);
+        render_transcript_view(&state, renderer, header_rows)?;
+    } else {
+        writeln!(io::stdout(), "{history}")?;
+    }
+    Ok(())
 }
 
 fn initialize_transcript(
@@ -13753,8 +13787,8 @@ fn write_interrupted_note(
     cwd: &Path,
     writer: &mut dyn Write,
 ) -> Result<()> {
-    if let Some(recap) = runtime.and_then(|runtime| runtime.resume_recap(cwd)) {
-        writeln!(writer, "  {recap}")?;
+    if let Some(runtime) = runtime {
+        write_resume_recap(runtime, cwd, writer)?;
     }
     let Some(session) = runtime.and_then(AgentRuntime::active_session_id) else {
         return Ok(());
@@ -13776,6 +13810,19 @@ fn write_interrupted_note(
             writer,
             "  Interrupted while working on: {request}\n  Type continue or /continue to pick it up where it stopped."
         )?;
+    }
+    Ok(())
+}
+
+/// After a resume, the session's recent turns with their steps as the live
+/// view showed them, or else one line about the latest exchange.
+fn write_resume_recap(runtime: &AgentRuntime, cwd: &Path, writer: &mut dyn Write) -> Result<()> {
+    let renderer = Renderer::new(UiSettings::from_environment(io::stdout().is_terminal()));
+    let width = size().map_or(80, |(columns, _)| columns);
+    if let Some(history) = runtime.resume_history(cwd, renderer, width) {
+        writeln!(writer, "{history}")?;
+    } else if let Some(recap) = runtime.resume_recap(cwd) {
+        writeln!(writer, "  {recap}")?;
     }
     Ok(())
 }

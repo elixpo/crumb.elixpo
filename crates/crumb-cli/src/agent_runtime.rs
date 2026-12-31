@@ -2204,6 +2204,20 @@ impl AgentRuntime {
         crate::session_resume::user_recap(saved.as_ref())
     }
 
+    /// The resumed session's recent turns with their steps, rendered for a
+    /// terminal `width` columns wide.
+    #[must_use]
+    pub fn resume_history(
+        &self,
+        workspace: &Path,
+        renderer: crumb_ui::Renderer,
+        width: u16,
+    ) -> Option<String> {
+        let session = self.active_session_id()?;
+        let workspace = std::fs::canonicalize(workspace).ok()?;
+        crate::resume_history::render(&session_root(&workspace).join(session), renderer, width)
+    }
+
     /// The user messages of the active session's conversation, oldest first.
     #[must_use]
     pub fn rewind_messages(&self, workspace: &Path) -> Vec<String> {

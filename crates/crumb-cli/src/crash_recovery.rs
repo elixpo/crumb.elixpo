@@ -592,9 +592,7 @@ fn continue_session(pending: &Unfinished, context: &mut crate::InputContext<'_>)
         pending.session_id,
         crate::resume_continuity_suffix(continuity)
     )?;
-    if let Some(recap) = runtime.resume_recap(context.cwd) {
-        writeln!(context.writer, "  {recap}")?;
-    }
+    crate::write_resume_recap(runtime, context.cwd, context.writer)?;
     let interrupted = runtime.interrupted_request(context.cwd).is_some();
     writeln!(
         context.writer,
