@@ -1165,7 +1165,7 @@ pub(crate) fn terminate(child: &mut Child) {
 fn descriptor() -> ToolDescriptor {
     ToolDescriptor {
         name: RUN_SHELL.to_owned(),
-        description: "Run bounded Bash from the workspace. Parent/absolute paths, pipelines, installed programs, authenticated CLIs, builds, tests, Git, system inspection, and bounded wait/watch polling are supported; user policy gates approval. A command still running after the user's threshold (or when the user asks) moves to the background as a job and the call returns with its number."
+        description: "Run bounded Bash from the workspace. Parent/absolute paths, pipelines, installed programs, authenticated CLIs, builds, tests, Git, system inspection, and bounded wait/watch polling are supported; user policy gates approval. A command still running after the user's threshold (or when the user asks) moves to the background as a job and the call returns with its number. For commands that do not end soon on their own (dev servers, watchers, tail -f, sleep of 10 s or more, long builds the user wants in the background) call start_background instead."
             .to_owned(),
         input_schema: json!({
             "type":"object",

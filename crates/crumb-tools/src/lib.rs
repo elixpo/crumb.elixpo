@@ -13,6 +13,7 @@ mod github_graphql;
 mod github_read;
 mod github_write;
 mod legacy;
+mod long_running;
 mod network_proxy;
 mod notebook;
 mod outside;

@@ -34,6 +34,7 @@ use crumb_core::redact_sensitive_text;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::long_running::{LONG_RUNNING_AFTER, looks_long_running};
 use crate::shell::{
     AgentShellConfig, RUN_SHELL, RUN_SHELL_OUTSIDE_SANDBOX, configure_process_group, terminate,
 };
@@ -257,6 +258,9 @@ struct Inner {
     next_foreground: AtomicU64,
     /// `background.auto_after_seconds`; 0 keeps commands in the foreground.
     auto_after_seconds: AtomicU64,
+    /// The user asked to move a `run_shell` command that had not started
+    /// yet (it was waiting for approval); the next one to start moves.
+    move_next: AtomicBool,
 }
 
 impl Drop for Inner {
@@ -322,6 +326,7 @@ impl BackgroundJobs {
                 foreground: Mutex::new(Vec::new()),
                 next_foreground: AtomicU64::new(1),
                 auto_after_seconds: AtomicU64::new(DEFAULT_AUTO_BACKGROUND_SECONDS),
+                move_next: AtomicBool::new(false),
             }),
         })
     }
@@ -365,6 +370,18 @@ impl BackgroundJobs {
         asked
     }
 
+    /// Asks the next `run_shell` command to start to move to the background
+    /// at once: the user pressed Ctrl+B while it waited for approval.
+    pub fn move_next_to_background(&self) {
+        self.inner.move_next.store(true, Ordering::SeqCst);
+    }
+
+    /// Drops a [`Self::move_next_to_background`] request no command took,
+    /// such as when the command was denied.
+    pub fn cancel_pending_move(&self) {
+        self.inner.move_next.store(false, Ordering::SeqCst);
+    }
+
     /// Status notes for jobs that ended since the last call, one line each,
     /// such as `job 2 · build · failed (exit 101) after 1m 10s · last: …`.
     /// Jobs the user stopped are left out: they saw the stop.
@@ -399,7 +416,8 @@ impl BackgroundJobs {
         requested: Option<u64>,
     ) -> ForegroundGuard {
         let id = self.inner.next_foreground.fetch_add(1, Ordering::Relaxed);
-        let requested_flag = Arc::new(AtomicBool::new(false));
+        let asked_early = self.inner.move_next.swap(false, Ordering::SeqCst);
+        let requested_flag = Arc::new(AtomicBool::new(asked_early));
         self.foreground().push(ForegroundEntry {
             id,
             command: redact_sensitive_text(command).0.trim().to_owned(),
@@ -414,7 +432,14 @@ impl BackgroundJobs {
             auto_after: auto_after(
                 self.inner.auto_after_seconds.load(Ordering::Relaxed),
                 requested,
-            ),
+            )
+            .map(|after| {
+                if looks_long_running(command) {
+                    after.min(LONG_RUNNING_AFTER)
+                } else {
+                    after
+                }
+            }),
             requested: requested_flag,
         }
     }
@@ -1159,7 +1184,7 @@ impl ToolHandler for StopBackground {
 fn start_descriptor() -> ToolDescriptor {
     ToolDescriptor {
         name: START_BACKGROUND.to_owned(),
-        description: "Start a long-running shell command in the background (build, deploy, dev server, CI or PR watch) and return at once with a job number. Same shell and approval as run_shell. Use it instead of blocking run_shell for anything slow; keep working and check back with check_background.".to_owned(),
+        description: "Start a long-running shell command in the background (build, deploy, dev server, CI or PR watch) and return at once with a job number. Same shell and approval as run_shell. Use it instead of blocking run_shell for anything slow or endless: dev servers (npm run dev, vite, next dev, python -m http.server), watchers (cargo watch, watch, tail -f), sleep of 10 s or more, and builds the user asked to run in the background. Keep working and check back with check_background.".to_owned(),
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -1503,6 +1528,38 @@ mod tests {
                 .expect("summary")
                 .contains("moved from run_shell")
         );
+    }
+
+    #[test]
+    fn a_move_asked_before_the_command_starts_applies_when_it_starts() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let board = jobs(workspace.path(), workspace.path().join("j"));
+        board.set_auto_background_after(0);
+        let host = session_host(workspace.path(), &board);
+        board.move_next_to_background();
+        let moved = call(&host, "run_shell", &json!({"command": "sleep 30"}));
+        assert!(
+            moved
+                .text
+                .contains("moved to background at the user's request as job 1"),
+            "{}",
+            moved.text
+        );
+        board.stop_by_user(1).expect("stop");
+        // The request is used once.
+        let quick = call(&host, "run_shell", &json!({"command": "echo hi"}));
+        assert!(!quick.text.contains("moved to background"), "{}", quick.text);
+    }
+
+    #[test]
+    fn a_cancelled_early_move_does_not_move_a_later_command() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let board = jobs(workspace.path(), workspace.path().join("j"));
+        let host = session_host(workspace.path(), &board);
+        board.move_next_to_background();
+        board.cancel_pending_move();
+        let quick = call(&host, "run_shell", &json!({"command": "echo hi"}));
+        assert!(!quick.text.contains("moved to background"), "{}", quick.text);
     }
 
     #[test]

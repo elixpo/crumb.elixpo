@@ -888,6 +888,46 @@ pub struct AgentMapSource {
     team: crumb_harness::TeamRegistry,
     jobs: crate::running::SessionJobsSlot,
     delegation: crumb_harness::DelegationBoard,
+    /// `run_shell` calls the turn has started and not finished, counting
+    /// those still waiting for approval.
+    shell_calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// Whether `name` is one of the shell tools Ctrl+B can move.
+fn is_shell_tool(name: &str) -> bool {
+    name == "run_shell" || name == crumb_tools::RUN_SHELL_OUTSIDE_SANDBOX
+}
+
+/// Counts the turn's open `run_shell` calls from its activity. When the
+/// last one ends, a Ctrl+B that no command took is dropped, so it cannot
+/// move a later command.
+fn track_shell_call(
+    activity: &HarnessActivity,
+    calls: &std::sync::atomic::AtomicUsize,
+    jobs: &crate::running::SessionJobsSlot,
+) {
+    use std::sync::atomic::Ordering;
+    match activity {
+        HarnessActivity::ToolStarted { name, .. } if is_shell_tool(name) => {
+            calls.fetch_add(1, Ordering::SeqCst);
+        }
+        HarnessActivity::ToolFinished { name, .. } if is_shell_tool(name) => {
+            let previous = calls
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |open| {
+                    Some(open.saturating_sub(1))
+                })
+                .unwrap_or_default();
+            if previous <= 1
+                && let Some((_, jobs)) = jobs
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_ref()
+            {
+                jobs.cancel_pending_move();
+            }
+        }
+        _ => {}
+    }
 }
 
 impl AgentMapSource {
@@ -914,7 +954,18 @@ impl AgentMapSource {
     /// background. Returns the note to show, or `None` when none runs.
     pub(crate) fn move_shell_to_background(&self) -> Option<String> {
         let jobs = self.jobs()?;
-        let command = jobs.foreground_commands().into_iter().next()?;
+        let Some(command) = jobs.foreground_commands().into_iter().next() else {
+            // The command is still waiting for approval or review: it
+            // moves the moment it starts.
+            if self.shell_calls.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                return None;
+            }
+            jobs.move_next_to_background();
+            return Some(
+                "The command moves to the background as soon as it starts · /running shows it"
+                    .to_owned(),
+            );
+        };
         if jobs.move_to_background(None) == 0 {
             return None;
         }
@@ -2492,6 +2543,7 @@ impl AgentRuntime {
             team: self.team.clone(),
             jobs: Arc::clone(&self.jobs_slot),
             delegation: self.delegation.clone(),
+            shell_calls: Arc::default(),
         }
     }
 
@@ -2574,6 +2626,8 @@ impl AgentRuntime {
         };
         let cancellation = spawn.cancellation;
         let worker_cancellation = cancellation.clone();
+        let shell_calls = Arc::clone(&map.shell_calls);
+        let jobs_slot = Arc::clone(&self.jobs_slot);
         let worker = thread::Builder::new()
             .name("crumb-agent-turn".to_owned())
             .spawn(move || {
@@ -2585,6 +2639,7 @@ impl AgentRuntime {
                     interaction,
                     &worker_cancellation,
                     |activity| {
+                        track_shell_call(&activity, &shell_calls, &jobs_slot);
                         activity_sender
                             .send(activity)
                             .map_err(|_| anyhow::anyhow!("agent activity receiver closed"))?;
@@ -2770,6 +2825,8 @@ impl AgentRuntime {
         on_activity: &mut impl FnMut(HarnessActivity) -> Result<()>,
     ) -> Result<crumb_tools::BackgroundJobs> {
         let background = self.background_jobs(workspace, config)?;
+        // A Ctrl+B from an earlier turn that no command took does not carry over.
+        background.cancel_pending_move();
         crumb_tools::register_background_tools(tools, background.clone())?;
         for line in background.take_status_notes() {
             on_activity(HarnessActivity::Notice {

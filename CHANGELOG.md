@@ -65,6 +65,16 @@ releases is described in [SUPPORT.md](SUPPORT.md#compatibility).
   Existing installs keep their stored packs: run `/pack reset` to get the new
   defaults.
 
+### Fixed
+
+- Ctrl+B while a shell command waits for approval or auto-mode review now
+  moves that command to the background as soon as it starts, instead of
+  backgrounding the whole turn.
+- Commands that obviously keep running (long `sleep`, dev servers, `cargo
+  watch`, `watch`, `tail -f`) move to the background after 5 seconds instead
+  of 120, unless `background.auto_after_seconds` is 0; the agent is told to
+  start them with `start_background` in the first place.
+
 ## 2.9.2 - 2026-12-28
 
 ### Added
