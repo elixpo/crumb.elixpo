@@ -25,6 +25,7 @@ import { AuthState, authState, runAuth } from "./auth";
 import { CHANGED, RUNNING, STOP, describeItem, isActive, parseSnapshot, runningMethods } from "./running";
 import { FolderChoice, folderOf } from "./folder";
 import { linkTarget, openLink } from "./links";
+import { MemoryListing, MemoryMapMessage, listMemory, runMemoryAction } from "./memoryMap";
 import { PickerView, SessionPickers } from "./pickers";
 import { CommandLists, PlanEntry, SlashCommand, planEntries, slashCommands } from "./plan";
 import { announceTurnEnd, openSession, pickSession } from "./sessions";
@@ -51,7 +52,7 @@ type ToWebview =
   | { type: "usage"; used: number; size: number; cache?: unknown }
   | { type: "queue"; items: { id: number; text: string }[] }
   | { type: "running"; items: RunningCard[] }
-  | { type: "memory"; proposals: unknown[]; entries: unknown[] }
+  | ({ type: "memory" } & MemoryListing)
   | { type: "openPanel"; name: "running" | "memory" }
   | ({ type: "confirm" } & Question)
   | { type: "history"; folders: HistoryFolder[]; canEdit: boolean }
@@ -106,7 +107,7 @@ type FromWebview =
   | { type: "auth"; action: "browser" | "terminal" | "skip" | "check" | "install" | "path" }
   | { type: "panel"; name: "running" | "memory" }
   | { type: "stopItem"; id: string }
-  | { type: "memory"; action: "accept" | "reject" | "forget"; id: string }
+  | MemoryMapMessage
   | { type: "contextInfo" }
   | { type: "compact" }
   | { type: "openImage"; src: string }
@@ -1185,7 +1186,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     }
   }
 
-  private async memory(action?: "accept" | "reject" | "forget", id?: string): Promise<void> {
+  /** Lists memory for the map, after running the user's action from it, if any. */
+  private async memory(message?: MemoryMapMessage): Promise<void> {
     await this.ensureSession();
     const sessionId = this.sessionId;
     const connection = this.connection;
@@ -1193,20 +1195,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       return;
     }
     try {
-      if (action === "forget") {
-        const picked = await vscode.window.showWarningMessage("Forget this memory?", { modal: true }, "Forget");
-        if (picked !== "Forget") {
-          return;
-        }
+      if (message?.action) {
+        await runMemoryAction(connection, sessionId, message);
       }
-      if (action) {
-        await connection.extension(`_crumb/memory/${action}`, { sessionId, id });
-      }
-      const listed = (await connection.extension("_crumb/memory/list", { sessionId })) as {
-        proposals?: unknown[];
-        entries?: unknown[];
-      };
-      this.post({ type: "memory", proposals: listed.proposals ?? [], entries: listed.entries ?? [] });
+    } catch (error) {
+      this.post({ type: "notice", level: "error", text: describe(error) });
+    }
+    try {
+      this.post({ type: "memory", ...(await listMemory(connection, sessionId)) });
     } catch (error) {
       this.post({ type: "notice", level: "error", text: describe(error) });
     }
@@ -1701,7 +1697,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         void this.stopItem(message.id);
         break;
       case "memory":
-        void this.memory(message.action, message.id);
+        void this.memory(message);
         break;
       case "leave":
         this.leave();
@@ -2083,7 +2079,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   private html(webview: vscode.Webview, media: vscode.Uri): string {
     const nonce = makeNonce();
     const uri = (file: string) => webview.asWebviewUri(vscode.Uri.joinPath(media, file)).toString();
-    const styles = ["chat.css", "approvals.css", "plan.css", "ui.css", "cache.css", "theme.css"]
+    const styles = ["chat.css", "approvals.css", "plan.css", "ui.css", "theme.css", "memorymap.css"]
       .map((file) => `<link rel="stylesheet" href="${uri(file)}">`)
       .join("\n");
     const scripts = ["icons.js", "keys.js", "links.js", "markdown.js", "highlight.js", "pickers.js", "tools.js", "preview.js", "confirm.js", "context.js", "chat.js", "title.js", "ask.js", "approvals.js", "plan.js", "commands.js", "panels.js", "agents.js", "memorymap.js", "history.js", "cache.js"]
