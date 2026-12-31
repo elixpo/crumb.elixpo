@@ -97,12 +97,15 @@ project, run:
 uv sync
 uv run ruff check .
 uv run ruff format --check .
-uv run mypy src tests
+uv run mypy <package_path> tests
 uv run pytest
 ```
 
-Replace the mypy line with `uv run pyright` when pyright is the chosen type
-checker. Omit the format check when the project does not use ruff's formatter.
+Derive `<package_path>` from the layout in section 3: `src` for a src-layout
+project, or the package directory itself (for example `mypackage`) in a flat
+layout with no `src/`. Replace the mypy line with `uv run pyright` when
+pyright is the chosen type checker. Omit the format check when the project
+does not use ruff's formatter.
 
 For a pip-tools project with an activated virtual environment, run:
 
@@ -110,11 +113,12 @@ For a pip-tools project with an activated virtual environment, run:
 python -m pip install -r requirements-dev.txt
 ruff check .
 ruff format --check .
-mypy src tests
+mypy <package_path> tests
 pytest
 ```
 
-Adjust `src` to the package path in a flat layout, and use `pyright` instead
+Use the same derived `<package_path>` as above (`src`, or the package
+directory in a flat layout), and use `pyright` instead
 of `mypy` when that is the established checker. If a command fails because a
 tool is not installed, fix the development dependency declaration rather than
 installing an unrecorded global tool.

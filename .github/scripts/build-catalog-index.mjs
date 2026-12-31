@@ -59,6 +59,7 @@ const CATEGORIES = {
   'pr-writer': 'GitHub',
   'multi-stage-dockerfile': 'Operations',
   'observability-and-instrumentation': 'Operations',
+  'python-project-hygiene': 'Writing code',
 }
 
 // Authors of skills that Crumb did not write. Crumb's own skills are "Elixpo".
@@ -86,6 +87,7 @@ const AUTHORS = {
   'github-actions-hardening': 'GitHub (awesome-copilot)',
   'multi-stage-dockerfile': 'GitHub (awesome-copilot)',
   'domain-modeling': 'Matt Pocock',
+  'python-project-hygiene': 'kally-xy (community contribution)',
 }
 
 function frontMatter(text) {

@@ -213,6 +213,10 @@ pub(crate) static ALL: &[BundledSkill] = &[
         "i18n-extraction",
         "extract hard-coded UI messages into the project's translation stack"
     ),
+    community_skill!(
+        "python-project-hygiene",
+        "set up or maintain a Python project with pyproject, ruff, typing, and pytest"
+    ),
 ];
 
 pub(crate) fn get(id: &str) -> Option<&'static BundledSkill> {
