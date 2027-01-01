@@ -1091,15 +1091,15 @@
   left: 4px;
 }
 
-/* The card starts under the tool name, not under the dot, and leaves room
-   on the right like the reply text does. */
+/* The card starts under the tool name, clear of the line that joins the
+   step dots, and leaves room on the right like the reply text does. The
+   card rule above sets every margin, so this one sets them all again. */
 #log details.tool[data-kind="execute"] > :not(summary) {
   margin-left: 17px;
   margin-right: 4px;
 }
 #log details.tool[data-kind="execute"] .command-block {
-  margin-top: 4px;
-  margin-bottom: 8px;
+  margin: 4px 4px 8px 17px;
 }
 
 /* The command and its output at the same size; no inline-code colours. */
