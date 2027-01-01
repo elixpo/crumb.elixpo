@@ -3216,8 +3216,13 @@ impl AgentRuntime {
     /// This session's model selection applied over `config`.
     fn with_session_models(&self, config: &AgentConfig, workspace: &Path) -> Result<AgentConfig> {
         let mut selected = config.clone();
-        if let Some(models) = self.session_models(workspace) {
-            models.apply(&mut selected)?;
+        // A selection saved by another Crumb version can name models this
+        // config lacks; the project's models then run instead of failing
+        // every turn of the session.
+        if let Some(models) = self.session_models(workspace)
+            && models.apply(&mut selected).is_err()
+        {
+            return Ok(config.clone());
         }
         Ok(selected)
     }
