@@ -24,19 +24,12 @@ mod theme;
 pub use diff::{DiffRow, change_counts, unified_diff};
 pub use theme::{BARE_RESET, RESET, Role, Theme, active_theme, set_active_theme};
 
-const WORDMARK: &str = r"░█████╗░██████╗░██╗░░░██╗███╗░░░███╗██████╗░
-██╔══██╗██╔══██╗██║░░░██║████╗░████║██╔══██╗
-██║░░╚═╝██████╔╝██║░░░██║██╔████╔██║██████╦╝
-██║░░██╗██╔══██╗██║░░░██║██║╚██╔╝██║██╔══██╗
-╚█████╔╝██║░░██║╚██████╔╝██║░╚═╝░██║██████╦╝
-░╚════╝░╚═╝░░╚═╝░╚═════╝░╚═╝░░░░░╚═╝╚═════╝░";
 const PANDA_AWAKE: &str = include_str!("../assets/panda-awake.txt");
 const PANDA_COOL: &str = include_str!("../assets/panda-cool.txt");
 const PANDA_CLOSING: &str = include_str!("../assets/panda-closing.txt");
 const COOKIE_SPINNER: [&str; 4] = ["(.:)", "(:.)", "(o.)", "(.o)"];
-const TRANSCRIPT_INPUT_MAX_ROWS: usize = 4;
+const TRANSCRIPT_INPUT_MAX_ROWS: usize = 8;
 const CONTEXT_METER_WIDTH: usize = 12;
-const CRUMB_BADGE: &str = "[ CRUMB ]";
 const PARALLEL_TOOL: &str = "spawn_agents";
 const PEER_INSPECTION_MAX_BYTES: usize = 8 * 1024;
 const PEER_INSPECTION_MAX_LINES: usize = 80;
@@ -72,6 +65,16 @@ const PUNCHLINES: &[&str] = &[
     "No cookies were accepted. One was broken.",
     "A little crumb goes a long way.",
     "Type boldly. Ctrl+C responsibly.",
+];
+
+/// One is shown under the intro at startup.
+const STARTUP_TIPS: &[&str] = &[
+    "@ adds a file to your message · / lists commands",
+    "Shift+Tab changes what Crumb may do without asking",
+    "Ctrl+O expands the latest tool output",
+    "PgUp and PgDn scroll the transcript · F9 selects text",
+    "type a shell command to run it, or ask in plain words",
+    "? shows every key · /help lists every command",
 ];
 
 /// Startup branding density.
@@ -268,20 +271,13 @@ impl Renderer {
         self.branding_for_width(120)
     }
 
-    /// Renders the startup brand with a panda sized for the terminal width.
+    /// Renders the startup brand: the panda beside the name, a punchline,
+    /// the folder and one tip.
     #[must_use]
     pub fn branding_for_width(&self, terminal_width: u16) -> String {
         let punchline = startup_punchline();
         match self.settings.branding {
-            BrandingMode::Full => format!(
-                "  {}\n  {}\n  {}",
-                self.brand_art(terminal_width).replace('\n', "\n  "),
-                self.paint(punchline, Role::Strong),
-                self.paint(
-                    "Try: explain this workspace · /help shows commands",
-                    Role::Muted
-                )
-            ),
+            BrandingMode::Full => self.intro(panda_art(panda_mood(None)), None, terminal_width),
             BrandingMode::Compact => {
                 format!(
                     "{}  {}",
@@ -293,27 +289,82 @@ impl Renderer {
         }
     }
 
-    /// Renders the application-style ready screen used in full-screen mode.
+    /// Renders the compact ready screen used in full-screen mode: the panda
+    /// beside the name and version, a punchline, the folder and one tip.
+    /// Live state (model, mode, context) is in the footer.
     #[must_use]
     pub fn welcome(&self, context: &StartupContext<'_>, terminal_width: u16) -> String {
         let panda = panda_art(panda_mood(Some(context.agent_configured)));
-        // The header is the logo and the wordmark; live state is in the footer.
-        let copy = if terminal_width < 60 {
-            "CRUMB"
-        } else {
-            WORDMARK
-        };
-        if terminal_width < 96 {
-            let panda = format!("  {}", trim_art(panda).replace('\n', "\n  "));
-            let copy = paint_welcome_copy(
-                *self,
-                copy,
-                "  ",
-                usize::from(terminal_width.saturating_sub(2)),
-            );
-            return format!("{}\n\n{}", self.paint_panda(&panda), copy);
+        self.intro(panda, Some(context.version), terminal_width)
+    }
+
+    /// The panda with the intro copy beside it, or the copy alone where the
+    /// terminal is too narrow for both. Every row fits `terminal_width`.
+    fn intro(self, panda: &str, version: Option<&str>, terminal_width: u16) -> String {
+        let panda = trim_art(panda);
+        let panda_width = panda
+            .lines()
+            .map(|line| line.chars().count())
+            .max()
+            .unwrap_or(0);
+        // Gutter, panda and the gap before the copy.
+        let beside = 2 + panda_width + 4;
+        let width = usize::from(terminal_width);
+        if width < beside + 24 {
+            return self
+                .intro_copy(version, width.saturating_sub(2))
+                .into_iter()
+                .map(|line| format!("  {line}"))
+                .collect::<Vec<_>>()
+                .join("\n");
         }
-        compose_welcome(*self, trim_art(panda), copy)
+        let copy = self.intro_copy(version, width - beside);
+        let rows = panda.lines().collect::<Vec<_>>();
+        // The copy sits in the middle of the panda's rows.
+        let offset = rows.len().saturating_sub(copy.len()) / 2;
+        rows.iter()
+            .enumerate()
+            .map(|(row, line)| {
+                let text = row
+                    .checked_sub(offset)
+                    .and_then(|index| copy.get(index))
+                    .map_or("", String::as_str);
+                format!(
+                    "  {}    {text}",
+                    paint_panda_line(self, &format!("{line:<panda_width$}"))
+                )
+                .trim_end()
+                .to_owned()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// The intro's lines, each cut to `width` before it is coloured.
+    fn intro_copy(self, version: Option<&str>, width: usize) -> Vec<String> {
+        let title =
+            version.map_or_else(|| "Crumb".to_owned(), |version| format!("Crumb v{version}"));
+        let title = fit_terminal_text(&title, width);
+        let (name, rest) = title.split_at(title.find(' ').unwrap_or(title.len()));
+        let folder = env::current_dir()
+            .map(|cwd| display_path(&cwd))
+            .unwrap_or_default();
+        let mut lines = vec![
+            format!(
+                "{}{}",
+                self.paint(name, Role::AccentStrong),
+                self.paint(rest, Role::Muted)
+            ),
+            self.paint(&fit_terminal_text(startup_punchline(), width), Role::Muted),
+        ];
+        if !folder.is_empty() {
+            lines.push(self.paint(&fit_terminal_text(&folder, width), Role::Path));
+        }
+        lines.push(self.paint(
+            &fit_terminal_text(&format!("Tip: {}", startup_tip()), width),
+            Role::Muted,
+        ));
+        lines
     }
 
     /// Renders the interactive workspace trust boundary.
@@ -337,7 +388,7 @@ impl Renderer {
             self.paint(&format!("╰{}╯", "─".repeat(width - 2)), Role::Muted),
             format!(
                 "{} {} {} ",
-                self.paint("╰──▶", Role::Prompt),
+                self.paint("❯", Role::Prompt),
                 self.paint(question, Role::Strong),
                 self.paint("[y/N]", Role::Muted)
             ),
@@ -773,15 +824,20 @@ impl Renderer {
     }
 
     /// Renders the inactive prompt hint while a submitted turn is running.
+    /// The folder and `❯` keep their idle colours; only the hint is dim.
     #[must_use]
     pub fn composer_placeholder(&self, folder: &str, available_width: u16) -> String {
-        let placeholder = fit_terminal_text(
-            &format!(
-                "{folder} $ Ask Crumb anything or type a command · @ context · / commands · Tab complete"
-            ),
-            usize::from(available_width),
+        let width = usize::from(available_width);
+        let prompt = fit_terminal_text(&format!("{folder} ❯"), width);
+        let hint = fit_terminal_text(
+            " Ask Crumb anything or type a command · @ context · / commands · Tab complete",
+            width.saturating_sub(prompt.chars().count()),
         );
-        self.paint(&placeholder, Role::Placeholder)
+        format!(
+            "{}{}",
+            self.composer_prompt_mark(&prompt),
+            self.paint(&hint, Role::Placeholder)
+        )
     }
 
     /// The idle composer's rows, redrawn under the activity line during an
@@ -812,7 +868,7 @@ impl Renderer {
         let folder = if folder.is_empty() {
             String::new()
         } else {
-            format!("{} ", self.paint(folder, Role::ComposerFolder))
+            format!("{} ", self.composer_prompt_mark(folder))
         };
         let guide = fit_terminal_text(
             "Enter send · Ctrl+Enter queue · Ctrl+B background · Esc stop",
@@ -823,7 +879,7 @@ impl Renderer {
             format!("  {}", self.paint(&border, Role::Muted)),
             format!(
                 "  {} {folder}{}\x1b[7m{under}\x1b[27m{}",
-                self.paint("│", Role::Prompt),
+                self.paint("│", Role::Muted),
                 style(&before),
                 style(&after)
             ),
@@ -831,6 +887,20 @@ impl Renderer {
         lines.extend(meter.map(str::to_owned));
         lines.push(format!("  {}", self.paint(&guide, Role::Muted)));
         lines
+    }
+
+    /// The composer's prompt, `~/project ❯`: the folder in its own colour
+    /// and the mark in the accent.
+    #[must_use]
+    pub fn composer_prompt_mark(&self, prompt: &str) -> String {
+        match prompt.rsplit_once(' ') {
+            Some((folder, mark)) => format!(
+                "{} {}",
+                self.paint(folder, Role::ComposerFolder),
+                self.paint(mark, Role::AccentStrong)
+            ),
+            None => self.paint(prompt, Role::AccentStrong),
+        }
     }
 
     /// Renders bounded follow-up text inside the active composer.
@@ -853,6 +923,10 @@ impl Renderer {
     }
 
     /// Renders a submitted line with an optional right-aligned local timestamp.
+    ///
+    /// The message sits after an accent `❯`, with continuation rows under
+    /// its text and the time dimmed at the right edge. Long messages stop
+    /// after [`TRANSCRIPT_INPUT_MAX_ROWS`] rows with a count of the rest.
     #[must_use]
     pub fn transcript_input_at(
         &self,
@@ -864,68 +938,100 @@ impl Renderer {
         if self.settings.output == OutputMode::ScreenReader {
             return format!("User: {input}");
         }
-        let card_width = usize::from(terminal_width.saturating_sub(4));
-        let content_width = card_width.saturating_sub(2);
+        // Two columns of gutter, the marker and a space.
+        let text_width = usize::from(terminal_width.saturating_sub(6));
         let timestamp = timestamp.unwrap_or_default();
-        let mut body = Vec::new();
+        let mut rows = Vec::new();
         let mut pending = input.lines().map(str::to_owned).collect::<VecDeque<_>>();
         if pending.is_empty() {
             pending.push_back(String::new());
         }
-        while body.len() < TRANSCRIPT_INPUT_MAX_ROWS
+        while rows.len() < TRANSCRIPT_INPUT_MAX_ROWS
             && let Some(line) = pending.pop_front()
         {
-            let first = body.is_empty();
-            let marker = if first { "$" } else { " " };
-            let timestamp_width = if first && !timestamp.is_empty() {
-                timestamp.chars().count().saturating_add(1)
+            let reserved = if rows.is_empty() && !timestamp.is_empty() {
+                timestamp.chars().count() + 2
             } else {
                 0
             };
-            let available = content_width
-                .saturating_sub(marker.chars().count())
-                .saturating_sub(timestamp_width)
-                .saturating_sub(1);
-            let (line, remainder) = split_terminal_line(&line, available);
+            let (line, remainder) = split_terminal_line(&line, text_width.saturating_sub(reserved));
             if let Some(remainder) = remainder {
                 pending.push_front(remainder);
             }
-            let mut row = format!("{marker} {line}");
-            if first && !timestamp.is_empty() {
-                let padding = content_width
-                    .saturating_sub(row.chars().count())
-                    .saturating_sub(timestamp.chars().count())
-                    .max(1);
-                row.push_str(&" ".repeat(padding));
-                row.push_str(timestamp);
-            }
-            body.push(row);
+            rows.push(line);
         }
-        if !pending.is_empty()
-            && let Some(last) = body.last_mut()
-        {
-            if content_width == 0 {
-                last.push_str(" …");
+        let mut block = String::from("\n");
+        for (index, row) in rows.iter().enumerate() {
+            if index == 0 {
+                let _ = write!(
+                    block,
+                    "  {} {}",
+                    self.paint("❯", Role::AccentStrong),
+                    self.user_message_row(row)
+                );
+                if !timestamp.is_empty() && text_width > 0 {
+                    let padding = text_width
+                        .saturating_sub(row.chars().count())
+                        .saturating_sub(timestamp.chars().count())
+                        .max(1);
+                    let _ = write!(
+                        block,
+                        "{}{}",
+                        " ".repeat(padding),
+                        self.paint(timestamp, Role::Muted)
+                    );
+                }
             } else {
-                *last = fit_terminal_text(&format!("{last} …"), content_width);
+                let _ = write!(block, "\n    {}", self.user_message_row(row));
             }
         }
-        // One thin row per line, like a shell prompt, after a plain spacer.
-        let card = body
-            .into_iter()
-            .map(|line| self.transcript_card_line(&line, card_width))
-            .collect::<Vec<_>>()
-            .join("\n");
-        format!("\n{card}")
+        if !pending.is_empty() {
+            let more = pending.len();
+            let noun = if more == 1 { "line" } else { "lines" };
+            let _ = write!(
+                block,
+                "\n    {}",
+                self.paint(&format!("… {more} more {noun}"), Role::Muted)
+            );
+        }
+        block
     }
 
-    fn transcript_card_line(self, line: &str, width: usize) -> String {
-        if width == 0 {
-            return format!("  {}", self.paint(line, Role::Strong));
+    /// One row of a submitted message: `@file` mentions and attachment
+    /// chips such as `[TXT1 2.1 KB]` stand out from the text.
+    fn user_message_row(self, row: &str) -> String {
+        let mut styled = String::new();
+        let mut text = String::new();
+        let mut rest = row;
+        while !rest.is_empty() {
+            let chip_end = if rest.starts_with("[TXT") || rest.starts_with("[IMG") {
+                rest.find(']')
+            } else {
+                None
+            };
+            let (piece, role) = if let Some(end) = chip_end {
+                (&rest[..=end], Role::ComposerChip)
+            } else {
+                let word_end = rest.find(' ').map_or(rest.len(), |space| space + 1);
+                let word = &rest[..word_end];
+                if word.trim_end().len() > 1 && word.starts_with('@') {
+                    (word, Role::Path)
+                } else {
+                    text.push_str(word);
+                    rest = &rest[word_end..];
+                    continue;
+                }
+            };
+            if !text.is_empty() {
+                styled.push_str(&self.paint(&std::mem::take(&mut text), Role::InputCard));
+            }
+            styled.push_str(&self.paint(piece, role));
+            rest = &rest[piece.len()..];
         }
-        let line = fit_terminal_text(line, width);
-        let padded = format!("{line:<width$}");
-        format!("  {}", self.paint(&padded, Role::InputCard))
+        if !text.is_empty() {
+            styled.push_str(&self.paint(&text, Role::InputCard));
+        }
+        styled
     }
 
     /// Starts raw native output with a shell-specific transcript branch.
@@ -934,7 +1040,7 @@ impl Renderer {
         if self.settings.output == OutputMode::ScreenReader {
             return "Shell output: ".to_owned();
         }
-        format!("  {} ", self.paint("╰──▶", Role::AccentStrong))
+        format!("  {} ", self.paint("╰─", Role::Muted))
     }
 
     /// Renders a compact, non-blocking startup readiness summary.
@@ -990,7 +1096,8 @@ impl Renderer {
         self.agent_header_for_width(model, effort, mode, skill, u16::MAX)
     }
 
-    /// Renders Harness context without crossing the terminal UI margins.
+    /// Renders Harness context without crossing the terminal UI margins:
+    /// one dim line under the user's message, aligned with its text.
     #[must_use]
     pub fn agent_header_for_width(
         &self,
@@ -1008,27 +1115,14 @@ impl Renderer {
             details.push(format!("skill {skill}"));
         }
         if self.settings.output == OutputMode::ScreenReader {
-            format!("Crumb agent\n{}", details.join(", "))
-        } else {
-            let prefix = format!("  {}  ", self.paint(CRUMB_BADGE, Role::Badge));
-            let prefix_width = 2 + CRUMB_BADGE.chars().count() + 2;
-            let content_width = usize::from(terminal_width.saturating_sub(2))
-                .saturating_sub(prefix_width)
-                .max(1);
-            wrap_terminal_line(&details.join(" · "), content_width)
-                .into_iter()
-                .enumerate()
-                .map(|(index, line)| {
-                    let prefix = if index == 0 {
-                        prefix.clone()
-                    } else {
-                        " ".repeat(prefix_width)
-                    };
-                    format!("{prefix}{}", self.paint(&line, Role::Muted))
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
+            return format!("Crumb agent\n{}", details.join(", "));
         }
+        let content_width = usize::from(terminal_width.saturating_sub(6)).max(1);
+        wrap_terminal_line(&details.join(FOOTER_SEPARATOR), content_width)
+            .into_iter()
+            .map(|line| format!("    {}", self.paint(&line, Role::Muted)))
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     /// Renders one committed Harness response without protocol metadata.
@@ -1041,21 +1135,28 @@ impl Renderer {
     #[must_use]
     pub fn agent_response_for_width(&self, response: &str, terminal_width: u16) -> String {
         let response = visible_agent_text(response);
-        let content_width = usize::from(terminal_width.saturating_sub(10)).max(1);
-        let response = render_terminal_markdown(*self, &response, content_width);
+        let response =
+            render_terminal_markdown(*self, &response, answer_content_width(terminal_width));
         if self.settings.output == OutputMode::ScreenReader {
             return response;
         }
         let mut lines = response.lines();
         let Some(first) = lines.next() else {
-            return format!("\n  {}", self.paint("╰──▶", Role::Accent));
+            return format!("\n  {}", self.answer_marker());
         };
-        let mut body = format!("\n  {} {first}", self.paint("╰──▶", Role::AccentStrong));
+        let mut body = format!("\n  {} {first}", self.answer_marker());
         for line in lines {
-            body.push_str("\n        ");
+            body.push('\n');
+            body.push_str(ANSWER_INDENT);
             body.push_str(line);
         }
         body
+    }
+
+    /// The accent mark that starts an answer; the lines after it are
+    /// indented by [`ANSWER_INDENT`].
+    pub(crate) fn answer_marker(self) -> String {
+        self.paint("◆", Role::AccentStrong)
     }
 
     /// Colors a line that reports an error.
@@ -1087,7 +1188,7 @@ impl Renderer {
         let key = |label| self.paint(label, Role::AccentStrong);
         format!(
             "  {} {}   {} Ask AI   {} Continue   {} Cancel",
-            self.paint("╰──▶", Role::ErrorStrong),
+            self.paint("╰─", Role::Muted),
             self.paint(&format!("✗ exit {exit_code}"), Role::ErrorStrong),
             key("[A]"),
             key("[Enter]"),
@@ -1108,24 +1209,17 @@ impl Renderer {
             return format!("Crumb command failed: {message}");
         }
         let mut output = format!(
-            "  {}  {}",
-            self.paint("[ CRUMB ]", Role::Badge),
-            self.paint("Command failed", Role::ErrorStrong)
+            "  {} {}",
+            self.paint("✗", Role::ErrorStrong),
+            self.paint("Command failed", Role::Strong)
         );
-        let content_width = usize::from(terminal_width.saturating_sub(9)).max(1);
+        let content_width = usize::from(terminal_width.saturating_sub(8)).max(1);
         for (index, line) in wrap_terminal_line(message, content_width)
             .into_iter()
             .enumerate()
         {
-            if index == 0 {
-                let _ = write!(
-                    output,
-                    "\n  {} {line}",
-                    self.paint("╰──▶", Role::ErrorStrong)
-                );
-            } else {
-                let _ = write!(output, "\n        {line}");
-            }
+            let lead = if index == 0 { "╰" } else { " " };
+            let _ = write!(output, "\n    {} {line}", self.paint(lead, Role::Muted));
         }
         output
     }
@@ -1221,14 +1315,13 @@ impl Renderer {
         let (marker, title) = if cancelled {
             ("■", "Agent cancelled")
         } else {
-            ("!", "Agent unavailable")
+            ("✗", "Agent unavailable")
         };
         if self.settings.output == OutputMode::ScreenReader {
             return format!("{title}: {message}");
         }
         let mut output = format!(
-            "  {} {} {}",
-            self.paint("│", Role::Accent),
+            "  {} {}",
             self.paint(
                 marker,
                 if cancelled {
@@ -1239,49 +1332,61 @@ impl Renderer {
             ),
             self.paint(title, Role::Strong)
         );
-        let content_width = usize::from(terminal_width.saturating_sub(6)).max(1);
-        for line in wrap_terminal_line(message, content_width) {
+        let content_width = usize::from(terminal_width.saturating_sub(8)).max(1);
+        for (index, line) in wrap_terminal_line(message, content_width)
+            .into_iter()
+            .enumerate()
+        {
+            let lead = if index == 0 { "╰" } else { " " };
             let _ = write!(
                 output,
-                "\n  {} {}",
-                self.paint("│", Role::Accent),
+                "\n    {} {}",
+                self.paint(lead, Role::Muted),
                 self.paint(&line, Role::Muted)
             );
         }
-        let _ = write!(output, "\n  {}", self.paint("╰─", Role::Accent));
         output
     }
 
-    /// Renders one transient Harness activity update.
+    /// Renders one Harness step: a dim `●` and the label, whose first part
+    /// (`Ran command`) reads normally and whose details are dim.
     #[must_use]
     pub fn agent_activity(&self, label: &str) -> String {
         if self.settings.output == OutputMode::ScreenReader {
-            format!("Activity: {label}")
+            return format!("Activity: {label}");
+        }
+        self.step_line("●", Role::Muted, label)
+    }
+
+    /// Renders a finished tool. Only the marker carries the outcome: a
+    /// green `●` for success and a red `✗` for failure, so it still reads
+    /// without colour.
+    #[must_use]
+    pub fn agent_tool_finished(&self, label: &str, success: bool) -> String {
+        if self.settings.output == OutputMode::ScreenReader {
+            return if success {
+                format!("Activity: {label}")
+            } else {
+                format!("Failed: {label}")
+            };
+        }
+        if success {
+            self.step_line("●", Role::SuccessStrong, label)
         } else {
-            format!(
-                "  {}  ↳ {}",
-                self.paint("│", Role::Accent),
-                self.paint(label, Role::Secondary)
-            )
+            self.step_line("✗", Role::ErrorStrong, label)
         }
     }
 
-    /// Renders a finished tool on the turn rail. A failure is marked and
-    /// shown in red so it stands out from the grey of finished work.
-    #[must_use]
-    pub fn agent_tool_finished(&self, label: &str, success: bool) -> String {
-        if success {
-            return self.agent_activity(label);
-        }
-        if self.settings.output == OutputMode::ScreenReader {
-            return format!("Failed: {label}");
-        }
-        format!(
-            "  {}  {} {}",
-            self.paint("│", Role::Accent),
-            self.paint("✗", Role::ErrorStrong),
-            self.paint(label, Role::Error)
-        )
+    /// `  ● Title · details`: the marker in `marker_role`, the title up to
+    /// the first separator in normal text, the rest dim.
+    fn step_line(self, marker: &str, marker_role: Role, label: &str) -> String {
+        let (title, details) = label
+            .split_once(FOOTER_SEPARATOR)
+            .map_or((label, None), |(title, details)| (title, Some(details)));
+        let details = details.map_or_else(String::new, |details| {
+            self.paint(&format!("{FOOTER_SEPARATOR}{details}"), Role::Muted)
+        });
+        format!("  {} {title}{details}", self.paint(marker, marker_role))
     }
 
     /// Styles the plain-text output of a slash command for the transcript.
@@ -1392,8 +1497,8 @@ impl Renderer {
         )
     }
 
-    /// One compact line for a message typed while a turn runs, on the
-    /// turn's rail: `↳ queued · fix the test`. `state` says where it went
+    /// One compact line for a message typed while a turn runs, among the
+    /// turn's steps: `↳ queued · fix the test`. `state` says where it went
     /// (added to the current work, queued, running now); the message is
     /// cut to one row of the terminal width.
     #[must_use]
@@ -1402,31 +1507,29 @@ impl Renderer {
         if self.settings.output == OutputMode::ScreenReader {
             return format!("Follow-up {state}: {message}");
         }
-        // The rail, arrow and separators take 12 columns.
+        // The gutter, arrow and separators take 7 columns, plus a margin.
         let room = usize::from(terminal_width)
-            .saturating_sub(12)
+            .saturating_sub(9)
             .saturating_sub(state.chars().count())
             .max(8);
         format!(
-            "  {}  {} {} {}",
-            self.paint("│", Role::Accent),
-            self.paint("↳", Role::Info),
+            "  {} {} {}",
+            self.paint("↳", Role::Accent),
             self.paint(&format!("{state} ·"), Role::Muted),
             self.paint(&fit_terminal_text(&message, room), Role::Plain)
         )
     }
 
-    /// Renders a turn notice, such as a queued follow-up or a pause, on the
-    /// same rail as the turn's tool activity.
+    /// Renders a turn notice, such as a queued follow-up or a pause, among
+    /// the turn's steps.
     #[must_use]
     pub fn agent_notice(&self, message: &str) -> String {
         if self.settings.output == OutputMode::ScreenReader {
             return format!("Notice: {message}");
         }
         format!(
-            "  {}  {} {}",
-            self.paint("│", Role::Accent),
-            self.paint("◇", Role::Prompt),
+            "  {} {}",
+            self.paint("◇", Role::Accent),
             self.paint(message, Role::Notice)
         )
     }
@@ -1442,8 +1545,6 @@ impl Renderer {
             if self.settings.output == OutputMode::ScreenReader {
                 block.push_str(line.trim_start());
             } else {
-                block.push_str("  ");
-                block.push_str(&self.paint("│", Role::Accent));
                 block.push_str("    ");
                 block.push_str(&self.paint(line.trim_start(), Role::Muted));
             }
@@ -1486,9 +1587,9 @@ impl Renderer {
             return format!("Activity: {label} · {counts}");
         }
         format!(
-            "  {}  ↳ {} · {} {}",
-            self.paint("│", Role::Accent),
-            self.paint(label, Role::Secondary),
+            "  {} {label} {} {} {}",
+            self.paint("●", Role::SuccessStrong),
+            self.paint("·", Role::Muted),
             self.paint(&format!("+{additions}"), Role::DiffAdd),
             self.paint(&format!("-{deletions}"), Role::DiffRemove)
         )
@@ -1516,8 +1617,8 @@ impl Renderer {
             format!("Agent exchange: {label}")
         } else {
             format!(
-                "  {}  ⇄ {}",
-                self.paint("│", Role::Secondary),
+                "  {} {}",
+                self.paint("⇄", Role::Accent),
                 self.paint(&label, Role::Secondary)
             )
         }
@@ -1541,17 +1642,12 @@ impl Renderer {
             return format!("Peer delivery details:\n{}", lines.join("\n"));
         }
         let mut output = format!(
-            "  {}  {}",
-            self.paint("│", Role::Secondary),
+            "    {} {}",
+            self.paint("╰", Role::Muted),
             self.paint("peer delivery details", Role::Secondary)
         );
         for line in lines {
-            let _ = write!(
-                output,
-                "\n  {}    {}",
-                self.paint("│", Role::Secondary),
-                self.paint(&line, Role::Secondary)
-            );
+            let _ = write!(output, "\n      {}", self.paint(&line, Role::Secondary));
         }
         output
     }
@@ -1588,36 +1684,33 @@ impl Renderer {
         if self.settings.output == OutputMode::ScreenReader {
             return format!("Tool output:\n{content}");
         }
-        let content_width = usize::from(terminal_width.saturating_sub(10)).max(1);
+        let content_width = usize::from(terminal_width.saturating_sub(8)).max(1);
         let mut output = format!(
-            "  {}    {}",
-            self.paint("│", Role::Accent),
-            self.paint("tool output", Role::Secondary)
+            "    {} {}",
+            self.paint("╰", Role::Muted),
+            self.paint("output", Role::Secondary)
         );
         for source_line in content.lines() {
             for line in wrap_terminal_line(&expand_tabs(source_line), content_width) {
-                let _ = write!(
-                    output,
-                    "\n  {}    {}",
-                    self.paint("│", Role::Accent),
-                    self.paint(&line, Role::Muted)
-                );
+                let _ = write!(output, "\n      {}", self.paint(&line, Role::Muted));
             }
         }
         output
     }
 
-    /// Renders the clickable summary row for captured tool output.
+    /// Renders the clickable summary row for captured tool output:
+    /// `╰ 5 lines · 33 B · ctrl+o to expand`.
     #[must_use]
     pub fn agent_tool_output_toggle(&self, expanded: bool, lines: usize, bytes: usize) -> String {
-        let marker = if expanded { "▼" } else { "▶" };
-        let label = format!("{marker} Tool output · {lines} lines · {bytes} B");
+        let noun = if lines == 1 { "line" } else { "lines" };
+        let action = if expanded { "collapse" } else { "expand" };
+        let label = format!("{lines} {noun} · {bytes} B · ctrl+o to {action}");
         if self.settings.output == OutputMode::ScreenReader {
-            return label;
+            return format!("Tool output: {label}");
         }
         format!(
-            "  {}    {}",
-            self.paint("│", Role::Accent),
+            "    {} {}",
+            self.paint("╰", Role::Muted),
             self.paint(&label, Role::Secondary)
         )
     }
@@ -1629,7 +1722,7 @@ impl Renderer {
         content: &str,
         terminal_width: u16,
     ) -> Vec<String> {
-        let content_width = usize::from(terminal_width.saturating_sub(10)).max(1);
+        let content_width = usize::from(terminal_width.saturating_sub(8)).max(1);
         content
             .trim_end()
             .lines()
@@ -1638,11 +1731,7 @@ impl Renderer {
                 if self.settings.output == OutputMode::ScreenReader {
                     line
                 } else {
-                    format!(
-                        "  {}    {}",
-                        self.paint("│", Role::Accent),
-                        self.paint(&line, Role::Muted)
-                    )
+                    format!("      {}", self.paint(&line, Role::Muted))
                 }
             })
             .collect()
@@ -1678,25 +1767,12 @@ impl Renderer {
                 format!("Tool {name} {state}")
             };
         }
-        let color = if success {
-            Role::Secondary
+        let label = format!("{title}{FOOTER_SEPARATOR}{detail}");
+        if success {
+            self.step_line("●", Role::SuccessStrong, &label)
         } else {
-            Role::ErrorStrong
-        };
-        format!(
-            "  {}  {} {} {}",
-            self.paint(CRUMB_BADGE, Role::Badge),
-            self.paint(title, color),
-            self.paint("·", Role::Muted),
-            self.paint(
-                detail,
-                if success {
-                    Role::Secondary
-                } else {
-                    Role::Strong
-                }
-            )
-        )
+            self.step_line("✗", Role::ErrorStrong, &label)
+        }
     }
 
     /// Renders an approval request without implying that the model can grant it.
@@ -1711,18 +1787,17 @@ impl Renderer {
             format!("{name} · user permission required")
         };
         format!(
-            "  {}  {}\n  {} {}",
-            self.paint(CRUMB_BADGE, Role::Badge),
+            "  {} {}\n    {} {detail}",
+            self.paint("?", Role::WarningStrong),
             self.paint(
                 if name == PARALLEL_TOOL {
                     "Allow a parallel agent team?"
                 } else {
                     "Approval required"
                 },
-                Role::WarningStrong,
+                Role::Strong,
             ),
-            self.paint("╰──▶", Role::WarningStrong),
-            self.paint(&detail, Role::Strong)
+            self.paint("╰", Role::Muted)
         )
     }
 
@@ -1969,7 +2044,7 @@ impl Renderer {
         format!(
             "{context_line}\n  {}\n  {} ",
             self.paint(&format!("╭{}╮", "─".repeat(rule_width)), Role::Muted),
-            self.paint("│", Role::Prompt)
+            self.paint("│", Role::Muted)
         )
     }
 
@@ -1979,23 +2054,6 @@ impl Renderer {
         } else {
             text.to_owned()
         }
-    }
-
-    fn brand_art(self, terminal_width: u16) -> String {
-        let panda = panda_art(panda_mood(None));
-        if terminal_width < 76 {
-            let wordmark = if terminal_width < 60 {
-                "CRUMB"
-            } else {
-                WORDMARK
-            };
-            return format!(
-                "{}\n{}",
-                self.paint_panda(trim_art(panda)),
-                self.paint(wordmark, Role::Wordmark)
-            );
-        }
-        compose_styled_art(self, trim_art(panda), WORDMARK, 4)
     }
 
     fn paint_panda(self, panda: &str) -> String {
@@ -2109,6 +2167,15 @@ fn compact_tokens(tokens: u64) -> String {
 }
 
 const FOOTER_SEPARATOR: &str = " · ";
+
+/// The indent of an answer's lines after the first, under its marker.
+const ANSWER_INDENT: &str = "    ";
+
+/// Columns an answer's text may use: the width less the gutter, the marker
+/// and a right margin.
+fn answer_content_width(terminal_width: u16) -> usize {
+    usize::from(terminal_width.saturating_sub(6)).max(1)
+}
 
 /// The keys an approval prompt lists when its answer can be saved.
 const APPROVAL_KEYS_SAVING: &str =
@@ -2513,88 +2580,22 @@ fn split_terminal_line(text: &str, width: usize) -> (String, Option<String>) {
     (head, Some(remainder))
 }
 
-fn compose_styled_art(renderer: Renderer, left: &str, right: &str, gap: usize) -> String {
-    let left = left.lines().collect::<Vec<_>>();
-    let right = right.lines().collect::<Vec<_>>();
-    let height = left.len().max(right.len());
-    let left_width = left
-        .iter()
-        .map(|line| line.chars().count())
-        .max()
-        .unwrap_or(0);
-    let left_offset = height.saturating_sub(left.len()) / 2;
-    let right_offset = height.saturating_sub(right.len()) / 2;
-    (0..height)
-        .map(|row| {
-            let left_line = row
-                .checked_sub(left_offset)
-                .and_then(|index| left.get(index))
-                .copied()
-                .unwrap_or("");
-            let right_line = row
-                .checked_sub(right_offset)
-                .and_then(|index| right.get(index))
-                .copied()
-                .unwrap_or("");
-            format!(
-                "{}{}{}",
-                renderer.paint_panda(&format!("{left_line:<left_width$}")),
-                " ".repeat(gap),
-                renderer.paint(right_line, Role::Wordmark)
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn compose_welcome(renderer: Renderer, panda: &str, copy: &str) -> String {
-    let panda = panda.lines().collect::<Vec<_>>();
-    let copy = copy.lines().collect::<Vec<_>>();
-    let height = panda.len().max(copy.len());
-    let panda_width = panda
-        .iter()
-        .map(|line| line.chars().count())
-        .max()
-        .unwrap_or(0);
-    (0..height)
-        .map(|row| {
-            let panda_line = panda.get(row).copied().unwrap_or("");
-            let copy_line = copy.get(row).copied().unwrap_or("");
-            format!(
-                "  {}    {}",
-                renderer.paint_panda(&format!("{panda_line:<panda_width$}")),
-                renderer.paint(copy_line, welcome_copy_style(row))
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn paint_welcome_copy(renderer: Renderer, copy: &str, gutter: &str, width: usize) -> String {
-    copy.lines()
-        .enumerate()
-        .map(|(row, line)| {
-            format!(
-                "{gutter}{}",
-                renderer.paint(&fit_terminal_text(line, width), welcome_copy_style(row))
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-const fn welcome_copy_style(_row: usize) -> Role {
-    Role::Wordmark
-}
-
 fn startup_punchline() -> &'static str {
+    PUNCHLINES[startup_index(PUNCHLINES.len())]
+}
+
+fn startup_tip() -> &'static str {
+    STARTUP_TIPS[startup_index(STARTUP_TIPS.len())]
+}
+
+/// A different index below `len` for each start.
+fn startup_index(len: usize) -> usize {
     let elapsed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or(Duration::ZERO);
     let process = u128::from(std::process::id());
-    let width = u128::try_from(PUNCHLINES.len()).unwrap_or(1);
-    let index = usize::try_from((elapsed.as_nanos() ^ process) % width).unwrap_or(0);
-    PUNCHLINES[index]
+    let width = u128::try_from(len.max(1)).unwrap_or(1);
+    usize::try_from((elapsed.as_nanos() ^ process) % width).unwrap_or(0)
 }
 
 /// Serializes whole terminal frames across threads.
@@ -2734,16 +2735,17 @@ fn animate_activity(
     let mut frame = 0_usize;
     while running.load(Ordering::Acquire) {
         let cookie = COOKIE_SPINNER[frame];
-        let elapsed = started.elapsed().as_secs_f32();
+        let meta = format!("({} · esc to stop)", activity_elapsed(started.elapsed()));
         let line = if color {
             let theme = active_theme();
             format!(
-                "{} {}",
+                "{} {} {}",
                 theme.paint(cookie, Role::AccentStrong),
-                theme.paint(&format!("{label} · {elapsed:.1}s"), Role::Spinner)
+                theme.paint(label, Role::Strong),
+                theme.paint(&meta, Role::Spinner)
             )
         } else {
-            format!("{cookie} {label} · {elapsed:.1}s")
+            format!("{cookie} {label} {meta}")
         };
         write_activity_line(&line, row);
         frame = (frame + 1) % COOKIE_SPINNER.len();
@@ -2752,6 +2754,15 @@ fn animate_activity(
         {
             break;
         }
+    }
+}
+
+/// `4.2s` for the first minute, then `1m 05s`.
+fn activity_elapsed(elapsed: Duration) -> String {
+    if elapsed.as_secs() < 60 {
+        format!("{:.1}s", elapsed.as_secs_f32())
+    } else {
+        duration_text(elapsed)
     }
 }
 
@@ -2872,20 +2883,20 @@ impl MarkdownState {
                     render_mermaid_block(ui, &self.mermaid_source, content_width, output_lines);
                     self.mermaid_source.clear();
                 } else {
-                    output_lines.push(ui.paint("└─", Role::Muted));
+                    output_lines.push(ui.paint(CODE_BOTTOM, Role::Muted));
                 }
             } else {
                 let language = info.trim();
                 if !language.eq_ignore_ascii_case("mermaid") {
                     let label = if language.is_empty() {
-                        "code".to_owned()
+                        "code"
                     } else {
-                        format!("code · {language}")
+                        language
                     };
                     output_lines.push(format!(
                         "{} {}",
-                        ui.paint("┌─", Role::Muted),
-                        ui.paint(&label, Role::AccentStrong)
+                        ui.paint(CODE_TOP, Role::Muted),
+                        ui.paint(label, Role::Secondary)
                     ));
                 }
                 self.highlighter = highlight::Highlighter::new(language);
@@ -2928,11 +2939,16 @@ impl MarkdownState {
             if language.eq_ignore_ascii_case("mermaid") {
                 render_mermaid_block(ui, &self.mermaid_source, content_width, output_lines);
             } else {
-                output_lines.push(ui.paint("└─", Role::Muted));
+                output_lines.push(ui.paint(CODE_BOTTOM, Role::Muted));
             }
         }
     }
 }
+
+/// The quiet frame around a code block: a rounded corner with the
+/// language, a left rule, and a closing corner.
+const CODE_TOP: &str = "╭─";
+const CODE_BOTTOM: &str = "╰─";
 
 fn render_mermaid_block(
     ui: Renderer,
@@ -2942,8 +2958,8 @@ fn render_mermaid_block(
 ) {
     output.push(format!(
         "{} {}",
-        ui.paint("┌─", Role::Muted),
-        ui.paint("mermaid diagram · preview", Role::AccentStrong)
+        ui.paint(CODE_TOP, Role::Muted),
+        ui.paint("mermaid diagram · preview", Role::Secondary)
     ));
     if let Some(preview) = mermaid_terminal_preview(source) {
         for line in preview {
@@ -2961,14 +2977,14 @@ fn render_mermaid_block(
     output.push(format!(
         "{} {}",
         ui.paint("├─", Role::Muted),
-        ui.paint("source", Role::AccentStrong)
+        ui.paint("source", Role::Secondary)
     ));
     for line in source {
         for chunk in wrap_terminal_line(line, content_width.saturating_sub(2).max(1)) {
             output.push(format!("{} {chunk}", ui.paint("│", Role::Muted)));
         }
     }
-    output.push(ui.paint("└─", Role::Muted));
+    output.push(ui.paint(CODE_BOTTOM, Role::Muted));
 }
 
 fn mermaid_terminal_preview(source: &[String]) -> Option<Vec<String>> {
@@ -3209,8 +3225,9 @@ fn render_markdown_line(renderer: Renderer, line: &str) -> String {
     let indent = &line[..line.len() - trimmed.len()];
 
     if let Some((level, heading)) = markdown_heading(trimmed) {
+        // Top headings take the accent; the rest are bold.
         let color = if level <= 2 {
-            Role::Wordmark
+            Role::AccentStrong
         } else {
             Role::Strong
         };
@@ -3230,7 +3247,7 @@ fn render_markdown_line(renderer: Renderer, line: &str) -> String {
     {
         return format!(
             "{indent}{} {}",
-            renderer.paint("•", Role::AccentStrong),
+            renderer.paint("•", Role::Accent),
             render_inline_markdown(renderer, item)
         );
     }
@@ -3550,6 +3567,44 @@ mod tests {
     }
 
     #[test]
+    fn a_busy_composer_keeps_the_folder_colour_and_dims_only_the_hint() {
+        let renderer = markdown_renderer(true, OutputMode::Rich);
+        let busy = renderer.composer_placeholder("~/crumb", 100);
+        let folder = super::active_theme().paint("~/crumb", super::Role::ComposerFolder);
+        assert!(busy.starts_with(&folder), "{busy:?}");
+        assert!(busy.contains("\x1b[2;1m Ask Crumb anything"), "{busy:?}");
+        assert!(!busy.contains("\x1b[2;1m~/crumb"), "{busy:?}");
+        let plain = markdown_renderer(false, OutputMode::Rich).composer_placeholder("~/crumb", 30);
+        assert!(plain.starts_with("~/crumb ❯ Ask"));
+        assert!(plain.chars().count() <= 30);
+    }
+
+    #[test]
+    fn a_user_message_is_a_marked_block_with_dim_time_and_chips() {
+        let plain = markdown_renderer(false, OutputMode::Rich);
+        let block =
+            plain.transcript_input_at("me", "fix @src/main.rs\nand the tests", Some("21:22"), 40);
+        let rows = block.lines().collect::<Vec<_>>();
+        assert_eq!(rows[0], "");
+        assert!(rows[1].starts_with("  ❯ fix @src/main.rs"));
+        assert!(rows[1].ends_with("21:22"));
+        assert_eq!(rows[2], "    and the tests");
+        assert!(rows.iter().all(|row| row.chars().count() <= 40));
+
+        let long = plain.transcript_input("me", &"line\n".repeat(12));
+        assert!(long.ends_with("    … 4 more lines"), "{long}");
+
+        let coloured = markdown_renderer(true, OutputMode::Rich).transcript_input_at(
+            "me",
+            "see @notes.md [TXT1 2 KB]",
+            None,
+            80,
+        );
+        assert!(coloured.contains("\x1b[34;1m@notes.md"), "{coloured:?}");
+        assert!(coloured.contains("[TXT1 2 KB]\x1b[0m"), "{coloured:?}");
+    }
+
+    #[test]
     fn full_branding_contains_the_product_name_shape() {
         let renderer = Renderer::new(UiSettings {
             color: false,
@@ -3562,15 +3617,17 @@ mod tests {
         let narrow = renderer.branding_for_width(60);
         let wide = renderer.branding_for_width(180);
 
-        assert!(branding.contains("░█████╗░██████╗░"));
+        assert!(branding.contains("Crumb"));
+        assert!(branding.contains("Tip: "));
         assert!(
             PUNCHLINES
                 .iter()
                 .any(|punchline| branding.contains(punchline))
         );
-        assert!(narrow.contains("░█████╗░██████╗░"));
         assert!(narrow.contains("╭▄█▄╮"));
         assert!(wide.contains("╭▄█▄╮"));
+        // The intro is as tall as the panda: no banner above or below it.
+        assert_eq!(wide.lines().count(), 7);
     }
 
     #[test]
@@ -3584,18 +3641,23 @@ mod tests {
 
         assert_eq!(
             renderer.agent_header("Balanced Crumb", Some("high"), "auto", None),
-            "  [ CRUMB ]  pack Balanced Crumb · mode auto · effort high"
+            "    pack Balanced Crumb · mode auto · effort high"
         );
-        assert_eq!(renderer.agent_response("done\n"), "\n  ╰──▶ done");
+        assert_eq!(renderer.agent_response("done\n"), "\n  ◆ done");
+        assert_eq!(
+            renderer.agent_response("one\ntwo"),
+            "\n  ◆ one\n    two",
+            "later lines sit under the text, not the marker"
+        );
         assert_eq!(
             renderer.command_error("connector unavailable"),
-            "  [ CRUMB ]  Command failed\n  ╰──▶ connector unavailable"
+            "  ✗ Command failed\n    ╰ connector unavailable"
         );
         assert_eq!(
             renderer.transcript_input("elixpo", "fix this"),
-            "\n  $ fix this"
+            "\n  ❯ fix this"
         );
-        assert_eq!(renderer.native_output_prefix(), "  ╰──▶ ");
+        assert_eq!(renderer.native_output_prefix(), "  ╰─ ");
         let handoff =
             renderer.session_handoff(Duration::from_secs(10), Some("crumb-session-1"), 1_200);
         assert!(handoff.contains("Runtime  10.0s"));
@@ -3657,12 +3719,13 @@ mod tests {
         let response = "# Result\n**Ready** after `cargo test`.\n- checks passed\n```rust\nfn main() {}\n```\n```mermaid\ngraph TD\n  A --> B\n```";
         let output = renderer.agent_response(response);
 
-        assert!(output.contains("╰──▶ Result"));
+        assert!(output.contains("◆ Result"));
         assert!(output.contains("Ready after cargo test."));
         assert!(output.contains("• checks passed"));
-        assert!(output.contains("┌─ code · rust"));
+        assert!(output.contains("╭─ rust"));
+        assert!(output.contains("╰─"));
         assert!(output.contains("│ fn main() {}"));
-        assert!(output.contains("┌─ mermaid diagram · preview"));
+        assert!(output.contains("╭─ mermaid diagram · preview"));
         assert!(output.contains("│ 〔A〕 ──▶ 〔B〕"));
         assert!(output.contains("├─ source"));
         assert!(output.contains("│ graph TD"));
@@ -3703,7 +3766,7 @@ mod tests {
     }
 
     #[test]
-    fn transcript_card_uses_the_requested_neutral_grey_fill() {
+    fn a_user_message_has_an_accent_marker_and_bold_text_without_a_fill() {
         let renderer = Renderer::new(UiSettings {
             color: true,
             output: OutputMode::Rich,
@@ -3711,11 +3774,10 @@ mod tests {
             branding: BrandingMode::Disabled,
         });
 
-        assert!(
-            renderer
-                .transcript_input_at("you", "pwd", None, 80)
-                .contains("\x1b[1;48;2;85;85;85m")
-        );
+        let card = renderer.transcript_input_at("you", "pwd", None, 80);
+        assert!(card.contains("\x1b[35;1m❯\x1b[0m"), "{card:?}");
+        assert!(card.contains("\x1b[1mpwd\x1b[0m"), "{card:?}");
+        assert!(!card.contains("48;"), "no background fill: {card:?}");
     }
 
     #[test]
@@ -3755,7 +3817,7 @@ mod tests {
     }
 
     #[test]
-    fn turn_notices_and_failed_tools_sit_on_the_turn_rail() {
+    fn turn_notices_and_failed_tools_share_the_step_gutter() {
         let plain = Renderer::new(UiSettings {
             color: false,
             output: OutputMode::Plain,
@@ -3763,16 +3825,16 @@ mod tests {
             branding: BrandingMode::Disabled,
         });
         let activity = plain.agent_activity("Ran command");
-        let rail = &activity[..activity.find('↳').expect("activity has a marker")];
+        assert_eq!(activity, "  ● Ran command");
 
         assert_eq!(
             plain.agent_notice("Follow-up queued"),
-            format!("{rail}◇ Follow-up queued")
+            "  ◇ Follow-up queued"
         );
         assert_eq!(plain.agent_tool_finished("Ran command", true), activity);
         assert_eq!(
             plain.agent_tool_finished("Command failed", false),
-            format!("{rail}✗ Command failed")
+            "  ✗ Command failed"
         );
 
         let colored = Renderer::new(UiSettings {
@@ -3784,7 +3846,7 @@ mod tests {
         assert!(
             colored
                 .agent_tool_finished("Command failed", false)
-                .contains("\x1b[31m")
+                .contains("\x1b[31;1m✗")
         );
 
         let reader = Renderer::new(UiSettings {
@@ -3855,7 +3917,7 @@ mod tests {
             branding: BrandingMode::Disabled,
         });
         let styled = colored.command_output(output);
-        assert!(styled.contains("\x1b[36;1m◆\x1b[0m \x1b[1mModel packs\x1b[0m"));
+        assert!(styled.contains("\x1b[35;1m◆\x1b[0m \x1b[1mModel packs\x1b[0m"));
         assert!(styled.contains("\x1b[32;1m●\x1b[0m"));
         assert!(styled.contains("\x1b[2mlevel      \x1b[0mfull access"));
         assert!(styled.contains("\x1b[36m/pack use <id>\x1b[0m"));
@@ -3886,7 +3948,7 @@ mod tests {
         assert_eq!(
             plain.agent_notice_block("Background turn finished\n  done"),
             format!(
-                "{}\n  │    done",
+                "{}\n    done",
                 plain.agent_notice("Background turn finished")
             )
         );
@@ -3902,7 +3964,7 @@ mod tests {
         });
         assert_eq!(
             plain.steering_message("queued", "fix\nthe   test", 80),
-            "  │  ↳ queued · fix the test"
+            "  ↳ queued · fix the test"
         );
         let narrow = plain.steering_message("queued", &"x".repeat(100), 30);
         assert!(narrow.chars().count() <= 30, "{narrow}");
@@ -4276,36 +4338,36 @@ mod tests {
 
         assert_eq!(
             renderer.agent_tool_result("web_fetch", true),
-            "  [ CRUMB ]  Tool completed · web_fetch"
+            "  ● Tool completed · web_fetch"
         );
         assert_eq!(
             renderer.agent_tool_result("write_file", false),
-            "  [ CRUMB ]  Tool failed · write_file"
+            "  ✗ Tool failed · write_file"
         );
         assert_eq!(
             renderer.agent_tool_output_for_width("folder-a\nfolder-b", 80),
-            "  │    tool output\n  │    folder-a\n  │    folder-b"
+            "    ╰ output\n      folder-a\n      folder-b"
         );
         assert_eq!(
             renderer.agent_tool_output_for_width("directory\tsrc", 80),
-            "  │    tool output\n  │    directory    src",
+            "    ╰ output\n      directory    src",
             "tabs become spaces so wrapping counts them correctly"
         );
         assert_eq!(
             renderer.agent_tool_output_body_for_width("file\tCargo.toml", 80),
-            ["  │    file    Cargo.toml"]
+            ["      file    Cargo.toml"]
         );
         assert_eq!(
             renderer.agent_tool_output_toggle(false, 2, 17),
-            "  │    ▶ Tool output · 2 lines · 17 B"
+            "    ╰ 2 lines · 17 B · ctrl+o to expand"
         );
         assert_eq!(
             renderer.agent_tool_output_toggle(true, 2, 17),
-            "  │    ▼ Tool output · 2 lines · 17 B"
+            "    ╰ 2 lines · 17 B · ctrl+o to collapse"
         );
         assert_eq!(
             renderer.agent_approval_required("write_file"),
-            "  [ CRUMB ]  Approval required\n  ╰──▶ write_file · user permission required"
+            "  ? Approval required\n    ╰ write_file · user permission required"
         );
         assert_eq!(
             renderer.agent_approval_prompt(
@@ -4327,11 +4389,11 @@ mod tests {
         );
         assert_eq!(
             renderer.agent_tool_result("spawn_agents", true),
-            "  [ CRUMB ]  Agent team reported · parallel findings returned to the parent Harness"
+            "  ● Agent team reported · parallel findings returned to the parent Harness"
         );
         assert_eq!(
             renderer.agent_approval_required("spawn_agents"),
-            "  [ CRUMB ]  Allow a parallel agent team?\n  ╰──▶ Koi · Nyx · Rune · Echo · user permission required"
+            "  ? Allow a parallel agent team?\n    ╰ Koi · Nyx · Rune · Echo · user permission required"
         );
         assert_eq!(
             renderer.peer_approval_prompt("send_peer_message", "0123456789abcdef", Some("Miso")),
@@ -4348,7 +4410,7 @@ mod tests {
     }
 
     #[test]
-    fn successful_tool_status_uses_subdued_grey() {
+    fn step_outcome_is_on_the_marker_and_details_are_dim() {
         let renderer = Renderer::new(UiSettings {
             color: true,
             output: OutputMode::Rich,
@@ -4359,9 +4421,10 @@ mod tests {
         let searching = renderer.agent_activity("Searching web · weather Kolkata tomorrow");
         let completed = renderer.agent_tool_result("web_search", true);
 
-        assert!(searching.contains("\x1b[38;5;245mSearching web"));
-        assert!(completed.contains("\x1b[38;5;245mTool completed"));
-        assert!(!completed.contains("\x1b[32;1m"));
+        assert!(searching.starts_with("  \x1b[2m●\x1b[0m Searching web\x1b[2m · weather"));
+        assert!(completed.starts_with("  \x1b[32;1m●\x1b[0m Tool completed\x1b[2m · web_search"));
+        let failed = renderer.agent_tool_finished("Ran command · $ false · exit 1", false);
+        assert!(failed.starts_with("  \x1b[31;1m✗\x1b[0m Ran command\x1b[2m · $ false"));
     }
 
     #[test]
@@ -4577,7 +4640,8 @@ mod tests {
             },
             120,
         );
-        // The header is only the logo and the wordmark.
+        // The header is the logo, the name and version, the folder and a tip.
+        assert!(welcome.contains("Crumb v0.1.0"));
         assert!(!welcome.contains("Crumb CLI v0.1.0"));
         assert!(!welcome.contains("Balanced Crumb"));
         assert!(!welcome.contains("Model context"));
@@ -4634,17 +4698,17 @@ mod tests {
         }
         let wide = renderer.welcome(&context, 120);
         assert!(wide.contains("╭▄█▄╮   ╭▄█▄╮"), "the panda logo stays");
-        assert!(wide.contains("░█████╗░██████╗░"), "the wordmark stays");
-        assert!(
-            !wide.contains("Crumb CLI v"),
-            "nothing else is in the header"
-        );
+        assert!(wide.contains("Crumb v0.1.0"), "the name and version");
+        assert!(wide.contains("Tip: "), "one tip");
+        assert!(!wide.contains("░█████╗"), "no banner wordmark");
         assert_eq!(
             wide.lines().count(),
             7,
             "the header is as tall as the panda"
         );
-        assert!(renderer.welcome(&context, 40).contains("CRUMB"));
+        let narrow = renderer.welcome(&context, 40);
+        assert!(narrow.contains("Crumb v0.1.0"));
+        assert!(narrow.lines().count() <= 4, "narrow drops the panda");
     }
 
     #[test]

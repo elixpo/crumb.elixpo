@@ -39,7 +39,7 @@ pub(crate) fn fold(renderer: Renderer, block: &str) -> String {
     }
     kept.blocks.push(block.to_owned());
     kept.back = 0;
-    let marker = format!("  ▶ {hidden} more lines · Ctrl+O shows all");
+    let marker = format!("      … {hidden} more lines · ctrl+o to show all");
     let marker = if renderer.has_color() {
         active_theme().paint(&marker, Role::Muted)
     } else {
