@@ -2333,10 +2333,13 @@ impl AcpBackend for RuntimeBackend {
                 }
             }
             APPROVALS_SETTING => {
-                open.approvals = Some(
-                    crate::parse_approval_flag(value)
-                        .ok_or_else(|| anyhow!("unknown permission level `{value}`"))?,
-                );
+                let level = crate::parse_approval_flag(value)
+                    .ok_or_else(|| anyhow!("unknown permission level `{value}`"))?;
+                open.approvals = Some(level);
+                // A running turn reads the level on every tool call.
+                if open.runtime.is_none() {
+                    crate::approval_level::set(Some(level));
+                }
             }
             MODEL_SETTING => open.pick_model(|config| select_model(config, value))?,
             CONTEXT_SETTING => {
@@ -2411,6 +2414,7 @@ impl AcpBackend for RuntimeBackend {
         }
         // One turn runs at a time, so the process-wide mode is this session's.
         crate::permission_mode::set(open.mode);
+        crate::approval_level::set(None);
         runtime.set_tool_set(open.tools);
         runtime.set_disabled_tools(open.disabled_tools.clone());
         let mut config = open.config.clone();

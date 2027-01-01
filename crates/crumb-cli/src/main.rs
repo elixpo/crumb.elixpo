@@ -101,6 +101,7 @@ mod add_dir;
 mod agent_runtime;
 mod agent_tool;
 mod agent_window;
+mod approval_level;
 mod ask_dialog;
 mod auto_mode;
 mod background_turns;

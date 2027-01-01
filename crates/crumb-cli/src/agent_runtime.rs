@@ -104,7 +104,17 @@ impl ApprovalBroker for TurnApprovals {
         arguments: &serde_json::Value,
         cancellation: &CancellationToken,
     ) -> ApprovalDecision {
-        let configured = self.configured.decide(request, arguments, cancellation);
+        // A level picked in the editor during the turn replaces the one it
+        // started with, whether it asks more or less.
+        let configured = match crate::approval_level::current() {
+            Some(level) => {
+                self.configured
+                    .clone()
+                    .with_mode(level)
+                    .decide(request, arguments, cancellation)
+            }
+            None => self.configured.decide(request, arguments, cancellation),
+        };
         if configured == ApprovalDecision::AllowOnce {
             return configured;
         }
