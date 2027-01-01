@@ -71,7 +71,7 @@ pub(crate) fn entries(folder: &Path, renderer: Renderer, width: u16) -> Option<V
         let time = steps.first().and_then(|step| clock_time(step.started_ms));
         entries.push(Entry::Line(renderer.transcript_input_at(
             &user,
-            &turn.user,
+            crate::context_breakdown::typed_request(&turn.user),
             time.as_deref(),
             width,
         )));
