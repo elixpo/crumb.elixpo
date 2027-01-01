@@ -273,21 +273,29 @@
       }
       sections.get(group).push({
         value: choice.value,
-        name: shortName(choice.name),
+        name: meta.pack ? shortName(choice.name) : meta.title || shortName(choice.name),
         group,
         tag: meta.default ? "default" : undefined,
-        hint: meta.local ? "local" : meta.price ? `${amount(meta.price.input)} / ${amount(meta.price.output)}` : "",
+        hint: meta.pack ? "" : modalities(meta),
         title: meta.pack ? choice.description : undefined,
         details: meta.pack || !choice.meta ? undefined : () => modelCard(choice),
       });
     }
     const items = [...sections.values()].flat();
-    const priced = view.choices.some((choice) => choice.meta?.price);
     showMenu("model", "", items, view.value, (value) => post({ type: "pick", id: view.id, value }), {
       search: "Search models",
-      note: priced ? "Pollen per 1M tokens, input / output" : "",
       footer: { icon: "tools", name: "Manage Language Models...", run: () => post({ type: "manageModels" }) },
     });
+  }
+
+  /** What a model takes and can do, as "text · image · tools · reasoning"; prices are in its card. */
+  function modalities(meta) {
+    const input = meta.input?.length ? [...meta.input] : ["text"];
+    if (meta.vision && !input.includes("image")) {
+      input.push("image");
+    }
+    const can = [meta.tools && "tools", meta.reasoning && "reasoning", meta.local && "local"].filter(Boolean);
+    return [...input, ...can].join(" · ");
   }
 
   /** A pack keeps its first word ("Balanced"), a model its short name; the tooltip keeps the full name. */
