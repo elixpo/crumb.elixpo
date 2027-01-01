@@ -101,6 +101,39 @@
       }
     },
     {
+      "slug": "benchmark-regression-guard",
+      "id": "benchmark-regression-guard",
+      "name": "benchmark-regression-guard",
+      "summary": "Compare benchmark changes with a baseline and a confidence interval.",
+      "description": "Measure before-and-after performance for a sensitive code change or answer whether it slowed down. Skip when there is no performance question or when diagnosis alone is requested.",
+      "author": "Elixpo",
+      "license": "MIT",
+      "version": null,
+      "source": "community",
+      "type": "skill",
+      "category": "General",
+      "capabilities": [],
+      "contents": {
+        "skills": 1,
+        "commands": 0,
+        "agents": 0,
+        "hooks": 0,
+        "mcp_servers": 0
+      },
+      "install": {
+        "note": "Ships with Crumb. Turn it on to use it.",
+        "commands": [
+          "crumb skill enable benchmark-regression-guard",
+          "@skill:benchmark-regression-guard <your request>"
+        ]
+      },
+      "repository_path": "skills/community/benchmark-regression-guard/SKILL.md",
+      "document": {
+        "path": "SKILL.md",
+        "markdown": "# Benchmark regression guard\n\n## Record a baseline before changing code\n\n1. Pick a representative workload, the metric and unit, and an acceptable\n   regression margin. For latency, a 5% margin means the candidate can take up\n   to 1.05 times the baseline duration. Agree on a threshold when the result\n   will gate a release.\n2. Reuse an existing benchmark or add a focused one that runs on both versions.\n   Keep setup outside the measured loop unless it is part of the workload.\n   Check that the versions produce equivalent output for the same inputs.\n3. Record the baseline commit, toolchain, build flags, hardware, inputs, and\n   benchmark command. Build and run it before editing the implementation. If\n   the change already exists, recover the original revision in an isolated\n   worktree and run the same benchmark there before measuring the candidate.\n   Mark the comparison inconclusive if the baseline cannot be reproduced.\n\n## Measure both revisions under the same conditions\n\nUse the project's existing local runner. Keep the same optimization level,\ninput distribution, warmup, concurrency and measurement settings. Warm up each\nprocess. Alternate version order across paired runs to reduce drift, and collect\nmultiple independent process runs per version. Keep the raw samples and record\nany interruptions rather than discarding slow runs without explanation.\n\n- **Rust / Criterion.** Run `cargo bench --bench <target>` in both revisions.\n  Use a fixed input, keep setup outside `b.iter`, and consume the result with\n  `std::hint::black_box` if the optimizer could eliminate the work.\n- **Python / pytest-benchmark.** Run\n  `python -m pytest <file> --benchmark-only --benchmark-json=<output>` with the\n  existing plugin installed. Put fixture construction outside `benchmark(...)`\n  when measuring only the operation. Save each run to a different output file.\n- **Go.** Run `go test -run '^$' -bench '^BenchmarkName$' -benchmem -count=10`\n  in the benchmark package for each revision. Save both outputs and compare\n  them with `benchstat` if it is already available. Repeat across independent\n  processes when estimating process-level variability.\n\nCheck for CPU scaling, thermal throttling, competing work and shared CI runners.\nWarn when these make results unstable. Rerun on an idle, comparable machine if\npossible. Use local tools and request approval before any network access for\ndependencies. Paid benchmarking services are unnecessary.\n\n## Report the change with uncertainty\n\nReport both estimates, the relative change and its 95% confidence interval.\nState what was sampled and which method produced the interval. For paired\nlatency runs, compute the candidate-to-baseline ratio for each pair, bootstrap\nthe median ratio by resampling whole pairs, and convert the result to a percent\nchange with `(ratio - 1) * 100`. Treat each process run as a sample. Inner timing\niterations from the same process do not provide independent observations.\nMake the metric's direction explicit, since a higher duration is worse while\nhigher throughput is better.\n\nFor a latency regression margin of 5%, an interval of `[+6%, +10%]` supports a\nregression beyond the margin. An interval of `[-1%, +8%]` leaves that decision\ninconclusive. An upper bound below `+5%` supports a slowdown smaller than the\nmargin under the measured conditions. Disclose small samples and unstable\ntimings. Include the command, revisions, environment and sample count so the\ncomparison can be repeated.\n\nUse [performance-profile](../../core/performance-profile/SKILL.md) to investigate\na measured regression or locate a bottleneck before choosing a benchmark."
+      }
+    },
+    {
       "slug": "crumb-code-review",
       "id": "crumb/code-review",
       "name": "Code review",

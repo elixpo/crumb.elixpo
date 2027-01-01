@@ -213,6 +213,10 @@ pub(crate) static ALL: &[BundledSkill] = &[
         "i18n-extraction",
         "extract hard-coded UI messages into the project's translation stack"
     ),
+    community_skill!(
+        "benchmark-regression-guard",
+        "compare benchmark changes with a baseline and a confidence interval"
+    ),
 ];
 
 pub(crate) fn get(id: &str) -> Option<&'static BundledSkill> {
