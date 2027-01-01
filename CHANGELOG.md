@@ -24,8 +24,8 @@ releases is described in [SUPPORT.md](SUPPORT.md#compatibility).
 ### Changed
 
 - The Discord bot's and relay's WebSocket is behind the `discord-gateway`
-  feature, on by default. A build without it (Debian's) still has the
-  Discord commands, which say the build has no Discord support instead of
+  feature, on by default. A build without it still has the Discord
+  commands, which say the build has no Discord support instead of
   connecting. CI now checks the Debian feature set.
 
 ### Added
