@@ -12,6 +12,8 @@ spent --max-total-tokens, the remaining scenarios are skipped and fail.
 Usage:
     python3 evals/run.py [--crumb PATH] [--only NAME ...] [--timeout SECONDS]
                          [--repeat N] [--max-total-tokens N] [--list]
+                         [--compression CONDITION] [--not-recoverable]
+                         [--truncate-bytes N] [--log-observations]
 
 --list validates every scenario and prints its name and check types without
 building or calling crumb, so it needs no API key.
@@ -79,6 +81,85 @@ def load_scenario(path: Path) -> dict:
     scenario = json.loads(path.read_text(encoding="utf-8"))
     validate_scenario(scenario, path.stem)
     return scenario
+
+
+COMPRESSION_CONDITIONS = ("default", "none", "truncate", "rtk", "summary", "diagnostic")
+# Crumb reads these once at startup; agent commands never see them.
+EVAL_VARIABLES = (
+    "CRUMB_EVAL_COMPRESSION",
+    "CRUMB_EVAL_RECOVERABLE",
+    "CRUMB_EVAL_TRUNCATE_BYTES",
+    "CRUMB_EVAL_OBSERVATION_LOG",
+)
+
+
+def add_compression_arguments(parser: argparse.ArgumentParser) -> None:
+    group = parser.add_argument_group("compression experiment")
+    group.add_argument("--compression", choices=COMPRESSION_CONDITIONS, default="default",
+                       help="how shell output is reduced before the model sees it")
+    group.add_argument("--not-recoverable", action="store_true",
+                       help="withhold every way back to the raw shell output")
+    group.add_argument("--truncate-bytes", type=int,
+                       help="budget of the truncate condition (Crumb's default: 10240)")
+    group.add_argument("--log-observations", action="store_true",
+                       help="record what the model was shown per tool call (on with any of the above)")
+
+
+def logs_observations(options: argparse.Namespace) -> bool:
+    return bool(
+        options.log_observations or options.compression != "default"
+        or options.not_recoverable or options.truncate_bytes
+    )
+
+
+def compression_environment(options: argparse.Namespace, log: Path | None) -> dict[str, str]:
+    """The experiment variables for one run; every other CRUMB_EVAL_ variable
+    is cleared so the caller's environment cannot change the condition."""
+    env = {name: "" for name in EVAL_VARIABLES}
+    if options.compression != "default":
+        env["CRUMB_EVAL_COMPRESSION"] = options.compression
+    if options.not_recoverable:
+        env["CRUMB_EVAL_RECOVERABLE"] = "false"
+    if options.truncate_bytes:
+        env["CRUMB_EVAL_TRUNCATE_BYTES"] = str(options.truncate_bytes)
+    if log is not None:
+        env["CRUMB_EVAL_OBSERVATION_LOG"] = str(log)
+    return env
+
+
+def read_observations(log: Path) -> list[dict]:
+    """The records Crumb appended, one per tool call; a torn line is skipped."""
+    if not log.is_file():
+        return []
+    records = []
+    for line in log.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(record, dict):
+            records.append(record)
+    return records
+
+
+def observation_totals(records: list[dict]) -> dict:
+    """Byte and estimated token totals over one run's tool calls."""
+    totals = {"calls": len(records)}
+    for key in ("raw_bytes", "shown_bytes", "raw_tokens_estimate", "shown_tokens_estimate"):
+        totals[key] = sum(int(record.get(key) or 0) for record in records)
+    return totals
+
+
+def rtk_version() -> str:
+    """`rtk --version`, or "absent" when rtk is not on PATH."""
+    rtk = shutil.which("rtk")
+    if not rtk:
+        return "absent"
+    try:
+        completed = subprocess.run([rtk, "--version"], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return "unknown"
+    return completed.stdout.strip() or "unknown"
 
 
 def add_model_arguments(parser: argparse.ArgumentParser) -> None:
@@ -212,17 +293,23 @@ def prepare(scenario: dict, folder: Path, config: dict) -> None:
 
 
 def run_crumb(
-    crumb: str, folder: Path, prompt: str, timeout: int, model: str | None = None
+    crumb: str, folder: Path, prompt: str, timeout: int, model: str | None = None,
+    extra_env: dict[str, str] | None = None,
 ) -> tuple[dict | None, str, float, str | None]:
     """Runs one turn with `--stream-json`. Its last line is the same object
     `--json` prints (tagged `"type": "result"`), and builds that report it
     name the model that answered in the first `started` line."""
     started = time.monotonic()
+    env = {**os.environ, "NO_COLOR": "1", "CRUMB_TRUSTED_WORKSPACE": str(folder.resolve())}
+    for name, value in (extra_env or {}).items():
+        if value:
+            env[name] = value
+        else:
+            env.pop(name, None)
     try:
         completed = subprocess.run(
             [crumb, "exec", "--stream-json", *(["--model", model] if model else []), "--", prompt],
-            cwd=folder, capture_output=True, text=True, timeout=timeout,
-            env={**os.environ, "NO_COLOR": "1", "CRUMB_TRUSTED_WORKSPACE": str(folder.resolve())},
+            cwd=folder, capture_output=True, text=True, timeout=timeout, env=env,
         )
     except subprocess.TimeoutExpired:
         return None, f"timed out after {timeout}s", time.monotonic() - started, None
@@ -415,11 +502,14 @@ def main() -> int:
     parser.add_argument("--list", action="store_true",
                         help="validate and list scenarios without running them")
     add_model_arguments(parser)
+    add_compression_arguments(parser)
     arguments = parser.parse_args()
     if arguments.list:
         return list_scenarios(ROOT / "scenarios", arguments.only)
     if arguments.repeat < 1:
         parser.error("--repeat must be at least 1")
+    if arguments.truncate_bytes is not None and arguments.truncate_bytes < 1:
+        parser.error("--truncate-bytes must be at least 1")
     try:
         config = workspace_config(arguments)
     except (OSError, ValueError) as error:
@@ -448,7 +538,17 @@ def main() -> int:
         "commit": git_commit(),
         "date": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "repeat": arguments.repeat,
+        "compression": arguments.compression,
+        "recoverable": not arguments.not_recoverable,
+        "truncate_bytes": arguments.truncate_bytes,
+        "rtk_version": rtk_version(),
     }
+    if arguments.compression == "rtk" and run["rtk_version"] == "absent":
+        print("--compression rtk needs rtk on PATH (install a pinned version)", file=sys.stderr)
+        return 2
+    if arguments.compression == "summary":
+        print("note: this build registers no summarizer, so summary falls back to truncation "
+              "(each record's shell.note says which happened)", file=sys.stderr)
     print(f"{run['crumb_version']} · {run['model']} · {run['commit'][:12]} · "
           f"{arguments.repeat} run(s) per scenario\n", flush=True)
     results = []
@@ -463,16 +563,22 @@ def main() -> int:
                 print(f"SKIP  {label:<31} {failure}", flush=True)
                 continue
             folder = Path(tempfile.mkdtemp(prefix=f"crumb-eval-{path.stem}-"))
+            # Outside the workspace, so the agent cannot read it back.
+            log_folder = Path(tempfile.mkdtemp(prefix="crumb-eval-observations-"))
+            observation_log = log_folder / "observations.jsonl" if logs_observations(arguments) else None
             try:
                 prepare(scenario, folder, config)
                 result, log, elapsed, model = run_crumb(
                     arguments.crumb, folder, scenario["prompt"], arguments.timeout,
                     forced_model(arguments, config),
+                    compression_environment(arguments, observation_log),
                 )
                 failures = grade(scenario, folder, result)
+                observations = read_observations(observation_log) if observation_log else []
             finally:
                 if not arguments.keep:
                     shutil.rmtree(folder, ignore_errors=True)
+                shutil.rmtree(log_folder, ignore_errors=True)
             usage = (result or {}).get("usage", {})
             tokens = usage.get("input_tokens", 0) + usage.get("output_tokens", 0)
             spent += tokens
@@ -490,6 +596,9 @@ def main() -> int:
                 "events": (result or {}).get("events", []) if failures else [],
                 "workspace": str(folder) if arguments.keep else None,
             })
+            if observation_log:
+                attempts[-1]["observation_totals"] = observation_totals(observations)
+                attempts[-1]["observations"] = observations
             mark = "PASS" if not failures else "FAIL"
             print(f"{mark}  {label:<31} {tokens:>8} tok  {attempts[-1]['rounds']:>2} rounds  "
                   f"{elapsed:6.1f}s  {'; '.join(failures)}", flush=True)
