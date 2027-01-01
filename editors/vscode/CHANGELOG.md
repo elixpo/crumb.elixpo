@@ -4,9 +4,9 @@ All notable changes to the Crumb extension for VS Code. Its major and minor
 version match the Crumb release it is built for; each entry states the minimum
 Crumb version it needs.
 
-## 2.10.0 - 2027-01-01
+## 2.10.1 - 2027-01-01
 
-Needs Crumb 2.10.0 or later.
+Needs Crumb 2.10.1 or later.
 
 - Replies render full Markdown: tables with alignment, block quotes, nested,
   numbered and task lists, and strikethrough. Only web and mail links open.

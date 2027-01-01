@@ -15,7 +15,7 @@ Marketplace does not show relative or SVG images in a README.
 
 ## Requirements
 
-- **Crumb 2.10.0 or later**, installed and on your `PATH`, or the `crumb.path`
+- **Crumb 2.10.1 or later**, installed and on your `PATH`, or the `crumb.path`
   setting pointing at the executable. See
   [crumb.elixpo.com](https://crumb.elixpo.com) for install options. Check
   with `crumb --version`.

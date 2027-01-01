@@ -3,7 +3,7 @@
 This file records notable public changes to Crumb. What stays compatible between
 releases is described in [SUPPORT.md](SUPPORT.md#compatibility).
 
-## 2.10.0 - 2027-01-01
+## 2.10.1 - 2027-01-01
 
 ### Fixed
 
@@ -20,6 +20,13 @@ releases is described in [SUPPORT.md](SUPPORT.md#compatibility).
   that `git push` or `fetch` needing a login fails there too. The agent is
   also told to reuse results it already verified instead of checking them
   again.
+
+### Changed
+
+- The Discord bot's and relay's WebSocket is behind the `discord-gateway`
+  feature, on by default. A build without it (Debian's) still has the
+  Discord commands, which say the build has no Discord support instead of
+  connecting. CI now checks the Debian feature set.
 
 ### Added
 
