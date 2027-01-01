@@ -110,13 +110,20 @@ fn has_retired_text_default(config: &AgentConfig) -> bool {
     let Some(routes) = config.models.get(&Modality::Text) else {
         return false;
     };
-    MODEL_POLICY.retired.text_routes.iter().any(|retired| {
-        retired.len() == routes.len()
-            && routes
+    let retired = |model: &String| {
+        MODEL_POLICY.retired.models.contains(model)
+            || MODEL_POLICY
+                .retired
+                .text_routes
                 .iter()
-                .zip(retired)
-                .all(|(route, model)| route.provider == *provider && route.model == *model)
-    })
+                .any(|route| route.contains(model))
+    };
+    // Any text route made only of retired built-in models moves to the
+    // current default; a route naming another model was chosen on purpose.
+    !routes.is_empty()
+        && routes
+            .iter()
+            .all(|route| route.provider == *provider && retired(&route.model))
 }
 
 #[cfg(test)]
@@ -228,16 +235,30 @@ mod tests {
     #[test]
     fn a_model_the_user_picked_is_kept() {
         let mut config = config_from_crumb_2_0();
+        let provider = config.providers.get_mut("pollinations").expect("provider");
+        let mut picked = provider.models[0].clone();
+        "my-fine-tune".clone_into(&mut picked.id);
+        provider.models.push(picked);
         let text = config.models.get_mut(&Modality::Text).expect("text");
-        text.reverse();
+        text.truncate(1);
+        "my-fine-tune".clone_into(&mut text[0].model);
         refresh_bundled_models(&mut config);
         assert_eq!(config.active_model_pack, None);
-        assert_eq!(config.models[&Modality::Text][0].model, "qwen-coder");
+        assert_eq!(config.models[&Modality::Text][0].model, "my-fine-tune");
         let ids = model_ids(&config);
-        assert!(ids.contains(&"qwen-coder"));
-        assert!(ids.contains(&"nova-fast"));
-        assert!(!ids.contains(&"nova"));
+        assert!(ids.contains(&"my-fine-tune"));
+        assert!(!ids.contains(&"nova-fast"));
         assert!(ids.contains(&"openai/gpt-6.2-sol"));
+    }
+
+    #[test]
+    fn any_route_of_retired_models_moves_to_balanced() {
+        let mut config = config_from_crumb_2_0();
+        let text = config.models.get_mut(&Modality::Text).expect("text");
+        text.reverse();
+        crate::apply_builtin_model_packs(&mut config);
+        assert_eq!(config.active_model_pack.as_deref(), Some("balanced"));
+        assert_eq!(config.models[&Modality::Text][0].model, "openai/gpt-6-luna");
     }
 
     #[test]
