@@ -246,11 +246,39 @@ class GradeTests(unittest.TestCase):
         )
 
 class ListTests(unittest.TestCase):
-    def run_list(self, d: str) -> tuple[int, str, str]:
+    def run_list(
+        self, d: str, only: list[str] | None = None
+    ) -> tuple[int, str, str]:
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = eval_run.list_scenarios(Path(d))
+            code = eval_run.list_scenarios(Path(d), only)
         return code, out.getvalue(), err.getvalue()
+
+    def test_selected_scenarios_are_listed_in_filename_order(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            folder = Path(d)
+            scenario = json.dumps({
+                "prompt": "do it",
+                "files": {"a.txt": "x"},
+                "file_contains": {"a.txt": "x"},
+            })
+            for name in ("zeta", "alpha"):
+                (folder / f"{name}.json").write_text(scenario, encoding="utf-8")
+            (folder / "malformed.json").write_text("{ not json", encoding="utf-8")
+
+            for only, expected in [
+                (["zeta"], ["zeta"]),
+                (["zeta", "alpha"], ["alpha", "zeta"]),
+            ]:
+                with self.subTest(only=only):
+                    code, out, err = self.run_list(d, only)
+                    self.assertEqual(code, 0, err)
+                    self.assertEqual(err, "")
+                    header, *rows, blank, summary = out.splitlines()
+                    self.assertTrue(header.startswith("SCENARIO"))
+                    self.assertEqual([row.split()[0] for row in rows], expected)
+                    self.assertEqual(blank, "")
+                    self.assertEqual(summary, f"{len(expected)} valid, 0 invalid")
 
     def test_valid_scenario_is_listed(self) -> None:
         with tempfile.TemporaryDirectory() as d:
