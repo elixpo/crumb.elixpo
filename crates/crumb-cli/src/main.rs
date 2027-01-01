@@ -3495,9 +3495,6 @@ struct TranscriptState {
     search: TranscriptSearchState,
     task_panel_open: bool,
     tasks: Vec<crumb_agent::Task>,
-    /// The tool output block added last, which the step that printed it
-    /// moves under its own line when it finishes.
-    last_tool_output: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -3626,36 +3623,11 @@ impl TranscriptState {
                 expanded: false,
             },
         );
-        self.last_tool_output = Some(id);
         self.append_lines(vec![TranscriptLine {
             text: collapsed_header,
             tool_output: Some(ToolOutputLine::Header(id)),
             wrap: transcript_view::WrapCache::default(),
         }])
-    }
-
-    /// Adds a finished step's line. Output the step printed while it ran
-    /// was added first; when that block still ends the transcript, the line
-    /// goes above it, so a step reads as its title and then its output.
-    fn append_step(&mut self, line: &str) -> bool {
-        let start = self.last_tool_output.take().and_then(|id| {
-            let start = self
-                .lines
-                .iter()
-                .rposition(|entry| entry.tool_output == Some(ToolOutputLine::Header(id)))?;
-            self.lines
-                .iter()
-                .skip(start + 1)
-                .all(|entry| entry.tool_output == Some(ToolOutputLine::Body(id)))
-                .then_some(start)
-        });
-        let Some(start) = start else {
-            return self.append(line);
-        };
-        let output = self.lines.split_off(start);
-        let preserved = self.append(line);
-        self.lines.extend(output);
-        preserved
     }
 
     /// Replaces the streaming response block with its latest rendering.
@@ -7125,7 +7097,10 @@ fn flush_reasoning(
         finish_activity_line(activity, writer)?;
         let mut lines = vec![block.expanded];
         lines.extend(block.body);
-        write_turn_block(writer, &folded_output::fold(renderer, &lines.join("\n")))?;
+        write_turn_block(
+            writer,
+            &folded_output::collapse(renderer, &lines.join("\n")),
+        )?;
         writer.flush()?;
     }
     Ok(())
@@ -7250,7 +7225,7 @@ fn render_fullscreen_finished_tool(
     let mut state = transcript
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    state.append_step(&line);
+    state.append(&line);
     render_transcript_view(&state, renderer, header_rows)?;
     if state.scroll_offset == 0 {
         position_after_transcript(&state, header_rows)?;
@@ -9227,11 +9202,9 @@ fn render_harness_activity(
             ..
         } => render_tool_output_activity(
             (name, *bytes, content.as_deref()),
-            indicator,
-            state,
-            renderer,
-            fullscreen,
-        ),
+            (indicator, state, renderer, fullscreen),
+            writer,
+        )?,
         HarnessActivity::ToolFinished {
             name,
             success,
@@ -9394,19 +9367,22 @@ fn record_file_change(state: &mut HarnessRenderState, path: &str, additions: u64
     totals.1 = totals.1.saturating_add(deletions);
 }
 
-/// Keeps a tool's output until the tool finishes, so the step's line is
-/// printed first and its output under it.
+/// Prints a tool's output under its step. The harness reports a tool
+/// finished before its output, so the step's line is already on screen.
 fn render_tool_output_activity(
     tool: (&str, Option<u64>, Option<&str>),
-    indicator: &mut Option<crumb_ui::ActivityIndicator>,
-    state: &mut HarnessRenderState,
-    renderer: Renderer,
-    fullscreen: bool,
-) {
+    (indicator, state, renderer, fullscreen): (
+        &mut Option<crumb_ui::ActivityIndicator>,
+        &mut HarnessRenderState,
+        Renderer,
+        bool,
+    ),
+    writer: &mut dyn Write,
+) -> Result<()> {
     let (name, bytes, content) = tool;
     if let Some(content) = content {
         let output = terminal_tool_output(renderer, content);
-        let block = folded_output::fold(renderer, &output);
+        let block = folded_output::collapse(renderer, &output);
         match &mut state.pending_output {
             Some(pending) => {
                 pending.push('\n');
@@ -9421,6 +9397,7 @@ fn render_tool_output_activity(
         );
         replace_activity(indicator, renderer, &label, fullscreen);
     }
+    flush_pending_output(state, writer)
 }
 
 /// Prints tool output kept by [`render_tool_output_activity`].
@@ -21743,40 +21720,6 @@ mod tests {
         assert!(transcript.toggle_tool_output_at(0, 0, 5, 80));
         assert_eq!(transcript.lines.len(), 1);
         assert_eq!(transcript.lines[0].text, "▶ Tool output · 2 lines");
-    }
-
-    #[test]
-    fn a_finished_step_goes_above_the_output_it_printed() {
-        let mut transcript = TranscriptState::default();
-        transcript.append("  ● Read file · notes.md");
-        transcript.append_tool_output(
-            "closed".to_owned(),
-            "open".to_owned(),
-            vec!["ok".to_owned()],
-        );
-        // Opened while the step still runs: the body moves with its header.
-        assert!(transcript.toggle_latest_tool_output());
-        transcript.append_step("  ● Ran command · $ ls");
-        let texts = transcript
-            .lines
-            .iter()
-            .map(|line| line.text.as_str())
-            .collect::<Vec<_>>();
-        assert_eq!(
-            texts,
-            [
-                "  ● Read file · notes.md",
-                "  ● Ran command · $ ls",
-                "open",
-                "ok"
-            ]
-        );
-        // A step without output of its own goes below the earlier block.
-        transcript.append_step("  ● Searched web");
-        assert_eq!(
-            transcript.lines.back().map(|line| line.text.as_str()),
-            Some("  ● Searched web")
-        );
     }
 
     #[test]
