@@ -62,6 +62,7 @@ import { CommandLists, PlanEntry, SlashCommand, planEntries, slashCommands } fro
 import { announceTurnEnd, latestSession, openSession, pickSession } from "./sessions";
 import { canEditHistory, HistoryFolder, loadHistory, workspacePaths } from "./history";
 import { AgentReport, AgentTurns, StartedAgent, delegationEvent, runningStatus, withDelegated } from "./delegation";
+import { RETRY_NOW, RetryNotice, retryNotice } from "./providerRetry";
 import { BranchMenu, branchMenu, droppedMessages, restoredSummary } from "./branching";
 import { loadTranscript, Saved, saveFeedback, saveTranscript, stillCurrent, suggestNext } from "./transcripts";
 import {
@@ -139,6 +140,11 @@ type ToWebview =
   | { type: "turnEnd"; stopReason: string; at?: number }
   | { type: "turnMeta"; id: number; model?: string; cost?: number; unit: string }
   | { type: "notice"; level: "info" | "error"; text: string }
+  /** Crumb waits to retry the model; not kept in the transcript. */
+  | ({ type: "retrying"; at: number } & RetryNotice)
+  /** `/compact` started; `compacted` replaces it with the result. */
+  | { type: "compacting" }
+  | { type: "compacted"; text: string; before?: number; after?: number; summary?: string }
   /** The slim banner after a session came back; `continue` is offered for a cut-off turn. */
   | { type: "recovered"; text: string; interrupted: boolean }
   | { type: "recoveredClear" }
@@ -201,6 +207,8 @@ type FromWebview =
   | MemoryMapMessage
   | { type: "contextInfo" }
   | { type: "compact" }
+  | { type: "retryNow" }
+  | { type: "retryPrompt" }
   | { type: "openImage"; src: string }
   | { type: "confirmed"; allow: boolean }
   | { type: "tools"; disabled?: string[] }
@@ -1038,16 +1046,37 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       return;
     }
     this.setBusy(true);
+    this.post({ type: "compacting" });
     try {
       const result = (await this.connection.extension("_crumb/compact", { sessionId: this.sessionId, focus })) as {
         message?: string;
+        tokensBefore?: unknown;
+        tokensAfter?: unknown;
+        summary?: unknown;
       };
-      this.notice(result.message ?? "Compacted.");
+      const number = (value: unknown) => (typeof value === "number" && Number.isFinite(value) ? value : undefined);
+      this.post({
+        type: "compacted",
+        text: result.message ?? "Compacted.",
+        before: number(result.tokensBefore),
+        after: number(result.tokensAfter),
+        summary: typeof result.summary === "string" ? result.summary : undefined,
+      });
     } catch (error) {
       this.notice(describe(error), "error");
     } finally {
       this.setBusy(false);
       this.sendQueued();
+    }
+  }
+
+  /** "Try again" on a failed turn: sends the last message again, in its place. */
+  private retryLast(): void {
+    const last = [...this.transcript].reverse().find((past) => past.type === "user");
+    if (last?.type === "user" && last.id !== undefined && messageText(last.text)) {
+      void this.retry(last.id, last.text);
+    } else {
+      this.notice("Send your message again to retry.");
     }
   }
 
@@ -2324,6 +2353,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
           void this.compact("");
         }
         break;
+      case "retryNow":
+        if (this.connection && this.sessionId) {
+          this.connection.extension(RETRY_NOW, { sessionId: this.sessionId }).catch((error: unknown) => this.log.appendLine(describe(error)));
+        }
+        break;
+      case "retryPrompt":
+        this.retryLast();
+        break;
       case "manageModels":
         void vscode.commands.executeCommand("crumb.manageModels");
         break;
@@ -2367,7 +2404,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       this.sentTexts.clear();
       this.sentItems.clear();
     } else if (
-      ["user", "chunk", "tool", "turnEnd", "turnMeta", "vote", "notice", "plan", "agentStarted", "agentReport", "agentTurn"].includes(
+      ["user", "chunk", "tool", "turnEnd", "turnMeta", "vote", "notice", "plan", "agentStarted", "agentReport", "agentTurn", "compacted"].includes(
         message.type,
       )
     ) {
@@ -2599,6 +2636,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         // A turn cut off by crumb dying stays marked, for the continue prompt.
         this.sessionRecord.turnEnded();
       }
+      // The chat shows a short card for network failures; the whole error goes here.
+      this.log.appendLine(`The turn failed: ${describe(error)}`);
       this.post({ type: "notice", level: "error", text: withHint(describe(error)) });
       announceTurnEnd(this.view?.visible === true, describe(error), true);
     } finally {
@@ -2682,11 +2721,17 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       log: (line) => this.log.appendLine(line),
       exited: (reason) => this.exited(connection, reason),
       agentTurns: true,
+      retries: true,
       extensionNotification: (method, params) => {
         if (method === CHANGED) {
           this.postRunning(params);
         }
         this.delegation(method, params);
+        const retrying = retryNotice(method, params, this.sessionId);
+        if (retrying) {
+          this.log.appendLine(`Retrying the model (attempt ${retrying.attempt} of ${retrying.maxAttempts}): ${retrying.message}`);
+          this.post({ type: "retrying", at: Date.now(), ...retrying });
+        }
         this.agentNotified.fire({ method, params });
       },
     });
@@ -2864,10 +2909,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   private html(webview: vscode.Webview, media: vscode.Uri): string {
     const nonce = makeNonce();
     const uri = (file: string) => webview.asWebviewUri(vscode.Uri.joinPath(media, file)).toString();
-    const styles = ["chat.css", "approvals.css", "plan.css", "ui.css", "theme.css", "steps.css", "memorymap.css", "cache.css", "composer.css"]
+    const styles = ["chat.css", "approvals.css", "plan.css", "ui.css", "theme.css", "steps.css", "memorymap.css", "cache.css", "composer.css", "status.css"]
       .map((file) => `<link rel="stylesheet" href="${uri(file)}">`)
       .join("\n");
-    const scripts = ["icons.js", "composer.js", "keys.js", "suggest.js", "links.js", "markdown.js", "highlight.js", "steps.js", "recovery.js", "pickers.js", "tools.js", "preview.js", "confirm.js", "context.js", "inlineMentions.js", "chat.js", "title.js", "ask.js", "approvals.js", "plan.js", "commands.js", "mentions.js", "panels.js", "agents.js", "memorymap.js", "history.js", "cache.js"]
+    const scripts = ["icons.js", "composer.js", "keys.js", "suggest.js", "links.js", "markdown.js", "highlight.js", "steps.js", "status.js", "recovery.js", "pickers.js", "tools.js", "preview.js", "confirm.js", "context.js", "inlineMentions.js", "chat.js", "title.js", "ask.js", "approvals.js", "plan.js", "commands.js", "mentions.js", "panels.js", "agents.js", "memorymap.js", "history.js", "cache.js"]
       .map((file) => `<script nonce="${nonce}" src="${uri(file)}"></script>`)
       .join("\n");
     const csp = [

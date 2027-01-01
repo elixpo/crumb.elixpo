@@ -167,6 +167,11 @@ export interface AgentHandlers {
    * `_crumb/turn_finished`); set only when `extensionNotification` shows them.
    */
   agentTurns?: boolean;
+  /**
+   * Opts in to `_crumb/retry` while Crumb retries an unreachable model; set
+   * only when `extensionNotification` shows them.
+   */
+  retries?: boolean;
 }
 
 export class AgentError extends Error {
@@ -253,6 +258,8 @@ export class AgentConnection {
           ...(this.handlers.ask ? { "com.elixpo.crumb/ask": true } : {}),
           // Turns Crumb starts itself after a sub-agent reports; older crumbs ignore it.
           ...(this.handlers.agentTurns ? { "com.elixpo.crumb/delegation": true } : {}),
+          // `_crumb/retry` while Crumb retries an unreachable model; older crumbs ignore it.
+          ...(this.handlers.retries ? { "com.elixpo.crumb/retry": true } : {}),
         },
       },
       clientInfo: { name: "crumb-vscode", title: "Crumb for VS Code", version },

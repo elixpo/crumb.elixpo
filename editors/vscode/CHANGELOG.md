@@ -6,6 +6,12 @@ Crumb version it needs.
 
 ## Unreleased
 
+- Status pieces in the style of Claude Code: a card once the prompt cache ran
+  out ("Cache expired · Idle 9h 27m", with Compact first and Start new chat),
+  a divider for compaction ("Conversation compacted · 344k → 12k tokens",
+  with its summary), one quiet row per finished helper ("Agent "…"
+  Finished") that opens to its report, and a card while Crumb retries an
+  unreachable model, with a countdown, Retry now and Stop, then Try again.
 - Step rows in the style of Claude Code: a status dot, a short statement and
   lines changed; commands in a read-only block with a copy button; long
   output folded.

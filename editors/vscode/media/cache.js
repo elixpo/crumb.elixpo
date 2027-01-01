@@ -73,6 +73,42 @@
 
   let cache = null;
   let timer = null;
+  /** The context's tokens, for the idle card. */
+  let used = 0;
+  let busy = false;
+  /** The expiry whose idle card was dismissed or acted on. */
+  let dismissed = "";
+  let idleCard = null;
+
+  function hideIdle() {
+    idleCard?.remove();
+    idleCard = null;
+  }
+
+  /** Above the message box once the cache ran out, until a message is sent. */
+  function drawIdle() {
+    const status = root.crumbStatus;
+    const notice = status && !busy ? status.idleNotice(cache, used, Date.now()) : null;
+    if (!notice || notice.key === dismissed) {
+      hideIdle();
+      return;
+    }
+    if (idleCard?.dataset.key === notice.key) {
+      return;
+    }
+    hideIdle();
+    const form = document.getElementById("composer");
+    if (!form || !form.parentNode) {
+      return;
+    }
+    const icons = { clock: window.crumbIcon("clock"), close: window.crumbIcon("close") };
+    idleCard = status.idleCard(document, notice, icons, (message) => window.crumbPost(message), () => {
+      dismissed = notice.key;
+      hideIdle();
+    });
+    idleCard.dataset.key = notice.key;
+    form.parentNode.insertBefore(idleCard, form);
+  }
 
   function stop() {
     if (timer !== null) {
@@ -89,6 +125,7 @@
     label.textContent = shown.text;
     chip.replaceChildren(window.crumbIcon("clock"), label);
     chip.title = shown.title;
+    drawIdle();
     const ticking = (shown.state === "live" || shown.state === "low") && document.visibilityState !== "hidden";
     if (!ticking) {
       stop();
@@ -104,10 +141,19 @@
     }
     if (message.type === "usage") {
       cache = message.cache || null;
+      used = typeof message.used === "number" ? message.used : 0;
       draw();
     } else if (message.type === "reset") {
       cache = null;
+      used = 0;
       draw();
+    } else if (message.type === "busy") {
+      busy = !!message.busy;
+      drawIdle();
+    } else if (message.type === "user" && cache) {
+      // Sending a message answers the card.
+      dismissed = cache.expiresAt;
+      hideIdle();
     }
   });
   document.addEventListener("visibilitychange", draw);

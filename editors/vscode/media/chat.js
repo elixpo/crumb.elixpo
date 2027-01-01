@@ -15,6 +15,7 @@
   const links = window.crumbLinks;
   const { escapeHtml, renderMarkdown } = window.crumbMarkdown;
   const steps = window.crumbSteps;
+  const status = window.crumbStatus;
   /** `all` shows every step; `collapsed` folds a finished turn's steps into one line. */
   let showSteps = "all";
   /** Steering messages shown until Crumb's next step picks them up. */
@@ -809,7 +810,7 @@
       tool.files.before(tool.reports);
     }
     const render = (markdown) => links.linkify(renderMarkdown(markdown));
-    tool.reports.replaceChildren(...reports.map((report) => steps.reportChip(document, report, render, window.crumbIcon("info"))));
+    tool.reports.replaceChildren(...reports.map((report) => status.agentRow(document, report, render, window.crumbIcon("info"))));
     tool.details.open = true;
     if (!tool.outputTouched) {
       tool.outputBox.open = false;
@@ -961,7 +962,7 @@
     const render = (markdown) => links.linkify(renderMarkdown(markdown));
     const box = element("div", "reports standalone");
     box.appendChild(
-      steps.reportChip(
+      status.agentRow(
         document,
         { title: report.title, status: report.status, body: report.report || report.firstLine || "", files: report.changedFiles },
         render,
@@ -1173,7 +1174,63 @@
 
   function notice(level, text) {
     setCurrent(null);
+    const kind = level === "error" ? status.failureKind(text) : null;
+    if (kind) {
+      showRetry({ failed: true, kind: retry?.state.kind || kind, detail: text });
+      retry = null;
+      return;
+    }
     append(element("div", "notice " + level, text));
+  }
+
+  /** The card while Crumb retries the model, counting down once a second. */
+  let retry = null;
+
+  function showRetry(state) {
+    if (!retry) {
+      const card = status.retryCard(document, (message) => {
+        vscode.postMessage(message);
+        // "Try again" sends the message anew; its new turn shows below.
+        if (message.type === "retryPrompt") {
+          card.remove();
+        }
+      });
+      retry = { card, state, timer: null };
+      setCurrent(null);
+      append(card);
+    }
+    retry.state = { ...state, at: state.at ?? Date.now() };
+    const draw = () => retry?.card.crumbSet(retry.state, Date.now());
+    draw();
+    clearInterval(retry.timer);
+    retry.timer = state.failed ? null : setInterval(draw, 1000);
+  }
+
+  /** The model answered again: a live retry card goes; a failed one stays. */
+  function clearRetry() {
+    if (!retry) {
+      return;
+    }
+    clearInterval(retry.timer);
+    if (!retry.state.failed) {
+      retry.card.remove();
+    }
+    retry = null;
+  }
+
+  /** `/compact`'s divider, pending until its result comes. */
+  let compacting = null;
+
+  function showCompaction(state) {
+    if (!compacting) {
+      compacting = status.compactDivider(document);
+      setCurrent(null);
+      append(compacting);
+    }
+    compacting.crumbSet(state);
+    if (!state.pending) {
+      compacting = null;
+    }
   }
 
   /** The message box's border: focus colour while typing, a moving border while Crumb works. */
@@ -1207,6 +1264,8 @@
   }
 
   function reset() {
+    clearRetry();
+    compacting = null;
     staleDraft = null;
     suggest("");
     current = null;
@@ -1400,6 +1459,9 @@
         input.focus();
         break;
       case "chunk":
+        if (message.kind !== "user") {
+          clearRetry();
+        }
         addChunk(message.kind, message.text, message.id, message.attachments);
         break;
       case "revised":
@@ -1415,9 +1477,11 @@
         }
         break;
       case "tool":
+        clearRetry();
         updateTool(message);
         break;
       case "turnEnd":
+        clearRetry();
         endTurn(message.stopReason, message.at);
         break;
       case "turnMeta":
@@ -1430,7 +1494,20 @@
         suggest(message.text);
         break;
       case "notice":
+        if (message.level === "error") {
+          compacting?.remove();
+          compacting = null;
+        }
         notice(message.level, message.text);
+        break;
+      case "retrying":
+        showRetry(message);
+        break;
+      case "compacting":
+        showCompaction({ pending: true });
+        break;
+      case "compacted":
+        showCompaction(message);
         break;
       case "recovered":
         showRecovered(message);
