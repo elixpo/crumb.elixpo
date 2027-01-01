@@ -257,7 +257,7 @@ mod tests {
     fn scrolling_writes_only_the_uncovered_rows() {
         let (before, after) = (rows(10..20), rows(7..17));
         let mut out = String::new();
-        write_frame(&mut out, AREA, Some(&before), &after);
+        write_frame(&mut out, AREA, Some(before.as_slice()), &after);
         assert!(out.contains("\x1b[3;12r\x1b[3T"));
         assert_eq!(out.matches("1H").count(), 3);
         assert!(out.contains("line 7") && out.contains("line 9"));
@@ -268,7 +268,7 @@ mod tests {
     fn unchanged_frame_writes_nothing() {
         let frame = rows(0..10);
         let mut out = String::new();
-        write_frame(&mut out, AREA, Some(&frame), &frame);
+        write_frame(&mut out, AREA, Some(frame.as_slice()), &frame);
         assert_eq!(out, String::new());
     }
 
@@ -288,7 +288,7 @@ mod tests {
         let mut after = rows(7..17);
         after.push("panel".to_owned());
         let mut out = String::new();
-        write_frame(&mut out, AREA, Some(&before), &after);
+        write_frame(&mut out, AREA, Some(before.as_slice()), &after);
         assert!(!out.contains("panel"));
     }
 }

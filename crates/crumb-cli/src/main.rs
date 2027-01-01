@@ -21682,7 +21682,7 @@ mod tests {
         let mut full = String::new();
         write_frame(&mut full, area, None, &after);
         let mut step = String::new();
-        write_frame(&mut step, area, Some(&before), &after);
+        write_frame(&mut step, area, Some(before.as_slice()), &after);
         eprintln!(
             "10k-line transcript, {height} rows: old redraw {old_bytes} B, full paint {} B, \
              wheel step {} B",
