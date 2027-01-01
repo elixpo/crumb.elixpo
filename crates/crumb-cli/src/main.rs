@@ -6188,6 +6188,8 @@ struct HarnessRenderState {
     active_tool: Option<(String, Option<String>)>,
     /// What the running tool call is for, in the model's words.
     active_description: Option<String>,
+    /// How the tool call that just finished ended, such as `exit 1`.
+    finished_outcome: Option<String>,
     file_edits: BTreeMap<String, (u64, u64)>,
     /// The rendered lines of `live_text`, kept between deltas so each one
     /// re-renders only the unfinished tail.
@@ -6864,11 +6866,16 @@ fn render_observed_activity(
             )?;
         }
     } else if terminal.fullscreen
-        && let HarnessActivity::ToolFinished { name, success, .. } = event
+        && let HarnessActivity::ToolFinished {
+            name,
+            success,
+            detail,
+            ..
+        } = event
     {
         add_read_range(render_state, event);
         render_fullscreen_finished_tool(
-            (name, *success),
+            (name, *success, detail.as_deref()),
             activity,
             render_state,
             renderer,
@@ -7120,14 +7127,14 @@ fn render_fullscreen_tool_output(
 }
 
 fn render_fullscreen_finished_tool(
-    tool: (&str, bool),
+    tool: (&str, bool, Option<&str>),
     indicator: &mut Option<crumb_ui::ActivityIndicator>,
     render_state: &mut HarnessRenderState,
     renderer: Renderer,
     transcript: &Arc<Mutex<TranscriptState>>,
     header_rows: u16,
 ) -> io::Result<()> {
-    let (name, success) = tool;
+    let (name, success, outcome) = tool;
     let elapsed = indicator
         .as_ref()
         .map_or(Duration::ZERO, crumb_ui::ActivityIndicator::elapsed);
@@ -7144,8 +7151,9 @@ fn render_fullscreen_finished_tool(
         renderer.agent_tool_result(name, success)
     } else {
         renderer.agent_tool_finished(
-            &step_view::with_description(
+            &step_view::finished_label(
                 finished_tool_activity(name, detail.as_deref(), success, elapsed),
+                outcome.map(step_view::outcome).as_deref(),
                 description.as_deref(),
             ),
             success,
@@ -9103,8 +9111,14 @@ fn render_harness_activity(
             writer,
             fullscreen,
         )?,
-        HarnessActivity::ToolFinished { name, success, .. } => {
+        HarnessActivity::ToolFinished {
+            name,
+            success,
+            detail,
+            ..
+        } => {
             add_read_range(state, activity);
+            state.finished_outcome = detail.as_deref().map(step_view::outcome);
             render_finished_tool(
                 name, *success, indicator, state, renderer, writer, fullscreen,
             )?;
@@ -9342,8 +9356,9 @@ fn render_finished_tool(
             writer,
             "{}",
             renderer.agent_tool_finished(
-                &step_view::with_description(
+                &step_view::finished_label(
                     finished_tool_activity(name, detail.as_deref(), success, elapsed),
+                    state.finished_outcome.take().as_deref(),
                     description.as_deref(),
                 ),
                 success,

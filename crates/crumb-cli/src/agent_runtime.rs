@@ -7024,6 +7024,7 @@ mod tests {
                 ended_ms: 0,
                 files: Vec::new(),
                 output: None,
+                outcome: None,
             })
             .collect::<Vec<_>>();
         crate::session_steps::save(&folder, &steps).expect("steps");

@@ -139,7 +139,11 @@ fn step_entries(step: &Step, renderer: Renderer, width: u16) -> Vec<Entry> {
             elapsed,
         );
         renderer.agent_tool_finished(
-            &crate::step_view::with_description(label, step.description.as_deref()),
+            &crate::step_view::finished_label(
+                label,
+                step.outcome.as_deref(),
+                step.description.as_deref(),
+            ),
             step.success,
         )
     };
@@ -197,6 +201,7 @@ mod tests {
                 deletions: 2,
             }],
             output: None,
+            outcome: None,
         };
         save(folder.path(), &[step]).expect("steps");
 
@@ -244,6 +249,7 @@ mod tests {
             ended_ms: 3_000,
             files: Vec::new(),
             output: Some("test a ... ok\ntest b ... ok".to_owned()),
+            outcome: None,
         };
         save(folder.path(), &[step]).expect("steps");
         let renderer = Renderer::new(UiSettings::from_environment(false));
