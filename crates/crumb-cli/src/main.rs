@@ -15,11 +15,10 @@ use anyhow::{Context, Result, anyhow, bail};
 use chrono::Local;
 use crossterm::cursor::{MoveTo, Show, position as cursor_position};
 use crossterm::event::{
-    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    Event as TerminalEvent, KeyCode as TerminalKeyCode, KeyEventKind,
-    KeyModifiers as TerminalModifiers, KeyboardEnhancementFlags, MouseButton, MouseEventKind,
-    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags, poll as poll_terminal_event,
-    read as read_terminal_event,
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, Event as TerminalEvent,
+    KeyCode as TerminalKeyCode, KeyEventKind, KeyModifiers as TerminalModifiers,
+    KeyboardEnhancementFlags, MouseButton, MouseEventKind, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags, poll as poll_terminal_event, read as read_terminal_event,
 };
 use crossterm::terminal::{
     Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
@@ -3190,7 +3189,7 @@ fn selecting_text() -> bool {
 /// Switches selection mode and, with it, mouse capture.
 fn toggle_selection_mode() -> io::Result<()> {
     if SELECTING_TEXT.fetch_xor(true, Ordering::Relaxed) {
-        crossterm::execute!(io::stdout(), EnableMouseCapture)
+        crossterm::execute!(io::stdout(), transcript_view::ClickAndWheelCapture)
     } else {
         crossterm::execute!(io::stdout(), DisableMouseCapture)
     }
@@ -6722,11 +6721,19 @@ fn handle_pending_terminal_events(
         {
             transcript_view::add_wheel_notch(older);
             carried = drain_wheel_burst()?;
+            // At most one scroll frame per display refresh; input that
+            // arrives meanwhile is read first and painted with this notch.
+            if carried.is_none() && !transcript_view::wait_for_scroll_frame()? {
+                continue;
+            }
             scroll_active_wheel(input, activity, writer, terminal)?;
             if carried.is_none() && !poll_terminal_event(Duration::ZERO)? {
                 return Ok(false);
             }
             continue;
+        }
+        if terminal.fullscreen && transcript_view::has_pending_wheel() {
+            scroll_active_wheel(input, activity, writer, terminal)?;
         }
         if may_print_during_turn(&event) {
             clear_live_preview(render_state, input, activity, writer)?;
@@ -6784,9 +6791,19 @@ fn scroll_active_wheel(
     terminal: &AgentTerminal,
 ) -> Result<()> {
     let lines = transcript_view::wheel_lines(transcript_view::take_wheel_notches());
-    if lines != 0 {
+    // Scrolling down at the latest output changes nothing; skipping it keeps
+    // the activity line from restarting on every notch.
+    let at_latest = lines < 0
+        && terminal
+            .transcript
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .scroll_offset
+            == 0;
+    if lines != 0 && !at_latest {
         let action = TranscriptAction::Scroll(TranscriptScroll::Lines(lines));
         apply_active_transcript_action(action, input, activity, terminal)?;
+        transcript_view::mark_scroll_frame();
     }
     if input.docked() {
         input.redraw(writer)?;
@@ -17544,6 +17561,11 @@ impl EditMode for CrumbEditMode {
             self.backspaced
                 .store(key.code == TerminalKeyCode::Backspace, Ordering::Relaxed);
         }
+        if let Some(dock) = &self.dock
+            && dock.scroll_in_place(&event)
+        {
+            return ReedlineEvent::None;
+        }
         match event {
             // The first Enter accepts the bare command, the second submits it.
             TerminalEvent::Key(key)
@@ -18186,6 +18208,53 @@ struct ComposerDock {
     renderer: Renderer,
     transcript: Arc<Mutex<TranscriptState>>,
     header_rows: u16,
+}
+
+impl ComposerDock {
+    /// Scrolls the transcript for a wheel notch or a scrolling key without
+    /// leaving the composer, so the prompt is not rebuilt for every notch.
+    /// Returns whether `event` was such an input. Any other input first
+    /// paints notches that are still waiting for a frame.
+    fn scroll_in_place(&self, event: &TerminalEvent) -> bool {
+        if let Some(older) = wheel_notch(event) {
+            transcript_view::add_wheel_notch(older);
+            // Later input paints these notches together with its own.
+            if matches!(transcript_view::wait_for_scroll_frame(), Ok(true)) {
+                self.paint_wheel();
+            }
+            return true;
+        }
+        self.paint_wheel();
+        let key_scroll = if matches!(event, TerminalEvent::Key(_)) {
+            active_scroll_direction(event)
+        } else {
+            None
+        };
+        let Some(direction) = key_scroll else {
+            return false;
+        };
+        self.scroll_now(direction);
+        true
+    }
+
+    /// Paints the wheel notches counted so far, if any.
+    fn paint_wheel(&self) {
+        if transcript_view::has_pending_wheel() {
+            let lines = transcript_view::wheel_lines(transcript_view::take_wheel_notches());
+            self.scroll_now(TranscriptScroll::Lines(lines));
+        }
+    }
+
+    fn scroll_now(&self, direction: TranscriptScroll) {
+        let mut state = self
+            .transcript
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.scroll(direction, self.header_rows);
+        // A failed frame is redrawn by the next one.
+        let _ = render_transcript_scrolled(&state, self.renderer, self.header_rows);
+        transcript_view::mark_scroll_frame();
+    }
 }
 
 impl CrumbHinter {
@@ -19561,7 +19630,7 @@ impl MouseCapturePause {
 impl Drop for MouseCapturePause {
     fn drop(&mut self) {
         if self.restore {
-            let _ = crossterm::execute!(io::stdout(), EnableMouseCapture);
+            let _ = crossterm::execute!(io::stdout(), transcript_view::ClickAndWheelCapture);
         }
     }
 }
@@ -19576,7 +19645,7 @@ impl AlternateScreenGuard {
             crossterm::execute!(
                 io::stdout(),
                 EnterAlternateScreen,
-                EnableMouseCapture,
+                transcript_view::ClickAndWheelCapture,
                 Clear(ClearType::All),
                 MoveTo(0, 0),
                 Show
@@ -21275,7 +21344,13 @@ mod tests {
         let renderer = Renderer::new(UiSettings::from_environment(false));
         let transcript = Arc::new(Mutex::new(TranscriptState::default()));
         let (artifacts, dock) = super::composer_artifact_state(true, renderer, transcript, 0);
-        let mut mode = CrumbEditMode::new(reedline::default_emacs_keybindings(), dock, artifacts);
+        // Without a docked transcript the wheel is handed to the host. Full
+        // screen scrolls in place instead, which needs a terminal to paint.
+        let mut inline = CrumbEditMode::new(
+            reedline::default_emacs_keybindings(),
+            None,
+            Arc::clone(&artifacts),
+        );
         super::transcript_view::take_wheel_notches();
         for (kind, expected) in [
             (
@@ -21299,7 +21374,7 @@ mod tests {
             }))
             .expect("mouse event is accepted");
             assert_eq!(
-                reedline::EditMode::parse_event(&mut mode, raw),
+                reedline::EditMode::parse_event(&mut inline, raw),
                 reedline::ReedlineEvent::ExecuteHostCommand(expected.to_owned())
             );
         }
@@ -21308,6 +21383,7 @@ mod tests {
             super::transcript_view::wheel_lines(super::transcript_view::take_wheel_notches()),
             3
         );
+        let mut mode = CrumbEditMode::new(reedline::default_emacs_keybindings(), dock, artifacts);
         let raw = reedline::ReedlineRawEvent::try_from(TerminalEvent::Mouse(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             column: 8,
