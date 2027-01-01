@@ -10,8 +10,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use crumb_agent::{
-    CancellationToken, OutputKind, RiskClass, ToolDescriptor, ToolHandler, ToolHost, ToolOutput,
-    ToolTransport,
+    CancellationToken, ObservationPolicy, OutputKind, RiskClass, ToolDescriptor, ToolHandler,
+    ToolHost, ToolOutput, ToolTransport,
 };
 use crumb_core::{UndoLedger, redact_sensitive_text};
 use crumb_optimize::{OptimizationPipeline, OptimizationResult};
@@ -20,6 +20,10 @@ use serde_json::{Value, json};
 use crate::background::{ForegroundGuard, MoveReason, duration_label, handoff_target, log_tail};
 use crate::bounded_text;
 use crate::network_proxy::{CommandNetwork, NetworkProxy, Refusal, proxy_environment};
+use crate::observation::{
+    Measured, NO_RECOVERY_ENVIRONMENT, RECOVERY_REFUSED, attach_measurements, compress_output,
+    recovers_raw_output, registered_summarizer, remove_eval_variables,
+};
 use crate::sandbox::NetworkAccess;
 
 pub(crate) const RUN_SHELL: &str = "run_shell";
@@ -121,6 +125,8 @@ fn register_shell_tool_inner(
     if !workspace.is_dir() {
         bail!("agent shell workspace must be a directory");
     }
+    // Experiment switches come from Crumb's own environment only.
+    let policy = ObservationPolicy::current()?.clone();
     let capacity = std::num::NonZeroUsize::new(UNDO_LEDGER_CAPACITY)
         .expect("UNDO_LEDGER_CAPACITY is a nonzero constant");
     // While the sandbox is on, offer an approval-gated way out of it for
@@ -137,6 +143,7 @@ fn register_shell_tool_inner(
                     ..config.clone()
                 },
                 optimizer: optimizer.clone(),
+                policy: policy.clone(),
                 ledger: Mutex::new(UndoLedger::new(capacity)),
                 last_failure: Mutex::new(None),
             }),
@@ -146,6 +153,7 @@ fn register_shell_tool_inner(
         workspace,
         config,
         optimizer,
+        policy,
         ledger: Mutex::new(UndoLedger::new(capacity)),
         last_failure: Mutex::new(None),
     });
@@ -162,6 +170,7 @@ struct ShellTool {
     workspace: PathBuf,
     config: AgentShellConfig,
     optimizer: Option<Arc<OptimizationPipeline>>,
+    policy: ObservationPolicy,
     ledger: Mutex<UndoLedger>,
     last_failure: Mutex<Option<LastFailure>>,
 }
@@ -173,6 +182,7 @@ impl ToolHandler for ShellTool {
             &self.config,
             arguments,
             cancellation,
+            self.policy.rewrites_commands(),
         ))
     }
 
@@ -181,10 +191,14 @@ impl ToolHandler for ShellTool {
             .get("command")
             .and_then(Value::as_str)
             .map(str::to_owned);
+        if !self.policy.recoverable && command_text.as_deref().is_some_and(recovers_raw_output) {
+            return Ok(ToolOutput::error(RECOVERY_REFUSED.to_owned()));
+        }
         match run_shell(
             &self.workspace,
             &self.config,
             self.optimizer.as_deref(),
+            &self.policy,
             arguments,
             cancellation,
         ) {
@@ -209,6 +223,7 @@ fn rewrite_arguments(
     config: &AgentShellConfig,
     arguments: &Value,
     cancellation: &CancellationToken,
+    rewrite: bool,
 ) -> Value {
     let Some(command) = arguments.get("command").and_then(Value::as_str) else {
         return arguments.clone();
@@ -218,7 +233,7 @@ fn rewrite_arguments(
     if normalized != command {
         prepared["command"] = Value::String(normalized.clone());
     }
-    let Some(rewriter) = config.command_rewriter.as_ref() else {
+    let Some(rewriter) = config.command_rewriter.as_ref().filter(|_| rewrite) else {
         return prepared;
     };
     if cancellation.is_cancelled() || rtk_disabled(std::env::var_os("RTK_DISABLED").as_deref()) {
@@ -325,12 +340,21 @@ impl ShellTool {
                 }
                 Err(_) => (Vec::new(), false),
             };
+        let (stdout_tail, stderr_tail) = if self.policy.recoverable {
+            (
+                redact_sensitive_text(&result.stdout_text).0,
+                redact_sensitive_text(&result.stderr_text).0,
+            )
+        } else {
+            // The raw tails would give back what the condition withheld.
+            (result.output.text.clone(), String::new())
+        };
         if let Ok(mut last_failure) = self.last_failure.lock() {
             *last_failure = Some(LastFailure {
                 command: redact_sensitive_text(command).0.trim_end().to_owned(),
                 exit_status: result.exit_status.clone(),
-                stdout_tail: redact_sensitive_text(&result.stdout_text).0,
-                stderr_tail: redact_sensitive_text(&result.stderr_text).0,
+                stdout_tail,
+                stderr_tail,
                 modified_files,
                 modified_files_truncated,
             });
@@ -350,6 +374,7 @@ fn run_shell(
     workspace: &Path,
     config: &AgentShellConfig,
     optimizer: Option<&OptimizationPipeline>,
+    policy: &ObservationPolicy,
     arguments: &Value,
     cancellation: &CancellationToken,
 ) -> Result<ShellRunResult> {
@@ -366,15 +391,10 @@ fn run_shell(
     let started_at = SystemTime::now();
     let proxy = command_proxy(config)?;
     let refusal_mark = proxy.as_deref().map(NetworkProxy::refusal_mark);
-    let mut process = shell_command(config, workspace, command, proxy.as_deref());
-    process
-        .current_dir(workspace)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    apply_agent_environment(&mut process, config);
-    apply_proxy_environment(&mut process, proxy.as_deref());
-    configure_process_group(&mut process);
+    let mut process = agent_process(config, workspace, command, proxy.as_deref());
+    if !policy.recoverable {
+        process.envs(NO_RECOVERY_ENVIRONMENT);
+    }
     let sandboxed = config.sandbox.is_some();
     let (child, stdout_reader, stderr_reader) =
         spawn_captured(&mut process, config.max_output_bytes)?;
@@ -411,14 +431,15 @@ fn run_shell(
     let stdout_text = String::from_utf8_lossy(&stdout.bytes).into_owned();
     let stderr_text = String::from_utf8_lossy(&stderr.bytes).into_owned();
 
-    let (exit_status, mut output) = finish_shell_output(
+    let rendered = finish_shell_output(
         &outcome,
         command,
-        &stdout,
-        &stderr,
+        (&stdout, &stderr),
         optimizer,
+        policy,
         config.max_output_bytes,
     )?;
+    let mut output = rendered.output;
     if stopped_leftovers {
         output.text.push('\n');
         output.text.push_str(STOPPED_LEFTOVERS_NOTE);
@@ -435,14 +456,38 @@ fn run_shell(
             proxy.as_deref().zip(refusal_mark),
         );
     }
+    if policy.log.is_some() {
+        let raw = (rendered.raw_bytes, rendered.note);
+        measure_run(&mut output, policy, command, [&stdout, &stderr], raw);
+    }
 
     Ok(ShellRunResult {
         output,
-        exit_status,
+        exit_status: rendered.exit_status,
         stdout_text,
         stderr_text,
         started_at,
     })
+}
+
+/// The agent shell command for `command`, with the agent environment, the
+/// allowlist proxy and its own process group, and both streams piped.
+fn agent_process(
+    config: &AgentShellConfig,
+    workspace: &Path,
+    command: &str,
+    proxy: Option<&NetworkProxy>,
+) -> Command {
+    let mut process = shell_command(config, workspace, command, proxy);
+    process
+        .current_dir(workspace)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    apply_agent_environment(&mut process, config);
+    apply_proxy_environment(&mut process, proxy);
+    configure_process_group(&mut process);
+    process
 }
 
 /// Starts the agent shell with a reader on each output stream: the head of
@@ -564,6 +609,7 @@ pub fn run_experiment_command(
 pub(crate) fn apply_agent_environment(process: &mut Command, config: &AgentShellConfig) {
     if config.inherit_environment {
         remove_credential_variables(process);
+        remove_eval_variables(process);
     } else {
         process.env_clear();
     }
@@ -733,43 +779,83 @@ pub(crate) fn shell_command(
     }
 }
 
+/// Records how much the condition reduced one command's output, for the
+/// observation log.
+fn measure_run(
+    output: &mut ToolOutput,
+    policy: &ObservationPolicy,
+    command: &str,
+    [stdout, stderr]: [&CapturedStream; 2],
+    (raw_bytes, note): (usize, Option<&'static str>),
+) {
+    let measured = Measured {
+        command,
+        kind: classify_output(command),
+        raw_bytes,
+        stream_bytes: stdout.bytes.len() + stderr.bytes.len(),
+        capture_truncated: stdout.truncated || stderr.truncated,
+        note,
+    };
+    let shown = output.text.len();
+    attach_measurements(&mut output.structured, policy, &measured, shown);
+}
+
+/// A finished command's result before notes are added.
+struct Rendered {
+    exit_status: String,
+    output: ToolOutput,
+    /// Bytes of the rendered output before compression.
+    raw_bytes: usize,
+    note: Option<&'static str>,
+}
+
 fn finish_shell_output(
     outcome: &ProcessOutcome,
     command: &str,
-    stdout: &CapturedStream,
-    stderr: &CapturedStream,
+    (stdout, stderr): (&CapturedStream, &CapturedStream),
     optimizer: Option<&OptimizationPipeline>,
+    policy: &ObservationPolicy,
     max_output_bytes: usize,
-) -> Result<(String, ToolOutput)> {
-    Ok(match outcome {
+) -> Result<Rendered> {
+    let (exit_status, failed) = match outcome {
         ProcessOutcome::Cancelled => bail!("tool call cancelled"),
-        ProcessOutcome::TimedOut => {
-            let exit_status = "timed_out".to_owned();
-            let text = render_output(&exit_status, stdout, stderr, true, max_output_bytes);
-            let output = render_tool_output(
-                text,
-                true,
-                optimizer,
-                classify_output(command),
-                max_output_bytes,
-            );
-            (exit_status, output)
-        }
-        ProcessOutcome::Exited(status) => {
-            let failed = !status.success();
-            let exit_status = status
+        ProcessOutcome::TimedOut => ("timed_out".to_owned(), true),
+        ProcessOutcome::Exited(status) => (
+            status
                 .code()
-                .map_or_else(|| "signal".to_owned(), |code| code.to_string());
-            let text = render_output(&exit_status, stdout, stderr, failed, max_output_bytes);
-            let output = render_tool_output(
-                text,
-                failed,
-                optimizer,
-                classify_output(command),
-                max_output_bytes,
+                .map_or_else(|| "signal".to_owned(), |code| code.to_string()),
+            !status.success(),
+        ),
+    };
+    let text = render_output(&exit_status, stdout, stderr, failed, max_output_bytes);
+    let raw_bytes = text.len();
+    let kind = classify_output(command);
+    let (output, note) = match policy.compression {
+        None => (
+            render_tool_output(text, failed, optimizer, kind, max_output_bytes),
+            None,
+        ),
+        Some(condition) => {
+            let compressed = compress_output(
+                condition,
+                kind,
+                &text,
+                (max_output_bytes, policy.truncate_bytes),
+                registered_summarizer(),
             );
-            (exit_status, output)
+            let output = ToolOutput {
+                text: compressed.text,
+                structured: None,
+                is_error: failed,
+            };
+            (output, compressed.note)
         }
+    };
+    Ok(Rendered {
+        exit_status,
+        output,
+        raw_bytes,
+        note,
     })
 }
 
@@ -1614,6 +1700,33 @@ mod tests {
             accepted_rewrite("rtk git status", b"rtk git status\n"),
             None
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_rewriter_runs_only_when_the_condition_allows_it() {
+        if super::rtk_disabled(std::env::var_os("RTK_DISABLED").as_deref()) {
+            return;
+        }
+        let workspace = tempfile::tempdir().expect("workspace");
+        // `sh rewrite -- <command>` runs this script, standing in for `rtk rewrite`.
+        std::fs::write(
+            workspace.path().join("rewrite"),
+            "printf 'echo rewritten'\n",
+        )
+        .expect("rewriter script");
+        let shell = AgentShellConfig {
+            command_rewriter: Some(PathBuf::from("/bin/sh")),
+            ..config(Duration::from_secs(5))
+        };
+        let arguments = json!({"command": "echo original"});
+        let cancellation = CancellationToken::default();
+        let rewritten =
+            super::rewrite_arguments(workspace.path(), &shell, &arguments, &cancellation, true);
+        assert_eq!(rewritten["command"], "echo rewritten");
+        let kept =
+            super::rewrite_arguments(workspace.path(), &shell, &arguments, &cancellation, false);
+        assert_eq!(kept["command"], "echo original");
     }
 
     #[test]
