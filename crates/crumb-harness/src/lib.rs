@@ -3310,6 +3310,9 @@ struct ResponseChecks {
     grounding_used: bool,
     failure_used: bool,
     completeness_used: bool,
+    /// Whether a check already sent an answer back to be rewritten; each
+    /// rewrite is a full model round, so a turn gets at most one.
+    revised: bool,
     retries: RequiredToolRetries,
     tasks: Option<TaskBoard>,
     task_reminders: u8,
@@ -3326,6 +3329,7 @@ impl ResponseChecks {
             grounding_used: false,
             failure_used: false,
             completeness_used: false,
+            revised: false,
             retries: RequiredToolRetries::new(definitions),
             // Without tools (small talk) the model cannot work on a task.
             tasks: tasks.filter(|_| !definitions.is_empty()),
@@ -3377,6 +3381,42 @@ fn prepare_response_retry(
     checks: &mut ResponseChecks,
     suppress_tools_once: &mut bool,
 ) -> Option<(bool, bool)> {
+    if !checks.revised {
+        let revision = prepare_answer_revision(
+            messages,
+            (response, user_message),
+            successful_tool_outputs,
+            failed_tool_evidence,
+            checks,
+            suppress_tools_once,
+        );
+        if revision.is_some() {
+            checks.revised = true;
+            return revision;
+        }
+    }
+    if checks.retries.prepare(messages, user_message, response) {
+        return Some((true, false));
+    }
+    if !checks.revised
+        && prepare_arithmetic_retry(messages, response, &mut checks.arithmetic_reminders)
+    {
+        checks.revised = true;
+        return Some((false, false));
+    }
+    prepare_open_tasks_retry(messages, response, checks).then_some((false, false))
+}
+
+/// The checks that send a written answer back to be rewritten: grounding in
+/// the tool results, honesty about failed tools, and completeness.
+fn prepare_answer_revision(
+    messages: &mut Vec<ChatMessage>,
+    (response, user_message): (&str, &str),
+    successful_tool_outputs: &[String],
+    failed_tool_evidence: bool,
+    checks: &mut ResponseChecks,
+    suppress_tools_once: &mut bool,
+) -> Option<(bool, bool)> {
     let successful_tool_evidence = !successful_tool_outputs.is_empty();
     if prepare_grounding_retry(
         messages,
@@ -3402,23 +3442,14 @@ fn prepare_response_retry(
     let terminal_tool_failure = failed_tool_evidence
         && !successful_tool_evidence
         && response_reports_execution_failure(response);
-    if !terminal_tool_failure
+    (!terminal_tool_failure
         && prepare_completeness_retry(
             messages,
             response,
             user_message,
             &mut checks.completeness_used,
-        )
-    {
-        return Some((true, false));
-    }
-    if checks.retries.prepare(messages, user_message, response) {
-        return Some((true, false));
-    }
-    if prepare_arithmetic_retry(messages, response, &mut checks.arithmetic_reminders) {
-        return Some((false, false));
-    }
-    prepare_open_tasks_retry(messages, response, checks).then_some((false, false))
+        ))
+    .then_some((true, false))
 }
 
 /// Sends the model back once when its answer states a simple calculation
