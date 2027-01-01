@@ -3789,9 +3789,15 @@ mod tests {
         );
 
         assert!(!card.contains('…'));
-        assert!(card.contains("authentication"));
-        assert!(card.contains("reconcile findings"));
-        assert!(card.lines().all(|line| line.chars().count() <= 42));
+        // Where the lines break depends on the gutter and the time column;
+        // every word is kept, and no line runs past the width.
+        for word in ["authentication", "reconcile", "findings", "clearly"] {
+            assert!(card.contains(word), "{word}: {card}");
+        }
+        assert!(
+            card.lines().all(|line| line.chars().count() <= 42),
+            "{card}"
+        );
     }
 
     #[test]
