@@ -335,7 +335,8 @@ mod tests {
         assert!(cut.starts_with('h'));
         assert!(cut.ends_with('t'));
         assert!(cut.contains(TRUNCATION_MARKER));
-        assert!(!cut.contains('m'));
+        // The marker's own "middle" has an m; none of the cut text may.
+        assert!(!cut.replace(TRUNCATION_MARKER, "").contains('m'));
         assert_eq!(head_tail("short", 200), "short");
         assert_eq!(head_tail(&text, 10), "h".repeat(10));
     }
