@@ -121,8 +121,8 @@ mod tests {
         assert_eq!(value["call_id"], "call_1");
         assert_eq!(value["raw_bytes"], 4000);
         assert_eq!(value["raw_tokens_estimate"], 1000);
-        assert_eq!(value["tool_output_bytes"], 16);
-        assert_eq!(value["shown_bytes"], 16);
+        assert_eq!(value["tool_output_bytes"], 15);
+        assert_eq!(value["shown_bytes"], 15);
         assert_eq!(value["shell"]["kind"], "test");
         assert_eq!(value["observation"], "exit: 101\nshort");
         assert_eq!(value["repeated"], false);
