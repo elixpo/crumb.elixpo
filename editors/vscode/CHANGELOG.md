@@ -4,6 +4,14 @@ All notable changes to the Crumb extension for VS Code. Its major and minor
 version match the Crumb release it is built for; each entry states the minimum
 Crumb version it needs.
 
+## 2.10.2 - 2027-01-01
+
+Needs Crumb 2.10.1 or later.
+
+- Released with Crumb 2.10.2. With Crumb 2.10.2, a sub-agent that failed or
+  was stopped reports that status, and a `continuable` flag, in the agent
+  notifications.
+
 ## 2.10.1 - 2027-01-01
 
 Needs Crumb 2.10.1 or later.

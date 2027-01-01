@@ -3,6 +3,41 @@
 This file records notable public changes to Crumb. What stays compatible between
 releases is described in [SUPPORT.md](SUPPORT.md#compatibility).
 
+## 2.10.2 - 2027-01-01
+
+### Changed
+
+- Crumb opens in its own full-screen view by default, with the composer and
+  footer pinned at the bottom. `CRUMB_INLINE=1` or `CRUMB_FULLSCREEN=0` keeps
+  the inline view, and screen readers always stay inline.
+- Scrolling the full-screen transcript is as quick as the terminal's own
+  scrollback: wrapped lines are cached, rows that only moved are shifted by
+  the terminal and just the rows scrolling into view are written, and a burst
+  of wheel notches is drawn once, three lines per notch. `PgUp`/`PgDn` move
+  half a screen and `Ctrl+Home`/`Ctrl+End` jump to the oldest line and back
+  to the newest. The transcript keeps up to 20,000 lines.
+- A resumed session looks exactly like it did live: the request cards with
+  their time, each step's output as a block that opens and closes, the
+  finished lines and changed files, and every answer in full.
+- A finished step shows what it was for, in the model's words, and how it
+  ended, such as the exit code, both live and after a resume.
+- `/running` and the running view draw helpers, commands and jobs as a tree
+  under the main agent.
+
+### Added
+
+- `/memory map` shows global and project memory as a tree of scopes, types
+  and entries, with when each was last recalled, how often, links, pins,
+  taint and stale marks. In a terminal it is a list to move through, and
+  Enter shows an entry in full.
+- A sub-agent that fails, is stopped or is cut off when Crumb or its session
+  ends keeps its brief, steps, changed files, what it was writing and its
+  last state on disk, redacted and readable only by you. The main agent can
+  pick it up where it stopped with `continue_agent`, you can with
+  `/reports continue <id>` or `c` in the running view, and a resumed session
+  lists the ones left unfinished. Editors see them as failed or stopped,
+  with a `continuable` flag.
+
 ## 2.10.1 - 2027-01-01
 
 ### Fixed
