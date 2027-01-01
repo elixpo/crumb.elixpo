@@ -253,3 +253,19 @@ test("long command output folds to its first and last lines", () => {
   assert.equal(folded.tail.split("\n")[4], "line 30");
   assert.equal(steps.foldLines("a\nb\nc", 6, 5), null);
 });
+
+test("Markdown tables, quotes, nested and task lists render; unsafe links do not open", () => {
+  const { renderMarkdown } = require("../media/markdown.js");
+  const table = renderMarkdown("| Signer | Date |\n|---|--:|\n| Anwesha | 2026-12-21 |\n| Vivek \\| Y | 2026-12-19 |");
+  assert.match(table, /<table><thead><tr><th>Signer<\/th><th style="text-align:right">Date<\/th><\/tr><\/thead>/);
+  assert.match(table, /<td>Vivek \| Y<\/td>/);
+  assert.equal((table.match(/<tr>/g) || []).length, 3);
+  assert.match(renderMarkdown("> quoted **bold**"), /<blockquote><p>quoted <strong>bold<\/strong><\/p><\/blockquote>/);
+  const list = renderMarkdown("- one\n  - inner\n- [x] done\n3. three");
+  assert.match(list, /<ul><li>one<ul><li>inner<\/li><\/ul><\/li><li class="task"><input type="checkbox" disabled checked> done<\/li><\/ul>/);
+  assert.match(list, /<ol start="3"><li>three<\/li><\/ol>/);
+  assert.match(renderMarkdown("[site](https://a.b/c) and [copies](/agreements/)"), /<a href="https:\/\/a.b\/c"[^>]*>site<\/a> and <span class="md-link" title="\/agreements\/">copies<\/span>/);
+  assert.match(renderMarkdown("[x](javascript:alert(1))"), /<span class="md-link"/);
+  assert.match(renderMarkdown("~~old~~ __new__ _em_ snake_case_name"), /<del>old<\/del> <strong>new<\/strong> <em>em<\/em> snake_case_name/);
+  assert.doesNotMatch(renderMarkdown("<img src=x onerror=alert(1)>"), /<img/);
+});

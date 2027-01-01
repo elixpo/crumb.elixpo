@@ -1191,3 +1191,66 @@
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--crumb-brand) 55%, transparent),
     0 0 14px -4px color-mix(in srgb, var(--crumb-brand) 50%, transparent);
 }
+
+/* ---- Markdown in replies: tables, quotes, tasks, links that don't open ---- */
+.markdown .md-table {
+  margin: 8px 0;
+  overflow-x: auto;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.markdown table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.95em;
+  font-variant-numeric: tabular-nums;
+}
+.markdown th,
+.markdown td {
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+  vertical-align: top;
+}
+.markdown th {
+  background: color-mix(in srgb, var(--vscode-foreground) 5%, transparent);
+  color: var(--vscode-foreground);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.markdown tbody tr:last-child td {
+  border-bottom: 0;
+}
+.markdown tbody tr:hover td {
+  background: color-mix(in srgb, var(--vscode-foreground) 3%, transparent);
+}
+.markdown blockquote {
+  margin: 8px 0;
+  padding: 2px 0 2px 12px;
+  border-left: 3px solid color-mix(in srgb, var(--vscode-foreground) 22%, transparent);
+  color: var(--vscode-descriptionForeground);
+}
+.markdown blockquote p {
+  margin: 4px 0;
+}
+.markdown li.task {
+  list-style: none;
+  margin-left: -1.2em;
+}
+.markdown li.task input {
+  margin: 0 4px 0 0;
+  vertical-align: -1px;
+}
+.markdown li > ul,
+.markdown li > ol {
+  margin: 2px 0;
+}
+.markdown del {
+  opacity: 0.7;
+}
+.markdown .md-link {
+  color: var(--vscode-textLink-foreground);
+  text-decoration: underline dotted;
+  text-underline-offset: 2px;
+  cursor: help;
+}

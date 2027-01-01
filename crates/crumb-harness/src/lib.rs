@@ -3969,6 +3969,28 @@ fn tool_request_description(name: &str, arguments: &serde_json::Value) -> Option
     (!description.is_empty()).then_some(description)
 }
 
+/// `search_code`'s pattern, and where it looked when narrowed: `TODO in *.rs`.
+fn search_detail(arguments: &serde_json::Value) -> Option<String> {
+    let text = |key: &str| {
+        arguments
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    };
+    let pattern = compact_display_detail(text("pattern")?);
+    let place = [text("glob"), text("path")]
+        .into_iter()
+        .flatten()
+        .map(compact_display_detail)
+        .collect::<Vec<_>>();
+    Some(if place.is_empty() {
+        pattern
+    } else {
+        format!("{pattern} in {}", place.join(" "))
+    })
+}
+
 fn tool_request_detail(name: &str, arguments: &serde_json::Value) -> Option<String> {
     if name == "wait" {
         let seconds = arguments.get("seconds")?.as_f64()?;
@@ -3982,8 +4004,14 @@ fn tool_request_detail(name: &str, arguments: &serde_json::Value) -> Option<Stri
             |reason| format!("{seconds:.1}s · {}", compact_display_detail(reason)),
         ));
     }
+    if name == "search_code" {
+        return search_detail(arguments);
+    }
     let field = match name {
-        "run_shell" => "command",
+        "run_shell" | "run_shell_outside_sandbox" | "start_background" => "command",
+        "run_disposable" => "script",
+        "github_issue" => "target",
+        "github" => "repo",
         "web_search" => "query",
         "web_fetch" | "screenshot" => "url",
         "read_file" | "list_directory" | "write_file" | "edit_file" | "notebook_edit" => "path",
@@ -5857,6 +5885,34 @@ mod tests {
             event,
             HarnessEvent::ToolFinished { name, success: true, .. } if name == super::VERIFY_TOOL_NAME
         )));
+    }
+
+    #[test]
+    fn searches_and_other_tools_name_their_target() {
+        let search = serde_json::json!({"pattern": "TODO", "glob": "*.rs", "path": "crates"});
+        assert_eq!(
+            super::tool_request_detail("search_code", &search).as_deref(),
+            Some("TODO in *.rs crates")
+        );
+        let bare = serde_json::json!({"pattern": "fn main"});
+        assert_eq!(
+            super::tool_request_detail("search_code", &bare).as_deref(),
+            Some("fn main")
+        );
+        assert_eq!(
+            super::tool_request_detail("search_code", &serde_json::json!({})),
+            None
+        );
+        let job = serde_json::json!({"command": "npm run dev"});
+        assert_eq!(
+            super::tool_request_detail("start_background", &job).as_deref(),
+            Some("npm run dev")
+        );
+        let script = serde_json::json!({"script": "python3 try.py"});
+        assert_eq!(
+            super::tool_request_detail("run_disposable", &script).as_deref(),
+            Some("python3 try.py")
+        );
     }
 
     #[test]
