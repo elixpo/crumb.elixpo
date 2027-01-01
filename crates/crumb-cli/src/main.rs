@@ -6954,6 +6954,11 @@ fn render_fullscreen_response(
         .transcript
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if matches!(event, HarnessActivity::ResponseRevised) && !state.live_text.is_empty() {
+        // The draft failed a check and the next round rewrites it, so it
+        // leaves the screen instead of stacking above the new answer.
+        transcript.update_live_block(0, &[]);
+    }
     if !continues && !state.live_text.is_empty() {
         state.live_text.clear();
         state.live_stream = crumb_ui::StreamingResponse::default();
