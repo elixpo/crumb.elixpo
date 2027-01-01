@@ -720,6 +720,10 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         description: "list active memory for this project and global",
     },
     SlashCommand {
+        usage: "/memory map",
+        description: "memory as a tree of scopes, types and entries, with usage",
+    },
+    SlashCommand {
         usage: "/memory auto-accept ",
         description: "auto-accept reference, thread or fact proposals (off by default)",
     },

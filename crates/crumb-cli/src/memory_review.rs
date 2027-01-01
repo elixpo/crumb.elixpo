@@ -34,7 +34,7 @@ use crate::choice_dialog::{
     ChoiceDialog, DialogOutcome, DialogRow, run_choice_dialog, run_text_prompt,
 };
 
-const USAGE: &str = "usage: /memory review [accept|reject <id> | edit <id> <summary>] | /memory list | /memory stale [after <days>] | /memory show <id> | /memory forget <id> | /memory auto-accept [off | reference thread fact] | /memory distill on|off";
+const USAGE: &str = "usage: /memory review [accept|reject <id> | edit <id> <summary>] | /memory list | /memory map | /memory stale [after <days>] | /memory show <id> | /memory forget <id> | /memory auto-accept [off | reference thread fact] | /memory distill on|off";
 
 /// Whether `command` belongs to the unified store rather than the legacy
 /// `/memory` commands.
@@ -47,7 +47,7 @@ pub(crate) fn handles(command: &str) -> bool {
         return false;
     };
     match verb {
-        "review" | "list" | "stale" | "auto-accept" | "distill" => true,
+        "review" | "list" | "stale" | "auto-accept" | "distill" | "map" => true,
         "show" | "forget" => arguments.len() == 1 && is_valid_entry_id(arguments[0]),
         _ => false,
     }
@@ -64,6 +64,12 @@ pub(crate) fn handle_command(command: &str, context: &mut InputContext<'_>) -> R
         .and_then(|place| crate::memory_migration::migrate_for_command(&place))
         .map(|notice| format!("◇ {notice}"));
     let rest = command.strip_prefix("/memory ").unwrap_or_default().trim();
+    if rest == "map" {
+        if let Some(notice) = notice {
+            writeln!(context.writer, "{notice}")?;
+        }
+        return crate::memory_map::run(&store, &project, context);
+    }
     if rest == "review" && context.interactive && !context.renderer.is_screen_reader() {
         let messages = run_review_panel(&store, &project, context)?;
         repaint(context)?;
@@ -90,6 +96,11 @@ pub(crate) fn run_text_command(
     match verb {
         "review" => review_text(arguments, store, project, writer),
         "list" => list_entries(store, project, writer),
+        "map" => {
+            let data = crate::memory_map::MapData::load(store, project)?;
+            writeln!(writer, "{}", crate::memory_map::map_text(&data, Utc::now()))?;
+            write_broken(&data.broken, writer)
+        }
         "stale" => stale(arguments, store, project, writer),
         "show" => show_entry(store, project, arguments, writer),
         "forget" => {
@@ -523,7 +534,7 @@ fn origin_label(entry: &Entry) -> String {
     parts.join(" · ")
 }
 
-fn repaint(context: &InputContext<'_>) -> Result<()> {
+pub(crate) fn repaint(context: &InputContext<'_>) -> Result<()> {
     if context.fullscreen {
         // The panel drew over the bottom of the screen.
         let state = context

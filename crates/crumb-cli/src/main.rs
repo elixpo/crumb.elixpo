@@ -144,6 +144,7 @@ mod media;
 mod memory_command;
 mod memory_commands;
 mod memory_import;
+mod memory_map;
 mod memory_migration;
 mod memory_proposals;
 mod memory_recall;
