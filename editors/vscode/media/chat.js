@@ -48,6 +48,25 @@
     return log.scrollHeight - log.scrollTop - log.clientHeight < 40;
   }
 
+  // A round down arrow just above the message box while the conversation is
+  // scrolled up; it jumps back to the newest message.
+  const toBottom = element("button", "to-bottom");
+  toBottom.type = "button";
+  toBottom.hidden = true;
+  toBottom.title = "Scroll to the newest message";
+  toBottom.setAttribute("aria-label", "Scroll to the newest message");
+  toBottom.appendChild(window.crumbIcon("down"));
+  toBottom.addEventListener("click", () => {
+    log.scrollTo({ top: log.scrollHeight, behavior: "smooth" });
+  });
+  document.getElementById("composer").appendChild(toBottom);
+  function showToBottom() {
+    toBottom.hidden = atBottom() || log.scrollHeight <= log.clientHeight;
+  }
+  log.addEventListener("scroll", showToBottom, { passive: true });
+  new ResizeObserver(showToBottom).observe(log);
+  new MutationObserver(showToBottom).observe(log, { childList: true, subtree: true, characterData: true });
+
   function append(node) {
     const follow = atBottom();
     // The working line stays below everything else.

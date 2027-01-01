@@ -1268,3 +1268,35 @@
 .diff-file {
   font-size: var(--crumb-mono-size);
 }
+
+/* Scroll to the newest message: a round arrow centred just above the box. */
+#composer .to-bottom {
+  position: absolute;
+  bottom: calc(100% + 10px);
+  left: 50%;
+  z-index: 5;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  transform: translateX(-50%);
+  border: 1px solid var(--line);
+  border-radius: 50%;
+  background: var(--vscode-editorWidget-background, var(--vscode-sideBar-background));
+  color: var(--vscode-foreground);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25);
+  cursor: pointer;
+}
+#composer .to-bottom[hidden] {
+  display: none;
+}
+#composer .to-bottom:hover {
+  border-color: var(--crumb-brand, #e5402e);
+  color: var(--crumb-brand, #e5402e);
+}
+#composer .to-bottom svg {
+  width: 14px;
+  height: 14px;
+}
