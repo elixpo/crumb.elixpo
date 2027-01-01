@@ -9,8 +9,8 @@ import sys
 
 # Crates Debian unstable lacks, or has only at an older, incompatible
 # version. Each entry is (crate, Cargo.lock version) and says why.
-# The Discord WebSocket (tokio-tungstenite 0.30; unstable has 0.28) is behind
-# the default `discord-gateway` feature, which the Debian build leaves out.
+# Unstable has tokio-tungstenite 0.30 (forky gets it once it migrates), so the
+# Debian build keeps the Discord WebSocket (`discord-gateway`).
 EXPECTED_MISSING: set[tuple[str, str]] = set()
 
 
@@ -22,7 +22,7 @@ def main() -> int:
         "crumb-cli",
         "--no-default-features",
         "--features",
-        "debian",
+        "debian,discord-gateway",
         "--no-dev-dependencies",
         "--no-indent",
         "--json",
