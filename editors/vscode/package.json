@@ -2,7 +2,7 @@
   "name": "crumb-agent",
   "displayName": "Crumb Agent",
   "description": "Chat with Crumb's coding agent in the VS Code sidebar. Runs the crumb CLI you already have installed, with Crumb's own permissions, tools and sessions.",
-  "version": "2.9.2",
+  "version": "2.10.1",
   "publisher": "elixpo",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -632,6 +632,11 @@
           "type": "boolean",
           "default": false,
           "markdownDescription": "Show the Crumb chat when the window opens."
+        },
+        "crumb.shareOpenFile": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Tell Crumb which file is open in the editor, and which lines are selected, with each message, so \"this file\" works. Only the path and line numbers are sent; attach the file to send its contents."
         },
         "crumb.recoverAfterCrash": {
           "type": "boolean",

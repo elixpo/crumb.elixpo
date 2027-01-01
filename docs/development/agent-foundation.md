@@ -61,6 +61,13 @@ So an interrupted session can continue where it stopped, its folder
   successful native turn with secret-looking lines redacted and owner-only
   (`0600`) permissions. Set `"sessions": {"save_conversation": false}` in
   `.crumb/agent.json` to keep nothing but the journal.
+- `steps.jsonl`: one line for each tool call of a saved turn (tool, the
+  one-line detail, description, outcome, timing, changed files with line
+  counts and a preview of at most the first and last 6 lines and 4 KB of
+  output, all redacted like the conversation; owner-only). It is display
+  only, never sent to the model, keeps the newest 2000 steps, and is cut by
+  `/rewind` and copied by `/fork` with the conversation. `sessions.save_steps`
+  and `sessions.save_step_output` turn it, or just the output, off.
 - `interrupted.json`: the (redacted) request of a turn that started but never
   finished; it is removed when the turn ends.
 - `tasks.json` and `jobs/jobs.json`: the task list and background jobs.

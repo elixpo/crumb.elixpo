@@ -5,6 +5,7 @@
 
   const container = document.getElementById("pickers");
   const permission = document.getElementById("permission");
+  const tuningSlot = document.getElementById("tuning");
   /** Shown on the first row; permissions sit below, the rest in the tools popup. */
   const NAMED = ["mode", "model", "acp:modes"];
   /** Share one button beside the model. */
@@ -240,8 +241,9 @@
       return { ...choice, name, tag, icon: MODE_ICONS[name] };
     });
     const selected = choices.find((choice) => choice.value === view.value);
-    const label = selected ? (view.id === "model" ? shortName(selected.name) : selected.name) : view.name;
-    const wrapper = dropButton(label, `${view.name}: ${label}`, selected?.icon || iconOf(view), () => {
+    const label = selected ? (view.id === "model" ? modelLabel(selected) : selected.name) : view.name;
+    const full = selected && view.id === "model" ? selected.name : label;
+    const wrapper = dropButton(label, `${view.name}: ${full}`, selected?.icon || iconOf(view), () => {
       if (view.id === "model") {
         showModels(view);
         return;
@@ -286,6 +288,13 @@
       note: priced ? "Pollen per 1M tokens, input / output" : "",
       footer: { icon: "tools", name: "Manage Language Models...", run: () => post({ type: "manageModels" }) },
     });
+  }
+
+  /** A pack keeps its first word ("Balanced"), a model its short name; the tooltip keeps the full name. */
+  function modelLabel(choice) {
+    const name = shortName(choice.name);
+    // A model id never ends in " Crumb" or " pack", so only pack names change.
+    return window.crumbComposer.packLabel(name);
   }
 
   /** "openai/gpt-6" reads as "gpt-6"; the tooltip keeps the full name. */
@@ -410,10 +419,8 @@
     container.replaceChildren(...named.map(picker));
     container.hidden = named.length === 0;
     sandbox = views.find((view) => view.id === "sandbox");
-    permission.replaceChildren(
-      ...views.filter((view) => view.id === "permissions").map(picker),
-      ...(tuned.length ? [tuning(tuned)] : []),
-    );
+    permission.replaceChildren(...views.filter((view) => view.id === "permissions").map(picker));
+    tuningSlot.replaceChildren(...(tuned.length ? [tuning(tuned)] : []));
     const placed = [...NAMED, ...Object.keys(TUNING), "permissions", "sandbox"];
     window.crumbExtraPickers = views.filter((view) => !placed.includes(view.id));
     hasMode = views.some((view) => view.isMode);

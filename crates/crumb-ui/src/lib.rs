@@ -1392,6 +1392,30 @@ impl Renderer {
         )
     }
 
+    /// One compact line for a message typed while a turn runs, on the
+    /// turn's rail: `↳ queued · fix the test`. `state` says where it went
+    /// (added to the current work, queued, running now); the message is
+    /// cut to one row of the terminal width.
+    #[must_use]
+    pub fn steering_message(&self, state: &str, message: &str, terminal_width: u16) -> String {
+        let message = message.split_whitespace().collect::<Vec<_>>().join(" ");
+        if self.settings.output == OutputMode::ScreenReader {
+            return format!("Follow-up {state}: {message}");
+        }
+        // The rail, arrow and separators take 12 columns.
+        let room = usize::from(terminal_width)
+            .saturating_sub(12)
+            .saturating_sub(state.chars().count())
+            .max(8);
+        format!(
+            "  {}  {} {} {}",
+            self.paint("│", Role::Accent),
+            self.paint("↳", Role::Info),
+            self.paint(&format!("{state} ·"), Role::Muted),
+            self.paint(&fit_terminal_text(&message, room), Role::Plain)
+        )
+    }
+
     /// Renders a turn notice, such as a queued follow-up or a pause, on the
     /// same rail as the turn's tool activity.
     #[must_use]
@@ -1405,6 +1429,26 @@ impl Renderer {
             self.paint("◇", Role::Prompt),
             self.paint(message, Role::Notice)
         )
+    }
+
+    /// A notice of several lines: the first as [`Self::agent_notice`], the
+    /// rest indented under it on the same rail.
+    #[must_use]
+    pub fn agent_notice_block(&self, message: &str) -> String {
+        let mut lines = message.lines();
+        let mut block = self.agent_notice(lines.next().unwrap_or_default());
+        for line in lines {
+            block.push('\n');
+            if self.settings.output == OutputMode::ScreenReader {
+                block.push_str(line.trim_start());
+            } else {
+                block.push_str("  ");
+                block.push_str(&self.paint("│", Role::Accent));
+                block.push_str("    ");
+                block.push_str(&self.paint(line.trim_start(), Role::Muted));
+            }
+        }
+        block
     }
 
     /// Renders one edited-file activity with semantic diff colors.
@@ -3829,6 +3873,50 @@ mod tests {
             branding: BrandingMode::Disabled,
         });
         assert_eq!(reader.command_output(output), output);
+    }
+
+    #[test]
+    fn a_notice_block_keeps_every_line_on_the_rail() {
+        let plain = Renderer::new(UiSettings {
+            color: false,
+            output: OutputMode::Plain,
+            motion: MotionMode::Reduced,
+            branding: BrandingMode::Disabled,
+        });
+        assert_eq!(
+            plain.agent_notice_block("Background turn finished\n  done"),
+            format!(
+                "{}\n  │    done",
+                plain.agent_notice("Background turn finished")
+            )
+        );
+    }
+
+    #[test]
+    fn steering_messages_are_one_compact_line() {
+        let plain = Renderer::new(UiSettings {
+            color: false,
+            output: OutputMode::Plain,
+            motion: MotionMode::Reduced,
+            branding: BrandingMode::Disabled,
+        });
+        assert_eq!(
+            plain.steering_message("queued", "fix\nthe   test", 80),
+            "  │  ↳ queued · fix the test"
+        );
+        let narrow = plain.steering_message("queued", &"x".repeat(100), 30);
+        assert!(narrow.chars().count() <= 30, "{narrow}");
+        assert!(narrow.ends_with('…'));
+        let reader = Renderer::new(UiSettings {
+            color: false,
+            output: OutputMode::ScreenReader,
+            motion: MotionMode::Reduced,
+            branding: BrandingMode::Disabled,
+        });
+        assert_eq!(
+            reader.steering_message("queued", "fix the test", 80),
+            "Follow-up queued: fix the test"
+        );
     }
 
     #[test]

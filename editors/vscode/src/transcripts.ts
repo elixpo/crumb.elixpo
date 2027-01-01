@@ -14,6 +14,8 @@ export interface Saved {
   status?: string;
   title?: string;
   output?: string;
+  /** How many lines the whole output had, when only a preview is kept. */
+  lines?: number;
   diffs?: unknown[];
   attachments?: { label: string; preview?: string }[];
 }
@@ -23,11 +25,44 @@ export interface Transcript {
   messages: Saved[];
 }
 
-/** Drops tool output, diffs and pictures, which may hold anything, and joins streamed pieces. */
+const PREVIEW_LINES = 6;
+const PREVIEW_BYTES = 4 * 1024;
+const PRIVATE_KEY = /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g;
+
+/**
+ * A tool's output as kept on disk: its first and last lines (at most 4 KB),
+ * private keys taken out, and the whole output's line count. Tokens are
+ * redacted when the file is written.
+ */
+export function outputPreview(output: string): { output: string; lines: number } {
+  const lines = output.replace(/\n$/, "").split("\n");
+  const clean = (text: string) => text.replace(PRIVATE_KEY, "[private key redacted]");
+  let kept =
+    lines.length > PREVIEW_LINES * 2 + 1
+      ? [
+          ...lines.slice(0, PREVIEW_LINES),
+          `… ${lines.length - PREVIEW_LINES * 2} more lines …`,
+          ...lines.slice(-PREVIEW_LINES),
+        ].join("\n")
+      : lines.join("\n");
+  kept = clean(kept);
+  if (kept.length > PREVIEW_BYTES) {
+    kept = kept.slice(0, PREVIEW_BYTES) + "…";
+  }
+  return { output: kept, lines: output.trim() ? lines.length : 0 };
+}
+
+/** Keeps a short preview of tool output, drops diffs and pictures, and joins streamed pieces. */
 export function slim(messages: readonly Saved[]): Saved[] {
   const kept: Saved[] = [];
   for (const message of messages) {
-    const { output: _output, diffs: _diffs, ...copy } = message;
+    const { output, diffs: _diffs, ...rest } = message;
+    const copy: Saved = rest;
+    if (typeof output === "string") {
+      const preview = outputPreview(output);
+      copy.output = preview.output;
+      copy.lines = preview.lines;
+    }
     if (copy.attachments) {
       copy.attachments = copy.attachments.map(({ label }) => ({ label }));
     }

@@ -134,7 +134,9 @@ enum Pending {
 impl VerificationLog {
     pub(crate) fn observe(&mut self, activity: &HarnessActivity) {
         match activity {
-            HarnessActivity::ToolStarted { name, detail, id } => {
+            HarnessActivity::ToolStarted {
+                name, detail, id, ..
+            } => {
                 let key = id.clone().unwrap_or_else(|| name.clone());
                 if name == crumb_harness::VERIFY_TOOL_NAME {
                     let label = detail.clone().unwrap_or_else(|| "project check".to_owned());
@@ -243,6 +245,7 @@ mod tests {
             name: name.to_owned(),
             detail: Some(detail.to_owned()),
             id: Some(id.to_owned()),
+            description: None,
         }
     }
 

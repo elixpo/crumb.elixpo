@@ -287,7 +287,8 @@ function rejectOutside(run: Run, request: PermissionRequest, outside: string[]):
 /** Keeps the text Crumb writes back. */
 function collect(run: Run, update: SessionUpdate): void {
   if (update.sessionUpdate === "agent_message_chunk") {
-    const text = (update.content as TextContent | undefined)?.text;
+    const corrected = update._meta?.crumb?.corrected;
+    const text = typeof corrected === "string" ? corrected : (update.content as TextContent | undefined)?.text;
     if (update._meta?.crumb?.revised) {
       run.answer = "";
     } else if (text) {

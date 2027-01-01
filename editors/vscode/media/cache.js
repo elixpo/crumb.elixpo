@@ -35,20 +35,25 @@
     if (remaining <= 0) {
       return {
         state: "expired",
-        text: "cache expired",
+        text: "expired",
         title: ["Prompt cache expired: the next message reads the whole prompt again.", ...notes].join("\n"),
       };
     }
     return {
       state: remaining < LOW_MS ? "low" : "live",
-      text: `cache ${clock(remaining)}`,
+      text: minutes(remaining),
       title: ["Prompt cache: a message sent before this runs out reads the cached prompt cheaply.", ...notes].join(
         "\n",
       ),
     };
   }
 
-  const api = { cacheChip, clock };
+  /** Whole minutes left, rounded up: `5m`; the last minute reads `1m`. */
+  function minutes(ms) {
+    return `${Math.max(1, Math.ceil(ms / 60_000))}m`;
+  }
+
+  const api = { cacheChip, clock, minutes };
   if (typeof module !== "undefined" && module.exports) {
     module.exports = api;
     return;
@@ -68,6 +73,42 @@
 
   let cache = null;
   let timer = null;
+  /** The context's tokens, for the idle card. */
+  let used = 0;
+  let busy = false;
+  /** The expiry whose idle card was dismissed or acted on. */
+  let dismissed = "";
+  let idleCard = null;
+
+  function hideIdle() {
+    idleCard?.remove();
+    idleCard = null;
+  }
+
+  /** Above the message box once the cache ran out, until a message is sent. */
+  function drawIdle() {
+    const status = root.crumbStatus;
+    const notice = status && !busy ? status.idleNotice(cache, used, Date.now()) : null;
+    if (!notice || notice.key === dismissed) {
+      hideIdle();
+      return;
+    }
+    if (idleCard?.dataset.key === notice.key) {
+      return;
+    }
+    hideIdle();
+    const form = document.getElementById("composer");
+    if (!form || !form.parentNode) {
+      return;
+    }
+    const icons = { clock: window.crumbIcon("clock"), close: window.crumbIcon("close") };
+    idleCard = status.idleCard(document, notice, icons, (message) => window.crumbPost(message), () => {
+      dismissed = notice.key;
+      hideIdle();
+    });
+    idleCard.dataset.key = notice.key;
+    form.parentNode.insertBefore(idleCard, form);
+  }
 
   function stop() {
     if (timer !== null) {
@@ -80,8 +121,11 @@
     const shown = cacheChip(cache, Date.now());
     chip.hidden = shown.state === "hidden";
     chip.className = "cache-chip " + shown.state;
-    chip.textContent = shown.text;
+    const label = document.createElement("span");
+    label.textContent = shown.text;
+    chip.replaceChildren(window.crumbIcon("clock"), label);
     chip.title = shown.title;
+    drawIdle();
     const ticking = (shown.state === "live" || shown.state === "low") && document.visibilityState !== "hidden";
     if (!ticking) {
       stop();
@@ -97,10 +141,19 @@
     }
     if (message.type === "usage") {
       cache = message.cache || null;
+      used = typeof message.used === "number" ? message.used : 0;
       draw();
     } else if (message.type === "reset") {
       cache = null;
+      used = 0;
       draw();
+    } else if (message.type === "busy") {
+      busy = !!message.busy;
+      drawIdle();
+    } else if (message.type === "user" && cache) {
+      // Sending a message answers the card.
+      dismissed = cache.expiresAt;
+      hideIdle();
     }
   });
   document.addEventListener("visibilitychange", draw);

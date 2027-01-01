@@ -28,10 +28,19 @@ with `check_background` and stop it with `stop_background`.
   `.crumb/agent.json`. For one command the model may ask for a shorter time,
   or none, with the `run_shell` argument `background_after_seconds`; it
   cannot lengthen your setting or turn the move on when you turned it off.
+- **Sooner for commands that obviously keep running**: a long `sleep` (10
+  seconds or more), dev servers (`npm run dev`, `vite`, `next dev`,
+  `python -m http.server`), `cargo watch`, `watch` and `tail -f` move after
+  5 seconds. This only shortens the wait; `0` still keeps them in the
+  foreground. The agent is also told to start such commands with
+  `start_background` in the first place.
 - **When you ask**:
-  - In the terminal, press **Ctrl+B** while the agent waits on a command.
-    With no command running, Ctrl+B backgrounds the whole turn, as before.
-    `/background` always backgrounds the whole turn.
+  - In the terminal, press **Ctrl+B** while the agent waits on a command,
+    also while that command still waits for approval or auto-mode review:
+    it then moves the moment it starts. With no command running, Ctrl+B
+    backgrounds the whole turn. `/background` always backgrounds the whole
+    turn; when that turn ends, its reply shows above your prompt, and the
+    agent can read it with `check_background` and `turn`.
   - In `/running` (also `/jobs` and `/agents` in an interactive terminal),
     choose the command and press **b**.
   - In VS Code, use **Move to background** on the running command's card in
@@ -46,6 +55,9 @@ Still running after 2m 00s; moved to background because it passed the 120s
 limit for foreground commands as job 3. Use check_background 3 for output or
 stop_background 3 to stop it.
 ```
+
+When a job ends while you are at the prompt, its status line shows above
+the prompt right away; during a turn it shows in the turn.
 
 The job's log starts with what the command printed so far. Up to 16 jobs run
 at once; when that many are running the command stays in the foreground and

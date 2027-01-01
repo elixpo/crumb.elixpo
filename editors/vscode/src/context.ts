@@ -11,6 +11,7 @@ import * as path from "path";
 import { TextDecoder } from "util";
 import * as vscode from "vscode";
 import { ContentBlock } from "./acpClient";
+import { isSecretName } from "./fileSuggest";
 
 /** Files above this size, and selections above it, are not embedded. */
 const MAX_EMBED_BYTES = 200 * 1024;
@@ -76,6 +77,12 @@ export class ContextStore implements vscode.Disposable {
     this.changed.fire();
   }
 
+  /** The id of the attached whole file at `uri`, if it is attached. */
+  fileId(uri: vscode.Uri): string | undefined {
+    const key = uri.toString();
+    return this.items.find((item) => item.kind === "file" && item.uri.toString() === key)?.id;
+  }
+
   remove(id: string): void {
     const before = this.items.length;
     this.items = this.items.filter((item) => item.id !== id);
@@ -115,13 +122,12 @@ function itemKey(item: Omit<ContextItem, "id">): string {
   return `${item.kind}|${item.uri.toString()}|${item.startLine ?? ""}-${item.endLine ?? ""}`;
 }
 
-/** Files Crumb never attaches: environment files, keys and SSH identities. */
+/** Files Crumb never attaches: environment files, SOPS files, keys and SSH identities. */
 export function isSecretFile(uri: vscode.Uri): boolean {
-  const name = path.posix.basename(uri.path).toLowerCase();
-  return name.startsWith(".env") || name.endsWith(".pem") || name.endsWith(".key") || name.startsWith("id_");
+  return isSecretName(path.posix.basename(uri.path));
 }
 
-const SECRET_MESSAGE = "Crumb does not attach secret files such as .env files, keys or SSH identities.";
+const SECRET_MESSAGE = "Crumb does not attach secret files such as .env files, SOPS files, keys or SSH identities.";
 
 /** The selection of `editor` as an item, or a message saying why not. */
 export function selectionItem(editor: vscode.TextEditor | undefined): Omit<ContextItem, "id"> | string {
@@ -235,9 +241,36 @@ export async function pickContext(): Promise<Omit<ContextItem, "id"> | string | 
   return picked.uri ? fileItem(picked.uri) : undefined;
 }
 
+/** Files listed for the inline `@` suggestions. */
+const MAX_SUGGEST_FILES = 20_000;
+
+/**
+ * The workspace's files for the inline `@` suggestions: `files.exclude` and
+ * `search.exclude` apply, build output is left out, and secret files are
+ * never listed.
+ */
+export async function suggestableFiles(): Promise<vscode.Uri[]> {
+  const files = await vscode.workspace.findFiles(
+    "**/*",
+    excludeGlob(["**/target/**", "**/out/**", "**/dist/**"]),
+    MAX_SUGGEST_FILES,
+  );
+  return files.filter((uri) => !isSecretFile(uri));
+}
+
 /** `files.exclude` and `search.exclude`, plus folders and secrets nobody wants listed. */
-function excludeGlob(): string {
-  const patterns = new Set(["**/.git/**", "**/node_modules/**", "**/.env*", "**/*.pem", "**/*.key", "**/id_*"]);
+function excludeGlob(extra: string[] = []): string {
+  const patterns = new Set([
+    "**/.git/**",
+    "**/node_modules/**",
+    "**/.env*",
+    "**/.sops.y*ml",
+    "**/*.sops.*",
+    "**/*.pem",
+    "**/*.key",
+    "**/id_*",
+    ...extra,
+  ]);
   for (const section of ["files.exclude", "search.exclude"]) {
     const settings = vscode.workspace.getConfiguration().get<Record<string, unknown>>(section) ?? {};
     for (const [pattern, enabled] of Object.entries(settings)) {
@@ -296,6 +329,12 @@ async function fileBlock(uri: vscode.Uri): Promise<ContentBlock> {
   }
 }
 
-function displayPath(uri: vscode.Uri): string {
+/** The file shown in `editor`, for the composer's open-file chip; undefined for output, git and other views. */
+export function editorFile(editor: vscode.TextEditor | undefined): vscode.Uri | undefined {
+  const uri = editor?.document.uri;
+  return uri && (uri.scheme === "file" || uri.scheme === "untitled") ? uri : undefined;
+}
+
+export function displayPath(uri: vscode.Uri): string {
   return uri.scheme === "file" ? vscode.workspace.asRelativePath(uri) : uri.toString(true);
 }

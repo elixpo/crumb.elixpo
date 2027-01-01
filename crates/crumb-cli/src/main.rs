@@ -101,8 +101,10 @@ mod add_dir;
 mod agent_runtime;
 mod agent_tool;
 mod agent_window;
+mod approval_level;
 mod ask_dialog;
 mod auto_mode;
+mod background_turns;
 mod bundled_skills;
 mod cache_command;
 mod cache_timer;
@@ -130,6 +132,7 @@ mod discord_rules;
 mod exec_hosted;
 mod export_command;
 mod folded_output;
+mod fork;
 mod hooks;
 mod hosted;
 mod init_command;
@@ -160,10 +163,12 @@ mod pr_comments;
 mod project_instructions;
 mod provider_discovery;
 mod provider_projection;
+mod provider_retry;
 mod queue_command;
 mod queue_panel;
 mod reasoning;
 mod research;
+mod resume_history;
 mod rewind;
 mod running;
 mod running_panel;
@@ -171,6 +176,7 @@ mod session_file;
 mod session_list;
 mod session_resume;
 mod session_selection;
+mod session_steps;
 mod session_teleport;
 mod sessions_view;
 mod shell_command;
@@ -1263,7 +1269,9 @@ fn stream_event(event: &HarnessActivity) -> serde_json::Value {
         HarnessActivity::Notice { text } => {
             json!({"type": "notice", "code": "hook", "message": text})
         }
-        HarnessActivity::ToolStarted { name, detail, id } => with_id(
+        HarnessActivity::ToolStarted {
+            name, detail, id, ..
+        } => with_id(
             json!({"type": "tool_started", "name": name, "detail": detail}),
             id.as_deref(),
         ),
@@ -2360,6 +2368,9 @@ fn run_managed_repl(resume_session: Option<&str>) -> Result<ReplOutcome> {
         return Ok(ReplOutcome::Exit);
     }
     config_guard::set_interactive(interactive);
+    if interactive {
+        background_turns::enable_idle_notices();
+    }
     warn_if_instance_unavailable(&initial_cwd, &mut stdout.lock())?;
     // Clears this run's crash marker on a clean exit.
     let (_live, mut queued) = crash_recovery::startup(&initial_cwd, resume_session.is_some());
@@ -2377,6 +2388,13 @@ fn run_managed_repl(resume_session: Option<&str>) -> Result<ReplOutcome> {
         &initial_cwd,
         runtime_context_tokens(agent_runtime.as_ref()),
         &mut stdout.lock(),
+    )?;
+    show_resumed_history(
+        agent_runtime.as_ref(),
+        &initial_cwd,
+        renderer,
+        (fullscreen, header_rows),
+        &transcript_state,
     )?;
     let mut line_editor = optional_line_editor(
         interactive,
@@ -2401,6 +2419,7 @@ fn run_managed_repl(resume_session: Option<&str>) -> Result<ReplOutcome> {
         let footer_shown = fullscreen || !renderer.is_screen_reader();
         let status = permission_mode::decorate_status(repl_prompt_status(&cwd, footer_shown));
         let prompt = render_repl_prompt(renderer, &cwd, platform, last_exit_code);
+        show_idle_notices(renderer, line_editor.as_ref(), &mut transcript, &stdout)?;
         transcript.prepare_composer(agent_runtime.as_ref())?;
         let submission = match queued.take() {
             Some(submission) => submission,
@@ -2439,6 +2458,12 @@ fn run_managed_repl(resume_session: Option<&str>) -> Result<ReplOutcome> {
         )?;
         let mut writer = TranscriptCapture::new(stdout.lock());
         let outcome = {
+            // Inline, a slash command's lines get the gutter full screen gives them.
+            let slash = submitted_input
+                .as_deref()
+                .is_some_and(|input| input.trim_start().starts_with('/'));
+            let mut styled =
+                CommandLineStyler::new(&mut writer, renderer, slash && interactive && !fullscreen);
             let mut context = InputContext {
                 command_catalog: &command_catalog,
                 agent_runtime: &mut agent_runtime,
@@ -2449,7 +2474,7 @@ fn run_managed_repl(resume_session: Option<&str>) -> Result<ReplOutcome> {
                 interactive,
                 fullscreen,
                 renderer,
-                writer: &mut writer,
+                writer: &mut styled,
                 last_exit_code: &mut last_exit_code,
                 command_context: &mut command_context,
                 transcript: &transcript_state,
@@ -2468,6 +2493,116 @@ fn run_managed_repl(resume_session: Option<&str>) -> Result<ReplOutcome> {
             None => {}
         }
     }
+}
+
+/// Gives a slash command's plain output lines the same left gutter and
+/// `◆`/`◇` styling as full screen (see [`Renderer::command_output`]).
+/// Lines with escape sequences or carriage returns (progress, panels, raw
+/// mode) pass through untouched, as does everything when it is off.
+struct CommandLineStyler<'a> {
+    inner: &'a mut dyn Write,
+    renderer: Renderer,
+    enabled: bool,
+    pending: Vec<u8>,
+}
+
+impl<'a> CommandLineStyler<'a> {
+    fn new(inner: &'a mut dyn Write, renderer: Renderer, enabled: bool) -> Self {
+        Self {
+            inner,
+            renderer,
+            enabled,
+            pending: Vec::new(),
+        }
+    }
+
+    fn write_line(&mut self, line: &[u8]) -> io::Result<()> {
+        let text = String::from_utf8_lossy(line);
+        let body = text.strip_suffix('\n').unwrap_or(&text);
+        if body.contains(['\x1b', '\r']) {
+            return self.inner.write_all(line);
+        }
+        self.inner
+            .write_all(self.renderer.command_output(body).as_bytes())?;
+        self.inner.write_all(b"\n")
+    }
+
+    fn write_pending(&mut self) -> io::Result<()> {
+        let pending = std::mem::take(&mut self.pending);
+        self.inner.write_all(&pending)
+    }
+}
+
+impl Write for CommandLineStyler<'_> {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        // Live drawing (cursor moves, raw-mode lines) goes out at once.
+        if !self.enabled
+            || (self.pending.is_empty() && buffer.iter().any(|byte| matches!(byte, 0x1b | b'\r')))
+        {
+            return self.inner.write(buffer);
+        }
+        self.pending.extend_from_slice(buffer);
+        while let Some(end) = self.pending.iter().position(|byte| *byte == b'\n') {
+            let line = self.pending.drain(..=end).collect::<Vec<_>>();
+            self.write_line(&line)?;
+        }
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        // A prompt without a newline must show before input is read.
+        self.write_pending()?;
+        self.inner.flush()
+    }
+}
+
+impl Drop for CommandLineStyler<'_> {
+    fn drop(&mut self) {
+        let _ = self.write_pending();
+    }
+}
+
+/// Notices waiting for the inline prompt at most; more wait for the next one.
+const IDLE_NOTICE_CAPACITY: usize = 64;
+
+/// Shows the notices that arrived while the prompt was idle, such as a
+/// background turn or job that ended: above the inline prompt, or in the
+/// full-screen transcript.
+fn show_idle_notices(
+    renderer: Renderer,
+    editor: Option<&InteractiveLineEditor>,
+    transcript: &mut FullscreenTranscript,
+    stdout: &io::Stdout,
+) -> Result<()> {
+    let notices = background_turns::take_notices();
+    if notices.is_empty() {
+        return Ok(());
+    }
+    let mut unsent = Vec::new();
+    for notice in notices {
+        let block = renderer.agent_notice_block(&notice);
+        match editor.and_then(|editor| editor.notices.as_ref()) {
+            Some(printer) if !transcript.enabled => {
+                if let Err(std::sync::mpsc::TrySendError::Full(block)) = printer.try_send(block) {
+                    unsent.push(block);
+                }
+            }
+            _ => unsent.push(block),
+        }
+    }
+    if unsent.is_empty() {
+        return Ok(());
+    }
+    let mut text = unsent.join("\n");
+    text.push('\n');
+    if transcript.enabled {
+        transcript.record_output(text.as_bytes(), None)?;
+    } else {
+        let mut writer = stdout.lock();
+        writer.write_all(text.as_bytes())?;
+        writer.flush()?;
+    }
+    Ok(())
 }
 
 fn render_repl_prompt(
@@ -2668,6 +2803,12 @@ fn handle_repl_event(
         }
         InputEvent::BuiltIn(BuiltInCommand::Reserved(command)) if command == "/rewind" => {
             rewind::handle_rewind_command(context)?;
+            Ok(None)
+        }
+        InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
+            if command == "/fork" || command.starts_with("/fork ") =>
+        {
+            fork::handle_fork_command(&command, context)?;
             Ok(None)
         }
         InputEvent::BuiltIn(BuiltInCommand::Reserved(command))
@@ -4192,6 +4333,32 @@ fn render_startup(
     Ok(0)
 }
 
+/// `crumb --resume`: the resumed session's recent turns under the startup
+/// header, in the transcript when it is full screen.
+fn show_resumed_history(
+    runtime: Option<&AgentRuntime>,
+    cwd: &Path,
+    renderer: Renderer,
+    (fullscreen, header_rows): (bool, u16),
+    transcript: &Arc<Mutex<TranscriptState>>,
+) -> Result<()> {
+    let width = size().map_or(80, |(columns, _)| columns);
+    let Some(history) = runtime.and_then(|runtime| runtime.resume_history(cwd, renderer, width))
+    else {
+        return Ok(());
+    };
+    if fullscreen {
+        let mut state = transcript
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.append(&history);
+        render_transcript_view(&state, renderer, header_rows)?;
+    } else {
+        writeln!(io::stdout(), "{history}")?;
+    }
+    Ok(())
+}
+
 fn initialize_transcript(
     renderer: Renderer,
     platform: Platform,
@@ -5384,7 +5551,9 @@ fn initialize_optional_peer_runtime(
         match AgentRuntime::new() {
             Ok(created) => *runtime = Some(created),
             Err(error) => {
-                writeln!(writer, "warning: local A2A is unavailable: {error}")?;
+                if let Some(notice) = peer_runtime_notice(&error) {
+                    writeln!(writer, "{notice}")?;
+                }
                 return Ok(());
             }
         }
@@ -5397,10 +5566,24 @@ fn initialize_optional_peer_runtime(
             .context("agent runtime is unavailable")?
             .initialize_peer_runtime(&workspace, &bus_root)
     })();
-    if let Err(error) = setup {
-        writeln!(writer, "warning: local A2A is unavailable: {error}")?;
+    if let Err(error) = setup
+        && let Some(notice) = peer_runtime_notice(&error)
+    {
+        writeln!(writer, "{notice}")?;
     }
     Ok(())
+}
+
+/// Local A2A could not start: said once, quietly, and not at all while a
+/// background turn runs, since its runtime holds this instance's A2A
+/// runtime until it ends. Agent turns work either way.
+fn peer_runtime_notice(error: &anyhow::Error) -> Option<String> {
+    static TOLD: AtomicBool = AtomicBool::new(false);
+    if background_turns::any_running() || TOLD.swap(true, Ordering::Relaxed) {
+        return None;
+    }
+    let renderer = Renderer::new(UiSettings::from_environment(io::stdout().is_terminal()));
+    Some(renderer.agent_notice(&format!("Local A2A is off for this run · {error}")))
 }
 
 fn warn_if_instance_unavailable(cwd: &Path, writer: &mut dyn Write) -> Result<()> {
@@ -5705,8 +5888,10 @@ fn execute_agent_sequence(
                         session_id.clone(),
                     ) {
                         Ok(id) => {
-                            let note =
-                                format!("Agent turn continues as background job {}", id.as_str());
+                            let note = format!(
+                                "Turn moved to the background as {} · its reply shows here when it ends",
+                                id.as_str()
+                            );
                             record_turn_notice(&note, renderer, writer, terminal)?;
                             return Ok(());
                         }
@@ -5725,12 +5910,19 @@ fn execute_agent_sequence(
             record_turn_notice(&note, renderer, writer, terminal)?;
         }
         live_context_tokens = active_runtime.token_usage().0;
-        // Messages the turn never read run next, ahead of queued ones.
-        for message in active_runtime.take_unread_messages().iter().rev() {
-            if let Err(error) = steering.submit(SteeringAction::Steer, message) {
-                let note = format!("Follow-up rejected · {error}");
-                record_turn_notice(&note, renderer, writer, terminal)?;
-            }
+        // Messages the turn never read run next, ahead of queued ones; read
+        // ones are gone from the inbox, so each message is answered once.
+        let width = size().map_or(80, |(columns, _)| columns);
+        for line in requeue_unread(&mut steering, active_runtime.take_unread_messages()) {
+            let line = match line {
+                Ok(message) => renderer.steering_message(
+                    "came after the last step · runs next",
+                    &message,
+                    width,
+                ),
+                Err(error) => renderer.agent_notice(&format!("Follow-up rejected · {error}")),
+            };
+            record_turn_line(&line, renderer, writer, terminal)?;
         }
         notify::turn_finished(turn_started, result.is_ok(), config, workspace);
         let quiet = terminal.interactive && steering.is_empty();
@@ -5763,12 +5955,42 @@ fn execute_agent_sequence(
         let Some(queued) = steering.pop() else {
             break;
         };
-        let note = format!("Running queued follow-up · {} remaining", steering.len());
-        record_turn_notice(&note, renderer, writer, terminal)?;
+        let state = match steering.len() {
+            0 => "running now".to_owned(),
+            waiting => format!("running now · {waiting} more queued"),
+        };
+        let width = size().map_or(80, |(columns, _)| columns);
+        record_turn_line(
+            &renderer.steering_message(&state, &queued, width),
+            renderer,
+            writer,
+            terminal,
+        )?;
         request = queued;
     }
     *runtime = Some(active_runtime);
     Ok(())
+}
+
+/// Puts the messages a turn never read at the front of the follow-up queue,
+/// in the order they were typed. Returns each message as queued, or why the
+/// queue refused it.
+fn requeue_unread(
+    steering: &mut SteeringQueue,
+    unread: Vec<String>,
+) -> Vec<std::result::Result<String, String>> {
+    let mut lines = unread
+        .into_iter()
+        .rev()
+        .map(|message| {
+            steering
+                .submit(SteeringAction::Steer, &message)
+                .map(|()| message)
+                .map_err(|error| error.to_string())
+        })
+        .collect::<Vec<_>>();
+    lines.reverse();
+    lines
 }
 
 /// Offers the model suggestion after a clean turn with nothing queued.
@@ -6003,6 +6225,7 @@ fn promote_agent_turn(
     };
     let id = created.id.clone();
     let worker_id = id.as_str().to_owned();
+    background_turns::started(&worker_id, request);
     drop(thread::spawn(move || {
         while !task.is_finished() {
             if let Ok(job) = store.inspect(&worker_id)
@@ -6016,11 +6239,13 @@ fn promote_agent_turn(
             let _ = task.recv_timeout(Duration::from_millis(50));
         }
         while task.recv_timeout(Duration::ZERO).is_ok() {}
-        let error = match task.finish() {
-            Ok((_, result)) => result.err().map(|error| error.to_string()),
-            Err(error) => Some(error.to_string()),
+        let outcome = match task.finish() {
+            Ok((_, Ok(result))) => Ok(crumb_ui::visible_agent_text(&result.final_response)),
+            Ok((_, Err(error))) | Err(error) => Err(error.to_string()),
         };
-        let _ = store.finish(&worker_id, error.as_deref());
+        let _ = store.finish(&worker_id, outcome.as_ref().err().map(String::as_str));
+        // The prompt says it ended, with the reply.
+        background_turns::finished(&worker_id, outcome);
     }));
     Ok(id)
 }
@@ -6078,6 +6303,7 @@ fn observe_agent_turn(
 ) -> Result<TurnObservation> {
     let terminal = context.terminal;
     let _agents = ActiveAgentsGuard::start();
+    let _foreground = background_turns::ForegroundTurn::start();
     refresh_active_footer(renderer, terminal.fullscreen)?;
     sync_queue_stack(steering, renderer, terminal)?;
     let mut activity = Some(start_activity(
@@ -6101,7 +6327,8 @@ fn observe_agent_turn(
         // Background jobs that end during the turn get one status line each.
         if jobs_checked.elapsed() >= JOB_NOTES_INTERVAL {
             jobs_checked = std::time::Instant::now();
-            for text in task.agent_map().take_job_notes() {
+            let notes = task.agent_map().take_job_notes();
+            for text in notes.into_iter().chain(background_turns::take_notices()) {
                 render_observed_activity(
                     &HarnessActivity::Notice { text },
                     &mut input,
@@ -7991,13 +8218,12 @@ impl SteeringInput {
         writer: &mut dyn Write,
     ) -> Result<SteeringInputAction> {
         if let Some(message) = steering.get(0) {
-            self.render_transcript(message, writer)?;
+            self.render_transcript(message, "steering now", writer)?;
         }
         // A finished turn runs it next anyway, and still prints its answer.
         if !task.is_finished() {
             self.interruption = TurnInterruption::Steered;
             task.cancel();
-            self.note(writer, format_args!("Steering active turn"))?;
         }
         writer.flush()?;
         Ok(SteeringInputAction::Continue)
@@ -8205,7 +8431,6 @@ impl SteeringInput {
             task.cancel();
             self.interruption = TurnInterruption::Paused;
             self.clear_line(writer)?;
-            self.render_transcript(&input, writer)?;
             self.line.clear();
             self.visible = false;
             self.note(writer, format_args!("Pausing active agent turn safely"))?;
@@ -8230,7 +8455,7 @@ impl SteeringInput {
             && joins_running_turn(message)
             && let Some(note) = delegation::route_busy_request(board, message)
         {
-            self.render_transcript(message, writer)?;
+            self.render_transcript(message, "routed", writer)?;
             self.note(writer, format_args!("{note}"))?;
             self.line.clear();
             self.visible = false;
@@ -8243,8 +8468,8 @@ impl SteeringInput {
             let (max_messages, max_bytes) = steering.limits();
             match task.add_message(message, max_messages, max_bytes) {
                 Ok(()) => {
-                    self.render_transcript(message, writer)?;
-                    self.note(writer, format_args!("{here}Added to the current work"))?;
+                    let state = format!("{here}added to current work");
+                    self.render_transcript(message, &state, writer)?;
                 }
                 Err(error) => self.note(writer, format_args!("Follow-up rejected · {error}"))?,
             }
@@ -8259,13 +8484,12 @@ impl SteeringInput {
         };
         match steering.submit(action, message) {
             Ok(()) => {
-                self.render_transcript(message, writer)?;
-                let status = if action == SteeringAction::Replace {
-                    format!("Replaced follow-ups · {} waiting", steering.len())
-                } else {
-                    format!("{here}Follow-up queued · {} waiting", steering.len())
+                let state = match (action, steering.len()) {
+                    (SteeringAction::Replace, _) => "replaced the queue".to_owned(),
+                    (_, 0 | 1) => format!("{here}queued · runs next"),
+                    (_, waiting) => format!("{here}queued · {waiting} waiting"),
                 };
-                self.note(writer, format_args!("{status}"))?;
+                self.render_transcript(message, &state, writer)?;
             }
             Err(error) => self.note(writer, format_args!("Follow-up rejected · {error}"))?,
         }
@@ -8275,20 +8499,15 @@ impl SteeringInput {
         Ok(SteeringInputAction::Continue)
     }
 
-    fn render_transcript(&self, message: &str, writer: &mut dyn Write) -> Result<()> {
-        self.note(
-            writer,
-            format_args!(
-                "{}",
-                self.renderer.transcript_input_at(
-                    &terminal_username(),
-                    message,
-                    Some(&Local::now().format("%H:%M").to_string()),
-                    size().map_or(80, |(columns, _)| columns),
-                )
-            ),
-        )?;
-        Ok(())
+    /// One compact `↳ state · message` line for a message typed during the
+    /// turn, on the turn's rail.
+    fn render_transcript(&self, message: &str, state: &str, writer: &mut dyn Write) -> Result<()> {
+        let line = self.renderer.steering_message(
+            state,
+            message,
+            size().map_or(80, |(columns, _)| columns),
+        );
+        record_turn_line(&line, self.renderer, writer, &self.terminal)
     }
 
     fn clear_line(&mut self, writer: &mut dyn Write) -> Result<()> {
@@ -8602,7 +8821,7 @@ impl SteeringInput {
             QueueInput::SendNow => {
                 let message = steering.pop();
                 if let Some(message) = &message {
-                    self.render_transcript(message, writer)?;
+                    self.render_transcript(message, "steering now", writer)?;
                 }
                 return Ok(message.map(PausedTurnAction::Steer));
             }
@@ -8616,7 +8835,7 @@ impl SteeringInput {
         }
         let submission = parse_paused_submission(&input, requested_action);
         self.clear_line(writer)?;
-        self.render_transcript(&input, writer)?;
+        self.render_transcript(&input, "sent", writer)?;
         self.line.clear();
         self.visible = false;
         match submission {
@@ -9411,6 +9630,7 @@ const HELP_GROUPS: &[(&str, &[&str])] = &[
             "/continue",
             "/dismiss",
             "/rewind",
+            "/fork",
             "/compact",
             "/review",
             "/jobs",
@@ -13569,8 +13789,8 @@ fn write_interrupted_note(
     cwd: &Path,
     writer: &mut dyn Write,
 ) -> Result<()> {
-    if let Some(recap) = runtime.and_then(|runtime| runtime.resume_recap(cwd)) {
-        writeln!(writer, "  {recap}")?;
+    if let Some(runtime) = runtime {
+        write_resume_recap(runtime, cwd, writer)?;
     }
     let Some(session) = runtime.and_then(AgentRuntime::active_session_id) else {
         return Ok(());
@@ -13592,6 +13812,19 @@ fn write_interrupted_note(
             writer,
             "  Interrupted while working on: {request}\n  Type continue or /continue to pick it up where it stopped."
         )?;
+    }
+    Ok(())
+}
+
+/// After a resume, the session's recent turns with their steps as the live
+/// view showed them, or else one line about the latest exchange.
+fn write_resume_recap(runtime: &AgentRuntime, cwd: &Path, writer: &mut dyn Write) -> Result<()> {
+    let renderer = Renderer::new(UiSettings::from_environment(io::stdout().is_terminal()));
+    let width = size().map_or(80, |(columns, _)| columns);
+    if let Some(history) = runtime.resume_history(cwd, renderer, width) {
+        writeln!(writer, "{history}")?;
+    } else if let Some(recap) = runtime.resume_recap(cwd) {
+        writeln!(writer, "  {recap}")?;
     }
     Ok(())
 }
@@ -16151,6 +16384,9 @@ struct InteractiveLineEditor {
     dock: Option<ComposerDock>,
     paste_artifacts: Arc<Mutex<PendingComposerArtifacts>>,
     composer_input_rows: Arc<AtomicU16>,
+    /// Prints notices above the inline prompt while it waits for input.
+    /// `None` in full screen, where notices go to the transcript.
+    notices: Option<std::sync::mpsc::SyncSender<String>>,
 }
 
 impl InteractiveLineEditor {
@@ -16827,6 +17063,13 @@ fn create_line_editor(
         .with_edit_mode(Box::new(edit_mode))
         // A sub-agent's report wakes the idle prompt.
         .with_break_signal(delegation::break_signal());
+    // Inline, notices print above the prompt without disturbing the line.
+    let mut notices = None;
+    if !fullscreen {
+        let printer = reedline::ExternalPrinter::<String>::new(IDLE_NOTICE_CAPACITY);
+        notices = Some(printer.sender());
+        editor = editor.with_external_printer(printer);
+    }
     let signal = editor.repaint_signal();
     let _ = repaint.set(Box::new(move || signal.request_repaint()));
     Ok(InteractiveLineEditor {
@@ -16835,6 +17078,7 @@ fn create_line_editor(
         dock: composer_dock,
         paste_artifacts,
         composer_input_rows,
+        notices,
     })
 }
 
@@ -22111,6 +22355,62 @@ mod tests {
             enabled: false,
         });
         assert!(!should_auto_enable_rtk(&config));
+    }
+
+    #[test]
+    fn inline_slash_command_lines_get_the_command_gutter() {
+        let renderer = Renderer::new(UiSettings {
+            color: false,
+            output: crumb_ui::OutputMode::Plain,
+            motion: crumb_ui::MotionMode::Reduced,
+            branding: crumb_ui::BrandingMode::Disabled,
+        });
+        let mut output = Vec::new();
+        {
+            let mut styled = super::CommandLineStyler::new(&mut output, renderer, true);
+            write!(styled, "◇ Summarising earlier turns…\n◆ Jobs\n  one\n").expect("write");
+            styled.write_all(b"\r\x1b[2Kprogress").expect("raw");
+            write!(styled, "\nask? ").expect("prompt");
+            styled.flush().expect("flush");
+        }
+        assert_eq!(
+            String::from_utf8(output).expect("utf-8"),
+            "  ◇ Summarising earlier turns…\n  ◆ Jobs\n    one\n\r\x1b[2Kprogress\nask? "
+        );
+        let mut untouched = Vec::new();
+        {
+            let mut off = super::CommandLineStyler::new(&mut untouched, renderer, false);
+            writeln!(off, "◇ plain").expect("write");
+        }
+        assert_eq!(untouched, b"\xe2\x97\x87 plain\n");
+    }
+
+    #[test]
+    fn a_follow_up_goes_to_the_turn_or_the_queue_never_both() {
+        use crumb_agent::TurnInbox;
+
+        let inbox = TurnInbox::default();
+        let mut steering = super::SteeringQueue::new(8, 4096).expect("queue");
+        steering
+            .submit(SteeringAction::Queue, "queued earlier")
+            .expect("queue");
+        // The turn read "helloo" between steps: nothing is left to run again.
+        inbox.push("helloo", 8, 4096).expect("push");
+        let read_by_turn = inbox.take();
+        assert_eq!(read_by_turn, ["helloo"]);
+        let lines = super::requeue_unread(&mut steering, inbox.take());
+        assert_eq!(lines.len(), 0);
+        assert_eq!(steering.iter().collect::<Vec<_>>(), ["queued earlier"]);
+        // Messages the turn never read run once, first, in the order typed.
+        inbox.push("first", 8, 4096).expect("push");
+        inbox.push("second", 8, 4096).expect("push");
+        let lines = super::requeue_unread(&mut steering, inbox.take());
+        assert_eq!(lines, [Ok("first".to_owned()), Ok("second".to_owned())]);
+        assert_eq!(
+            steering.iter().collect::<Vec<_>>(),
+            ["first", "second", "queued earlier"]
+        );
+        assert_eq!(inbox.take().len(), 0);
     }
 
     #[test]

@@ -192,7 +192,7 @@ impl AutoGate {
 
     /// Whether auto mode is on right now.
     pub(crate) fn active(&self) -> bool {
-        self.always
+        crate::approval_level::current().map_or(self.always, |level| level == ApprovalMode::Auto)
             || self
                 .mode
                 .as_ref()

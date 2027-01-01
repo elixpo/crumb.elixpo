@@ -74,7 +74,7 @@ details.tool > :not(summary) {
   white-space: pre-wrap;
   word-break: break-all;
   font-family: var(--vscode-editor-font-family);
-  font-size: var(--vscode-editor-font-size);
+  font-size: var(--crumb-mono-size);
   color: var(--vscode-foreground);
   user-select: text;
 }

@@ -48,6 +48,9 @@ static ACTIVE_CANCELLATION: OnceLock<Arc<Mutex<Option<CancellationToken>>>> = On
 static CANCELLATION_INSTALL_LOCK: Mutex<()> = Mutex::new(());
 static INTERRUPT_HOOK: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 const MAX_WARM_SESSION_STATES: usize = 8;
+/// About what the system prompt and tool definitions add to a request,
+/// for the context estimate of a session restored from disk.
+const RESUMED_FIXED_BYTES: usize = 24 * 1024;
 
 struct TurnApprovals {
     configured: ConfiguredApprovals,
@@ -101,7 +104,17 @@ impl ApprovalBroker for TurnApprovals {
         arguments: &serde_json::Value,
         cancellation: &CancellationToken,
     ) -> ApprovalDecision {
-        let configured = self.configured.decide(request, arguments, cancellation);
+        // A level picked in the editor during the turn replaces the one it
+        // started with, whether it asks more or less.
+        let configured = match crate::approval_level::current() {
+            Some(level) => {
+                self.configured
+                    .clone()
+                    .with_mode(level)
+                    .decide(request, arguments, cancellation)
+            }
+            None => self.configured.decide(request, arguments, cancellation),
+        };
         if configured == ApprovalDecision::AllowOnce {
             return configured;
         }
@@ -247,7 +260,7 @@ pub(crate) fn native_chat_provider(
     name: &str,
     provider_config: &crumb_agent::ProviderConfig,
 ) -> Result<Arc<dyn crumb_llm::LlmProvider>> {
-    chat_provider_with_effort(name, provider_config, None)
+    chat_provider_with_effort(name, provider_config, None, false)
 }
 
 /// The chat provider for one route, carrying the route's reasoning effort.
@@ -257,7 +270,19 @@ fn native_route_provider(
     provider_config: &crumb_agent::ProviderConfig,
 ) -> Result<Arc<dyn crumb_llm::LlmProvider>> {
     let effort = wire_reasoning_effort(config, route);
-    chat_provider_with_effort(&route.provider, provider_config, effort)
+    chat_provider_with_effort(&route.provider, provider_config, effort, false)
+}
+
+/// The chat provider for the main turn: like [`native_route_provider`], and
+/// an editor that listens hears about its retries (see
+/// [`crate::provider_retry`]).
+fn native_turn_provider(
+    config: &AgentConfig,
+    route: &crumb_agent::ModelRoute,
+    provider_config: &crumb_agent::ProviderConfig,
+) -> Result<Arc<dyn crumb_llm::LlmProvider>> {
+    let effort = wire_reasoning_effort(config, route);
+    chat_provider_with_effort(&route.provider, provider_config, effort, true)
 }
 
 /// Moves a running turn to `config`'s text model, effort and context limit.
@@ -267,7 +292,7 @@ pub(crate) fn change_live_route(live: &LiveSettings, config: &AgentConfig) -> Re
         .providers
         .get(&route.provider)
         .with_context(|| crate::chat_elixpo::missing_provider(&route.provider))?;
-    let provider = native_route_provider(config, route, provider_config)?;
+    let provider = native_turn_provider(config, route, provider_config)?;
     live.change(
         provider,
         route.model.clone(),
@@ -293,6 +318,7 @@ fn chat_provider_with_effort(
     name: &str,
     provider_config: &crumb_agent::ProviderConfig,
     effort: Option<String>,
+    watched: bool,
 ) -> Result<Arc<dyn crumb_llm::LlmProvider>> {
     let api = match provider_config.protocol {
         crumb_agent::ProviderProtocol::OpenAiCompletions => None,
@@ -338,6 +364,9 @@ fn chat_provider_with_effort(
         )?
         .with_base_url(base_url)?;
     apply_client_settings(&mut client, provider_config);
+    if watched {
+        crate::provider_retry::watch(&mut client, name, provider_config);
+    }
     client.reasoning_effort = effort;
     let provider: Arc<dyn crumb_llm::LlmProvider> = match api {
         Some(api) => Arc::new(crumb_pollinations::ProtocolProvider::new(api, client)?),
@@ -513,13 +542,17 @@ impl EventSink for NativeEventBridge<'_> {
             HarnessEvent::ReasoningDelta(text) => Some(HarnessActivity::ReasoningDelta { text }),
             HarnessEvent::ResponseRevised => Some(HarnessActivity::ResponseRevised),
             HarnessEvent::Correction(text) => Some(HarnessActivity::ResponseCorrected { text }),
-            HarnessEvent::ToolRequested { id, name, detail } => {
-                Some(HarnessActivity::ToolStarted {
-                    name,
-                    detail,
-                    id: Some(id),
-                })
-            }
+            HarnessEvent::ToolRequested {
+                id,
+                name,
+                detail,
+                description,
+            } => Some(HarnessActivity::ToolStarted {
+                name,
+                detail,
+                id: Some(id),
+                description,
+            }),
             HarnessEvent::ToolProgress { id, label, .. } => Some(HarnessActivity::Progress {
                 label,
                 id: Some(id),
@@ -888,6 +921,55 @@ pub struct AgentMapSource {
     team: crumb_harness::TeamRegistry,
     jobs: crate::running::SessionJobsSlot,
     delegation: crumb_harness::DelegationBoard,
+    /// `run_shell` calls the turn has started and not finished, counting
+    /// those still waiting for approval.
+    shell_calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// Whether `name` is one of the shell tools Ctrl+B can move.
+fn is_shell_tool(name: &str) -> bool {
+    name == "run_shell" || name == crumb_tools::RUN_SHELL_OUTSIDE_SANDBOX
+}
+
+/// Counts the turn's open `run_shell` calls from its activity. When the
+/// last one ends, a Ctrl+B that no command took is dropped, so it cannot
+/// move a later command.
+fn track_shell_call(
+    activity: &HarnessActivity,
+    calls: &std::sync::atomic::AtomicUsize,
+    jobs: &crate::running::SessionJobsSlot,
+) {
+    use std::sync::atomic::Ordering;
+    match activity {
+        HarnessActivity::ToolStarted { name, .. } if is_shell_tool(name) => {
+            calls.fetch_add(1, Ordering::SeqCst);
+        }
+        HarnessActivity::ToolFinished { name, .. } if is_shell_tool(name) => {
+            // A plain compare-exchange loop: `fetch_update` is deprecated on
+            // new toolchains and its replacement is missing on older ones.
+            let mut previous = calls.load(Ordering::SeqCst);
+            while previous > 0 {
+                match calls.compare_exchange(
+                    previous,
+                    previous - 1,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                ) {
+                    Ok(_) => break,
+                    Err(now) => previous = now,
+                }
+            }
+            if previous <= 1
+                && let Some((_, jobs)) = jobs
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_ref()
+            {
+                jobs.cancel_pending_move();
+            }
+        }
+        _ => {}
+    }
 }
 
 impl AgentMapSource {
@@ -914,7 +996,18 @@ impl AgentMapSource {
     /// background. Returns the note to show, or `None` when none runs.
     pub(crate) fn move_shell_to_background(&self) -> Option<String> {
         let jobs = self.jobs()?;
-        let command = jobs.foreground_commands().into_iter().next()?;
+        let Some(command) = jobs.foreground_commands().into_iter().next() else {
+            // The command is still waiting for approval or review: it
+            // moves the moment it starts.
+            if self.shell_calls.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                return None;
+            }
+            jobs.move_next_to_background();
+            return Some(
+                "The command moves to the background as soon as it starts · /running shows it"
+                    .to_owned(),
+            );
+        };
         if jobs.move_to_background(None) == 0 {
             return None;
         }
@@ -2088,6 +2181,9 @@ impl AgentRuntime {
                 // What the restored turns read is not recorded, so memory
                 // proposals from a restored session are treated as tainted.
                 self.memory.mark_tainted();
+                // The context meter shows the restored conversation, not 0%,
+                // until the next turn's provider report replaces it.
+                self.context_tokens_estimate = self.context_after_compaction(RESUMED_FIXED_BYTES);
                 ResumeContinuity::Restored
             }
             None => ResumeContinuity::MetadataOnly,
@@ -2134,6 +2230,20 @@ impl AgentRuntime {
         crate::session_resume::user_recap(saved.as_ref())
     }
 
+    /// The resumed session's recent turns with their steps, rendered for a
+    /// terminal `width` columns wide.
+    #[must_use]
+    pub fn resume_history(
+        &self,
+        workspace: &Path,
+        renderer: crumb_ui::Renderer,
+        width: u16,
+    ) -> Option<String> {
+        let session = self.active_session_id()?;
+        let workspace = std::fs::canonicalize(workspace).ok()?;
+        crate::resume_history::render(&session_root(&workspace).join(session), renderer, width)
+    }
+
     /// The user messages of the active session's conversation, oldest first.
     #[must_use]
     pub fn rewind_messages(&self, workspace: &Path) -> Vec<String> {
@@ -2174,6 +2284,9 @@ impl AgentRuntime {
                 Conversation::restore(HarnessLimits::default().max_history_turns, snapshot);
         }
         if let Some(mut saved) = crate::session_resume::load_conversation(&folder) {
+            // Steps are for display: a step log left uncut never stops a rewind.
+            let keep = saved.turns.len().saturating_sub(back);
+            let _ = crate::session_steps::keep_turns(&folder, &saved, keep);
             let saved_message = crate::rewind::truncate_snapshot(&mut saved, back, &facts);
             crate::session_resume::save_conversation(&folder, &saved)?;
             if self.native_conversation.is_none() {
@@ -2492,6 +2605,7 @@ impl AgentRuntime {
             team: self.team.clone(),
             jobs: Arc::clone(&self.jobs_slot),
             delegation: self.delegation.clone(),
+            shell_calls: Arc::default(),
         }
     }
 
@@ -2574,6 +2688,8 @@ impl AgentRuntime {
         };
         let cancellation = spawn.cancellation;
         let worker_cancellation = cancellation.clone();
+        let shell_calls = Arc::clone(&map.shell_calls);
+        let jobs_slot = Arc::clone(&self.jobs_slot);
         let worker = thread::Builder::new()
             .name("crumb-agent-turn".to_owned())
             .spawn(move || {
@@ -2585,6 +2701,7 @@ impl AgentRuntime {
                     interaction,
                     &worker_cancellation,
                     |activity| {
+                        track_shell_call(&activity, &shell_calls, &jobs_slot);
                         activity_sender
                             .send(activity)
                             .map_err(|_| anyhow::anyhow!("agent activity receiver closed"))?;
@@ -2750,6 +2867,9 @@ impl AgentRuntime {
                 .join("jobs"),
         )?;
         jobs.set_auto_background_after(config.background.auto_after_seconds);
+        // The agent sees turns the user moved to the background next to its jobs.
+        jobs.set_background_turns(Arc::new(crate::background_turns::TurnSource));
+        crate::background_turns::watch(&self.jobs_slot);
         *self
             .jobs_slot
             .lock()
@@ -2770,6 +2890,8 @@ impl AgentRuntime {
         on_activity: &mut impl FnMut(HarnessActivity) -> Result<()>,
     ) -> Result<crumb_tools::BackgroundJobs> {
         let background = self.background_jobs(workspace, config)?;
+        // A Ctrl+B from an earlier turn that no command took does not carry over.
+        background.cancel_pending_move();
         crumb_tools::register_background_tools(tools, background.clone())?;
         for line in background.take_status_notes() {
             on_activity(HarnessActivity::Notice {
@@ -3213,12 +3335,44 @@ impl AgentRuntime {
             id: None,
         });
         let summariser = self.summariser(config, summary_route(config, route), workspace);
+        let fixed = self
+            .last_request
+            .as_ref()
+            .map_or(0, LastRequest::fixed_bytes);
         self.compaction_notice = self.compact_conversation(
             summariser.as_ref(),
             (AUTO_KEEP_TURNS, None, true),
             config,
             workspace,
         );
+        self.last_request = None;
+        if self.compaction_notice.is_some() {
+            self.context_tokens_estimate = self.context_after_compaction(fixed);
+        }
+    }
+
+    /// What the next request carries right after a compaction: the summary,
+    /// the kept turns and their facts, plus the fixed prompt (`fixed_bytes`)
+    /// the last request carried. The next provider report replaces it.
+    fn context_after_compaction(&self, fixed_bytes: usize) -> u64 {
+        let held = self.native_conversation.as_ref().map_or(0, |conversation| {
+            let snapshot = conversation.snapshot();
+            snapshot.summary.as_ref().map_or(0, String::len)
+                + snapshot
+                    .turns
+                    .iter()
+                    .map(|turn| turn.user.len() + turn.assistant.len())
+                    .sum::<usize>()
+                + snapshot.action_facts.iter().map(String::len).sum::<usize>()
+                + snapshot
+                    .artifact_references
+                    .iter()
+                    .map(String::len)
+                    .sum::<usize>()
+        });
+        u64::try_from(held.saturating_add(fixed_bytes))
+            .unwrap_or(u64::MAX)
+            .div_ceil(4)
     }
 
     /// Compacts the conversation now, for `/compact`, keeping the newest turn
@@ -3233,6 +3387,10 @@ impl AgentRuntime {
         let workspace = std::fs::canonicalize(workspace).ok()?;
         let route = crate::selected_text_route(config);
         let summariser = route.and_then(|route| self.summariser(config, route, &workspace));
+        let fixed = self
+            .last_request
+            .as_ref()
+            .map_or(0, LastRequest::fixed_bytes);
         let notice = self.compact_conversation(
             summariser.as_ref(),
             (COMMAND_KEEP_TURNS, focus, false),
@@ -3241,10 +3399,7 @@ impl AgentRuntime {
         )?;
         self.compactions = self.compactions.saturating_add(1);
         self.last_request = None;
-        if let Some(route) = route {
-            let reset = context_token_budget(config, route).saturating_mul(16) / 100;
-            self.context_tokens_estimate = self.context_tokens_estimate.min(reset);
-        }
+        self.context_tokens_estimate = self.context_after_compaction(fixed);
         Some(notice)
     }
 
@@ -3270,6 +3425,14 @@ impl AgentRuntime {
                 context_tokens: self.context_tokens_estimate,
             },
         )
+    }
+
+    /// The summary that replaced the compacted turns, if one was written.
+    pub(crate) fn conversation_summary(&self) -> Option<String> {
+        self.native_conversation
+            .as_ref()?
+            .summary()
+            .map(str::to_owned)
     }
 
     /// Completed turns the native conversation holds verbatim.
@@ -3551,15 +3714,17 @@ impl AgentRuntime {
         let turn_tokens = estimated.max(reported);
         self.session_tokens_estimate = self.session_tokens_estimate.saturating_add(turn_tokens);
         let reported_context = result.map_or(0, |result| result.context_tokens);
+        // The provider's count for the last request is what the context
+        // holds now, also when a compaction made it smaller.
         self.context_tokens_estimate = if reported_context > 0 {
-            self.context_tokens_estimate.max(reported_context)
+            reported_context
         } else {
             self.context_tokens_estimate.saturating_add(estimated)
         };
         let threshold = limit.saturating_mul(4) / 5;
         if auto_compaction && threshold > 0 && self.context_tokens_estimate >= threshold {
+            // A native compaction replaces this with what the summary holds.
             self.context_tokens_estimate = limit.saturating_mul(16) / 100;
-            self.last_request = None;
             self.compactions = self.compactions.saturating_add(1);
             return true;
         }
@@ -3623,7 +3788,7 @@ impl AgentRuntime {
             .providers
             .get(&route.provider)
             .with_context(|| crate::chat_elixpo::missing_provider(&route.provider))?;
-        let provider = native_route_provider(config, route, provider_config)?;
+        let provider = native_turn_provider(config, route, provider_config)?;
         let max_output_tokens = configured_max_output_tokens(config, route);
         let team_limits = ParallelAgentLimits::default();
         let (helper_context, helper_recall) = std::mem::take(&mut self.helper_memory);
@@ -3714,8 +3879,14 @@ impl AgentRuntime {
         // A stopped turn reports no result, so note its context size as it runs.
         let mut peak_context = 0_u64;
         let mut checks = crate::verification::VerificationLog::default();
+        // Display only: the step log is never sent to the model.
+        let mut steps = crate::session_steps::StepRecorder::new(
+            config.sessions.save_conversation && config.sessions.save_steps,
+            config.sessions.save_step_output,
+        );
         let mut watch = |activity: HarnessActivity| {
             checks.observe(&activity);
+            steps.observe(&activity);
             if let HarnessActivity::Usage {
                 input_tokens,
                 output_tokens,
@@ -3769,6 +3940,10 @@ impl AgentRuntime {
         let verification = checks.finish();
         if save {
             verification.record(&folder);
+        }
+        if save && recorded {
+            // Steps are for display: a lost step log never fails the turn.
+            let _ = steps.finish(&folder, &conversation.snapshot());
         }
         self.verification = Some(verification);
         if outcome.is_err() {
@@ -3992,6 +4167,7 @@ impl EventSink for PeerEventBridge {
                 name,
                 detail: None,
                 id: None,
+                description: None,
             }),
             HarnessEvent::ToolFinished { name, success, .. } => {
                 Some(HarnessActivity::ToolFinished {
@@ -5497,6 +5673,7 @@ mod tests {
             id: "call_1".to_owned(),
             name: "read_file".to_owned(),
             detail: Some("private/path".to_owned()),
+            description: None,
         });
         bridge.emit(HarnessEvent::ToolOutput {
             id: "call_1".to_owned(),
@@ -5520,6 +5697,7 @@ mod tests {
                     name: "read_file".to_owned(),
                     detail: None,
                     id: None,
+                    description: None,
                 },
                 HarnessActivity::ToolFinished {
                     name: "read_file".to_owned(),
@@ -6751,7 +6929,7 @@ mod tests {
     }
 
     #[test]
-    fn reported_context_never_moves_backwards_without_compaction() {
+    fn reported_context_replaces_the_estimate() {
         let mut runtime = AgentRuntime::new().expect("runtime");
         runtime.context_tokens_estimate = 5_700;
         let result = crumb_harness_dsh::RunResult {
@@ -6768,7 +6946,7 @@ mod tests {
 
         runtime.record_token_estimate("request", Some(&result), 64_000, false);
 
-        assert_eq!(runtime.token_usage().0, 5_700);
+        assert_eq!(runtime.token_usage().0, 4_400);
         assert_eq!(runtime.last_response(), Some("done"));
     }
 
@@ -6792,6 +6970,24 @@ mod tests {
             ..crumb_harness::ConversationSnapshot::default()
         };
         crate::session_resume::save_conversation(&folder, &snapshot).expect("saved");
+        let steps = ["first", "second", "third"]
+            .into_iter()
+            .enumerate()
+            .map(|(turn, user)| crate::session_steps::Step {
+                turn,
+                key: crate::session_steps::turn_key(user),
+                tool: format!("tool_{user}"),
+                detail: None,
+                description: None,
+                kind: "other".to_owned(),
+                success: true,
+                started_ms: 0,
+                ended_ms: 0,
+                files: Vec::new(),
+                output: None,
+            })
+            .collect::<Vec<_>>();
+        crate::session_steps::save(&folder, &steps).expect("steps");
         let mut runtime = isolated_runtime();
         runtime
             .resume(&workspace, "session-rewind")
@@ -6807,6 +7003,11 @@ mod tests {
         let saved = crate::session_resume::load_conversation(&folder).expect("saved file");
         assert_eq!(saved.turns.len(), 1);
         assert_eq!(saved.turns[0].user, "first");
+        let kept = crate::session_steps::load(&folder)
+            .into_iter()
+            .map(|step| step.tool)
+            .collect::<Vec<_>>();
+        assert_eq!(kept, ["tool_first"]);
     }
 
     #[test]

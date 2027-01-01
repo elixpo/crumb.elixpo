@@ -826,6 +826,7 @@ mod tests {
                 name: "read_file".to_owned(),
                 detail: None,
                 id: None,
+                description: None,
             })
             .expect("observe");
             assert!(!memory.is_tainted());
@@ -833,6 +834,7 @@ mod tests {
                 name: "mcp__linear__list_issues".to_owned(),
                 detail: None,
                 id: None,
+                description: None,
             })
             .expect("observe");
         }

@@ -22,6 +22,7 @@ pub(crate) mod discord;
 mod extras;
 mod lifecycle;
 pub(crate) mod memory;
+mod retry;
 pub(crate) mod running;
 
 pub(crate) use lifecycle::parse_parent_pid;
@@ -46,6 +47,7 @@ use crumb_harness_dsh::HarnessActivity;
 use serde_json::{Map, Value, json};
 
 use crate::agent_runtime::{AgentRuntime, AgentTurnTask, ToolSet};
+use crate::session_steps::Step;
 
 mod rewind;
 
@@ -264,6 +266,11 @@ pub(crate) trait AcpBackend {
     /// The redacted conversation saved for an open session, which
     /// `session/load` replays to the editor.
     fn saved_conversation(&self, session: &str) -> Option<ConversationSnapshot>;
+    /// The step log saved for an open session; `session/load` replays each
+    /// turn's steps between its message and its answer.
+    fn saved_steps(&self, _session: &str) -> Vec<Step> {
+        Vec::new()
+    }
     /// The workspace a session's tools run in, for edit paths and diffs.
     fn session_cwd(&self, session: &str) -> Option<PathBuf>;
     /// The settings the editor can change for a session; empty when there
@@ -302,13 +309,20 @@ pub(crate) trait AcpBackend {
     fn take_verification(&mut self, _session: &str) -> Option<Value> {
         None
     }
-    /// Summarises earlier turns now, as `/compact` does, and says what was
-    /// done.
-    fn compact(&mut self, _session: &str, _focus: Option<&str>) -> Result<String> {
+    /// Summarises earlier turns now, as `/compact` does: `{message}`, with
+    /// `tokensBefore`, `tokensAfter` and `summary` when known.
+    fn compact(&mut self, _session: &str, _focus: Option<&str>) -> Result<Value> {
         bail!("this agent cannot compact a conversation")
     }
-    /// Drops the turns from the first of these sent messages on.
-    fn drop_messages(&mut self, _session: &str, _sent: &[String]) -> Result<()> {
+    /// Drops the turns from the first of these sent messages on. With
+    /// `restore_files` it first puts back the files Crumb's write tools
+    /// changed in those turns and returns what it did.
+    fn drop_messages(
+        &mut self,
+        _session: &str,
+        _sent: &[String],
+        _restore_files: bool,
+    ) -> Result<Option<Value>> {
         bail!("this agent cannot edit a sent message")
     }
     /// Context used and available, in estimated tokens, between turns.
@@ -357,6 +371,8 @@ pub(crate) trait AcpBackend {
 }
 
 /// The protocol side of `crumb acp`: one editor connection.
+// Independent per-connection flags, not states of one machine.
+#[allow(clippy::struct_excessive_bools)]
 pub(crate) struct AcpServer<B: AcpBackend, W: Write> {
     backend: B,
     out: W,
@@ -447,13 +463,19 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
         result["agentCapabilities"]["_meta"][extras::CONTEXT_CAPABILITY] = Value::Bool(true);
         result["agentCapabilities"]["_meta"][extras::TOOLS_CAPABILITY] = Value::Bool(true);
         result["agentCapabilities"]["_meta"][extras::EDIT_CAPABILITY] = Value::Bool(true);
+        result["agentCapabilities"]["_meta"][extras::REWIND_CODE_CAPABILITY] = Value::Bool(true);
+        result["agentCapabilities"]["_meta"][extras::FORK_CAPABILITY] = Value::Bool(true);
         self.can_ask = extras::can_ask(params);
         self.auto_wake = agents::advertise(&mut result, params);
+        crate::provider_retry::listen(retry::advertise(&mut result, params));
         result
     }
 
     fn request(&mut self, method: &str, params: &Value) -> Result<Value, (i64, String)> {
-        if let Some(reply) = self.running_request(method, params) {
+        if let Some(reply) = self
+            .running_request(method, params)
+            .or_else(|| retry::request(method))
+        {
             return reply;
         }
         match method {
@@ -557,18 +579,30 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|focus| !focus.is_empty());
-            let message = self
+            return self
                 .backend
                 .compact(&session, focus)
-                .map_err(|error| internal(&error))?;
-            return Ok(json!({"message": message}));
+                .map_err(|error| internal(&error));
         }
         if method == extras::EDIT_METHOD {
             let sent = extras::sent_messages(params)?;
-            self.backend
-                .drop_messages(&session, &sent)
+            let restore = extras::restore_files(params)?;
+            let files = self
+                .backend
+                .drop_messages(&session, &sent, restore)
                 .map_err(|error| internal(&error))?;
-            return Ok(json!({}));
+            return Ok(files.map_or_else(|| json!({}), |files| json!({"files": files})));
+        }
+        if method == extras::FORK_METHOD {
+            let after = extras::fork_messages(params)?;
+            let cwd = self
+                .backend
+                .session_cwd(&session)
+                .ok_or_else(|| (INVALID_PARAMS, format!("unknown session `{session}`")))?;
+            let forked = crate::fork::messages_back(&cwd, &session, &after)
+                .and_then(|back| crate::fork::fork_session(&cwd, &session, back))
+                .map_err(|error| internal(&error))?;
+            return Ok(json!({"sessionId": forked}));
         }
         if method == extras::CONTEXT_METHOD {
             return self
@@ -885,6 +919,7 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
             self.notify_running()?;
             self.notify_discord_drafts()?;
             self.notify_agents()?;
+            self.notify_retries(&session)?;
             match turn.poll(TURN_POLL) {
                 TurnSignal::Activity(activity) => {
                     record.observe(&activity);
@@ -931,6 +966,7 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
         }
         drop(approvals);
         drop(questions);
+        crate::provider_retry::clear();
         let reply = self.end_turn(&session, turn, cancelled, &record);
         self.notify_context(&session)?;
         Ok(reply)
@@ -1010,7 +1046,9 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
         let Some(saved) = self.backend.saved_conversation(session) else {
             return Ok(());
         };
-        for update in history_updates(&saved) {
+        let steps = crate::session_steps::steps_by_turn(self.backend.saved_steps(session), &saved);
+        let cwd = self.backend.session_cwd(session);
+        for update in history_updates(&saved, &steps, cwd.as_deref()) {
             self.update(session, &update)?;
         }
         Ok(())
@@ -1123,11 +1161,30 @@ fn request_title(request: &str) -> Option<String> {
     Some(title)
 }
 
+/// `_crumb/compact`'s answer: the notice, the context estimate before and
+/// after (left out when unknown) and the summary that replaced the turns.
+fn compacted_json(message: &str, before: u64, after: u64, summary: Option<String>) -> Value {
+    let mut result = json!({"message": message});
+    if before > 0 {
+        result["tokensBefore"] = Value::from(before);
+        result["tokensAfter"] = Value::from(after);
+    }
+    if let Some(summary) = summary.filter(|text| !text.trim().is_empty()) {
+        result["summary"] = Value::from(summary);
+    }
+    result
+}
+
 /// The `session/update`s that replay a saved conversation for
 /// `session/load`: the summary of compacted turns first, then each exchange
-/// as a user message and an agent message. Only the saved (redacted) text is
-/// replayed; tool calls, reasoning and plans are not.
-fn history_updates(saved: &ConversationSnapshot) -> Vec<Value> {
+/// as a user message, its saved steps (`steps`, one list for each turn) as
+/// finished tool calls, and an agent message. Only saved (redacted) text is
+/// replayed; reasoning and plans are not.
+fn history_updates(
+    saved: &ConversationSnapshot,
+    steps: &[Vec<Step>],
+    cwd: Option<&Path>,
+) -> Vec<Value> {
     let mut updates = Vec::new();
     if let Some(summary) = saved
         .summary
@@ -1139,17 +1196,68 @@ fn history_updates(saved: &ConversationSnapshot) -> Vec<Value> {
             &format!("Summary of earlier turns:\n\n{summary}"),
         ));
     }
-    for turn in &saved.turns {
-        for (kind, text) in [
-            ("user_message_chunk", &turn.user),
-            ("agent_message_chunk", &turn.assistant),
-        ] {
-            if !text.trim().is_empty() {
-                updates.push(chunk(kind, text));
-            }
+    for (index, turn) in saved.turns.iter().enumerate() {
+        if !turn.user.trim().is_empty() {
+            updates.push(chunk("user_message_chunk", &turn.user));
+        }
+        // `replay-` ids never meet the live `call-N` ones.
+        for (number, step) in steps.get(index).into_iter().flatten().enumerate() {
+            updates.push(replayed_step(
+                step,
+                &format!("replay-{index}-{number}"),
+                cwd,
+            ));
+        }
+        if !turn.assistant.trim().is_empty() {
+            updates.push(chunk("agent_message_chunk", &turn.assistant));
         }
     }
     updates
+}
+
+/// A finished step of a saved turn as one `tool_call`, shaped like the live
+/// call: title, kind, outcome, description, output preview and the files it
+/// changed.
+fn replayed_step(step: &Step, id: &str, cwd: Option<&Path>) -> Value {
+    let title = step
+        .detail
+        .as_deref()
+        .filter(|detail| !detail.is_empty())
+        .map_or_else(
+            || step.tool.clone(),
+            |detail| format!("{}: {detail}", step.tool),
+        );
+    let mut update = json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": id,
+        "title": title,
+        "kind": step.kind,
+        "status": if step.success { "completed" } else { "failed" },
+    });
+    if let Some(description) = &step.description {
+        let mut meta = Map::new();
+        meta.insert(DESCRIPTION_META.to_owned(), json!(description));
+        update["_meta"] = Value::Object(meta);
+    }
+    if let Some(output) = &step.output {
+        update["content"] =
+            json!([{"type": "content", "content": {"type": "text", "text": output}}]);
+    }
+    if !step.files.is_empty() {
+        let locations = step
+            .files
+            .iter()
+            .map(|file| {
+                let path = cwd.map_or_else(
+                    || file.path.clone(),
+                    |cwd| cwd.join(&file.path).display().to_string(),
+                );
+                json!({"path": path})
+            })
+            .collect::<Vec<_>>();
+        update["locations"] = Value::Array(locations);
+    }
+    update
 }
 
 /// A failed `session/load` or `session/resume`: [`lifecycle::SESSION_BUSY`]
@@ -1196,6 +1304,33 @@ fn stop_reply(reason: &str, verification: Option<Value>) -> Value {
         reply["_meta"][crate::verification::ACP_META_KEY] = verification;
     }
     reply
+}
+
+/// What a session's recorded tokens cost on the bundled models, summed over
+/// every model its turns used; `None` when none of them is priced.
+fn catalog_session_cost(
+    config: &crumb_agent::AgentConfig,
+    cwd: &std::path::Path,
+    session: &str,
+) -> Option<f64> {
+    let workspace = std::fs::canonicalize(cwd).ok()?;
+    let root = crate::agent_runtime::session_root(&workspace);
+    let usage = crumb_agent::usage::session_usage(&root, session).ok()?;
+    usage
+        .iter()
+        .filter_map(|((provider, model), totals)| {
+            crate::model_catalog::token_cost(
+                config,
+                provider,
+                model,
+                (
+                    totals.input_tokens,
+                    totals.cached_input_tokens,
+                    totals.output_tokens,
+                ),
+            )
+        })
+        .reduce(|total, cost| total + cost)
 }
 
 /// A choice as an ACP mode (`id`) or config option value (`value`).
@@ -1691,12 +1826,23 @@ impl ToolCalls {
                 vec![update]
             }
             HarnessActivity::ResponseCorrected { text } => {
-                vec![chunk(
+                // Crumb's editors replace the answer with `corrected`; others
+                // see the labelled text after it.
+                let mut revised = chunk("agent_message_chunk", "\n\n");
+                revised["_meta"] = json!({"crumb": {"revised": true}});
+                let mut corrected = chunk(
                     "agent_message_chunk",
-                    &format!("\n\n**Corrected answer:**\n\n{text}"),
-                )]
+                    &format!("**Corrected answer:**\n\n{text}"),
+                );
+                corrected["_meta"] = json!({"crumb": {"corrected": text}});
+                vec![revised, corrected]
             }
-            HarnessActivity::ToolStarted { name, detail, .. } => {
+            HarnessActivity::ToolStarted {
+                name,
+                detail,
+                description,
+                ..
+            } => {
                 let (id, kind) = match Self::take(&mut self.announced, name) {
                     Some(id) => (id, "tool_call_update"),
                     None => (self.new_id(), "tool_call"),
@@ -1706,13 +1852,19 @@ impl ToolCalls {
                     .as_deref()
                     .filter(|detail| !detail.is_empty())
                     .map_or_else(|| name.clone(), |detail| format!("{name}: {detail}"));
-                vec![json!({
+                let mut update = json!({
                     "sessionUpdate": kind,
                     "toolCallId": id,
                     "title": title,
                     "kind": tool_kind(name),
                     "status": "in_progress",
-                })]
+                });
+                if let Some(description) = description {
+                    let mut meta = serde_json::Map::new();
+                    meta.insert(DESCRIPTION_META.to_owned(), json!(description));
+                    update["_meta"] = Value::Object(meta);
+                }
+                vec![update]
             }
             HarnessActivity::ToolOutput {
                 name,
@@ -1775,6 +1927,9 @@ fn chunk(kind: &str, text: &str) -> Value {
 }
 
 /// ACP's tool kind for a Crumb tool name, used by editors to pick an icon.
+/// The `_meta` key for a step's description, in the model's words.
+const DESCRIPTION_META: &str = "com.elixpo.crumb/description";
+
 pub(crate) fn tool_kind(name: &str) -> &'static str {
     let name = name.to_ascii_lowercase();
     let has = |words: &[&str]| words.iter().any(|word| name.contains(word));
@@ -2083,6 +2238,12 @@ impl AcpBackend for RuntimeBackend {
         )
     }
 
+    fn saved_steps(&self, session: &str) -> Vec<Step> {
+        self.sessions.get(session).map_or_else(Vec::new, |open| {
+            crate::session_steps::load(&crate::agent_runtime::session_root(&open.cwd).join(session))
+        })
+    }
+
     fn session_cwd(&self, session: &str) -> Option<PathBuf> {
         self.sessions.get(session).map(|open| open.cwd.clone())
     }
@@ -2178,10 +2339,13 @@ impl AcpBackend for RuntimeBackend {
                 }
             }
             APPROVALS_SETTING => {
-                open.approvals = Some(
-                    crate::parse_approval_flag(value)
-                        .ok_or_else(|| anyhow!("unknown permission level `{value}`"))?,
-                );
+                let level = crate::parse_approval_flag(value)
+                    .ok_or_else(|| anyhow!("unknown permission level `{value}`"))?;
+                open.approvals = Some(level);
+                // A running turn reads the level on every tool call.
+                if open.runtime.is_none() {
+                    crate::approval_level::set(Some(level));
+                }
             }
             MODEL_SETTING => open.pick_model(|config| select_model(config, value))?,
             CONTEXT_SETTING => {
@@ -2256,6 +2420,7 @@ impl AcpBackend for RuntimeBackend {
         }
         // One turn runs at a time, so the process-wide mode is this session's.
         crate::permission_mode::set(open.mode);
+        crate::approval_level::set(None);
         runtime.set_tool_set(open.tools);
         runtime.set_disabled_tools(open.disabled_tools.clone());
         let mut config = open.config.clone();
@@ -2315,7 +2480,12 @@ impl AcpBackend for RuntimeBackend {
         Some(runtime.take_verification()?.to_json())
     }
 
-    fn drop_messages(&mut self, session: &str, sent: &[String]) -> Result<()> {
+    fn drop_messages(
+        &mut self,
+        session: &str,
+        sent: &[String],
+        restore_files: bool,
+    ) -> Result<Option<Value>> {
         let open = self
             .sessions
             .get_mut(session)
@@ -2327,11 +2497,21 @@ impl AcpBackend for RuntimeBackend {
         let saved = runtime.rewind_messages(&open.cwd);
         let back = crate::rewind::turns_since(&saved, sent)
             .ok_or_else(|| anyhow!("Crumb no longer holds that message, so it cannot be edited"))?;
+        // Files first: cutting the conversation changes which checkpoints
+        // count as the newest messages.
+        let files = if restore_files {
+            let folder = runtime
+                .rewind_session_folder(&open.cwd)
+                .context("no active agent session")?;
+            Some(crate::rewind::restore_files(&open.cwd, &folder, back)?)
+        } else {
+            None
+        };
         runtime.rewind_conversation(&open.cwd, back)?;
-        Ok(())
+        Ok(files)
     }
 
-    fn compact(&mut self, session: &str, focus: Option<&str>) -> Result<String> {
+    fn compact(&mut self, session: &str, focus: Option<&str>) -> Result<Value> {
         let open = self
             .sessions
             .get_mut(session)
@@ -2347,9 +2527,15 @@ impl AcpBackend for RuntimeBackend {
         if let Some(reason) = runtime.run_pre_compact_hooks(&config, &open.cwd, focus, false) {
             bail!("compaction cancelled by a pre_compact hook: {reason}");
         }
-        Ok(runtime.compact_now(&config, &open.cwd, focus).map_or_else(
-            || "Nothing was compacted.".to_owned(),
-            crate::compaction::CompactionNotice::text,
+        let before = runtime.token_usage().0;
+        let Some(notice) = runtime.compact_now(&config, &open.cwd, focus) else {
+            return Ok(json!({"message": "Nothing was compacted."}));
+        };
+        Ok(compacted_json(
+            &notice.text(),
+            before,
+            runtime.token_usage().0,
+            runtime.conversation_summary(),
         ))
     }
 
@@ -2403,10 +2589,14 @@ impl AcpBackend for RuntimeBackend {
         let (input, cached, output) = runtime.provider_token_usage();
         let route = crate::selected_text_route(&config);
         let model = route.map(|route| format!("{}/{}", route.provider, route.model));
-        let cost = route
-            .and_then(|route| config.providers.get(&route.provider))
-            .and_then(|provider| crate::usage_cost::split(&provider.pricing, input, cached, output))
-            .map(crate::usage_cost::CostSplit::total);
+        let cost = catalog_session_cost(&config, &open.cwd, session).or_else(|| {
+            route
+                .and_then(|route| config.providers.get(&route.provider))
+                .and_then(|provider| {
+                    crate::usage_cost::split(&provider.pricing, input, cached, output)
+                })
+                .map(crate::usage_cost::CostSplit::total)
+        });
         let last = runtime.last_request();
         let counts = last.map(|last| {
             let (tools, calls, references) = last.counts();
@@ -2863,11 +3053,11 @@ pub(crate) fn serve(approvals: Option<ApprovalMode>, parent_pid: Option<u32>) ->
         RuntimeBackend::new(approvals, parent_pid),
         std::io::stdout(),
     );
-    let served = server.run(&incoming);
+    let outcome = server.run(&incoming);
     // Dropping the server releases every session lock before the process
     // exits.
     drop(server);
-    served
+    outcome
 }
 
 #[cfg(test)]
@@ -3334,6 +3524,7 @@ mod tests {
                     name: "read_file".to_owned(),
                     detail: Some("src/lib.rs".to_owned()),
                     id: None,
+                    description: None,
                 }),
                 TurnSignal::Activity(HarnessActivity::ToolOutput {
                     name: "read_file".to_owned(),
@@ -3775,6 +3966,91 @@ mod tests {
         assert_eq!(refused["error"]["code"], INVALID_PARAMS);
     }
 
+    fn saved_step(tool: &str, detail: &str, success: bool) -> Step {
+        Step {
+            turn: 0,
+            key: String::new(),
+            tool: tool.to_owned(),
+            detail: Some(detail.to_owned()),
+            description: None,
+            kind: tool_kind(tool).to_owned(),
+            success,
+            started_ms: 0,
+            ended_ms: 0,
+            files: Vec::new(),
+            output: None,
+        }
+    }
+
+    #[test]
+    fn loading_replays_each_turns_steps_between_its_message_and_answer() {
+        let saved = ConversationSnapshot {
+            turns: ["fix the tests", "run them"]
+                .into_iter()
+                .map(|user| crumb_harness::SavedTurn {
+                    user: user.to_owned(),
+                    assistant: format!("done: {user}"),
+                })
+                .collect(),
+            ..ConversationSnapshot::default()
+        };
+        let mut failed = saved_step("run_shell", "cargo test", false);
+        failed.description = Some("Run the tests".to_owned());
+        failed.output = Some("error: 2 failed\nexit 1".to_owned());
+        let mut edit = saved_step("edit_file", "src/lib.rs", true);
+        edit.files.push(crate::session_steps::FileChange {
+            path: "src/lib.rs".to_owned(),
+            additions: 3,
+            deletions: 1,
+        });
+        let steps = vec![
+            vec![failed, edit],
+            vec![saved_step("run_shell", "cargo test", true)],
+        ];
+        let work = Path::new("/work");
+        let updates = history_updates(&saved, &steps, Some(work));
+        let shape = updates
+            .iter()
+            .map(|update| {
+                (
+                    update["sessionUpdate"].as_str().unwrap(),
+                    update["toolCallId"].as_str().unwrap_or_default(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            shape,
+            [
+                ("user_message_chunk", ""),
+                ("tool_call", "replay-0-0"),
+                ("tool_call", "replay-0-1"),
+                ("agent_message_chunk", ""),
+                ("user_message_chunk", ""),
+                ("tool_call", "replay-1-0"),
+                ("agent_message_chunk", ""),
+            ]
+        );
+        let failed = &updates[1];
+        assert_eq!(failed["title"], "run_shell: cargo test");
+        assert_eq!(failed["kind"], "execute");
+        assert_eq!(failed["status"], "failed");
+        assert_eq!(failed["_meta"][DESCRIPTION_META], "Run the tests");
+        assert_eq!(
+            failed["content"][0]["content"]["text"],
+            "error: 2 failed\nexit 1"
+        );
+        let edit = &updates[2];
+        assert_eq!(edit["status"], "completed");
+        assert_eq!(edit["kind"], "edit");
+        assert_eq!(
+            edit["locations"],
+            json!([{"path": work.join("src/lib.rs").display().to_string()}])
+        );
+        assert_eq!(updates[3]["content"]["text"], "done: fix the tests");
+        // Without a step log the turns replay as messages only.
+        assert_eq!(history_updates(&saved, &[], None).len(), 4);
+    }
+
     #[test]
     fn untitled_sessions_are_named_by_their_first_request() {
         assert_eq!(
@@ -3882,6 +4158,44 @@ mod tests {
     }
 
     #[test]
+    fn a_correction_replaces_the_answer_in_crumb_editors() {
+        let mut tools = ToolCalls::default();
+        let updates = tools.updates(&HarnessActivity::ResponseCorrected {
+            text: "Fixed.".to_owned(),
+        });
+        assert_eq!(updates.len(), 2);
+        assert_eq!(updates[0]["_meta"]["crumb"]["revised"], true);
+        assert_eq!(updates[1]["_meta"]["crumb"]["corrected"], "Fixed.");
+        assert_eq!(
+            updates[1]["content"]["text"],
+            "**Corrected answer:**\n\nFixed."
+        );
+    }
+
+    #[test]
+    fn a_command_step_carries_its_description() {
+        let mut tools = ToolCalls::default();
+        let started = tools.updates(&HarnessActivity::ToolStarted {
+            name: "run_shell".to_owned(),
+            detail: Some("cargo test".to_owned()),
+            id: None,
+            description: Some("Run the unit tests".to_owned()),
+        });
+        assert_eq!(started[0]["title"], "run_shell: cargo test");
+        assert_eq!(
+            started[0]["_meta"][super::DESCRIPTION_META],
+            "Run the unit tests"
+        );
+        let plain = tools.updates(&HarnessActivity::ToolStarted {
+            name: "run_shell".to_owned(),
+            detail: Some("ls".to_owned()),
+            id: None,
+            description: None,
+        });
+        assert!(plain[0].get("_meta").is_none());
+    }
+
+    #[test]
     fn approval_before_start_keeps_one_call_id() {
         let mut tools = ToolCalls::default();
         let (asked, announce) = tools.permission_call("run_command", &json!({}));
@@ -3890,6 +4204,7 @@ mod tests {
             name: "run_command".to_owned(),
             detail: None,
             id: None,
+            description: None,
         });
         assert_eq!(started[0]["sessionUpdate"], "tool_call_update");
         assert_eq!(started[0]["toolCallId"], asked["toolCallId"]);
@@ -3914,6 +4229,7 @@ mod tests {
             name: "run_shell".to_owned(),
             detail: None,
             id: None,
+            description: None,
         });
         let shell = tools.updates(&HarnessActivity::ToolFinished {
             name: "run_shell".to_owned(),
@@ -4110,6 +4426,7 @@ mod tests {
             name: crumb_agent::UPDATE_TASKS.to_owned(),
             detail: None,
             id: None,
+            description: None,
         });
         tools.updates(&HarnessActivity::ToolFinished {
             name: crumb_agent::UPDATE_TASKS.to_owned(),
@@ -4237,6 +4554,7 @@ mod tests {
             name: "write_file".to_owned(),
             detail: Some("notes.txt".to_owned()),
             id: None,
+            description: None,
         });
         assert_eq!(started[0]["sessionUpdate"], "tool_call");
         assert_eq!(started[0]["kind"], "edit");
@@ -4273,6 +4591,49 @@ mod tests {
         });
         assert_eq!(changed[0]["toolCallId"], "call-1");
         assert_eq!(changed[0]["locations"], json!([{"path": path}]));
+    }
+
+    #[test]
+    fn editors_fork_a_conversation_and_ask_for_files_back() {
+        let (_dir, workspace) = crate::fork::tests::source();
+        let editor = Editor::start(FakeBackend {
+            cwd: Some(workspace.clone()),
+            ..FakeBackend::default()
+        });
+        editor.request(0, "initialize", json!({"protocolVersion": 1}));
+        let meta = editor.next()["result"]["agentCapabilities"]["_meta"].clone();
+        assert_eq!(meta["com.elixpo.crumb/fork"], true);
+        assert_eq!(meta["com.elixpo.crumb/rewind-code"], true);
+        editor.request(
+            1,
+            "_crumb/conversation/fork",
+            json!({"sessionId": "src", "messages": ["three"]}),
+        );
+        let forked = editor.next()["result"]["sessionId"].clone();
+        let forked = forked.as_str().expect("new session id").to_owned();
+        let root = crate::agent_runtime::session_root(&workspace);
+        assert_eq!(
+            crate::fork::tests::users(&root.join(&forked)),
+            ["one", "two"]
+        );
+        assert_eq!(
+            crate::fork::tests::users(&root.join("src")),
+            ["one", "two", "three"]
+        );
+        editor.request(2, "_crumb/conversation/fork", json!({"sessionId": "src"}));
+        let whole = editor.next()["result"]["sessionId"].clone();
+        assert_eq!(
+            crate::fork::tests::users(&root.join(whole.as_str().expect("id"))).len(),
+            3
+        );
+        editor.request(
+            3,
+            "_crumb/conversation/rewind",
+            json!({"sessionId": "src", "messages": ["three"], "restoreFiles": "yes"}),
+        );
+        let refused = editor.next();
+        editor.close();
+        assert_eq!(refused["error"]["code"], INVALID_PARAMS);
     }
 
     #[test]
@@ -4639,6 +5000,7 @@ mod tests {
                     name: "delegate".to_owned(),
                     detail: None,
                     id: None,
+                    description: None,
                 }),
                 TurnSignal::Activity(HarnessActivity::ToolFinished {
                     name: "delegate".to_owned(),
@@ -4686,5 +5048,20 @@ mod tests {
         let update = usage_update(1_200, 200_000, Some(cache.clone()));
         assert_eq!(update["_meta"]["com.elixpo.crumb/cache"], cache);
         assert_eq!(update["used"], 1_200);
+    }
+
+    #[test]
+    fn compaction_reports_tokens_and_summary_when_known() {
+        let full = compacted_json(
+            "Compacted",
+            344_000,
+            12_000,
+            Some("Set up the project.".to_owned()),
+        );
+        assert_eq!(full["tokensBefore"], 344_000);
+        assert_eq!(full["tokensAfter"], 12_000);
+        assert_eq!(full["summary"], "Set up the project.");
+        let bare = compacted_json("Compacted", 0, 0, Some("  ".to_owned()));
+        assert_eq!(bare, json!({"message": "Compacted"}));
     }
 }

@@ -13,6 +13,7 @@ mod github_graphql;
 mod github_read;
 mod github_write;
 mod legacy;
+mod long_running;
 mod network_proxy;
 mod notebook;
 mod outside;
@@ -30,9 +31,9 @@ pub use a2a::{
     SendPeerMessageTool, SharePeerFileTool, register_a2a_tools, short_peer_id,
 };
 pub use background::{
-    BackgroundJobs, CHECK_BACKGROUND, DEFAULT_AUTO_BACKGROUND_SECONDS, ForegroundShell, JobRecord,
-    JobStatus, SEND_BACKGROUND_INPUT, START_BACKGROUND, STOP_BACKGROUND, StoppedBy,
-    register_background_tools,
+    BackgroundJobs, BackgroundTurns, CHECK_BACKGROUND, DEFAULT_AUTO_BACKGROUND_SECONDS,
+    ForegroundShell, JobRecord, JobStatus, SEND_BACKGROUND_INPUT, START_BACKGROUND,
+    STOP_BACKGROUND, StoppedBy, register_background_tools,
 };
 pub use checkpoint::{
     CheckpointDecision, CheckpointFile, CheckpointStatus, CheckpointStore, WorkspaceCheckpoint,

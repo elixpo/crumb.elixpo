@@ -119,7 +119,11 @@ test("opts in to agent-started turns only when the client shows them", async (t)
   const plain = agent(t, () => undefined);
   const sent = await plain.connection.initialize("0.0.0");
   assert.deepEqual(sent.agentCapabilities._meta.echo, {});
-  const opted = agent(t, () => undefined, { agentTurns: true, ask: async () => ({}) });
+  const opted = agent(t, () => undefined, { agentTurns: true, retries: true, ask: async () => ({}) });
   const echoed = (await opted.connection.initialize("0.0.0")).agentCapabilities._meta.echo;
-  assert.deepEqual(echoed, { "com.elixpo.crumb/ask": true, "com.elixpo.crumb/delegation": true });
+  assert.deepEqual(echoed, {
+    "com.elixpo.crumb/ask": true,
+    "com.elixpo.crumb/delegation": true,
+    "com.elixpo.crumb/retry": true,
+  });
 });

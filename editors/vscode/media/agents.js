@@ -236,6 +236,20 @@
     return true;
   });
 
+  /** Colours the agent map button while sub-agents work, and says how many. */
+  function markOpener() {
+    if (!opener) {
+      return;
+    }
+    const working = (items || []).filter(
+      (item) => item && item.kind === "agent" && ["running", "waiting_for_approval"].includes(item.status),
+    ).length;
+    opener.classList.toggle("agents-working", working > 0);
+    const label = working > 0 ? `Agent map · ${working} sub-agent${working === 1 ? "" : "s"} working` : "Agent map";
+    opener.title = label;
+    opener.setAttribute("aria-label", label);
+  }
+
   window.addEventListener("message", (event) => {
     const message = event.data;
     if (message?.type === "running") {
@@ -243,11 +257,13 @@
       received = Date.now();
       draw();
       drawMap();
+      markOpener();
     } else if (message?.type === "reset") {
       items = [];
       contextTokens = 0;
       draw();
       drawMap();
+      markOpener();
     } else if (message?.type === "usage") {
       contextTokens = message.used || 0;
       drawMap();

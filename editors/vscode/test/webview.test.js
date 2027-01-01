@@ -237,3 +237,46 @@ test("a helper agent shows its title, activity and a two-line brief that expands
   const short = steps.agentCard(document, { title: "Quick", brief: "one line" });
   assert.equal(short.find("subagent-more").hidden, true);
 });
+
+test("a shell step's output keeps its exit code and the text worth showing", () => {
+  assert.deepEqual(steps.shellOutput("exit: 0\nstdout:\n7564\n\nstderr:\n"), { code: 0, body: "7564" });
+  assert.deepEqual(steps.shellOutput("exit: 1\nstdout:\n\nstderr:\nno such file\n"), { code: 1, body: "no such file" });
+  assert.deepEqual(steps.shellOutput("plain text\n"), { code: null, body: "plain text" });
+  assert.deepEqual(steps.shellOutput(undefined), { code: null, body: "" });
+});
+
+test("long command output folds to its first and last lines", () => {
+  const text = Array.from({ length: 30 }, (_, i) => `line ${i + 1}`).join("\n");
+  const folded = steps.foldLines(text, 6, 5);
+  assert.equal(folded.head.split("\n").length, 6);
+  assert.equal(folded.hidden, 19);
+  assert.equal(folded.tail.split("\n")[4], "line 30");
+  assert.equal(steps.foldLines("a\nb\nc", 6, 5), null);
+});
+
+test("Markdown tables, quotes, nested and task lists render; unsafe links do not open", () => {
+  const { renderMarkdown } = require("../media/markdown.js");
+  const table = renderMarkdown("| Signer | Date |\n|---|--:|\n| Anwesha | 2026-12-21 |\n| Vivek \\| Y | 2026-12-19 |");
+  assert.match(table, /<table><thead><tr><th>Signer<\/th><th style="text-align:right">Date<\/th><\/tr><\/thead>/);
+  assert.match(table, /<td>Vivek \| Y<\/td>/);
+  assert.equal((table.match(/<tr>/g) || []).length, 3);
+  assert.match(renderMarkdown("> quoted **bold**"), /<blockquote><p>quoted <strong>bold<\/strong><\/p><\/blockquote>/);
+  const list = renderMarkdown("- one\n  - inner\n- [x] done\n3. three");
+  assert.match(list, /<ul><li>one<ul><li>inner<\/li><\/ul><\/li><li class="task"><input type="checkbox" disabled checked> done<\/li><\/ul>/);
+  assert.match(list, /<ol start="3"><li>three<\/li><\/ol>/);
+  assert.match(renderMarkdown("[site](https://a.b/c) and [copies](/agreements/)"), /<a href="https:\/\/a.b\/c"[^>]*>site<\/a> and <span class="md-link" title="\/agreements\/">copies<\/span>/);
+  assert.match(renderMarkdown("[x](javascript:alert(1))"), /<span class="md-link"/);
+  assert.match(renderMarkdown("~~old~~ __new__ _em_ snake_case_name"), /<del>old<\/del> <strong>new<\/strong> <em>em<\/em> snake_case_name/);
+  assert.doesNotMatch(renderMarkdown("<img src=x onerror=alert(1)>"), /<img/);
+});
+
+test("tasks: a new task is noticed by its text, and progress counts done ones", () => {
+  const plan = require("../media/plan.js");
+  const one = [{ content: "Read the README", status: "completed" }];
+  const two = [...one, { content: "Write the summary", status: "in_progress" }];
+  assert.deepEqual(plan.added([], one).map((entry) => entry.content), ["Read the README"]);
+  assert.deepEqual(plan.added(one, two).map((entry) => entry.content), ["Write the summary"]);
+  assert.equal(plan.added(two, two).length, 0);
+  assert.equal(plan.progress(two), "1 of 2 done");
+  assert.equal(plan.progress([]), "");
+});

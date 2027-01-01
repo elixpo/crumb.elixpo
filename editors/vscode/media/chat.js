@@ -15,23 +15,27 @@
   const links = window.crumbLinks;
   const { escapeHtml, renderMarkdown } = window.crumbMarkdown;
   const steps = window.crumbSteps;
+  const status = window.crumbStatus;
   /** `all` shows every step; `collapsed` folds a finished turn's steps into one line. */
   let showSteps = "all";
   /** Steering messages shown until Crumb's next step picks them up. */
   const steering = new Set();
 
-  /** Attached context, shown as chips above the message box. */
-  const chips = element("div", "chips");
-  const addContext = element("button", "context-add");
-  addContext.type = "button";
-  addContext.append(window.crumbIcon("paperclip"), element("span", "", "Add context"));
-  addContext.addEventListener("click", () => vscode.postMessage({ type: "attach" }));
-  chips.appendChild(addContext);
-  form.insertBefore(chips, input);
+  /** Attached context, shown as chips on the row under the message box. */
+  const chips = document.getElementById("contextChips");
+  /** The open editor's file, which one click attaches to the next message. */
+  const fileChip = document.getElementById("activeFile");
+  const fileChipBox = document.getElementById("activeFileChip");
+  const fileChipRemove = document.getElementById("activeFileRemove");
+  let activeFile = null;
+  /** The id of the open file's chip while it is attached. */
+  let activeFileId = "";
+  let chipItems = [];
   let firstTime = false;
   let chipCount = 0;
-  /** Where the `@` that opened the picker was typed. */
-  let atPosition = -1;
+  /** The newest earlier session, for the welcome screen's "Resume last session". */
+  let lastSession = null;
+  let resumeButton = null;
 
   /** The block the next chunk of each kind is added to. */
   let current = null;
@@ -43,6 +47,25 @@
   function atBottom() {
     return log.scrollHeight - log.scrollTop - log.clientHeight < 40;
   }
+
+  // A round down arrow just above the message box while the conversation is
+  // scrolled up; it jumps back to the newest message.
+  const toBottom = element("button", "to-bottom");
+  toBottom.type = "button";
+  toBottom.hidden = true;
+  toBottom.title = "Scroll to the newest message";
+  toBottom.setAttribute("aria-label", "Scroll to the newest message");
+  toBottom.appendChild(window.crumbIcon("down"));
+  toBottom.addEventListener("click", () => {
+    log.scrollTo({ top: log.scrollHeight, behavior: "smooth" });
+  });
+  document.getElementById("composer").appendChild(toBottom);
+  function showToBottom() {
+    toBottom.hidden = atBottom() || log.scrollHeight <= log.clientHeight;
+  }
+  log.addEventListener("scroll", showToBottom, { passive: true });
+  new ResizeObserver(showToBottom).observe(log);
+  new MutationObserver(showToBottom).observe(log, { childList: true, subtree: true, characterData: true });
 
   function append(node) {
     const follow = atBottom();
@@ -88,6 +111,11 @@
       starter.addEventListener("click", () => vscode.postMessage({ type: "prompt", text: prompt }));
       starters.appendChild(starter);
     }
+    resumeButton = element("button", "starter resume-starter");
+    resumeButton.type = "button";
+    resumeButton.addEventListener("click", () => vscode.postMessage({ type: "resumeLast" }));
+    starters.appendChild(resumeButton);
+    drawResume();
     for (const name of ["cookie", "spark", "leaf"]) {
       const doodle = element("span", "doodle " + name);
       doodle.appendChild(window.crumbIcon(name));
@@ -96,6 +124,22 @@
     node.append(panda, element("h1", "", title), element("p", "", text), starters);
     node.appendChild(element("p", "hint", "@ attaches a file · / runs a command"));
     log.appendChild(node);
+  }
+
+  /** Shows "Resume last session" with the session's title, or hides it when there is none. */
+  function drawResume() {
+    if (!resumeButton) {
+      return;
+    }
+    const state = window.crumbComposer.resumeStarter(lastSession);
+    resumeButton.hidden = state.hidden;
+    resumeButton.setAttribute("aria-label", state.ariaLabel || state.label);
+    resumeButton.title = lastSession?.title || "";
+    const parts = [window.crumbIcon("restore"), element("span", "", state.label)];
+    if (state.detail) {
+      parts.push(element("span", "starter-detail", "· " + state.detail));
+    }
+    resumeButton.replaceChildren(...parts);
   }
 
   /** Moves on to another block, timing the thought that just ended. */
@@ -186,6 +230,146 @@
         editMessage(node);
       }
     });
+  }
+
+  // ---- Rewind and fork from a sent message ------------------------------------
+
+  /** What the connected Crumb supports, from the extension's `branching` message. */
+  let branching = { rewind: false, rewindCode: false, fork: false };
+  /** The open rewind/fork menu and the button that opened it. */
+  let branchOpen = null;
+
+  function drawBranching(next) {
+    branching = { rewind: !!next.rewind, rewindCode: !!next.rewindCode, fork: !!next.fork };
+    log.classList.toggle("no-branching", !branching.rewind && !branching.fork);
+    closeBranchMenu();
+  }
+
+  function closeBranchMenu() {
+    if (!branchOpen) {
+      return false;
+    }
+    branchOpen.menu.remove();
+    branchOpen.button.setAttribute("aria-expanded", "false");
+    branchOpen = null;
+    return true;
+  }
+  window.crumbPopups.push(() => {
+    const owner = branchOpen?.button;
+    const open = closeBranchMenu();
+    owner?.focus();
+    return open;
+  });
+  document.addEventListener("click", (event) => {
+    if (branchOpen && !branchOpen.menu.contains(event.target) && !branchOpen.button.contains(event.target)) {
+      closeBranchMenu();
+    }
+  });
+
+  // Hidden until the connected Crumb says what it supports.
+  log.classList.add("no-branching");
+
+  /** The rows of a sent message's menu; each makes the message to post. */
+  function branchItems(node) {
+    const id = Number(node.dataset.id);
+    const text = () => node.querySelector(".user-text")?.textContent ?? "";
+    const items = [];
+    if (branching.rewind) {
+      items.push({
+        icon: "undo",
+        label: "Rewind to here",
+        detail: "Go back to before this message and edit it",
+        message: () => ({ type: "rewind", id, text: text() }),
+      });
+    }
+    if (branching.rewindCode) {
+      items.push({
+        icon: "restore",
+        label: "Rewind conversation and code",
+        detail: "Also put back the files Crumb changed since",
+        message: () => ({ type: "rewind", id, text: text(), code: true }),
+      });
+    }
+    if (branching.fork) {
+      items.push({
+        icon: "fork",
+        label: "Fork from here",
+        detail: "Continue from this reply in a new session",
+        message: () => ({ type: "fork", id }),
+      });
+    }
+    return items;
+  }
+
+  function openBranchMenu(node, button) {
+    const same = branchOpen?.button === button;
+    closeBranchMenu();
+    const items = branchItems(node);
+    if (same || busy || !items.length) {
+      return;
+    }
+    const menu = element("div", "menu branch-menu");
+    menu.setAttribute("role", "menu");
+    menu.setAttribute("aria-label", "Rewind or fork");
+    for (const item of items) {
+      const row = element("button");
+      row.type = "button";
+      row.setAttribute("role", "menuitem");
+      row.append(window.crumbIcon(item.icon), element("span", "label", item.label), element("small", "", item.detail));
+      row.addEventListener("click", (event) => {
+        event.stopPropagation();
+        closeBranchMenu();
+        if (!busy) {
+          vscode.postMessage(item.message());
+        }
+      });
+      menu.appendChild(row);
+    }
+    menu.addEventListener("keydown", (event) => {
+      const rows = [...menu.querySelectorAll("button")];
+      const at = rows.indexOf(document.activeElement);
+      const step = { ArrowDown: 1, ArrowUp: -1 }[event.key];
+      if (step) {
+        event.preventDefault();
+        rows[(at + step + rows.length) % rows.length]?.focus();
+      } else if (event.key === "Home" || event.key === "End") {
+        event.preventDefault();
+        rows[event.key === "Home" ? 0 : rows.length - 1]?.focus();
+      } else if (event.key === "Tab") {
+        closeBranchMenu();
+      }
+    });
+    // Open upwards when the message sits near the bottom of the chat.
+    const room = log.getBoundingClientRect().bottom - node.getBoundingClientRect().bottom;
+    menu.classList.toggle("up", room < 150);
+    node.appendChild(menu);
+    button.setAttribute("aria-expanded", "true");
+    branchOpen = { menu, button };
+    menu.querySelector("button")?.focus();
+  }
+
+  /** The curved arrow beside a sent message that opens its rewind and fork menu. */
+  function branchButton(node) {
+    const button = element("button", "icon branch");
+    button.type = "button";
+    button.title = "Rewind or fork from here";
+    button.setAttribute("aria-label", "Rewind or fork from this message");
+    button.setAttribute("aria-haspopup", "menu");
+    button.setAttribute("aria-expanded", "false");
+    button.appendChild(window.crumbIcon("undo"));
+    button.addEventListener("click", (event) => {
+      event.stopPropagation();
+      openBranchMenu(node, button);
+    });
+    node.appendChild(button);
+  }
+
+  /** Puts text in the message box to edit, replacing what was there. */
+  function fillInput(text) {
+    input.value = text;
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.focus();
+    input.setSelectionRange(input.value.length, input.value.length);
   }
 
   function editMessage(node) {
@@ -298,33 +482,11 @@
           setTimeout(() => copy.replaceChildren(window.crumbIcon("copy")), 1500);
         });
       });
-      const votes = [
-        ["thumbUp", "Good response"],
-        ["thumbDown", "Bad response"],
-      ].map(([icon, label]) =>
-        actionButton(icon, label, (button) => {
-          const on = button.getAttribute("aria-pressed") !== "true";
-          votes.forEach((other) => other.setAttribute("aria-pressed", String(on && other === button)));
-          if (user.dataset.id !== undefined) {
-            const rating = on ? button.dataset.rating : "none";
-            vscode.postMessage({ type: "vote", id: Number(user.dataset.id), rating });
-          }
-        }),
-      );
-      votes.forEach((vote, index) => {
-        vote.setAttribute("aria-pressed", "false");
-        vote.dataset.rating = index ? "down" : "up";
-      });
-      bar.append(copy, ...votes);
+      // Only Copy is offered under a reply; the time sits on the right.
+      bar.append(copy);
     }
     if (user.dataset.id !== undefined) {
       bar.dataset.turn = user.dataset.id;
-      bar.appendChild(
-        actionButton("restore", "Retry (queued if Crumb is busy, else replaces later replies)", () => {
-          const text = user.querySelector(".user-text").textContent;
-          vscode.postMessage({ type: "retry", id: Number(user.dataset.id), text });
-        }),
-      );
     }
     const stamp = element("span", "stamp", at ? clock(at) : "");
     bar.appendChild(stamp);
@@ -369,10 +531,10 @@
     if (!stamp) {
       return;
     }
+    // The turn's cost replaces the model name; the model stays in the tooltip.
     const spent = typeof cost === "number" ? `${cost.toFixed(cost >= 1 ? 2 : 4)} ${unit}` : "";
-    const name = model ? model.slice(model.lastIndexOf("/") + 1) : "";
-    stamp.textContent = [stamp.textContent, spent, name].filter(Boolean).join(" · ");
-    stamp.title = model || "";
+    // The time stays alone; the model and the turn's cost are in the tooltip.
+    stamp.title = [model, spent && `this turn cost ${spent}`].filter(Boolean).join(" · ");
   }
 
   const placeholder = input.placeholder;
@@ -399,7 +561,22 @@
     steering.clear();
   }
 
+  /**
+   * Lets go of finished steps when a new message starts a turn. Agents may
+   * reuse tool ids across turns (Crumb numbers them from call-1 each turn), so
+   * a kept step would be overwritten by a later turn's step with the same id.
+   * Running steps stay: a command moved to the background still reports.
+   */
+  function forgetFinishedTools() {
+    for (const [id, tool] of tools) {
+      if (!["pending", "in_progress"].includes(tool.details.dataset.status)) {
+        tools.delete(id);
+      }
+    }
+  }
+
   function addUser(text, attachments, id, at, steered) {
+    forgetFinishedTools();
     suggest("");
     // A steering message lands mid-turn; the reply streaming above it carries on.
     if (!steered) {
@@ -412,12 +589,25 @@
       node.title = "Waiting for Crumb's next step";
       steering.add(node);
     }
-    const body = element("div", "user-text", text);
+    const body = element("div", "user-text");
+    window.crumbMentionText(body, text);
     node.appendChild(body);
     editable(node, id);
-    if (attachments && attachments.length) {
+    if (id !== undefined && !steered) {
+      branchButton(node);
+    }
+    // A file named inline with @ reads in the sentence; only other
+    // attachments get a chip under the message.
+    const named = new Set(
+      window
+        .crumbMentionParts(text || "")
+        .filter((part) => part.mention)
+        .map((part) => part.text.slice(1).split("/").pop()),
+    );
+    const shownItems = (attachments || []).filter((item) => item.preview || !named.has(item.label));
+    if (shownItems.length) {
       const list = element("div", "attached");
-      for (const item of attachments) {
+      for (const item of shownItems) {
         list.appendChild(item.preview ? window.crumbImageChip(item.label, item.preview) : element("span", "chip", item.label));
       }
       node.appendChild(list);
@@ -425,25 +615,35 @@
     append(node);
     if (body.scrollHeight > body.clientHeight + 4) {
       body.classList.add("clipped");
-      const more = element("button", "link", "Show more");
+      const more = element("button", "show-more", "Show more");
       more.type = "button";
       more.addEventListener("click", () => {
         const open = body.classList.toggle("open");
         more.textContent = open ? "Show less" : "Show more";
+        more.classList.toggle("less", open);
       });
       body.after(more);
-    }
-    if (at) {
-      append(element("div", "stamp user-stamp", clock(at)));
     }
     return node;
   }
 
   function setChips(items) {
+    chipItems = items;
     chipCount = items.length;
+    drawSend();
+    const state = window.crumbComposer.fileChipState(activeFile, items);
+    fileChipBox.hidden = state.hidden;
+    fileChipBox.classList.toggle("included", state.included);
+    activeFileId = state.attachedId;
+    fileChipRemove.hidden = !state.included;
+    fileChipRemove.setAttribute("aria-label", state.removeLabel);
+    fileChipRemove.title = state.removeLabel;
+    fileChip.setAttribute("aria-pressed", String(state.included));
+    fileChip.setAttribute("aria-label", state.ariaLabel);
+    fileChip.title = state.title;
+    fileChip.replaceChildren(window.crumbIcon(state.included ? "check" : "file"), element("span", "", state.label));
     chips.replaceChildren(
-      addContext,
-      ...items.map((item) => {
+      ...state.shown.map((item) => {
         const chip = item.preview
           ? window.crumbImageChip(item.label, item.preview)
           : element("span", "chip " + item.kind, item.label);
@@ -453,15 +653,28 @@
         remove.appendChild(window.crumbIcon("close"));
         remove.dataset.remove = item.id;
         remove.setAttribute("aria-label", "Remove " + item.label);
+        remove.title = "Remove " + item.label;
         chip.appendChild(remove);
         return chip;
       }),
     );
   }
 
-  function addChunk(kind, text, id) {
+  /** An answer Crumb is reworking, shown faded until the new one starts. */
+  let staleDraft = null;
+
+  /** A turn that ends without a new answer keeps the reworked one as it was. */
+  function settleDraft() {
+    if (staleDraft) {
+      staleDraft.classList.remove("revising");
+      staleDraft.removeAttribute("title");
+      staleDraft = null;
+    }
+  }
+
+  function addChunk(kind, text, id, attachments) {
     if (kind === "user") {
-      addUserChunk(text, id);
+      addUserChunk(text, id, attachments);
       return;
     }
     if (!current || current.kind !== kind) {
@@ -477,6 +690,10 @@
         setCurrent({ kind, body, label, started: Date.now(), text: "" });
       } else {
         const body = element("div", "message assistant markdown");
+        if (staleDraft) {
+          staleDraft.remove();
+          staleDraft = null;
+        }
         append(body);
         setCurrent({ kind, body, text: "" });
       }
@@ -488,15 +705,15 @@
   }
 
   /** A replayed user message; consecutive chunks join into one bubble. */
-  function addUserChunk(text, id) {
+  function addUserChunk(text, id, attachments) {
     if (current && current.kind === "user") {
       current.text += text;
-      current.body.querySelector(".user-text").textContent = current.text;
+      window.crumbMentionText(current.body.querySelector(".user-text"), current.text);
       return;
     }
     // Replayed turns have no end of their own.
     closeTurn();
-    const node = addUser(text, undefined, id);
+    const node = addUser(text, attachments, id);
     current = { kind: "user", body: node, text };
   }
 
@@ -573,17 +790,29 @@
     tool.details.dataset.kind = key;
     steps.setDot(tool.dot, state);
     tool.verb.textContent = steps.stepName(key, tool.name.split(":")[0]);
-    tool.title.textContent = target;
+    const described = key === "execute" && tool.description;
+    tool.title.textContent = described ? tool.description : target;
     tool.title.title = target;
+    tool.details.classList.toggle("described", Boolean(described));
     tool.status.textContent = state === "failed" || state === "pending" ? STATUS_LABEL[state] : "";
+    if (key === "execute" && state === "failed" && typeof tool.exitCode === "number" && tool.exitCode !== 0) {
+      tool.status.textContent = `Exit code ${tool.exitCode}`;
+    }
     if (key === "execute" && target) {
       if (!tool.command) {
         tool.command = steps.commandBlock(document, target, (text) => navigator.clipboard.writeText(text));
         tool.files.before(tool.command);
-        // The command shows without a click; long output stays folded.
-        tool.details.open = true;
+        // One card: the command, then its output under a line. The step
+        // stays folded to one row until it is opened, or until it fails.
+        tool.command.append(tool.outputBox);
+        tool.outputBox.open = true;
+        tool.outputTouched = true;
       }
       tool.command.crumbSet(target);
+      if (state === "failed" && !tool.openedOnFailure) {
+        tool.openedOnFailure = true;
+        tool.details.open = true;
+      }
     }
   }
 
@@ -600,7 +829,7 @@
       tool.files.before(tool.reports);
     }
     const render = (markdown) => links.linkify(renderMarkdown(markdown));
-    tool.reports.replaceChildren(...reports.map((report) => steps.reportChip(document, report, render, window.crumbIcon("info"))));
+    tool.reports.replaceChildren(...reports.map((report) => status.agentRow(document, report, render, window.crumbIcon("info"))));
     tool.details.open = true;
     if (!tool.outputTouched) {
       tool.outputBox.open = false;
@@ -752,7 +981,7 @@
     const render = (markdown) => links.linkify(renderMarkdown(markdown));
     const box = element("div", "reports standalone");
     box.appendChild(
-      steps.reportChip(
+      status.agentRow(
         document,
         { title: report.title, status: report.status, body: report.report || report.firstLine || "", files: report.changedFiles },
         render,
@@ -777,9 +1006,40 @@
   /** Short output shows at once; longer output waits behind its toggle. */
   const SHORT_OUTPUT = 4;
 
-  function showOutput(tool, text) {
-    tool.output.innerHTML = links.linkify(escapeHtml(text));
+  /** Command output this short opens without a click. */
+  const SHORT_SHELL_LINES = 6;
+
+  function showOutput(tool, raw) {
+    const shell = tool.kind === "execute" ? steps.shellOutput(raw) : null;
+    const text = shell ? shell.body : raw;
+    tool.exitCode = shell ? shell.code : null;
+    const folded = shell && !tool.outputExpanded ? steps.foldLines(text, 6, 5) : null;
+    if (folded) {
+      // Long command output shows its first and last lines; the rest opens in place.
+      const more = element("button", "more-lines", `${folded.hidden} more lines`);
+      more.type = "button";
+      more.addEventListener("click", (event) => {
+        event.stopPropagation();
+        tool.outputExpanded = true;
+        showOutput(tool, tool.outputText ?? "");
+      });
+      const head = element("span", "output-part");
+      head.innerHTML = links.linkify(escapeHtml(folded.head));
+      const tail = element("span", "output-part");
+      tail.innerHTML = links.linkify(escapeHtml(folded.tail));
+      tool.output.replaceChildren(head, more, tail);
+    } else {
+      tool.output.innerHTML = links.linkify(escapeHtml(text));
+    }
     const lines = steps.textLines(text).length;
+    if (shell) {
+      const total = tool.totalLines ?? lines;
+      tool.stat.textContent = total ? `${total} ${total === 1 ? "line" : "lines"}` : "";
+      // Short output shows at once; long output waits for a click.
+      if (!tool.userToggled && tool.details.dataset.status !== "failed") {
+        tool.details.open = lines > 0 && lines <= SHORT_SHELL_LINES;
+      }
+    }
     tool.outputBox.hidden = !lines;
     tool.outputLabel.textContent = lines === 1 ? "Output · 1 line" : `Output · ${lines} lines`;
     if (!tool.outputTouched) {
@@ -810,6 +1070,10 @@
       const diffs = element("div");
       details.append(summary, files, diffs, outputBox);
       tool = { details, dot, verb, title, stat, status, files, diffs, output, outputBox, outputLabel, name: "", kind: "other" };
+      // Once the user opens or closes a step, Crumb leaves it that way.
+      summary.addEventListener("click", () => {
+        tool.userToggled = true;
+      });
       tools.set(update.id, tool);
       setCurrent(null);
       pickedUp();
@@ -817,6 +1081,7 @@
     }
     tool.name = update.title || tool.name;
     tool.kind = update.kind || tool.kind;
+    tool.description = update.description || tool.description;
     if (update.status) {
       tool.details.dataset.status = update.status;
       if (!["pending", "in_progress"].includes(update.status)) {
@@ -841,9 +1106,14 @@
     }
     if (update.output !== undefined) {
       tool.outputText = update.output;
+      // A reloaded step keeps a preview; its line count is the whole output's.
+      tool.totalLines = typeof update.lines === "number" ? update.lines : undefined;
     }
     if (update.output !== undefined || update.status) {
       showOutput(tool, tool.outputText ?? "");
+      if (tool.kind === "execute") {
+        drawTool(tool);
+      }
     }
     if (update.output !== undefined && tool.details.dataset.kind === "agent") {
       showReports(tool, update.output);
@@ -897,6 +1167,7 @@
   };
 
   function endTurn(reason, at) {
+    settleDraft();
     setCurrent(null);
     const note = STOP_NOTE[reason];
     if (note) {
@@ -922,7 +1193,63 @@
 
   function notice(level, text) {
     setCurrent(null);
+    const kind = level === "error" ? status.failureKind(text) : null;
+    if (kind) {
+      showRetry({ failed: true, kind: retry?.state.kind || kind, detail: text });
+      retry = null;
+      return;
+    }
     append(element("div", "notice " + level, text));
+  }
+
+  /** The card while Crumb retries the model, counting down once a second. */
+  let retry = null;
+
+  function showRetry(state) {
+    if (!retry) {
+      const card = status.retryCard(document, (message) => {
+        vscode.postMessage(message);
+        // "Try again" sends the message anew; its new turn shows below.
+        if (message.type === "retryPrompt") {
+          card.remove();
+        }
+      });
+      retry = { card, state, timer: null };
+      setCurrent(null);
+      append(card);
+    }
+    retry.state = { ...state, at: state.at ?? Date.now() };
+    const draw = () => retry?.card.crumbSet(retry.state, Date.now());
+    draw();
+    clearInterval(retry.timer);
+    retry.timer = state.failed ? null : setInterval(draw, 1000);
+  }
+
+  /** The model answered again: a live retry card goes; a failed one stays. */
+  function clearRetry() {
+    if (!retry) {
+      return;
+    }
+    clearInterval(retry.timer);
+    if (!retry.state.failed) {
+      retry.card.remove();
+    }
+    retry = null;
+  }
+
+  /** `/compact`'s divider, pending until its result comes. */
+  let compacting = null;
+
+  function showCompaction(state) {
+    if (!compacting) {
+      compacting = status.compactDivider(document);
+      setCurrent(null);
+      append(compacting);
+    }
+    compacting.crumbSet(state);
+    if (!state.pending) {
+      compacting = null;
+    }
   }
 
   /** The message box's border: focus colour while typing, a moving border while Crumb works. */
@@ -936,8 +1263,11 @@
   function setBusy(value) {
     busy = value;
     drawComposer();
+    drawSend();
+    log.classList.toggle("busy", busy);
     if (busy) {
       cancelEdit?.();
+      closeBranchMenu();
     }
     stop.hidden = !value;
     send.title = value
@@ -953,6 +1283,9 @@
   }
 
   function reset() {
+    clearRetry();
+    compacting = null;
+    staleDraft = null;
     suggest("");
     current = null;
     tools.clear();
@@ -985,7 +1318,7 @@
   /** While a turn runs, `how` says whether to steer it, queue or replace it. */
   function submit(how) {
     const text = input.value;
-    if (!text.trim() && !chipCount) {
+    if (!window.crumbComposer.canSend(text, chipCount, busy)) {
       return;
     }
     input.value = "";
@@ -993,9 +1326,18 @@
     vscode.postMessage(busy ? { type: "followUp", text, how: how || "steer" } : { type: "prompt", text });
   }
 
+  /** Send looks and reads as disabled while there is nothing to send. */
+  function drawSend() {
+    const ready = window.crumbComposer.canSend(input.value, chipCount, busy);
+    send.setAttribute("aria-disabled", String(!ready));
+    send.classList.toggle("blank", !ready);
+  }
+
   function grow() {
+    drawSend();
     input.style.height = "auto";
     input.style.height = input.scrollHeight + "px";
+    window.crumbSyncMentions?.();
   }
 
   form.addEventListener("submit", (event) => {
@@ -1018,10 +1360,56 @@
     } else if (event.key === "Escape" && busy) {
       event.preventDefault();
       vscode.postMessage({ type: "cancel" });
+    } else if ((event.key === "ArrowUp" || event.key === "ArrowDown") && browseHistory(event)) {
+      event.preventDefault();
     }
   });
+
+  /** Up and Down in the message box walk through the prompts sent in this chat. */
+  let historyState = { index: -1, draft: "" };
+
+  function browseHistory(event) {
+    if (event.defaultPrevented || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey || event.isComposing) {
+      return false;
+    }
+    if (input.selectionStart !== input.selectionEnd || document.querySelector("#composer [role=listbox]:not([hidden])")) {
+      return false;
+    }
+    const up = event.key === "ArrowUp";
+    const onEdge = up
+      ? !input.value.slice(0, input.selectionStart).includes("\n")
+      : !input.value.slice(input.selectionEnd).includes("\n");
+    if (!onEdge) {
+      return false;
+    }
+    const sent = [...log.querySelectorAll(".message.user .user-text")]
+      .map((node) => node.textContent)
+      .filter((text, index, all) => text && text !== all[index - 1]);
+    const next = window.crumbComposer.historyStep(sent, historyState, up ? -1 : 1, input.value);
+    if (!next) {
+      return false;
+    }
+    historyState = next.state;
+    input.value = next.text;
+    input.setSelectionRange(input.value.length, input.value.length);
+    grow();
+    return true;
+  }
   stop.addEventListener("click", () => vscode.postMessage({ type: "cancel" }));
+  // Esc stops Crumb from anywhere in the view, unless a menu or popup used it first.
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape" || !busy || event.defaultPrevented || event.target === input) {
+      return;
+    }
+    if (event.target instanceof Element && event.target.closest("[role=menu], [role=listbox], [role=dialog], dialog")) {
+      return;
+    }
+    event.preventDefault();
+    vscode.postMessage({ type: "cancel" });
+  });
   input.addEventListener("input", () => {
+    // Typing leaves the history; the edited text becomes the draft.
+    historyState = { index: -1, draft: "" };
     grow();
     // What the user types replaces the suggestion.
     if (input.value && suggestion) {
@@ -1029,6 +1417,12 @@
     }
   });
   document.getElementById("attach").addEventListener("click", () => vscode.postMessage({ type: "attach" }));
+  fileChip.addEventListener("click", () => vscode.postMessage({ type: "toggleActiveFile" }));
+  fileChipRemove.addEventListener("click", () => {
+    if (activeFileId) {
+      vscode.postMessage({ type: "removeContext", id: activeFileId });
+    }
+  });
   sendMore.addEventListener("click", () => {
     const idle = !busy;
     window.crumbMenu(
@@ -1061,17 +1455,6 @@
     }
   });
 
-  // Typing `@` at the start of a word opens the extension's picker.
-  input.addEventListener("input", (event) => {
-    if (event.inputType !== "insertText" || event.data !== "@") {
-      return;
-    }
-    const at = input.selectionStart - 1;
-    if (at === 0 || /\s/.test(input.value[at - 1])) {
-      atPosition = at;
-      vscode.postMessage({ type: "pickContext" });
-    }
-  });
   chips.addEventListener("click", (event) => {
     const button = event.target.closest("button[data-remove]");
     if (button) {
@@ -1093,15 +1476,6 @@
     });
   });
 
-  /** Drops the `@` that opened the picker once something was attached. */
-  function contextPicked(picked) {
-    if (picked && atPosition >= 0 && input.value[atPosition] === "@") {
-      input.value = input.value.slice(0, atPosition) + input.value.slice(atPosition + 1);
-      input.setSelectionRange(atPosition, atPosition);
-    }
-    atPosition = -1;
-  }
-
   window.addEventListener("message", (event) => {
     const message = event.data;
     switch (message.type) {
@@ -1118,29 +1492,50 @@
       case "truncate":
         truncate(message.id);
         break;
+      case "branching":
+        drawBranching(message);
+        break;
+      case "fill":
+        fillInput(String(message.text ?? ""));
+        break;
       case "context":
         setChips(message.items);
         break;
-      case "contextPicked":
-        contextPicked(message.picked);
+      case "activeFile":
+        activeFile = message.name ? { name: message.name, path: message.path } : null;
+        setChips(chipItems);
+        break;
+      case "lastSession":
+        lastSession = message.show ? { show: true, title: message.title } : null;
+        drawResume();
         break;
       case "focusInput":
         input.focus();
         break;
       case "chunk":
-        addChunk(message.kind, message.text, message.id);
+        if (message.kind !== "user") {
+          clearRetry();
+        }
+        addChunk(message.kind, message.text, message.id, message.attachments);
         break;
       case "revised":
+        // Crumb is reworking this answer: it stays, faded, until the new one
+        // starts, so the reply never blinks out.
         if (current?.kind === "message") {
-          current.body.remove();
+          staleDraft?.remove();
+          staleDraft = current.body;
+          staleDraft.classList.add("revising");
+          staleDraft.title = "Crumb is checking and reworking this answer";
           dirty.delete(current);
           current = null;
         }
         break;
       case "tool":
+        clearRetry();
         updateTool(message);
         break;
       case "turnEnd":
+        clearRetry();
         endTurn(message.stopReason, message.at);
         break;
       case "turnMeta":
@@ -1153,7 +1548,20 @@
         suggest(message.text);
         break;
       case "notice":
+        if (message.level === "error") {
+          compacting?.remove();
+          compacting = null;
+        }
         notice(message.level, message.text);
+        break;
+      case "retrying":
+        showRetry(message);
+        break;
+      case "compacting":
+        showCompaction({ pending: true });
+        break;
+      case "compacted":
+        showCompaction(message);
         break;
       case "recovered":
         showRecovered(message);
@@ -1190,6 +1598,7 @@
   });
 
   welcome();
+  drawSend();
   input.focus();
   // After every script has run, so none of them misses a message.
   document.addEventListener("DOMContentLoaded", () => vscode.postMessage({ type: "ready" }));

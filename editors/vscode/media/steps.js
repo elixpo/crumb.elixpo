@@ -154,23 +154,66 @@
     const button = doc.createElement("button");
     button.type = "button";
     button.className = "copy-button";
-    button.textContent = COPY;
     button.title = "Copy command";
     button.setAttribute("aria-label", "Copy command");
+    // In the webview it shows the same copy icon as under a reply; elsewhere, words.
+    const icon = typeof window !== "undefined" && window.crumbIcon;
+    const show = (copied) => {
+      if (icon) {
+        button.replaceChildren(icon(copied ? "check" : "copy"));
+      } else {
+        button.textContent = copied ? COPIED : COPY;
+      }
+    };
+    show(false);
     let timer = null;
     button.addEventListener("click", (event) => {
       event?.stopPropagation?.();
       return Promise.resolve(write(button.crumbText ?? text)).then(() => {
-        button.textContent = COPIED;
+        show(true);
         button.classList.add("copied");
+        button.title = COPIED;
         clearTimeout(timer);
         timer = setTimeout(() => {
-          button.textContent = COPY;
+          show(false);
           button.classList.remove("copied");
+          button.title = "Copy command";
         }, delay ?? 1500);
       });
     });
     return button;
+  }
+
+  /**
+   * A shell step's output as Crumb reports it (`exit: N`, `stdout:`, `stderr:`
+   * sections) split into its exit code and the text worth showing. Output in
+   * any other shape is shown as it is.
+   */
+  function shellOutput(text) {
+    const value = typeof text === "string" ? text : "";
+    const match = /^exit: (-?\d+)\r?\nstdout:\r?\n([\s\S]*?)(?:\r?\nstderr:\r?\n?([\s\S]*))?$/.exec(value);
+    if (!match) {
+      return { code: null, body: value.replace(/\s+$/, "") };
+    }
+    const out = match[2].replace(/\s+$/, "");
+    const err = (match[3] || "").replace(/\s+$/, "");
+    return { code: Number(match[1]), body: [out, err].filter(Boolean).join("\n") };
+  }
+
+  /**
+   * `text` cut to its first `first` and last `last` lines, with the count of
+   * lines between; `null` when it is short enough to show whole.
+   */
+  function foldLines(text, first, last) {
+    const lines = textLines(text);
+    if (lines.length <= first + last + 2) {
+      return null;
+    }
+    return {
+      head: lines.slice(0, first).join("\n"),
+      hidden: lines.length - first - last,
+      tail: lines.slice(lines.length - last).join("\n"),
+    };
   }
 
   /** A read-only block with the command and its copy button. */
@@ -509,6 +552,8 @@
     foldSummary,
     copyButton,
     commandBlock,
+    shellOutput,
+    foldLines,
     queuedNode,
     elapsed,
     tokens,

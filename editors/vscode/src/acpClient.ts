@@ -92,7 +92,7 @@ export interface SessionUpdate {
   status?: string;
   rawInput?: unknown;
   locations?: ToolCallLocation[];
-  _meta?: { crumb?: { detail?: string; revised?: boolean }; [NEXT_PROMPT]?: unknown };
+  _meta?: { crumb?: { detail?: string; revised?: boolean; corrected?: unknown }; [NEXT_PROMPT]?: unknown; [STEP_DESCRIPTION]?: unknown };
 }
 
 /**
@@ -103,6 +103,8 @@ export interface SessionUpdate {
  * no suggestion from Crumb.
  */
 export const NEXT_PROMPT = "com.elixpo.crumb/nextPrompt";
+/** A step's description, in the model's words: "Run the unit tests". */
+export const STEP_DESCRIPTION = "com.elixpo.crumb/description";
 
 /** A usable suggestion from a `_meta` object, if it holds one. */
 export function nextPromptOf(meta: unknown): string | undefined {
@@ -165,6 +167,11 @@ export interface AgentHandlers {
    * `_crumb/turn_finished`); set only when `extensionNotification` shows them.
    */
   agentTurns?: boolean;
+  /**
+   * Opts in to `_crumb/retry` while Crumb retries an unreachable model; set
+   * only when `extensionNotification` shows them.
+   */
+  retries?: boolean;
 }
 
 export class AgentError extends Error {
@@ -251,6 +258,8 @@ export class AgentConnection {
           ...(this.handlers.ask ? { "com.elixpo.crumb/ask": true } : {}),
           // Turns Crumb starts itself after a sub-agent reports; older crumbs ignore it.
           ...(this.handlers.agentTurns ? { "com.elixpo.crumb/delegation": true } : {}),
+          // `_crumb/retry` while Crumb retries an unreachable model; older crumbs ignore it.
+          ...(this.handlers.retries ? { "com.elixpo.crumb/retry": true } : {}),
         },
       },
       clientInfo: { name: "crumb-vscode", title: "Crumb for VS Code", version },

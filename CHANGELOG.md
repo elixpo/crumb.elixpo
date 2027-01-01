@@ -3,10 +3,82 @@
 This file records notable public changes to Crumb. What stays compatible between
 releases is described in [SUPPORT.md](SUPPORT.md#compatibility).
 
-## Unreleased
+## 2.10.1 - 2027-01-01
+
+### Fixed
+
+- Crumb follows rtk's documented host contract for `rtk rewrite`: it passes
+  `--` before the command, runs a rewrite only on exit 0 or 3, gives up after
+  2 seconds, and skips rewriting when `RTK_DISABLED` is set.
+- An answer is no longer sent twice because a check "corrected" a number or
+  a word: `2.0 GiB` stays as written when a tool printed `2.0Gi`, and a
+  plain word such as "None" is not changed to a tool's "none". Case alone
+  is fixed only in names with a digit or symbol, such as `v1.7.2`.
+- Crumb stops trying `gh` and authenticated `git` inside the sandbox again
+  and again. When one fails there or works outside it, the program name
+  (never its arguments) is kept for later turns, and the sandbox note says
+  that `git push` or `fetch` needing a login fails there too. The agent is
+  also told to reuse results it already verified instead of checking them
+  again.
+
+### Changed
+
+- The Discord bot's and relay's WebSocket is behind the `discord-gateway`
+  feature, on by default. A build without it still has the Discord
+  commands, which say the build has no Discord support instead of
+  connecting. CI now checks the Debian feature set.
 
 ### Added
 
+- A permission level picked in an editor while a turn runs applies from the
+  next action, whether it asks more or less. The sandbox still changes at
+  the next turn.
+- A corrected answer reaches editors as a revision with the new text in
+  `_meta.crumb.corrected`, so they can replace the first answer instead of
+  showing both. Other editors still see the labelled corrected answer.
+- Steps name what they act on: `search_code` shows its pattern and file
+  filter ("TODO in *.rs"), and background jobs, commands outside the
+  sandbox and GitHub calls show their command or repository.
+- Between tool rounds the agent writes at most one to three short sentences
+  on progress, and after a literal answer it mentions a near match (another
+  spelling or form of the word) in one line.
+
+- Editors can follow Crumb's retries of an unreachable model. An ACP client
+  that sets `_meta["com.elixpo.crumb/retry"]` gets up to ten attempts with a
+  backoff capped at 30 seconds, a `_crumb/retry` notification before each
+  wait and `_crumb/retry_now` to skip one. The terminal keeps its three
+  quick, silent attempts.
+- `_crumb/compact` also answers the context estimate before and after
+  (`tokensBefore`, `tokensAfter`) and the summary that replaced the turns.
+- Resumed sessions show their whole conversation again, steps included.
+  Each saved turn's tool calls go into the session's `steps.jsonl` (tool,
+  one-line detail, description, outcome, timing, changed files with line
+  counts and a redacted preview of the first and last lines of output);
+  `session/load` replays them as completed or failed tool calls between
+  each message and its answer, and resuming in the terminal prints the
+  last 10 turns with one line per step. Turn it off with
+  `sessions.save_steps`, or keep steps without output with
+  `sessions.save_step_output`.
+- Shell commands carry a short description in the model's words ("Run the
+  unit tests"), sent to editors as `_meta["com.elixpo.crumb/description"]`
+  on the tool call. The VS Code chat shows steps as one row each (tool,
+  description, line count) that open to the command and its output, folded
+  to the first and last lines; failed commands show their exit code.
+- The VS Code chat tells Crumb which file is open in the editor, and which
+  lines are selected, with each message, so "what's in this file?" works
+  without attaching it. Only the path and line numbers are sent; turn it off
+  with `crumb.shareOpenFile`.
+- Rewind and fork from any sent message in the VS Code chat: a grey curved
+  arrow beside the message opens "Rewind to here" (the conversation goes
+  back and the message returns to the box to edit), "Rewind conversation and
+  code" (also puts back the files Crumb changed since) and "Fork from here"
+  (continues in a new session from that reply; the original stays as it
+  was).
+- `/fork [N]` in the terminal copies the conversation into a new session,
+  leaving out the newest `N` messages, and switches to it.
+- ACP: `_crumb/conversation/fork` (`com.elixpo.crumb/fork`), and
+  `restoreFiles` on `_crumb/conversation/rewind`
+  (`com.elixpo.crumb/rewind-code`).
 - The agent checks its own work before it answers: after changing files it
   runs the project's relevant tests, build, type-check or linter, looks at
   screenshots of web and UI work, and looks up facts it is unsure of. It
@@ -54,6 +126,17 @@ releases is described in [SUPPORT.md](SUPPORT.md#compatibility).
 - Stopping a job or command from VS Code shows its final status (who
   stopped it, how it ended, its last line), and a stopped command in
   `/running` and `_crumb/running` says the same in its activity.
+- VS Code: the message box controls sit in two rows with every label in
+  full: attach, commands, the open file and attached context with the cache
+  timer and context use, then permission, mode, model, effort, agents,
+  memory, tools and a round send button. A chip names the open editor's file;
+  clicking it attaches that file to the next message.
+- VS Code: typing `@` lists workspace files in a popup above the message box
+  (open editors first, secret files never listed), and `/` commands use the
+  same popup; attached files and the open file have a × to remove them; the
+  agents, memory and tools icons moved to the first row; the context ring is
+  coloured by how close compaction is; Send stays disabled for a blank
+  message; and the welcome screen offers "Resume last session".
 - The `sensitive-only` level is now shown as "Ask if risky" and selected with
   `/permissions sensitive`; `/permissions auto` selects auto mode.
 - With a model pack active, every agent turn uses the pack's `coder` model, or
@@ -64,6 +147,44 @@ releases is described in [SUPPORT.md](SUPPORT.md#compatibility).
   routes without a pack are `openai/gpt-6-luna` then `openai/gpt-6.2-sol`.
   Existing installs keep their stored packs: run `/pack reset` to get the new
   defaults.
+
+### Fixed
+
+- Ctrl+B while a shell command waits for approval or auto-mode review now
+  moves that command to the background as soon as it starts, instead of
+  backgrounding the whole turn.
+- Commands that obviously keep running (long `sleep`, dev servers, `cargo
+  watch`, `watch`, `tail -f`) move to the background after 5 seconds instead
+  of 120, unless `background.auto_after_seconds` is 0; the agent is told to
+  start them with `start_background` in the first place.
+- Replies are shorter by default: the answer comes first, with no preamble,
+  restated request or closing offer of more help; greetings and small talk
+  get one short line and no emoji unless you use them. An output style you
+  picked still decides length and tone.
+- A message typed during a turn shows as one compact line, such as
+  `↳ queued · fix the test` or `↳ added to current work · …`, instead of a
+  full-width bar with an empty `◇` line above it. A message the turn did
+  not read before its last step says so and runs next, once, instead of
+  looking like it was answered twice.
+- A turn moved to the background now says when it ends, with its reply (or
+  the first lines and `/jobs reattach <id>`), and a background job that ends
+  while you are at the prompt prints its status line above the prompt right
+  away instead of at the next turn.
+- The agent sees turns you moved to the background, with their ids and
+  states, and `check_background` reads one with `turn`; asking for a job
+  that does not exist lists the jobs and turns that do.
+- The next turn no longer prints a raw `warning: local A2A is unavailable`
+  while a background turn holds the A2A runtime; any A2A notice is one quiet
+  line, once.
+- A revised answer that only says "ready when you are" no longer replaces
+  the draft that answered your question; the draft is kept.
+- Context usage after `/compact` or an automatic compaction shows what the
+  conversation really holds now (summary, kept turns and the fixed prompt)
+  instead of a flat 16%, and the next provider count replaces it rather than
+  keeping the older, higher number.
+- Slash command notices such as `/compact`'s `◇ Summarising earlier turns…`
+  get the same left gutter inline as in full screen, instead of starting at
+  the terminal's edge.
 
 ## 2.9.2 - 2026-12-28
 

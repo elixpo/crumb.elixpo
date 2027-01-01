@@ -147,8 +147,7 @@ impl Tracker {
             return;
         }
         let written = serde_json::to_vec(&marker)
-            .ok()
-            .is_some_and(|bytes| write_atomically(&self.path, &bytes).is_ok());
+            .is_ok_and(|bytes| write_atomically(&self.path, &bytes).is_ok());
         if written {
             self.marker = Some(marker);
         }
@@ -205,8 +204,7 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// holds it; dropping the file lets go at once.
 fn lock_held(lock_path: &Path) -> bool {
     File::open(lock_path)
-        .ok()
-        .is_some_and(|file| matches!(file.try_lock_shared(), Err(TryLockError::WouldBlock)))
+        .is_ok_and(|file| matches!(file.try_lock_shared(), Err(TryLockError::WouldBlock)))
 }
 
 fn age_secs(path: &Path) -> u64 {
@@ -594,9 +592,7 @@ fn continue_session(pending: &Unfinished, context: &mut crate::InputContext<'_>)
         pending.session_id,
         crate::resume_continuity_suffix(continuity)
     )?;
-    if let Some(recap) = runtime.resume_recap(context.cwd) {
-        writeln!(context.writer, "  {recap}")?;
-    }
+    crate::write_resume_recap(runtime, context.cwd, context.writer)?;
     let interrupted = runtime.interrupted_request(context.cwd).is_some();
     writeln!(
         context.writer,
@@ -658,8 +654,13 @@ mod tests {
     }
 
     /// Closes the marker the way a crash does: the lock goes, the file stays.
+    /// It unlocks before closing because a child process another test is
+    /// starting holds a copy of every open file until it runs its command,
+    /// and that copy would keep the lock for a moment after a plain close.
     fn crash(tracker: &mut Tracker) {
-        tracker.file = None;
+        if let Some(file) = tracker.file.take() {
+            let _ = file.unlock();
+        }
     }
 
     #[test]

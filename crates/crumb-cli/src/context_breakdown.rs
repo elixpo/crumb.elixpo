@@ -65,6 +65,20 @@ impl LastRequest {
         )
     }
 
+    /// Bytes every request carries whatever the conversation holds: the
+    /// system prompt, project instructions, skills and tool schemas.
+    pub(crate) fn fixed_bytes(&self) -> usize {
+        let composition = &self.composition;
+        composition.system_prompt
+            + composition.project_instructions
+            + composition.skills
+            + composition
+                .tool_schemas
+                .iter()
+                .map(|(_, bytes)| bytes)
+                .sum::<usize>()
+    }
+
     /// Records how much of the runtime context was approved memory.
     pub(crate) fn note_memory(last: &mut Option<Self>, memory_bytes: usize) {
         if let Some(last) = last {

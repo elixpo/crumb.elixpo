@@ -121,6 +121,27 @@ pub(crate) fn model_meta(
     })
 }
 
+/// Pollen that `model`'s tokens cost on the bundled provider, when the
+/// catalog prices it. Long-prompt rates are not applied, so very long
+/// prompts read slightly low.
+#[allow(clippy::cast_precision_loss)]
+pub(crate) fn token_cost(
+    config: &AgentConfig,
+    provider_id: &str,
+    model: &str,
+    (input, cached, output): (u64, u64, u64),
+) -> Option<f64> {
+    if !is_bundled(config, provider_id) {
+        return None;
+    }
+    let price = CATALOG.models.get(model)?.price;
+    let cached = cached.min(input);
+    let spent = (input - cached) as f64 * price.input
+        + cached as f64 * price.cache_read
+        + output as f64 * price.output;
+    Some(spent / 1_000_000.0)
+}
+
 /// Whether the catalog lists a cached-input price for `model` on the bundled
 /// provider, which means the provider caches its prompts.
 pub(crate) fn has_cache_price(config: &AgentConfig, provider_id: &str, model: &str) -> bool {

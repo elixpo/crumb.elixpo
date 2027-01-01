@@ -227,7 +227,6 @@ button:focus-visible {
 .chips {
   align-items: center;
 }
-.context-add,
 .chips .chip {
   display: inline-flex;
   align-items: center;
@@ -238,13 +237,6 @@ button:focus-visible {
   background: transparent;
   color: var(--vscode-foreground);
   font-size: 0.9em;
-}
-.context-add {
-  color: var(--muted);
-}
-.context-add:hover {
-  background: var(--vscode-toolbar-hoverBackground);
-  color: var(--vscode-foreground);
 }
 #composer textarea {
   min-height: 5.2em;
@@ -314,7 +306,7 @@ button:focus-visible {
   height: 12px;
 }
 /* Nothing to send yet */
-#composer:has(textarea:placeholder-shown):not(:has(.chips .chip)) .send-split {
+#composer:has(textarea:placeholder-shown):not(:has(.chips .chip, #activeFile[aria-pressed="true"])) .send-split {
   background: var(--vscode-toolbar-hoverBackground);
   color: var(--muted);
 }
@@ -375,8 +367,14 @@ body {
 #composer #permission button,
 #composer #pickers button {
   gap: 3px;
-  padding: 4px;
-  font-size: 0.9em;
+  padding: 3px 4px;
+  font-size: 0.82em;
+}
+/* `#composer button` above would otherwise keep these at full size. */
+#composer .chips .chip,
+#composer #usage,
+#composer .cache-chip {
+  font-size: 0.82em;
 }
 /* A narrow sidebar keeps the words and drops the decoration. */
 @media (max-width: 440px) {
@@ -1246,7 +1244,7 @@ summary.live .ico {
   white-space: nowrap;
   text-overflow: ellipsis;
   font-family: var(--vscode-editor-font-family);
-  font-size: 0.92em;
+  font-size: var(--crumb-mono-size);
 }
 .tool .stat {
   display: inline-flex;
@@ -1281,23 +1279,23 @@ summary.live .ico {
   width: 2ch;
   user-select: none;
 }
-.working {
+div.working {
   display: flex;
   align-items: baseline;
   gap: 8px;
   margin: 12px 0 4px;
 }
-.working .glyph {
+div.working .glyph {
   width: 14px;
   text-align: center;
   font-size: 1.15em;
   color: var(--vscode-charts-orange, #d18a4a);
 }
-.working .word {
+div.working .word {
   font-weight: 600;
   color: var(--icon);
 }
-.working .time {
+div.working .time {
   color: var(--vscode-foreground);
   font-size: 0.85em;
   font-variant-numeric: tabular-nums;
@@ -1347,46 +1345,6 @@ summary.live .ico {
   summary.live .ico {
     animation: none !important;
   }
-}
-
-/* Command menu */
-.slash-menu {
-  left: 0;
-  right: 0;
-  bottom: calc(100% + 6px);
-  max-height: 50vh;
-  padding: 0 4px;
-  border-radius: 12px;
-}
-.slash-menu::before,
-.slash-menu::after {
-  display: block;
-  position: sticky;
-  z-index: 1;
-  padding: 6px 8px;
-  background: inherit;
-  color: var(--muted);
-  font-size: 0.82em;
-}
-.slash-menu::before {
-  content: "Commands";
-  top: 0;
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
-}
-.slash-menu::after {
-  content: "↑ ↓ move · Enter pick · Esc close";
-  bottom: 0;
-  border-top: 1px solid var(--line);
-}
-.slash-item {
-  align-items: center;
-  gap: 10px;
-  padding: 5px 8px;
-  border-radius: var(--radius-small);
-}
-.slash-name {
-  font-weight: 600;
 }
 
 /* History dropdown */
@@ -1543,7 +1501,7 @@ body.vscode-high-contrast:not(.vscode-high-contrast-light) {
 .icon svg,
 .tool[data-status] .tool-icon .ico,
 summary.live .ico,
-.working .glyph {
+div.working .glyph {
   color: var(--icon);
 }
 /* On a filled button, or to show a pressed one, the icon follows its button. */
@@ -1595,7 +1553,7 @@ details.thought > .markdown {
   margin-left: 0.5em;
   padding-left: calc(0.5em + 7px);
 }
-.working .glyph {
+div.working .glyph {
   width: 1em;
   font-size: inherit;
 }

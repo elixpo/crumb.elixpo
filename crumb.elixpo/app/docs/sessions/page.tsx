@@ -25,5 +25,6 @@ export default function SessionsPage() {
     <p>Sessions live in <code>.crumb/sessions/crumb</code> inside the project, in files only your user can read. Secrets are redacted before anything is saved. An index in <code>~/.crumb/sessions/workspaces.json</code> lets <code>/sessions all</code> find sessions in other folders.</p>
     <p>To stop saving conversations for a project, set this in <code>.crumb/agent.json</code>:</p>
     <Code title=".crumb/agent.json">{'{\n  "sessions": { "save_conversation": false }\n}'}</Code>
+    <p>Each saved turn also keeps its steps (tool, command or file, outcome, changed lines and a short redacted output preview) in <code>steps.jsonl</code>, so a resumed session shows them again in the terminal and in VS Code. They are never sent to the model. Set <code>"save_steps": false</code> to keep none, or <code>"save_step_output": false</code> to keep steps without their output.</p>
   </article>
 }

@@ -18,12 +18,7 @@ use std::time::Duration;
 use crumb_auth::SecretString;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::handshake::client::Request;
-use tokio_tungstenite::tungstenite::http::HeaderValue;
-use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
 use url::Url;
-use zeroize::Zeroizing;
 
 use super::protocol::{MAX_RECEIVE_BYTES, Message, PING, decode, encode};
 use crate::discord::gateway::{self, Incoming, OpenError, Transport};
@@ -49,6 +44,8 @@ pub(crate) enum RelayFatal {
     UnsupportedProtocol,
     /// 4005: a newer connection of the same bot took over. Quiet.
     Replaced,
+    /// This Crumb was built without the `discord-gateway` feature.
+    Unsupported,
 }
 
 impl RelayFatal {
@@ -75,6 +72,7 @@ impl fmt::Display for RelayFatal {
                 "the Discord relay doesn't accept relay protocol 2; update Crumb"
             }
             Self::Replaced => "a newer connection of this bot replaced this one",
+            Self::Unsupported => gateway::UNSUPPORTED,
         })
     }
 }
@@ -203,20 +201,6 @@ pub(crate) async fn off_runtime<T: Send + 'static>(
         return None;
     }
     receiver.await.ok()
-}
-
-/// The upgrade request with the access token as a sensitive header.
-fn relay_request(url: &Url, token: &SecretString) -> Result<Request, String> {
-    let mut request = url
-        .as_str()
-        .into_client_request()
-        .map_err(|_| "the Discord relay URL cannot be used".to_owned())?;
-    let header = Zeroizing::new(format!("Bearer {}", token.expose()));
-    let mut value = HeaderValue::from_str(&header)
-        .map_err(|_| "the crumb.elixpo sign-in is malformed".to_owned())?;
-    value.set_sensitive(true);
-    request.headers_mut().insert(AUTHORIZATION, value);
-    Ok(request)
 }
 
 enum Wake {
@@ -362,22 +346,14 @@ async fn connect_once(
     stop: &mut watch::Receiver<bool>,
     status: &mut dyn FnMut(RelayStatus),
 ) -> End {
-    let request = match relay_request(url, token) {
-        Ok(request) => request,
-        Err(reason) => {
-            return End::Retry {
-                reason,
-                connected: false,
-            };
-        }
-    };
     let opened = tokio::select! {
-        opened = gateway::open_socket(request, MAX_RECEIVE_BYTES) => opened,
+        opened = gateway::open_socket(url.as_str(), Some(token), MAX_RECEIVE_BYTES) => opened,
         _ = stop.changed() => return End::Stopped,
     };
     match opened {
         Ok(mut socket) => drive(&mut socket, pipe, stop, status).await,
         Err(OpenError::Status(401)) => End::Refresh,
+        Err(OpenError::Unsupported) => End::Fatal(RelayFatal::Unsupported),
         Err(OpenError::Status(429)) => End::Retry {
             reason: "your account has too many Crumb connections to the relay".to_owned(),
             connected: false,

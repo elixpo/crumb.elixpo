@@ -57,7 +57,7 @@ body {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   font-family: var(--vscode-editor-font-family);
-  font-size: var(--vscode-editor-font-size);
+  font-size: var(--crumb-mono-size);
 }
 
 .draft-text {

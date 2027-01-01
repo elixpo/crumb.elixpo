@@ -16,6 +16,7 @@ pub use wire::{PromptCacheLifetime, prompt_cache_lifetime};
 use std::collections::VecDeque;
 use std::fmt;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -51,6 +52,36 @@ impl Default for RetryPolicy {
     }
 }
 
+/// One retry a provider is about to make, for whoever watches its retries.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RetryNotice {
+    /// Why the last attempt failed.
+    pub kind: ProviderErrorKind,
+    /// The HTTP status of the failed attempt; `None` when no response came,
+    /// such as with no network connection.
+    pub status: Option<u16>,
+    /// The attempt about to be made, counted from 1.
+    pub attempt: u8,
+    /// How many attempts the request gets in all.
+    pub max_attempts: u8,
+    /// How long Crumb waits before the attempt.
+    pub wait: Duration,
+    /// The failed attempt's error, as safe to show as any provider error.
+    pub message: String,
+}
+
+/// Watches a provider's retries, such as to show them in an editor.
+pub trait RetryWatch: Send + Sync {
+    /// Called before each wait between attempts.
+    fn retrying(&self, notice: &RetryNotice);
+
+    /// Whether to end the current wait and try again at once. Asked about
+    /// ten times a second while waiting.
+    fn retry_now(&self) -> bool {
+        false
+    }
+}
+
 /// Configuration required to construct the Pollinations provider.
 #[derive(Clone)]
 pub struct PollinationsConfig {
@@ -78,6 +109,9 @@ pub struct PollinationsConfig {
     /// end with only a finish reason; on for relays that pass upstream
     /// errors through mid-stream.
     pub strict_stream: bool,
+    /// Told about each retry of a chat request, and asked whether to stop
+    /// waiting early. Unset keeps retries silent.
+    pub retry_watch: Option<Arc<dyn RetryWatch>>,
 }
 
 impl PollinationsConfig {
@@ -106,6 +140,7 @@ impl PollinationsConfig {
             reasoning_effort: None,
             follow_redirects: true,
             strict_stream: false,
+            retry_watch: None,
         })
     }
 
@@ -124,6 +159,7 @@ impl PollinationsConfig {
             reasoning_effort: None,
             follow_redirects: true,
             strict_stream: false,
+            retry_watch: None,
         }
     }
 
@@ -175,6 +211,7 @@ impl fmt::Debug for PollinationsConfig {
             .field("reasoning_effort", &self.reasoning_effort)
             .field("follow_redirects", &self.follow_redirects)
             .field("strict_stream", &self.strict_stream)
+            .field("retry_watch", &self.retry_watch.is_some())
             .finish()
     }
 }
@@ -220,7 +257,7 @@ impl PollinationsProvider {
     async fn list_models_inner(&self) -> ProviderResult<Vec<ModelInfo>> {
         let endpoint = self.config.endpoint("/text/models");
         let client = self.client()?;
-        let response = send_with_retry(self.config.retry, || {
+        let response = send_with_retry(self.config.retry, None, || {
             client.get(&endpoint).timeout(self.config.request_timeout)
         })
         .await?;
@@ -241,7 +278,8 @@ impl PollinationsProvider {
         let client = self.client()?;
         // Retrying is safe: it only happens before any response arrives, and
         // Pollinations documents that resending an identical request is fine.
-        let response = send_with_retry(self.config.retry, || {
+        let watch = self.config.retry_watch.as_deref();
+        let response = send_with_retry(self.config.retry, watch, || {
             self.config.authorize(client.post(&endpoint)).json(&body)
         })
         .await?;
@@ -283,22 +321,23 @@ impl PollinationsProvider {
 
 async fn send_with_retry(
     retry: RetryPolicy,
+    watch: Option<&dyn RetryWatch>,
     build_request: impl Fn() -> RequestBuilder,
 ) -> ProviderResult<Response> {
     let attempts = retry.max_attempts.max(1);
     for attempt in 0..attempts {
-        let (result, retry_after) = match build_request().send().await {
+        let (result, retry_after, status) = match build_request().send().await {
             Ok(response) => {
                 let wait = retry_after(response.headers().get(RETRY_AFTER));
-                (checked_response(response).await, wait)
+                let status = response.status().as_u16();
+                (checked_response(response).await, wait, Some(status))
             }
-            Err(error) => (Err(map_reqwest_error(&error)), None),
+            Err(error) => (Err(map_reqwest_error(&error)), None, None),
         };
         match result {
             Ok(response) => return Ok(response),
             Err(error) if error.retryable && attempt + 1 < attempts => {
-                let multiplier = 1_u32 << u32::from(attempt.min(16));
-                let backoff = retry.base_delay.saturating_mul(multiplier);
+                let backoff = backoff(retry.base_delay, attempt);
                 // A server that asks for a longer wait than Crumb is
                 // willing to block for gets its error reported instead.
                 let wait = match retry_after {
@@ -306,12 +345,48 @@ async fn send_with_retry(
                     Some(wait) => wait.max(backoff),
                     None => backoff,
                 };
-                tokio::time::sleep(wait).await;
+                let Some(watch) = watch else {
+                    tokio::time::sleep(wait).await;
+                    continue;
+                };
+                watch.retrying(&RetryNotice {
+                    kind: error.kind,
+                    status,
+                    attempt: attempt + 2,
+                    max_attempts: attempts,
+                    wait,
+                    message: error.message,
+                });
+                wait_or_retry_now(wait, watch).await;
             }
             Err(error) => return Err(error),
         }
     }
     unreachable!("retry loop executes at least once")
+}
+
+/// The longest wait between two attempts, however many have failed.
+const MAX_BACKOFF: Duration = Duration::from_secs(30);
+
+/// The wait before the attempt after `attempt` (counted from 0): `base`
+/// doubled for each earlier failure, at most [`MAX_BACKOFF`].
+fn backoff(base: Duration, attempt: u8) -> Duration {
+    base.saturating_mul(1_u32 << u32::from(attempt.min(16)))
+        .min(MAX_BACKOFF)
+}
+
+/// Sleeps for `wait`, in short slices so `watch` can end it early.
+async fn wait_or_retry_now(wait: Duration, watch: &dyn RetryWatch) {
+    const SLICE: Duration = Duration::from_millis(100);
+    let mut left = wait;
+    while !left.is_zero() {
+        let step = left.min(SLICE);
+        tokio::time::sleep(step).await;
+        left = left.saturating_sub(step);
+        if watch.retry_now() {
+            return;
+        }
+    }
 }
 
 impl fmt::Debug for PollinationsProvider {
@@ -493,7 +568,23 @@ mod tests {
     use crumb_llm::ProviderErrorKind;
     use reqwest::StatusCode;
 
-    use super::{PollinationsConfig, error_code, map_status, retry_after};
+    use std::time::Duration;
+
+    use super::{MAX_BACKOFF, PollinationsConfig, backoff, error_code, map_status, retry_after};
+
+    #[test]
+    fn backoff_doubles_and_stops_at_thirty_seconds() {
+        let base = Duration::from_secs(1);
+        assert_eq!(backoff(base, 0), base);
+        assert_eq!(backoff(base, 1), Duration::from_secs(2));
+        assert_eq!(backoff(base, 3), Duration::from_secs(8));
+        assert_eq!(backoff(base, 5), MAX_BACKOFF);
+        assert_eq!(backoff(base, 200), MAX_BACKOFF);
+        assert_eq!(
+            backoff(Duration::from_millis(200), 1),
+            Duration::from_millis(400)
+        );
+    }
 
     #[test]
     fn configuration_debug_output_redacts_api_key() {

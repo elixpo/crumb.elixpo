@@ -34,6 +34,7 @@ use crumb_core::redact_sensitive_text;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::long_running::{LONG_RUNNING_AFTER, looks_long_running};
 use crate::shell::{
     AgentShellConfig, RUN_SHELL, RUN_SHELL_OUTSIDE_SANDBOX, configure_process_group, terminate,
 };
@@ -257,6 +258,24 @@ struct Inner {
     next_foreground: AtomicU64,
     /// `background.auto_after_seconds`; 0 keeps commands in the foreground.
     auto_after_seconds: AtomicU64,
+    /// The user asked to move a `run_shell` command that had not started
+    /// yet (it was waiting for approval); the next one to start moves.
+    move_next: AtomicBool,
+    /// Agent turns the user moved to the background, as the host tracks them.
+    turns: Mutex<Option<Arc<dyn BackgroundTurns>>>,
+}
+
+/// Agent turns the user moved to the background (Ctrl+B, `/background`),
+/// as the host tracks them. The agent's context and `check_background`
+/// list them by id next to the shell jobs.
+pub trait BackgroundTurns: Send + Sync {
+    /// One line per turn, such as `- turn job-…: running for 40s · "request"`.
+    fn lines(&self) -> Vec<String>;
+    /// Turn `id`'s status with its reply, or the end of it; `None` when
+    /// there is no such turn.
+    fn describe(&self, id: &str) -> Option<String>;
+    /// The ids of every turn, oldest first.
+    fn ids(&self) -> Vec<String>;
 }
 
 impl Drop for Inner {
@@ -322,6 +341,8 @@ impl BackgroundJobs {
                 foreground: Mutex::new(Vec::new()),
                 next_foreground: AtomicU64::new(1),
                 auto_after_seconds: AtomicU64::new(DEFAULT_AUTO_BACKGROUND_SECONDS),
+                move_next: AtomicBool::new(false),
+                turns: Mutex::new(None),
             }),
         })
     }
@@ -365,6 +386,60 @@ impl BackgroundJobs {
         asked
     }
 
+    /// Lets `check_background` and the agent's context report the agent
+    /// turns the user moved to the background.
+    pub fn set_background_turns(&self, turns: Arc<dyn BackgroundTurns>) {
+        *self
+            .inner
+            .turns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(turns);
+    }
+
+    fn turns(&self) -> Option<Arc<dyn BackgroundTurns>> {
+        self.inner
+            .turns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// What exists, for an error about an id that does not: the job
+    /// numbers and background turn ids.
+    fn known_ids(&self) -> String {
+        let jobs = self
+            .records()
+            .iter()
+            .map(|record| record.id.to_string())
+            .collect::<Vec<_>>();
+        let turns = self.turns().map(|turns| turns.ids()).unwrap_or_default();
+        match (jobs.is_empty(), turns.is_empty()) {
+            (true, true) => "there are no background jobs or turns this session".to_owned(),
+            (false, true) => format!("jobs this session: {}", jobs.join(", ")),
+            (true, false) => format!(
+                "no shell jobs; background agent turns (pass turn): {}",
+                turns.join(", ")
+            ),
+            (false, false) => format!(
+                "jobs this session: {}; background agent turns (pass turn): {}",
+                jobs.join(", "),
+                turns.join(", ")
+            ),
+        }
+    }
+
+    /// Asks the next `run_shell` command to start to move to the background
+    /// at once: the user pressed Ctrl+B while it waited for approval.
+    pub fn move_next_to_background(&self) {
+        self.inner.move_next.store(true, Ordering::SeqCst);
+    }
+
+    /// Drops a [`Self::move_next_to_background`] request no command took,
+    /// such as when the command was denied.
+    pub fn cancel_pending_move(&self) {
+        self.inner.move_next.store(false, Ordering::SeqCst);
+    }
+
     /// Status notes for jobs that ended since the last call, one line each,
     /// such as `job 2 · build · failed (exit 101) after 1m 10s · last: …`.
     /// Jobs the user stopped are left out: they saw the stop.
@@ -399,7 +474,8 @@ impl BackgroundJobs {
         requested: Option<u64>,
     ) -> ForegroundGuard {
         let id = self.inner.next_foreground.fetch_add(1, Ordering::Relaxed);
-        let requested_flag = Arc::new(AtomicBool::new(false));
+        let asked_early = self.inner.move_next.swap(false, Ordering::SeqCst);
+        let requested_flag = Arc::new(AtomicBool::new(asked_early));
         self.foreground().push(ForegroundEntry {
             id,
             command: redact_sensitive_text(command).0.trim().to_owned(),
@@ -414,7 +490,14 @@ impl BackgroundJobs {
             auto_after: auto_after(
                 self.inner.auto_after_seconds.load(Ordering::Relaxed),
                 requested,
-            ),
+            )
+            .map(|after| {
+                if looks_long_running(command) {
+                    after.min(LONG_RUNNING_AFTER)
+                } else {
+                    after
+                }
+            }),
             requested: requested_flag,
         }
     }
@@ -531,17 +614,25 @@ impl BackgroundJobs {
     #[must_use]
     pub fn context_summary(&self) -> Option<String> {
         let records = self.records();
-        if records.is_empty() {
-            return None;
+        let turns = self.turns().map(|turns| turns.lines()).unwrap_or_default();
+        let mut parts = Vec::new();
+        if !records.is_empty() {
+            let lines = records
+                .iter()
+                .map(JobRecord::agent_line)
+                .collect::<Vec<_>>()
+                .join("\n");
+            parts.push(format!(
+                "Background jobs this session (check_background with job for output):\n{lines}"
+            ));
         }
-        let lines = records
-            .iter()
-            .map(JobRecord::agent_line)
-            .collect::<Vec<_>>()
-            .join("\n");
-        Some(format!(
-            "Background jobs this session (check_background for output):\n{lines}"
-        ))
+        if !turns.is_empty() {
+            parts.push(format!(
+                "Agent turns the user moved to the background (check_background with turn for status and reply):\n{}",
+                turns.join("\n")
+            ));
+        }
+        (!parts.is_empty()).then(|| parts.join("\n"))
     }
 
     fn lock(&self) -> MutexGuard<'_, Vec<Job>> {
@@ -1073,16 +1164,21 @@ impl ToolHandler for StartBackground {
 
 impl ToolHandler for CheckBackground {
     fn call(&self, arguments: &Value, cancellation: &CancellationToken) -> Result<ToolOutput> {
+        if let Some(turn) = arguments.get("turn").and_then(Value::as_str) {
+            let found = self.0.turns().and_then(|turns| turns.describe(turn.trim()));
+            return Ok(found.map_or_else(
+                || ToolOutput::error(format!("no background turn {turn}; {}", self.0.known_ids())),
+                ToolOutput::text,
+            ));
+        }
         let Some(id) = arguments
             .get("job")
             .and_then(Value::as_u64)
             .and_then(|id| u32::try_from(id).ok())
         else {
-            return Ok(ToolOutput::text(
-                self.0
-                    .context_summary()
-                    .unwrap_or_else(|| "No background jobs this session.".to_owned()),
-            ));
+            return Ok(ToolOutput::text(self.0.context_summary().unwrap_or_else(
+                || "No background jobs or turns this session.".to_owned(),
+            )));
         };
         let wait = Duration::from_secs(
             arguments
@@ -1091,6 +1187,12 @@ impl ToolHandler for CheckBackground {
                 .unwrap_or(0),
         )
         .min(MAX_WAIT);
+        if !self.0.records().iter().any(|record| record.id == id) {
+            return Ok(ToolOutput::error(format!(
+                "no job {id}; {}",
+                self.0.known_ids()
+            )));
+        }
         if let Err(error) = self.0.wait_for(id, wait, cancellation) {
             if cancellation.is_cancelled() {
                 return Err(error);
@@ -1159,11 +1261,12 @@ impl ToolHandler for StopBackground {
 fn start_descriptor() -> ToolDescriptor {
     ToolDescriptor {
         name: START_BACKGROUND.to_owned(),
-        description: "Start a long-running shell command in the background (build, deploy, dev server, CI or PR watch) and return at once with a job number. Same shell and approval as run_shell. Use it instead of blocking run_shell for anything slow; keep working and check back with check_background.".to_owned(),
+        description: "Start a long-running shell command in the background (build, deploy, dev server, CI or PR watch) and return at once with a job number. Same shell and approval as run_shell. Use it instead of blocking run_shell for anything slow or endless: dev servers (npm run dev, vite, next dev, python -m http.server), watchers (cargo watch, watch, tail -f), sleep of 10 s or more, and builds the user asked to run in the background. Keep working and check back with check_background.".to_owned(),
         input_schema: json!({
             "type": "object",
             "properties": {
                 "command": {"type": "string", "minLength": 1},
+                "description": {"type": "string", "description": crate::shell::DESCRIPTION_HELP},
                 "label": {"type": "string", "description": "Short name shown to the user."},
                 "interactive": {"type": "boolean", "description": "Keep stdin open for send_background_input."}
             },
@@ -1178,11 +1281,12 @@ fn start_descriptor() -> ToolDescriptor {
 fn check_descriptor() -> ToolDescriptor {
     ToolDescriptor {
         name: CHECK_BACKGROUND.to_owned(),
-        description: "Report a background job's status and latest output. wait_seconds (up to 120) waits for it to finish first; omit job to list every job this session.".to_owned(),
+        description: "Report a background job's status and latest output, or with turn, a background agent turn's status and reply. wait_seconds (up to 120) waits for a job to finish first; omit job and turn to list every job and turn this session.".to_owned(),
         input_schema: json!({
             "type": "object",
             "properties": {
                 "job": {"type": "integer", "minimum": 1},
+                "turn": {"type": "string", "description": "A background agent turn's id, such as job-1798739086383-127158-0."},
                 "wait_seconds": {"type": "integer", "minimum": 0, "maximum": 120},
                 "tail_lines": {"type": "integer", "minimum": 1, "maximum": MAX_TAIL_LINES}
             },
@@ -1464,7 +1568,7 @@ mod tests {
         board.set_auto_background_after(0);
         let host = session_host(workspace.path(), &board);
         assert_eq!(board.move_to_background(None), 0, "nothing runs yet");
-        let mover = {
+        let requester = {
             let board = board.clone();
             std::thread::spawn(move || {
                 let deadline = std::time::Instant::now() + Duration::from_secs(20);
@@ -1482,7 +1586,7 @@ mod tests {
             "run_shell",
             &json!({"command": "echo started; sleep 30"}),
         );
-        mover.join().expect("mover");
+        requester.join().expect("requester");
         assert!(
             moved
                 .text
@@ -1502,6 +1606,83 @@ mod tests {
                 .context_summary()
                 .expect("summary")
                 .contains("moved from run_shell")
+        );
+    }
+
+    struct OneTurn;
+
+    impl super::BackgroundTurns for OneTurn {
+        fn lines(&self) -> Vec<String> {
+            vec!["- turn job-7: finished after 41s · \"run sleep\"".to_owned()]
+        }
+
+        fn describe(&self, id: &str) -> Option<String> {
+            (id == "job-7").then(|| "- turn job-7: finished\nreply:\ndone".to_owned())
+        }
+
+        fn ids(&self) -> Vec<String> {
+            vec!["job-7".to_owned()]
+        }
+    }
+
+    #[test]
+    fn check_background_reports_background_turns_and_names_what_exists() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let board = jobs(workspace.path(), workspace.path().join("j"));
+        let host = session_host(workspace.path(), &board);
+        let missing = call(&host, "check_background", &json!({"job": 1}));
+        assert!(missing.is_error);
+        assert!(
+            missing.text.contains("no background jobs or turns"),
+            "{}",
+            missing.text
+        );
+        board.set_background_turns(std::sync::Arc::new(OneTurn));
+        let turn = call(&host, "check_background", &json!({"turn": "job-7"}));
+        assert!(turn.text.ends_with("reply:\ndone"), "{}", turn.text);
+        let wrong = call(&host, "check_background", &json!({"job": 1}));
+        assert!(wrong.text.contains("(pass turn): job-7"), "{}", wrong.text);
+        let listed = call(&host, "check_background", &json!({}));
+        assert!(listed.text.contains("- turn job-7"), "{}", listed.text);
+    }
+
+    #[test]
+    fn a_move_asked_before_the_command_starts_applies_when_it_starts() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let board = jobs(workspace.path(), workspace.path().join("j"));
+        board.set_auto_background_after(0);
+        let host = session_host(workspace.path(), &board);
+        board.move_next_to_background();
+        let moved = call(&host, "run_shell", &json!({"command": "sleep 30"}));
+        assert!(
+            moved
+                .text
+                .contains("moved to background at the user's request as job 1"),
+            "{}",
+            moved.text
+        );
+        board.stop_by_user(1).expect("stop");
+        // The request is used once.
+        let quick = call(&host, "run_shell", &json!({"command": "echo hi"}));
+        assert!(
+            !quick.text.contains("moved to background"),
+            "{}",
+            quick.text
+        );
+    }
+
+    #[test]
+    fn a_cancelled_early_move_does_not_move_a_later_command() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let board = jobs(workspace.path(), workspace.path().join("j"));
+        let host = session_host(workspace.path(), &board);
+        board.move_next_to_background();
+        board.cancel_pending_move();
+        let quick = call(&host, "run_shell", &json!({"command": "echo hi"}));
+        assert!(
+            !quick.text.contains("moved to background"),
+            "{}",
+            quick.text
         );
     }
 
