@@ -23,6 +23,18 @@ releases is described in [SUPPORT.md](SUPPORT.md#compatibility).
   ended, such as the exit code, both live and after a resume.
 - `/running` and the running view draw helpers, commands and jobs as a tree
   under the main agent.
+- The terminal has a new look, the same in full screen, inline and resumed
+  sessions: your message after a `❯`, one dot per step coloured by how it
+  ended, each step's output folded to one line under it until you open it,
+  answers after a `◆`, quieter code frames, one accent colour, a rounded
+  composer and a smaller welcome.
+- Wheel scrolling in full screen stays in place and draws at most one frame
+  every 16 ms, and Crumb no longer asks the terminal for mouse movement, so
+  scrolling no longer stalls and jumps.
+- A turn rewrites its answer at most once after a check, and the rewrite
+  replaces the draft on screen in one step instead of printing it again.
+- The footer names the model that writes the answers and measures the
+  context against its window; with a pack, that is its coder.
 
 ### Added
 
@@ -39,6 +51,10 @@ releases is described in [SUPPORT.md](SUPPORT.md#compatibility).
   with a `continuable` flag.
 - Grok 4.7, DeepSeek V4.1 Flash, Mistral Large 4 and MiniMax M3 join the
   bundled Pollinations models, all free with tool calling.
+- VS Code: the chat header shows the lines the chat added and removed, and
+  a pin keeps a chat at the top of the history. The open-file chip shows how
+  many lines are selected, and the model picker shows full model names and
+  what each model takes.
 
 ### Fixed
 
@@ -50,6 +66,16 @@ releases is described in [SUPPORT.md](SUPPORT.md#compatibility).
 - An unprompted "I do not identify as …" or "built by a team of inventors
   at Amazon" from a provider model is removed from the answer, including
   the text already streamed to the screen.
+- A model that wrote an invented next "User:" turn after its answer no
+  longer shows it, and a corrected answer replaces the streamed one in full
+  screen instead of appearing twice.
+- Tool output appears under the step that printed it, not the next one.
+- A resumed session shows what you typed, not the `@file` contents Crumb
+  added to it.
+- A session whose saved models are missing from the project config runs on
+  the project's models instead of failing every turn.
+- VS Code: code inside a link's label shows as code instead of "0", and a
+  command's card no longer covers the line joining the steps.
 
 ## 2.10.1 - 2027-01-01
 
