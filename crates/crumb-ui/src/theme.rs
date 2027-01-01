@@ -165,19 +165,17 @@ pub fn set_active_theme(theme: Theme) {
 const fn default_code(role: Role) -> &'static str {
     match role {
         Role::Plain => "",
-        Role::Strong => "1",
+        // The user's message (`InputCard`): bold text in the terminal's own colour.
+        Role::Strong | Role::InputCard => "1",
         Role::Muted => "2",
         Role::Placeholder => "2;1",
         Role::Selection => "30;44;1",
         Role::SessionBadge => "30;46;1",
         Role::Badge => "38;2;255;255;204;48;5;53;1",
         Role::Wordmark => "38;2;255;255;204;1",
-        // The user's message: bold text in the terminal's own colour.
-        Role::InputCard => "1",
-        Role::Prompt => "35;1",
+        Role::Prompt | Role::AccentStrong => "35;1",
         Role::Path => "34;1",
         Role::Accent | Role::CodeKeyword => "35",
-        Role::AccentStrong => "35;1",
         Role::Info | Role::DiffHunk | Role::Code => "36",
         Role::Link => "36;4",
         Role::Success | Role::DiffAdd | Role::CodeString => "32",

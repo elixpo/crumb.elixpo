@@ -3310,15 +3310,18 @@ struct ResponseChecks {
     grounding_used: bool,
     failure_used: bool,
     completeness_used: bool,
-    /// Whether a check already sent an answer back to be rewritten; each
-    /// rewrite is a full model round, so a turn gets at most one.
-    revised: bool,
+    /// Answers a check sent back to be rewritten; each rewrite is a full
+    /// model round, so a turn gets at most [`MAX_REVISIONS`].
+    revisions: u8,
     retries: RequiredToolRetries,
     tasks: Option<TaskBoard>,
     task_reminders: u8,
     /// Times this turn was sent back for wrong stated arithmetic (at most once).
     arithmetic_reminders: u8,
 }
+
+/// How many times one turn's written answer is sent back to be rewritten.
+const MAX_REVISIONS: u8 = 1;
 
 /// How many times one turn is sent back to finish open tasks.
 const MAX_TASK_REMINDERS: u8 = 2;
@@ -3329,7 +3332,7 @@ impl ResponseChecks {
             grounding_used: false,
             failure_used: false,
             completeness_used: false,
-            revised: false,
+            revisions: 0,
             retries: RequiredToolRetries::new(definitions),
             // Without tools (small talk) the model cannot work on a task.
             tasks: tasks.filter(|_| !definitions.is_empty()),
@@ -3381,7 +3384,7 @@ fn prepare_response_retry(
     checks: &mut ResponseChecks,
     suppress_tools_once: &mut bool,
 ) -> Option<(bool, bool)> {
-    if !checks.revised {
+    if checks.revisions < MAX_REVISIONS {
         let revision = prepare_answer_revision(
             messages,
             (response, user_message),
@@ -3391,17 +3394,17 @@ fn prepare_response_retry(
             suppress_tools_once,
         );
         if revision.is_some() {
-            checks.revised = true;
+            checks.revisions += 1;
             return revision;
         }
     }
     if checks.retries.prepare(messages, user_message, response) {
         return Some((true, false));
     }
-    if !checks.revised
+    if checks.revisions < MAX_REVISIONS
         && prepare_arithmetic_retry(messages, response, &mut checks.arithmetic_reminders)
     {
-        checks.revised = true;
+        checks.revisions += 1;
         return Some((false, false));
     }
     prepare_open_tasks_retry(messages, response, checks).then_some((false, false))
