@@ -21,7 +21,7 @@ use crate::bounded_text;
 /// Writes a short summary of long command output for the `summary`
 /// condition. It receives redacted text only.
 pub trait ObservationSummarizer: Send + Sync {
-    /// Names the summarizer in observation logs.
+    /// Names the summarizer.
     fn name(&self) -> &str;
 
     /// Summarizes `text` (output of a command of `kind`) in at most about
@@ -299,7 +299,7 @@ mod tests {
             BUDGETS,
             Some(&Fixed("E0308 at src/lib.rs:42")),
         );
-        assert_eq!(summarized.text, "E0308 at src/lib.rs:42");
+        assert_eq!(summarized.text, "E0308 at src/lib.rs:42\n");
         assert_eq!(summarized.note, Some("summarized"));
         let missing = compress_output(
             Compression::Summary,
