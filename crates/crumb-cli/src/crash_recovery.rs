@@ -654,8 +654,13 @@ mod tests {
     }
 
     /// Closes the marker the way a crash does: the lock goes, the file stays.
+    /// It unlocks before closing because a child process another test is
+    /// starting holds a copy of every open file until it runs its command,
+    /// and that copy would keep the lock for a moment after a plain close.
     fn crash(tracker: &mut Tracker) {
-        tracker.file = None;
+        if let Some(file) = tracker.file.take() {
+            let _ = file.unlock();
+        }
     }
 
     #[test]
