@@ -6232,6 +6232,9 @@ struct HarnessRenderState {
     writing_since: Option<Instant>,
     /// Changed files and the check verdict, for the next-reply suggestion.
     facts: next_prompt::TurnFacts,
+    /// Full screen: the rewrite of a draft that failed a check, gathered
+    /// while the draft stays on screen; `Some` until it is swapped in.
+    revision: Option<String>,
 }
 
 /// Replaces the preview, rewriting only from the first changed line. The
@@ -6991,10 +6994,9 @@ fn render_fullscreen_response(
         .transcript
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if matches!(event, HarnessActivity::ResponseRevised) && !state.live_text.is_empty() {
-        // The draft failed a check and the next round rewrites it, so it
-        // leaves the screen instead of stacking above the new answer.
-        transcript.update_live_block(0, &[]);
+    if fullscreen_revision(event, activity, state, renderer, &mut transcript) {
+        state.transcript_dirty = true;
+        return true;
     }
     if !continues && !state.live_text.is_empty() {
         state.live_text.clear();
@@ -7012,10 +7014,6 @@ fn render_fullscreen_response(
             let width = size().map_or(80, |(columns, _)| columns);
             let update = state.live_stream.update(renderer, &visible, width);
             transcript.update_live_block(update.keep, &update.lines);
-        }
-        HarnessActivity::ResponseRevised => {
-            transcript
-                .append(&renderer.agent_activity("↻ revising the draft against the tool results"));
         }
         HarnessActivity::ResponseCorrected { text } if !state.live_text.is_empty() => {
             // Replaces the streamed answer in place, as the editors do.
@@ -7045,6 +7043,73 @@ fn render_fullscreen_response(
     true
 }
 
+/// Full screen keeps a draft that failed a check on screen while the model
+/// rewrites it, then swaps the rewrite in at once, so the answer is never
+/// erased and streamed a second time. Returns whether `event` was used up.
+fn fullscreen_revision(
+    event: &HarnessActivity,
+    activity: &mut Option<crumb_ui::ActivityIndicator>,
+    state: &mut HarnessRenderState,
+    renderer: Renderer,
+    transcript: &mut TranscriptState,
+) -> bool {
+    match (event, state.revision.as_mut()) {
+        (HarnessActivity::ResponseRevised, None) if !state.live_text.is_empty() => {
+            state.revision = Some(String::new());
+            replace_activity(activity, renderer, "Revising the answer", true);
+            true
+        }
+        // Another check sent the rewrite back too; the next one replaces it.
+        (HarnessActivity::ResponseRevised, Some(revision)) => {
+            revision.clear();
+            true
+        }
+        (HarnessActivity::ResponseDelta { text }, Some(revision)) => {
+            revision.push_str(text);
+            true
+        }
+        (HarnessActivity::ResponseCorrected { text }, Some(revision)) => {
+            revision.clone_from(text);
+            true
+        }
+        (HarnessActivity::ReasoningDelta { .. }, Some(_)) => true,
+        (HarnessActivity::Usage { .. }, _) | (_, None) => false,
+        (_, Some(_)) => {
+            // The rewrite is complete, or the model went back to its tools,
+            // which leaves the draft nothing to stand for.
+            let tools = matches!(event, HarnessActivity::ToolStarted { .. });
+            settle_revision(state, renderer, transcript, tools);
+            false
+        }
+    }
+}
+
+/// Puts a finished rewrite in the draft's place; with `drop_draft` and no
+/// rewrite, the draft leaves the screen.
+fn settle_revision(
+    state: &mut HarnessRenderState,
+    renderer: Renderer,
+    transcript: &mut TranscriptState,
+    drop_draft: bool,
+) {
+    let Some(revision) = state.revision.take() else {
+        return;
+    };
+    if crumb_ui::visible_agent_text(&revision).trim().is_empty() {
+        if drop_draft {
+            transcript.update_live_block(0, &[]);
+        }
+        return;
+    }
+    state.live_text = revision;
+    state.live_stream = crumb_ui::StreamingResponse::default();
+    let visible = crumb_ui::visible_agent_text(&state.live_text);
+    let width = size().map_or(80, |(columns, _)| columns);
+    let update = state.live_stream.update(renderer, &visible, width);
+    transcript.update_live_block(update.keep, &update.lines);
+    state.transcript_dirty = true;
+}
+
 /// Draws the turn's final frame, which the repaint throttle never skips,
 /// and ends the streaming block.
 fn finish_live_transcript(
@@ -7059,6 +7124,9 @@ fn finish_live_transcript(
         clear_live_preview(state, input, activity, writer)?;
         // The settled result prints the answer; nothing is left to preview.
         state.transcript_dirty = false;
+    }
+    if let Ok(mut transcript) = terminal.transcript.lock() {
+        settle_revision(state, renderer, &mut transcript, false);
     }
     flush_reasoning(state, input, activity, renderer, writer, terminal)?;
     flush_live_transcript(state, input, activity, renderer, writer, terminal, true)?;
@@ -9271,7 +9339,6 @@ fn render_response_activity(
         activity,
         HarnessActivity::ToolStarted { .. }
             | HarnessActivity::ApprovalRequired { .. }
-            | HarnessActivity::ResponseRevised
             | HarnessActivity::Failed { .. }
             | HarnessActivity::Cancelled
     );
@@ -9299,15 +9366,14 @@ fn render_response_activity(
         }
         HarnessActivity::ResponseRevised => {
             if !fullscreen {
+                // The draft never reaches the scrollback: the rewrite is the
+                // answer, and it prints once when the turn settles.
+                state.live_text.clear();
+                state.writing_since = None;
                 finish_activity_line(indicator, writer)?;
-                turn_line!(
-                    writer,
-                    "{}",
-                    renderer.agent_activity("↻ revising the draft against the tool results")
-                )?;
-                writer.flush()?;
+                draw_live_preview(state, writer, Vec::new())?;
             }
-            replace_activity(indicator, renderer, "Revising", fullscreen);
+            replace_activity(indicator, renderer, "Revising the answer", fullscreen);
         }
         HarnessActivity::ResponseCorrected { .. } => {
             // The settled result carries the correction, so drop the draft.
