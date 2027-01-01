@@ -5,6 +5,12 @@ releases is described in [SUPPORT.md](SUPPORT.md#compatibility).
 
 ## Unreleased
 
+### Fixed
+
+- Crumb follows rtk's documented host contract for `rtk rewrite`: it passes
+  `--` before the command, runs a rewrite only on exit 0 or 3, gives up after
+  2 seconds, and skips rewriting when `RTK_DISABLED` is set.
+
 ### Added
 
 - Editors can follow Crumb's retries of an unreachable model. An ACP client

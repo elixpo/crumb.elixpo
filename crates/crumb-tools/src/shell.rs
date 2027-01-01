@@ -221,25 +221,73 @@ fn rewrite_arguments(
     let Some(rewriter) = config.command_rewriter.as_ref() else {
         return prepared;
     };
-    if cancellation.is_cancelled() {
+    if cancellation.is_cancelled() || rtk_disabled(std::env::var_os("RTK_DISABLED").as_deref()) {
         return prepared;
     }
     let mut process = Command::new(rewriter);
+    // `--` keeps a command such as `--help` from reading as an option of
+    // `rtk rewrite` itself (rtk's documented host contract).
     process
-        .args(["rewrite", &normalized])
+        .args(["rewrite", "--", &normalized])
         .current_dir(workspace)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     apply_agent_environment(&mut process, config);
-    let Ok(output) = process.output() else {
+    let Some((code, stdout)) = run_rewriter(&mut process, REWRITE_TIMEOUT) else {
         return prepared;
     };
-    let Some(rewritten) = accepted_rewrite(&normalized, &output.stdout) else {
+    if !rewrite_accepted_exit(code) {
+        return prepared;
+    }
+    let Some(rewritten) = accepted_rewrite(&normalized, &stdout) else {
         return prepared;
     };
     prepared["command"] = Value::String(rewritten);
     prepared
+}
+
+/// How long `rtk rewrite` may take before the original command runs; it
+/// normally answers in well under 20 ms.
+const REWRITE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// `RTK_DISABLED` set to anything but empty or `0` turns rewriting off, as
+/// rtk's own hooks honour it.
+fn rtk_disabled(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|value| !value.is_empty() && value != "0")
+}
+
+/// rtk's rewrite exit codes: 0 and 3 carry a rewrite to run; 1 (no
+/// equivalent), 2 (a deny rule from another agent's settings) and anything
+/// else mean the original command runs unchanged.
+fn rewrite_accepted_exit(code: Option<i32>) -> bool {
+    matches!(code, Some(0 | 3))
+}
+
+/// Runs the rewriter, giving up after `timeout`; the exit code and stdout,
+/// or `None` when it could not start, timed out or could not be read.
+fn run_rewriter(process: &mut Command, timeout: Duration) -> Option<(Option<i32>, Vec<u8>)> {
+    let mut child = process.spawn().ok()?;
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().ok()? {
+            break status;
+        }
+        if started.elapsed() >= timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        thread::sleep(POLL_INTERVAL);
+    };
+    let mut stdout = Vec::new();
+    child
+        .stdout
+        .take()?
+        .take(4 * 1024 + 1)
+        .read_to_end(&mut stdout)
+        .ok()?;
+    Some((status.code(), stdout))
 }
 
 fn normalize_shell_command(command: &str) -> String {
@@ -1271,6 +1319,8 @@ fn diagnose_descriptor() -> ToolDescriptor {
 mod tests {
     use std::ffi::OsString;
     use std::path::PathBuf;
+    #[cfg(unix)]
+    use std::process::{Command, Stdio};
     use std::sync::Arc;
     use std::thread;
     use std::time::{Duration, Instant};
@@ -1516,6 +1566,40 @@ mod tests {
             )
             .expect_err("process execution is approval gated");
         assert_eq!(error.kind, ToolCallErrorKind::Denied);
+    }
+
+    #[test]
+    fn rtk_rewrite_follows_the_host_contract() {
+        assert!(super::rewrite_accepted_exit(Some(0)));
+        assert!(super::rewrite_accepted_exit(Some(3)));
+        for refused in [Some(1), Some(2), Some(4), None] {
+            assert!(!super::rewrite_accepted_exit(refused));
+        }
+        assert!(super::rtk_disabled(Some(std::ffi::OsStr::new("1"))));
+        assert!(!super::rtk_disabled(Some(std::ffi::OsStr::new("0"))));
+        assert!(!super::rtk_disabled(Some(std::ffi::OsStr::new(""))));
+        assert!(!super::rtk_disabled(None));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_slow_rewriter_gives_up_and_a_quick_one_answers() {
+        let mut slow = Command::new("sh");
+        slow.args(["-c", "sleep 5"]).stdout(Stdio::piped());
+        let started = Instant::now();
+        assert_eq!(
+            super::run_rewriter(&mut slow, Duration::from_millis(100)),
+            None
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let mut quick = Command::new("sh");
+        quick
+            .args(["-c", "printf 'rtk git status'; exit 3"])
+            .stdout(Stdio::piped());
+        assert_eq!(
+            super::run_rewriter(&mut quick, Duration::from_secs(2)),
+            Some((Some(3), b"rtk git status".to_vec()))
+        );
     }
 
     #[test]
