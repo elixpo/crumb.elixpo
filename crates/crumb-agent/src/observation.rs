@@ -149,11 +149,10 @@ impl ObservationPolicy {
     /// not a boolean, or a truncation budget that is not a positive integer.
     pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self> {
         let set = |name: &str| lookup(name).filter(|value| !value.trim().is_empty());
-        let compression = match set(COMPRESSION_VARIABLE) {
-            None => None,
-            Some(value) if value.trim().eq_ignore_ascii_case("default") => None,
-            Some(value) => Some(Compression::parse(&value)?),
-        };
+        let compression = set(COMPRESSION_VARIABLE)
+            .filter(|value| !value.trim().eq_ignore_ascii_case("default"))
+            .map(|value| Compression::parse(&value))
+            .transpose()?;
         let recoverable = match set(RECOVERABLE_VARIABLE) {
             None => true,
             Some(value) => parse_switch(&value)
