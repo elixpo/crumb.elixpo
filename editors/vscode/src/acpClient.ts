@@ -92,7 +92,7 @@ export interface SessionUpdate {
   status?: string;
   rawInput?: unknown;
   locations?: ToolCallLocation[];
-  _meta?: { crumb?: { detail?: string; revised?: boolean }; [NEXT_PROMPT]?: unknown; [STEP_DESCRIPTION]?: unknown };
+  _meta?: { crumb?: { detail?: string; revised?: boolean; corrected?: unknown }; [NEXT_PROMPT]?: unknown; [STEP_DESCRIPTION]?: unknown };
 }
 
 /**

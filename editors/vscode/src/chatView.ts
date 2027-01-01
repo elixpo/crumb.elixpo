@@ -2894,7 +2894,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
             this.nextPrompt = late ?? this.nextPrompt;
           }
         }
-        const raw = (update.content as TextContent | undefined)?.text;
+        // A correction replaces the answer (dropped by `revised` just before),
+        // so it comes without the label other editors show.
+        const corrected = update._meta?.crumb?.corrected;
+        const raw = typeof corrected === "string" ? corrected : (update.content as TextContent | undefined)?.text;
         const replayed = raw && update.sessionUpdate === "user_message_chunk" ? replayedUserMessage(raw) : undefined;
         const text = replayed ? replayed.text : raw;
         const attachments = replayed?.files.length ? replayed.files.map((label) => ({ label })) : undefined;

@@ -1826,10 +1826,16 @@ impl ToolCalls {
                 vec![update]
             }
             HarnessActivity::ResponseCorrected { text } => {
-                vec![chunk(
+                // Crumb's editors replace the answer with `corrected`; others
+                // see the labelled text after it.
+                let mut revised = chunk("agent_message_chunk", "\n\n");
+                revised["_meta"] = json!({"crumb": {"revised": true}});
+                let mut corrected = chunk(
                     "agent_message_chunk",
-                    &format!("\n\n**Corrected answer:**\n\n{text}"),
-                )]
+                    &format!("**Corrected answer:**\n\n{text}"),
+                );
+                corrected["_meta"] = json!({"crumb": {"corrected": text}});
+                vec![revised, corrected]
             }
             HarnessActivity::ToolStarted {
                 name,
@@ -4149,6 +4155,21 @@ mod tests {
         assert_eq!(media, [b"\x89PNG\r\n\x1a\n"]);
         assert!(prompt_text(&json!([{"type": "audio", "data": png}])).is_err());
         assert!(prompt_text(&json!([{"type": "text", "text": "  "}])).is_err());
+    }
+
+    #[test]
+    fn a_correction_replaces_the_answer_in_crumb_editors() {
+        let mut tools = ToolCalls::default();
+        let updates = tools.updates(&HarnessActivity::ResponseCorrected {
+            text: "Fixed.".to_owned(),
+        });
+        assert_eq!(updates.len(), 2);
+        assert_eq!(updates[0]["_meta"]["crumb"]["revised"], true);
+        assert_eq!(updates[1]["_meta"]["crumb"]["corrected"], "Fixed.");
+        assert_eq!(
+            updates[1]["content"]["text"],
+            "**Corrected answer:**\n\nFixed."
+        );
     }
 
     #[test]

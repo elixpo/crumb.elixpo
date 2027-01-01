@@ -3138,8 +3138,10 @@ fn closest_tool_identifier<'a>(token: &str, candidates: &'a [String]) -> Option<
         .filter(|candidate| !unit_after_number(token, candidate))
         .filter_map(|candidate| {
             let candidate_lower = candidate.to_ascii_lowercase();
+            // Case alone is fixed only in names: "None" in prose is not a
+            // typo of a tool's "none".
             if candidate_lower == token_lower {
-                return Some((0, candidate.as_str()));
+                return distinctive_identifier(candidate).then_some((0, candidate.as_str()));
             }
             let length_delta = candidate.len().abs_diff(token.len());
             if length_delta > 2 {
@@ -6008,6 +6010,14 @@ mod tests {
         assert_eq!(
             super::repair_tool_identifier_drift(answer, &outputs),
             answer
+        );
+        let words = vec!["none\nmain".to_owned()];
+        let prose = "Open issues: None. Current branch: Main.";
+        assert_eq!(super::repair_tool_identifier_drift(prose, &words), prose);
+        let names = vec!["author Circuit-Overtime".to_owned()];
+        assert_eq!(
+            super::repair_tool_identifier_drift("by circuit-overtime", &names),
+            "by Circuit-Overtime"
         );
         let tags = vec!["latest tag v1.7.2-rc1".to_owned()];
         assert_eq!(
