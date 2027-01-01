@@ -22,6 +22,7 @@ pub(crate) mod discord;
 mod extras;
 mod lifecycle;
 pub(crate) mod memory;
+mod retry;
 pub(crate) mod running;
 
 pub(crate) use lifecycle::parse_parent_pid;
@@ -308,9 +309,9 @@ pub(crate) trait AcpBackend {
     fn take_verification(&mut self, _session: &str) -> Option<Value> {
         None
     }
-    /// Summarises earlier turns now, as `/compact` does, and says what was
-    /// done.
-    fn compact(&mut self, _session: &str, _focus: Option<&str>) -> Result<String> {
+    /// Summarises earlier turns now, as `/compact` does: `{message}`, with
+    /// `tokensBefore`, `tokensAfter` and `summary` when known.
+    fn compact(&mut self, _session: &str, _focus: Option<&str>) -> Result<Value> {
         bail!("this agent cannot compact a conversation")
     }
     /// Drops the turns from the first of these sent messages on. With
@@ -466,11 +467,15 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
         result["agentCapabilities"]["_meta"][extras::FORK_CAPABILITY] = Value::Bool(true);
         self.can_ask = extras::can_ask(params);
         self.auto_wake = agents::advertise(&mut result, params);
+        crate::provider_retry::listen(retry::advertise(&mut result, params));
         result
     }
 
     fn request(&mut self, method: &str, params: &Value) -> Result<Value, (i64, String)> {
-        if let Some(reply) = self.running_request(method, params) {
+        if let Some(reply) = self
+            .running_request(method, params)
+            .or_else(|| retry::request(method))
+        {
             return reply;
         }
         match method {
@@ -574,11 +579,10 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|focus| !focus.is_empty());
-            let message = self
+            return self
                 .backend
                 .compact(&session, focus)
-                .map_err(|error| internal(&error))?;
-            return Ok(json!({"message": message}));
+                .map_err(|error| internal(&error));
         }
         if method == extras::EDIT_METHOD {
             let sent = extras::sent_messages(params)?;
@@ -915,6 +919,7 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
             self.notify_running()?;
             self.notify_discord_drafts()?;
             self.notify_agents()?;
+            self.notify_retries(&session)?;
             match turn.poll(TURN_POLL) {
                 TurnSignal::Activity(activity) => {
                     record.observe(&activity);
@@ -961,6 +966,7 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
         }
         drop(approvals);
         drop(questions);
+        crate::provider_retry::clear();
         let reply = self.end_turn(&session, turn, cancelled, &record);
         self.notify_context(&session)?;
         Ok(reply)
@@ -1153,6 +1159,20 @@ fn request_title(request: &str) -> Option<String> {
     let mut title: String = line.chars().take(TITLE_CHARS - 1).collect();
     title.push('…');
     Some(title)
+}
+
+/// `_crumb/compact`'s answer: the notice, the context estimate before and
+/// after (left out when unknown) and the summary that replaced the turns.
+fn compacted_json(message: &str, before: u64, after: u64, summary: Option<String>) -> Value {
+    let mut result = json!({"message": message});
+    if before > 0 {
+        result["tokensBefore"] = Value::from(before);
+        result["tokensAfter"] = Value::from(after);
+    }
+    if let Some(summary) = summary.filter(|text| !text.trim().is_empty()) {
+        result["summary"] = Value::from(summary);
+    }
+    result
 }
 
 /// The `session/update`s that replay a saved conversation for
@@ -2481,7 +2501,7 @@ impl AcpBackend for RuntimeBackend {
         Ok(files)
     }
 
-    fn compact(&mut self, session: &str, focus: Option<&str>) -> Result<String> {
+    fn compact(&mut self, session: &str, focus: Option<&str>) -> Result<Value> {
         let open = self
             .sessions
             .get_mut(session)
@@ -2497,9 +2517,15 @@ impl AcpBackend for RuntimeBackend {
         if let Some(reason) = runtime.run_pre_compact_hooks(&config, &open.cwd, focus, false) {
             bail!("compaction cancelled by a pre_compact hook: {reason}");
         }
-        Ok(runtime.compact_now(&config, &open.cwd, focus).map_or_else(
-            || "Nothing was compacted.".to_owned(),
-            crate::compaction::CompactionNotice::text,
+        let before = runtime.token_usage().0;
+        let Some(notice) = runtime.compact_now(&config, &open.cwd, focus) else {
+            return Ok(json!({"message": "Nothing was compacted."}));
+        };
+        Ok(compacted_json(
+            &notice.text(),
+            before,
+            runtime.token_usage().0,
+            runtime.conversation_summary(),
         ))
     }
 
@@ -4997,5 +5023,20 @@ mod tests {
         let update = usage_update(1_200, 200_000, Some(cache.clone()));
         assert_eq!(update["_meta"]["com.elixpo.crumb/cache"], cache);
         assert_eq!(update["used"], 1_200);
+    }
+
+    #[test]
+    fn compaction_reports_tokens_and_summary_when_known() {
+        let full = compacted_json(
+            "Compacted",
+            344_000,
+            12_000,
+            Some("Set up the project.".to_owned()),
+        );
+        assert_eq!(full["tokensBefore"], 344_000);
+        assert_eq!(full["tokensAfter"], 12_000);
+        assert_eq!(full["summary"], "Set up the project.");
+        let bare = compacted_json("Compacted", 0, 0, Some("  ".to_owned()));
+        assert_eq!(bare, json!({"message": "Compacted"}));
     }
 }

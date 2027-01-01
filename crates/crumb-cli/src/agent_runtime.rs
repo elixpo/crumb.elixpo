@@ -250,7 +250,7 @@ pub(crate) fn native_chat_provider(
     name: &str,
     provider_config: &crumb_agent::ProviderConfig,
 ) -> Result<Arc<dyn crumb_llm::LlmProvider>> {
-    chat_provider_with_effort(name, provider_config, None)
+    chat_provider_with_effort(name, provider_config, None, false)
 }
 
 /// The chat provider for one route, carrying the route's reasoning effort.
@@ -260,7 +260,19 @@ fn native_route_provider(
     provider_config: &crumb_agent::ProviderConfig,
 ) -> Result<Arc<dyn crumb_llm::LlmProvider>> {
     let effort = wire_reasoning_effort(config, route);
-    chat_provider_with_effort(&route.provider, provider_config, effort)
+    chat_provider_with_effort(&route.provider, provider_config, effort, false)
+}
+
+/// The chat provider for the main turn: like [`native_route_provider`], and
+/// an editor that listens hears about its retries (see
+/// [`crate::provider_retry`]).
+fn native_turn_provider(
+    config: &AgentConfig,
+    route: &crumb_agent::ModelRoute,
+    provider_config: &crumb_agent::ProviderConfig,
+) -> Result<Arc<dyn crumb_llm::LlmProvider>> {
+    let effort = wire_reasoning_effort(config, route);
+    chat_provider_with_effort(&route.provider, provider_config, effort, true)
 }
 
 /// Moves a running turn to `config`'s text model, effort and context limit.
@@ -270,7 +282,7 @@ pub(crate) fn change_live_route(live: &LiveSettings, config: &AgentConfig) -> Re
         .providers
         .get(&route.provider)
         .with_context(|| crate::chat_elixpo::missing_provider(&route.provider))?;
-    let provider = native_route_provider(config, route, provider_config)?;
+    let provider = native_turn_provider(config, route, provider_config)?;
     live.change(
         provider,
         route.model.clone(),
@@ -296,6 +308,7 @@ fn chat_provider_with_effort(
     name: &str,
     provider_config: &crumb_agent::ProviderConfig,
     effort: Option<String>,
+    watched: bool,
 ) -> Result<Arc<dyn crumb_llm::LlmProvider>> {
     let api = match provider_config.protocol {
         crumb_agent::ProviderProtocol::OpenAiCompletions => None,
@@ -341,6 +354,9 @@ fn chat_provider_with_effort(
         )?
         .with_base_url(base_url)?;
     apply_client_settings(&mut client, provider_config);
+    if watched {
+        crate::provider_retry::watch(&mut client, name, provider_config);
+    }
     client.reasoning_effort = effort;
     let provider: Arc<dyn crumb_llm::LlmProvider> = match api {
         Some(api) => Arc::new(crumb_pollinations::ProtocolProvider::new(api, client)?),
@@ -3401,6 +3417,14 @@ impl AgentRuntime {
         )
     }
 
+    /// The summary that replaced the compacted turns, if one was written.
+    pub(crate) fn conversation_summary(&self) -> Option<String> {
+        self.native_conversation
+            .as_ref()?
+            .summary()
+            .map(str::to_owned)
+    }
+
     /// Completed turns the native conversation holds verbatim.
     pub(crate) fn conversation_turns(&self) -> usize {
         self.native_conversation
@@ -3754,7 +3778,7 @@ impl AgentRuntime {
             .providers
             .get(&route.provider)
             .with_context(|| crate::chat_elixpo::missing_provider(&route.provider))?;
-        let provider = native_route_provider(config, route, provider_config)?;
+        let provider = native_turn_provider(config, route, provider_config)?;
         let max_output_tokens = configured_max_output_tokens(config, route);
         let team_limits = ParallelAgentLimits::default();
         let (helper_context, helper_recall) = std::mem::take(&mut self.helper_memory);

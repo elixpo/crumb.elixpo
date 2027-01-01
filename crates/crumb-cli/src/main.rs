@@ -162,6 +162,7 @@ mod pr_comments;
 mod project_instructions;
 mod provider_discovery;
 mod provider_projection;
+mod provider_retry;
 mod queue_command;
 mod queue_panel;
 mod reasoning;

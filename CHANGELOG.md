@@ -7,6 +7,13 @@ releases is described in [SUPPORT.md](SUPPORT.md#compatibility).
 
 ### Added
 
+- Editors can follow Crumb's retries of an unreachable model. An ACP client
+  that sets `_meta["com.elixpo.crumb/retry"]` gets up to ten attempts with a
+  backoff capped at 30 seconds, a `_crumb/retry` notification before each
+  wait and `_crumb/retry_now` to skip one. The terminal keeps its three
+  quick, silent attempts.
+- `_crumb/compact` also answers the context estimate before and after
+  (`tokensBefore`, `tokensAfter`) and the summary that replaced the turns.
 - Resumed sessions show their whole conversation again, steps included.
   Each saved turn's tool calls go into the session's `steps.jsonl` (tool,
   one-line detail, description, outcome, timing, changed files with line
