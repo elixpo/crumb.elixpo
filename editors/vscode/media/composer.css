@@ -1181,3 +1181,13 @@
   color: var(--vscode-foreground);
   background: var(--vscode-toolbar-hoverBackground);
 }
+
+/* Crumb's own colour (crumb.elixpo.com's accent) for the focused message box. */
+#composer {
+  --crumb-brand: #e5402e;
+}
+#composer.focused {
+  border-color: var(--crumb-brand);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--crumb-brand) 55%, transparent),
+    0 0 14px -4px color-mix(in srgb, var(--crumb-brand) 50%, transparent);
+}

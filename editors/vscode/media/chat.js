@@ -1013,7 +1013,8 @@
     }
     const lines = steps.textLines(text).length;
     if (shell) {
-      tool.stat.textContent = lines ? `${lines} ${lines === 1 ? "line" : "lines"}` : "";
+      const total = tool.totalLines ?? lines;
+      tool.stat.textContent = total ? `${total} ${total === 1 ? "line" : "lines"}` : "";
       // Short output shows at once; long output waits for a click.
       if (!tool.userToggled && tool.details.dataset.status !== "failed") {
         tool.details.open = lines > 0 && lines <= SHORT_SHELL_LINES;
@@ -1085,6 +1086,8 @@
     }
     if (update.output !== undefined) {
       tool.outputText = update.output;
+      // A reloaded step keeps a preview; its line count is the whole output's.
+      tool.totalLines = typeof update.lines === "number" ? update.lines : undefined;
     }
     if (update.output !== undefined || update.status) {
       showOutput(tool, tool.outputText ?? "");

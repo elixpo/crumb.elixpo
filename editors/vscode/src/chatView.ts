@@ -111,6 +111,8 @@ type ToWebview =
       /** What the step is for, in the model's words. */
       description?: string;
       output?: string;
+      /** The whole output's line count, when `output` is a saved preview. */
+      lines?: number;
       files?: string[];
       diffs?: { path: string; oldText?: string; newText: string }[];
       /** Helper agents this call started. */
