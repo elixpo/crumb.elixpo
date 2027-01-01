@@ -184,6 +184,7 @@ mod shell_completion;
 mod skill_discovery;
 mod status_line;
 mod steering_line;
+mod step_view;
 mod table;
 mod terminal_setup;
 mod theme_command;
@@ -3382,6 +3383,7 @@ impl FullscreenTranscript {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             state.append(&output);
+            append_resumed_entries(&mut state, resume_history::take_staged());
             render_transcript_view(&state, self.renderer, self.header_rows)?;
         }
         Ok(())
@@ -4368,20 +4370,44 @@ fn show_resumed_history(
     transcript: &Arc<Mutex<TranscriptState>>,
 ) -> Result<()> {
     let width = size().map_or(80, |(columns, _)| columns);
+    if fullscreen {
+        let Some(entries) =
+            runtime.and_then(|runtime| runtime.resume_entries(cwd, renderer, width))
+        else {
+            return Ok(());
+        };
+        let mut state = transcript
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        append_resumed_entries(&mut state, entries);
+        render_transcript_view(&state, renderer, header_rows)?;
+        return Ok(());
+    }
     let Some(history) = runtime.and_then(|runtime| runtime.resume_history(cwd, renderer, width))
     else {
         return Ok(());
     };
-    if fullscreen {
-        let mut state = transcript
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.append(&history);
-        render_transcript_view(&state, renderer, header_rows)?;
-    } else {
-        writeln!(io::stdout(), "{history}")?;
-    }
+    writeln!(io::stdout(), "{history}")?;
     Ok(())
+}
+
+/// Adds a resumed session's turns to the full-screen transcript with the
+/// same blocks the live view used, so tool output opens and closes again.
+fn append_resumed_entries(state: &mut TranscriptState, entries: Vec<resume_history::Entry>) {
+    for entry in entries {
+        match entry {
+            resume_history::Entry::Line(line) => {
+                state.append(&line);
+            }
+            resume_history::Entry::Folded {
+                collapsed,
+                expanded,
+                body,
+            } => {
+                state.append_tool_output(collapsed, expanded, body);
+            }
+        }
+    }
 }
 
 fn initialize_transcript(
@@ -6150,6 +6176,8 @@ struct HarnessRenderState {
     /// The transcript changed and needs one repaint for the current batch.
     transcript_dirty: bool,
     active_tool: Option<(String, Option<String>)>,
+    /// What the running tool call is for, in the model's words.
+    active_description: Option<String>,
     file_edits: BTreeMap<String, (u64, u64)>,
     /// The rendered lines of `live_text`, kept between deltas so each one
     /// re-renders only the unfinished tail.
@@ -7101,11 +7129,15 @@ fn render_fullscreen_finished_tool(
         .take()
         .filter(|(active_name, _)| active_name == name)
         .and_then(|(_, detail)| detail);
+    let description = render_state.active_description.take();
     let line = if name == "spawn_agents" {
         renderer.agent_tool_result(name, success)
     } else {
         renderer.agent_tool_finished(
-            &finished_tool_activity(name, detail.as_deref(), success, elapsed),
+            &step_view::with_description(
+                finished_tool_activity(name, detail.as_deref(), success, elapsed),
+                description.as_deref(),
+            ),
             success,
         )
     };
@@ -9025,14 +9057,22 @@ fn render_harness_activity(
         return Ok(());
     }
     match activity {
-        HarnessActivity::ToolStarted { name, detail, .. } => render_tool_started(
+        HarnessActivity::ToolStarted {
             name,
-            detail.as_deref(),
-            indicator,
-            state,
-            renderer,
-            fullscreen,
-        ),
+            detail,
+            description,
+            ..
+        } => {
+            state.active_description.clone_from(description);
+            render_tool_started(
+                name,
+                detail.as_deref(),
+                indicator,
+                state,
+                renderer,
+                fullscreen,
+            );
+        }
         HarnessActivity::ToolOutput { name, .. } if name == "spawn_agents" => {
             replace_activity(
                 indicator,
@@ -9082,6 +9122,7 @@ fn render_harness_activity(
         }
         HarnessActivity::Failed { .. } | HarnessActivity::Cancelled => {
             state.active_tool = None;
+            state.active_description = None;
             finish_activity_line(indicator, writer)?;
             let label = renderer.agent_activity(&harness_activity_label(activity));
             record_turn_line(&label, renderer, writer, terminal)?;
@@ -9283,6 +9324,7 @@ fn render_finished_tool(
         .take()
         .filter(|(active_name, _)| active_name == name)
         .and_then(|(_, detail)| detail);
+    let description = state.active_description.take();
     if name == "spawn_agents" {
         turn_line!(writer, "{}", renderer.agent_tool_result(name, success))?;
     } else {
@@ -9290,7 +9332,10 @@ fn render_finished_tool(
             writer,
             "{}",
             renderer.agent_tool_finished(
-                &finished_tool_activity(name, detail.as_deref(), success, elapsed),
+                &step_view::with_description(
+                    finished_tool_activity(name, detail.as_deref(), success, elapsed),
+                    description.as_deref(),
+                ),
                 success,
             )
         )?;
@@ -13903,7 +13948,12 @@ fn write_interrupted_note(
 fn write_resume_recap(runtime: &AgentRuntime, cwd: &Path, writer: &mut dyn Write) -> Result<()> {
     let renderer = Renderer::new(UiSettings::from_environment(io::stdout().is_terminal()));
     let width = size().map_or(80, |(columns, _)| columns);
-    if let Some(history) = runtime.resume_history(cwd, renderer, width) {
+    // Full screen adds the turns itself, with blocks that open and close.
+    if status_line::full_screen()
+        && let Some(entries) = runtime.resume_entries(cwd, renderer, width)
+    {
+        resume_history::stage(entries);
+    } else if let Some(history) = runtime.resume_history(cwd, renderer, width) {
         writeln!(writer, "{history}")?;
     } else if let Some(recap) = runtime.resume_recap(cwd) {
         writeln!(writer, "  {recap}")?;
