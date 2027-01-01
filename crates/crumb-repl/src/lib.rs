@@ -237,7 +237,7 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     },
     SlashCommand {
         usage: "/reports",
-        description: "list sub-agent reports; /reports d1 shows one, /reports continue hands them to the agent",
+        description: "list sub-agent reports; /reports d1 shows one, /reports continue hands them to the agent, /reports continue d1 picks up a stopped one",
     },
     SlashCommand {
         usage: "/agents defined",

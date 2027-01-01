@@ -2,7 +2,8 @@
 //!
 //! `delegate` starts a sub-agent and returns at once; `message_agent` queues
 //! a message the sub-agent reads at its next step boundary; `stop_agent`
-//! stops it. A finished sub-agent's report goes to the main agent: into the
+//! stops it; `continue_agent` picks up one that failed, was stopped or lost
+//! its process, from the record it keeps on disk (see [`record`]). A finished sub-agent's report goes to the main agent: into the
 //! running turn's inbox when a turn runs, otherwise into
 //! [`DelegationBoard::take_reports`] and the board's wake call, so the caller
 //! can start a follow-up turn without the user prompting again.
@@ -31,19 +32,25 @@ use serde_json::{Value, json};
 
 use crate::parallel::PARENT_ONLY_TOOLS;
 use crate::{
-    EventSink, HarnessEvent, HarnessLimits, HarnessTurn, NativeHarness, SubAgentReport,
-    TeamRegistry, ToolHooks, UsageRecorder,
+    Conversation, ConversationSnapshot, EventSink, HarnessEvent, HarnessLimits, HarnessTurn,
+    NativeHarness, SubAgentReport, TeamRegistry, ToolHooks, UsageRecorder,
 };
 
 mod intake;
+pub mod record;
 #[cfg(test)]
 mod tests;
 
 pub use intake::{Intake, mentioned_paths, triage};
+pub use record::{
+    DelegateRecord, Redactor, continuable_records, continuation_message, find_record, list_records,
+    load_record, save_record,
+};
 
 pub const DELEGATE: &str = "delegate";
 pub const MESSAGE_AGENT: &str = "message_agent";
 pub const STOP_AGENT: &str = "stop_agent";
+pub const CONTINUE_AGENT: &str = "continue_agent";
 /// Starts every report the main agent receives.
 pub const REPORT_PREFIX: &str = "Report from sub-agent";
 /// Starts every message the main agent sends a running sub-agent.
@@ -137,6 +144,8 @@ pub struct DelegateStatus {
     pub changed_files: Vec<String>,
     /// Its final report, once it has one.
     pub report: Option<String>,
+    /// Its session folder name, where its record and journal are kept.
+    pub session: String,
     started: Instant,
     finished: Option<Instant>,
 }
@@ -164,6 +173,8 @@ impl DelegateStatus {
             "elapsedMs": millis(self.elapsed()),
             "write": self.write,
             "files": self.files,
+            "session": self.session,
+            "continuable": matches!(self.state, DelegateState::Failed | DelegateState::Stopped),
         })
     }
 
@@ -366,6 +377,10 @@ pub struct DelegationConfig {
     pub registry: Option<TeamRegistry>,
     pub hooks: Option<Arc<dyn ToolHooks>>,
     pub record_usage: Option<UsageRecorder>,
+    /// The main session, saved with each sub-agent's record.
+    pub parent_session: String,
+    /// Removes secrets from a sub-agent's record before it is saved.
+    pub redact: Option<Redactor>,
 }
 
 struct Runner {
@@ -622,7 +637,11 @@ impl DelegationBoard {
         let session = session_name(&id);
         let entry = new_entry(&id, &session, request, &runner, budget);
         let status = entry.status.clone();
+        let record = new_record(&status, &runner.config.parent_session);
         let job = Job {
+            message: brief_message(&status.title, &id, &status.brief, status.write),
+            conversation: None,
+            record,
             id: id.clone(),
             session,
             title: status.title.clone(),
@@ -633,11 +652,120 @@ impl DelegationBoard {
             helper: entry.helper,
             budget,
         };
+        save_quietly(&runner.config, &job.record);
         state.entries.push(entry);
-        state
+        drop(state);
+        self.spawn(job, runner, status)
+    }
+
+    /// Continues a sub-agent that failed, was stopped or lost its process,
+    /// in its own session: it gets its brief, the steps it took, what it
+    /// had written and its finished conversation back. `key` is its id in
+    /// this session or its session folder name; `note` is added for it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when delegation is not ready, no saved sub-agent
+    /// matches, it is still running, or a limit is reached.
+    pub fn continue_agent(&self, key: &str, note: Option<&str>) -> Result<DelegateStatus> {
+        let key = key.trim();
+        let mut state = self.lock();
+        let runner = state
+            .runner
+            .clone()
+            .context("delegation is not ready: no main turn has set it up yet")?;
+        if state.spent >= state.limits.total_tokens {
+            bail!("the sub-agents' token budget for this session is spent; do the work yourself");
+        }
+        let live = state
+            .entries
+            .iter()
+            .find(|entry| entry.status.id == key || entry.status.session == key)
+            .map(|entry| (entry.status.clone(), entry.status.state.is_active()));
+        if let Some((status, true)) = &live {
+            bail!(
+                "sub-agent \"{}\" ({}) is still running; send it a message with message_agent instead",
+                status.title,
+                status.id
+            );
+        }
+        let root = &runner.config.journal_root;
+        let saved = match &live {
+            Some((status, _)) => record::load_record(root, &status.session),
+            None => record::find_record(root, &runner.config.parent_session, key),
+        };
+        let mut saved = saved.with_context(|| {
+            format!("no saved sub-agent `{key}`; /reports lists the ones that can be continued")
+        })?;
+        let id = continued_id(&mut state, live.as_ref().map(|(status, _)| status), &saved);
+        state.entries.retain(|entry| entry.status.id != id);
+        let request = DelegateRequest {
+            title: saved.title.clone(),
+            brief: saved.brief.clone(),
+            files: saved.files.clone(),
+            write: saved.write,
+            budget: None,
+        };
+        let budget = state.limits.agent_tokens.max(1);
+        let mut entry = new_entry(&id, &saved.session, request, &runner, budget);
+        entry.status.changed_files.clone_from(&saved.changed_files);
+        let status = entry.status.clone();
+        saved.id.clone_from(&id);
+        saved.status = "queued".to_owned();
+        saved.report = None;
+        saved.continued = saved.continued.saturating_add(1);
+        let job = Job {
+            message: record::continuation_message(&saved, note),
+            conversation: saved.conversation.clone(),
+            record: saved,
+            id: id.clone(),
+            session: status.session.clone(),
+            title: status.title.clone(),
+            brief: status.brief.clone(),
+            write: status.write,
+            inbox: entry.inbox.clone(),
+            cancel: entry.cancel.clone(),
+            helper: entry.helper,
+            budget,
+        };
+        save_quietly(&runner.config, &job.record);
+        state.entries.push(entry);
+        drop(state);
+        self.spawn(job, runner, status)
+    }
+
+    /// Saved sub-agents of this session that can be continued and are not
+    /// running now, newest first. Empty until delegation is ready.
+    #[must_use]
+    pub fn continuable(&self) -> Vec<DelegateRecord> {
+        let state = self.lock();
+        let Some(runner) = state.runner.clone() else {
+            return Vec::new();
+        };
+        let active = state
+            .entries
+            .iter()
+            .filter(|entry| entry.status.state.is_active())
+            .map(|entry| entry.status.session.clone())
+            .collect::<Vec<_>>();
+        drop(state);
+        record::continuable_records(&runner.config.journal_root, &runner.config.parent_session)
+            .into_iter()
+            .filter(|saved| !active.contains(&saved.session))
+            .collect()
+    }
+
+    /// Announces `job` and starts its thread.
+    fn spawn(
+        &self,
+        job: Job,
+        runner: Arc<Runner>,
+        status: DelegateStatus,
+    ) -> Result<DelegateStatus> {
+        let id = job.id.clone();
+        self.lock()
             .notices
             .push_back(DelegationNotice::Started(status.clone()));
-        drop(state);
         let board = self.clone();
         let spawned = thread::Builder::new()
             .name(format!("crumb-delegate-{id}"))
@@ -877,6 +1005,7 @@ fn new_entry(
             model: runner.config.model.clone(),
             changed_files: Vec::new(),
             report: None,
+            session: session.to_owned(),
             started: Instant::now(),
             finished: None,
         },
@@ -886,6 +1015,58 @@ fn new_entry(
         stop_reason: None,
         budget,
     }
+}
+
+/// The record saved for a sub-agent that just started.
+fn new_record(status: &DelegateStatus, parent_session: &str) -> DelegateRecord {
+    DelegateRecord {
+        id: status.id.clone(),
+        session: status.session.clone(),
+        parent_session: parent_session.to_owned(),
+        title: status.title.clone(),
+        brief: status.brief.clone(),
+        files: status.files.clone(),
+        write: status.write,
+        status: status.state.label().to_owned(),
+        activity: status.activity.clone(),
+        model: status.model.clone(),
+        ..DelegateRecord::default()
+    }
+}
+
+/// Saves `record` redacted. A failed save never stops the sub-agent.
+fn save_quietly(config: &DelegationConfig, record: &DelegateRecord) {
+    let _ = record::save_record(
+        &config.journal_root,
+        &record.redacted(config.redact.as_ref()),
+    );
+}
+
+/// The id a continued sub-agent gets: its id in this board when it has
+/// one, else its saved id when free, else a new one. Ids handed out later
+/// never collide with it.
+fn continued_id(
+    state: &mut State,
+    live: Option<&DelegateStatus>,
+    saved: &DelegateRecord,
+) -> String {
+    if let Some(status) = live {
+        return status.id.clone();
+    }
+    let free = !state
+        .entries
+        .iter()
+        .any(|entry| entry.status.id == saved.id);
+    let numbered = saved
+        .id
+        .strip_prefix('d')
+        .and_then(|number| number.parse::<u64>().ok());
+    if free && let Some(number) = numbered {
+        state.next = state.next.max(number);
+        return saved.id.clone();
+    }
+    state.next += 1;
+    format!("d{}", state.next)
 }
 
 /// A durable, directory-safe session id for sub-agent `id`.
@@ -930,6 +1111,12 @@ fn bounded(mut text: String, limit: usize) -> String {
 struct Job {
     id: String,
     session: String,
+    /// Its first message: the brief, or where a continued one stopped.
+    message: String,
+    /// The finished turns a continued sub-agent had.
+    conversation: Option<ConversationSnapshot>,
+    /// What is saved on disk as it works.
+    record: DelegateRecord,
     title: String,
     brief: String,
     write: bool,
@@ -945,6 +1132,8 @@ fn run_delegate(board: &DelegationBoard, runner: &Runner, job: &Job) {
         .helper
         .and_then(|id| Some((runner.config.registry.clone()?, id)));
     let mut events = DelegateEvents {
+        record: job.record.clone(),
+        config: runner.config.clone(),
         board: board.clone(),
         id: job.id.clone(),
         helper: helper.clone(),
@@ -972,8 +1161,16 @@ fn run_delegate(board: &DelegationBoard, runner: &Runner, job: &Job) {
     };
     if let Some((registry, id)) = &helper {
         registry.record_report(*id, &report.text);
+        registry.record_activity(*id, state.label());
         registry.finish(*id, state != DelegateState::Done);
     }
+    events.record.status = state.label().to_owned();
+    events.record.report = Some(report.text.clone());
+    events
+        .record
+        .changed_files
+        .clone_from(&report.changed_files);
+    events.save();
     tell_hooks(runner, job, &report);
     board.finish(job, &report);
 }
@@ -995,7 +1192,9 @@ fn run_when_free(
             ),
         );
     }
+    events.record.status = DelegateState::Working.label().to_owned();
     events.activity("Reading the brief");
+    events.save();
     let outcome = run_turn(board, runner, job, events);
     if let Some(record) = &runner.config.record_usage {
         record(&runner.config.model, events.used);
@@ -1076,10 +1275,13 @@ fn run_turn(
         config.harness_limits,
     )
     .with_inbox(job.inbox.clone());
-    let mut conversation = harness.conversation();
+    let mut conversation = job.conversation.clone().map_or_else(
+        || harness.conversation(),
+        |saved| Conversation::restore(config.harness_limits.max_history_turns, saved),
+    );
     let turn = HarnessTurn {
         model: config.model.clone(),
-        user_message: brief_message(job),
+        user_message: job.message.clone(),
         images: Vec::new(),
         persona: None,
         project_instructions: config.project_instructions.clone(),
@@ -1100,21 +1302,22 @@ fn run_turn(
         &job.cancel,
         events,
     ));
+    events.record.conversation = Some(conversation.snapshot());
     outcome
         .map(|outcome| outcome.text)
         .map_err(anyhow::Error::new)
 }
 
 /// The sub-agent's first message: its role, then the brief verbatim.
-fn brief_message(job: &Job) -> String {
-    let access = if job.write {
+fn brief_message(title: &str, id: &str, brief: &str, write: bool) -> String {
+    let access = if write {
         "You may edit files and run commands. Another writer never runs beside you, but keep to the brief's scope and verify your changes (build or test) before reporting."
     } else {
         "You are read-only: investigate and report; do not request changes."
     };
     format!(
         "You are sub-agent \"{}\" ({}), started by Crumb's main agent to work in the background. {access} The main agent may send you messages while you work; follow them. The user does not see your work until you report, so do not ask the user questions. Finish with a complete report: what you did, what you found with concrete paths and evidence, files changed, how you verified it, and anything left open.\n\nBrief from the main agent:\n{}",
-        job.title, job.id, job.brief
+        title, id, brief
     )
 }
 
@@ -1163,6 +1366,9 @@ impl ApprovalBroker for BoardApprovals {
 }
 
 struct DelegateEvents {
+    /// Saved at each step, so the sub-agent can be continued.
+    record: DelegateRecord,
+    config: DelegationConfig,
     board: DelegationBoard,
     id: String,
     helper: Option<(TeamRegistry, u64)>,
@@ -1176,6 +1382,44 @@ struct DelegateEvents {
 }
 
 impl DelegateEvents {
+    fn save(&self) {
+        let mut record = self.record.clone();
+        if let Some(status) = self.board.status(&self.id) {
+            record.changed_files = status.changed_files;
+            record.activity = status.activity;
+        }
+        record.tokens = record.tokens.saturating_add(self.tokens);
+        save_quietly(&self.config, &record);
+    }
+
+    /// Keeps the step, the changed file or the text in the record; a step
+    /// or a changed file is saved at once.
+    fn remember(&mut self, event: &HarnessEvent) {
+        match event {
+            HarnessEvent::ToolRequested { name, detail, .. } => {
+                let step = detail.as_ref().map_or_else(
+                    || tool_activity_label(name),
+                    |detail| format!("{} · {detail}", tool_activity_label(name)),
+                );
+                self.record.push_step(step);
+                self.save();
+            }
+            HarnessEvent::ToolFinished {
+                name,
+                success: false,
+                detail,
+                ..
+            } => {
+                let outcome = detail.as_deref().unwrap_or("failed");
+                self.record
+                    .push_step(format!("{} failed · {outcome}", tool_activity_label(name)));
+            }
+            HarnessEvent::FileChanged { .. } => self.save(),
+            HarnessEvent::TextDelta(text) => self.record.push_partial(text),
+            _ => {}
+        }
+    }
+
     fn activity(&self, label: &str) {
         self.board.set_activity(&self.id, label);
         if let Some((registry, id)) = &self.helper {
@@ -1220,6 +1464,7 @@ impl EventSink for DelegateEvents {
         if let HarnessEvent::FileChanged { path, .. } = &event {
             self.board.note_changed(&self.id, path);
         }
+        self.remember(&event);
         let label = match event {
             HarnessEvent::TurnStarted => Some("Thinking".to_owned()),
             HarnessEvent::ToolRequested { name, detail, .. } => Some(detail.map_or_else(
@@ -1274,12 +1519,35 @@ pub fn register_delegation_tools(
         Arc::new(DelegateTool(board.clone())),
     )?;
     host.register(message_descriptor(), Arc::new(MessageTool(board.clone())))?;
-    host.register(stop_descriptor(), Arc::new(StopTool(board.clone())))
+    host.register(stop_descriptor(), Arc::new(StopTool(board.clone())))?;
+    host.register(continue_descriptor(), Arc::new(ContinueTool(board.clone())))
 }
 
 struct DelegateTool(DelegationBoard);
 struct MessageTool(DelegationBoard);
 struct StopTool(DelegationBoard);
+struct ContinueTool(DelegationBoard);
+
+impl ToolHandler for ContinueTool {
+    fn call(&self, arguments: &Value, _cancellation: &CancellationToken) -> Result<ToolOutput> {
+        let id = arguments
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let note = arguments.get("message").and_then(Value::as_str);
+        Ok(match self.0.continue_agent(id, note) {
+            Ok(status) => ToolOutput {
+                text: format!(
+                    "Continuing \"{}\" ({}) where it stopped, with its steps and files so far. Its report arrives as a new message when it finishes; do not wait or poll for it.",
+                    status.title, status.id
+                ),
+                structured: Some(json!({"agents": [status.to_json()]})),
+                is_error: false,
+            },
+            Err(error) => ToolOutput::error(format!("{error:#}")),
+        })
+    }
+}
 
 impl ToolHandler for DelegateTool {
     fn call(&self, arguments: &Value, _cancellation: &CancellationToken) -> Result<ToolOutput> {
@@ -1387,6 +1655,24 @@ fn message_descriptor() -> ToolDescriptor {
                 "message": {"type": "string", "minLength": 1, "maxLength": AGENT_INBOX_BYTES}
             },
             "required": ["id", "message"],
+            "additionalProperties": false
+        }),
+        risk: RiskClass::NetworkAccess,
+        transport: ToolTransport::Native,
+    }
+}
+
+fn continue_descriptor() -> ToolDescriptor {
+    ToolDescriptor {
+        name: CONTINUE_AGENT.to_owned(),
+        description: "Continue a sub-agent that failed, was stopped, or was cut off when Crumb or its session ended, instead of delegating the same work again. It resumes in its own session with its brief, the steps it took, the files it changed and what it had written. Use the id from its report or from the list of interrupted sub-agents.".to_owned(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "id": {"type": "string", "minLength": 1, "description": "Its id, such as d1, or its session name."},
+                "message": {"type": "string", "maxLength": AGENT_INBOX_BYTES, "description": "Optional extra instructions for the rest of the work."}
+            },
+            "required": ["id"],
             "additionalProperties": false
         }),
         risk: RiskClass::NetworkAccess,

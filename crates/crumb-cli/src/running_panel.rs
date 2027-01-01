@@ -3,7 +3,8 @@
 //!
 //! Keys: ↑/↓ (or j/k) choose, Enter (or o) opens the item's transcript or
 //! output, s stops it after a confirmation, b moves a foreground command to
-//! the background, a goes to the pending approval, Esc (or q) closes. The
+//! the background, c continues a sub-agent that failed or was stopped, a goes
+//! to the pending approval, Esc (or q) closes. The
 //! list refreshes twice a second.
 
 use std::time::Duration;
@@ -18,7 +19,8 @@ use crate::running::{RunningBoard, RunningItem, RunningKind, RunningSnapshot};
 use crate::{InputContext, RawModeGuard};
 
 const REFRESH: Duration = Duration::from_millis(500);
-const HINT: &str = "↑/↓ choose · Enter output · s stop · b background · a approval · Esc close";
+const HINT: &str =
+    "↑/↓ choose · Enter output · s stop · c continue · b background · a approval · Esc close";
 const OUTPUT_HINT: &str = "↑/↓ scroll · PgUp/PgDn page · Esc back";
 
 /// How the panel was left.
@@ -136,6 +138,13 @@ pub(crate) fn run(
             (PanelKey::Background, Some(item)) => {
                 message = Some(move_to_background(board, item));
             }
+            (PanelKey::Continue, Some(item)) => {
+                message = Some(
+                    board
+                        .resume(&item.id)
+                        .unwrap_or_else(|error| format!("{error:#}")),
+                );
+            }
             (PanelKey::Approval, _) if snapshot.waiting() > 0 => {
                 painter.clear()?;
                 return Ok(PanelExit::Approval);
@@ -155,6 +164,7 @@ enum PanelKey {
     Open,
     Stop,
     Background,
+    Continue,
     Approval,
     Close,
     Other,
@@ -169,6 +179,7 @@ impl From<&KeyEvent> for PanelKey {
             KeyCode::Enter | KeyCode::Char('o') => Self::Open,
             KeyCode::Char('s') => Self::Stop,
             KeyCode::Char('b') => Self::Background,
+            KeyCode::Char('c') => Self::Continue,
             KeyCode::Char('a') => Self::Approval,
             KeyCode::Esc | KeyCode::Char('q') => Self::Close,
             _ => Self::Other,

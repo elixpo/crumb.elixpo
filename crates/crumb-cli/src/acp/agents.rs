@@ -35,7 +35,13 @@ pub(super) const AGENT_REPORT: &str = "_crumb/agent_report";
 pub(super) const TURN_STARTED: &str = "_crumb/turn_started";
 pub(super) const TURN_FINISHED: &str = "_crumb/turn_finished";
 /// Tool calls whose finish lists the agents they started.
-const DELEGATING_TOOLS: [&str; 4] = ["delegate", "message_agent", "stop_agent", "spawn_agents"];
+const DELEGATING_TOOLS: [&str; 5] = [
+    "delegate",
+    "message_agent",
+    "stop_agent",
+    "continue_agent",
+    "spawn_agents",
+];
 
 /// Advertises delegation; `true` when the editor shows agent-started turns.
 pub(super) fn advertise(result: &mut Value, params: &Value) -> bool {

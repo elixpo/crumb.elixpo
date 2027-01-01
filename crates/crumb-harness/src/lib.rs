@@ -34,10 +34,11 @@ pub use custom_agents::{
     CustomAgent, CustomAgentSet, MAX_CUSTOM_AGENT_NAME_BYTES, narrow_tools, parse_definition,
 };
 pub use delegation::{
-    AgentReport, DELEGATE, DelegateRequest, DelegateState, DelegateStatus, DelegationBoard,
-    DelegationConfig, DelegationLimits, DelegationNotice, DelegationWaker, Intake, MESSAGE_AGENT,
-    PARENT_MESSAGE_PREFIX, REPORT_PREFIX, STOP_AGENT, mentioned_paths, register_delegation_tools,
-    triage,
+    AgentReport, CONTINUE_AGENT, DELEGATE, DelegateRecord, DelegateRequest, DelegateState,
+    DelegateStatus, DelegationBoard, DelegationConfig, DelegationLimits, DelegationNotice,
+    DelegationWaker, Intake, MESSAGE_AGENT, PARENT_MESSAGE_PREFIX, REPORT_PREFIX, Redactor,
+    STOP_AGENT, continuable_records, continuation_message, find_record, list_records, load_record,
+    mentioned_paths, register_delegation_tools, save_record, triage,
 };
 pub use parallel::{
     DEFAULT_RUNNING_AGENTS, MemoryProposalRegistrar, ParallelAgentConfig, ParallelAgentLimits,

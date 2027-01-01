@@ -1036,7 +1036,10 @@ impl AgentMapSource {
         );
         let commands: Arc<dyn crate::running::RunningSource> =
             Arc::new(crate::running::CommandSource::new(Arc::clone(&self.jobs)));
-        vec![helpers, commands]
+        let saved: Arc<dyn crate::running::RunningSource> = Arc::new(
+            crate::delegation::SavedAgentSource::new(self.delegation.clone()),
+        );
+        vec![helpers, commands, saved]
     }
 
     #[must_use]
@@ -2257,6 +2260,26 @@ impl AgentRuntime {
         crate::resume_history::entries(&session_root(&workspace).join(session), renderer, width)
     }
 
+    /// Sub-agents of the active session saved on disk that failed, were
+    /// stopped or were cut off, and are not running now; newest first.
+    #[must_use]
+    pub fn stopped_sub_agents(&self, workspace: &Path) -> Vec<crumb_harness::DelegateRecord> {
+        let Some(session) = self.active_session_id() else {
+            return Vec::new();
+        };
+        let running = self
+            .delegation
+            .snapshot()
+            .into_iter()
+            .filter(|status| status.state.is_active())
+            .map(|status| status.session)
+            .collect::<Vec<_>>();
+        crumb_harness::continuable_records(&session_root(workspace).join("agents"), session)
+            .into_iter()
+            .filter(|record| !running.contains(&record.session))
+            .collect()
+    }
+
     /// The user messages of the active session's conversation, oldest first.
     #[must_use]
     pub fn rewind_messages(&self, workspace: &Path) -> Vec<String> {
@@ -2960,12 +2983,13 @@ impl AgentRuntime {
         workspace: &Path,
         config: &AgentConfig,
     ) -> Result<Vec<(String, String)>> {
-        const LATER: [(&str, &str); 11] = [
+        const LATER: [(&str, &str); 12] = [
             ("update_tasks", "Keep the task list for the current work"),
             ("spawn_agents", "Delegate work to parallel helper agents"),
             ("delegate", "Hand a task to a background sub-agent"),
             ("message_agent", "Steer a running sub-agent"),
             ("stop_agent", "Stop a sub-agent"),
+            ("continue_agent", "Continue a failed or stopped sub-agent"),
             ("start_background", "Start a command in the background"),
             ("check_background", "Read background command output"),
             ("stop_background", "Stop a background command"),
@@ -4036,6 +4060,8 @@ impl AgentRuntime {
                 registry: Some(self.team.clone()),
                 hooks: crate::hooks::tool_hooks(config, workspace),
                 record_usage: Some(usage_recorder(workspace, &session_id, &route.provider)),
+                parent_session: session_id.clone(),
+                redact: Some(Arc::new(crate::session_resume::redact)),
             },
         )
     }

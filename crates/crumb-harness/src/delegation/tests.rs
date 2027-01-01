@@ -15,8 +15,9 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use super::{
-    DELEGATE, DelegateRequest, DelegateState, DelegationBoard, DelegationConfig, DelegationLimits,
-    Intake, REPORT_PREFIX, mentioned_paths, register_delegation_tools, triage,
+    DELEGATE, DelegateRecord, DelegateRequest, DelegateState, DelegationBoard, DelegationConfig,
+    DelegationLimits, Intake, REPORT_PREFIX, load_record, mentioned_paths,
+    register_delegation_tools, save_record, triage,
 };
 use crate::HarnessLimits;
 
@@ -180,6 +181,8 @@ fn setup(
             registry: Some(crate::TeamRegistry::default()),
             hooks: None,
             record_usage: None,
+            parent_session: "main-1".to_owned(),
+            redact: None,
         },
     )
     .expect("delegation registers");
@@ -537,4 +540,106 @@ fn a_report_the_turn_never_read_waits_for_the_next_wake_up() {
 
     assert!(board.has_reports(), "the unread report waits");
     assert_eq!(inbox.take(), ["the user's own follow-up"]);
+}
+
+#[test]
+fn a_stopped_sub_agent_is_continued_with_its_steps() {
+    let mut host = ToolHost::default();
+    probe(&mut host, "look", RiskClass::ReadOnly, None);
+    let (workspace, board) = setup(
+        &mut host,
+        DelegationLimits {
+            agent_tokens: 1_500,
+            ..DelegationLimits::default()
+        },
+        Box::new(|request| {
+            if mentions(request, "continuing work that stopped") {
+                assert!(mentions(request, "finish up"));
+                return answer("Finished the audit.");
+            }
+            let mut events = vec![ChatEvent::Usage(TokenUsage {
+                input_tokens: 900,
+                cached_input_tokens: 0,
+                output_tokens: 100,
+            })];
+            events.extend(call("look", json!({})));
+            events
+        }),
+        Arc::new(DenyAllApprovals),
+    );
+
+    let started = board.delegate(request("Endless search")).expect("starts");
+    wait_until("the stop", || board.has_reports());
+    assert_eq!(board.take_reports()[0].state, DelegateState::Stopped);
+    let root = workspace.path().join("agents");
+    let saved = load_record(&root, &started.session).expect("record saved");
+    assert_eq!(saved.status, "stopped");
+    assert_eq!(saved.parent_session, "main-1");
+    assert_ne!(saved.steps.len(), 0, "{saved:?}");
+    assert_eq!(board.continuable().len(), 1);
+
+    let continued = board
+        .continue_agent("d1", Some("finish up"))
+        .expect("continues");
+    assert_eq!(continued.id, "d1");
+    assert_eq!(continued.session, started.session);
+    wait_until("the report", || board.has_reports());
+    let report = &board.take_reports()[0];
+    assert_eq!(report.state, DelegateState::Done);
+    assert!(
+        report.text.contains("Finished the audit."),
+        "{}",
+        report.text
+    );
+    let saved = load_record(&root, &started.session).expect("record saved");
+    assert_eq!(saved.status, "done");
+    assert_eq!(saved.continued, 1);
+    assert_eq!(board.continuable().len(), 0);
+    assert!(board.continue_agent("d9", None).is_err());
+}
+
+#[test]
+fn a_sub_agent_cut_off_by_its_process_is_continued_in_a_new_board() {
+    let mut host = ToolHost::default();
+    let (workspace, board) = setup(
+        &mut host,
+        DelegationLimits::default(),
+        Box::new(|request| {
+            if mentions(request, "continuing work that stopped") && mentions(request, "- Read") {
+                answer("Picked up where it stopped.")
+            } else {
+                answer("Started over.")
+            }
+        }),
+        Arc::new(DenyAllApprovals),
+    );
+    let root = workspace.path().join("agents");
+    let cut_off = DelegateRecord {
+        id: "d7".to_owned(),
+        session: "agent-1-1-d7".to_owned(),
+        parent_session: "main-1".to_owned(),
+        title: "Audit parser".to_owned(),
+        brief: BRIEF.to_owned(),
+        status: "working".to_owned(),
+        steps: vec!["Read · src/parser/mod.rs".to_owned()],
+        ..DelegateRecord::default()
+    };
+    save_record(&root, &cut_off).expect("saved");
+    let shown = board.continuable();
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0].shown_status(), "interrupted");
+
+    let continued = board
+        .continue_agent("agent-1-1-d7", None)
+        .expect("continues");
+    assert_eq!(continued.id, "d7");
+    wait_until("the report", || board.has_reports());
+    let report = &board.take_reports()[0];
+    assert!(
+        report.text.contains("Picked up where it stopped."),
+        "{}",
+        report.text
+    );
+    let next = board.delegate(request("Another audit")).expect("starts");
+    assert_eq!(next.id, "d8", "new ids never reuse a continued one");
 }

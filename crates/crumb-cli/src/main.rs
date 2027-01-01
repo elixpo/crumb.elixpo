@@ -4369,25 +4369,34 @@ fn show_resumed_history(
     (fullscreen, header_rows): (bool, u16),
     transcript: &Arc<Mutex<TranscriptState>>,
 ) -> Result<()> {
+    let Some(runtime) = runtime else {
+        return Ok(());
+    };
     let width = size().map_or(80, |(columns, _)| columns);
+    // Sub-agents the earlier run left unfinished, with how to continue them.
+    let stopped = delegation::stopped_lines(&runtime.stopped_sub_agents(cwd));
     if fullscreen {
-        let Some(entries) =
-            runtime.and_then(|runtime| runtime.resume_entries(cwd, renderer, width))
-        else {
-            return Ok(());
-        };
         let mut state = transcript
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        append_resumed_entries(&mut state, entries);
+        let entries = runtime.resume_entries(cwd, renderer, width);
+        if entries.is_none() && stopped.is_empty() {
+            return Ok(());
+        }
+        append_resumed_entries(&mut state, entries.unwrap_or_default());
+        for line in &stopped {
+            state.append(&renderer.agent_notice(line));
+        }
         render_transcript_view(&state, renderer, header_rows)?;
         return Ok(());
     }
-    let Some(history) = runtime.and_then(|runtime| runtime.resume_history(cwd, renderer, width))
-    else {
-        return Ok(());
-    };
-    writeln!(io::stdout(), "{history}")?;
+    let mut stdout = io::stdout();
+    if let Some(history) = runtime.resume_history(cwd, renderer, width) {
+        writeln!(stdout, "{history}")?;
+    }
+    for line in &stopped {
+        writeln!(stdout, "{}", renderer.agent_notice(line))?;
+    }
     Ok(())
 }
 
@@ -13939,6 +13948,11 @@ fn write_interrupted_note(
             writer,
             "  Interrupted while working on: {request}\n  Type continue or /continue to pick it up where it stopped."
         )?;
+    }
+    if let Some(runtime) = runtime {
+        for line in delegation::stopped_lines(&runtime.stopped_sub_agents(&workspace)) {
+            writeln!(writer, "  {line}")?;
+        }
     }
     Ok(())
 }

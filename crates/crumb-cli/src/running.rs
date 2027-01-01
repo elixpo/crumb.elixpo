@@ -179,6 +179,12 @@ pub(crate) trait RunningSource: Send + Sync {
     fn background(&self, _id: &str) -> Option<Result<()>> {
         None
     }
+    /// Continues item `id`, a sub-agent that failed, was stopped or was cut
+    /// off, where it stopped. Returns the line to show; `None` when this
+    /// source does not own it.
+    fn resume(&self, _id: &str) -> Option<Result<String>> {
+        None
+    }
 }
 
 /// The sources one view reads, joined into one snapshot.
@@ -284,6 +290,22 @@ impl RunningBoard {
 
     pub(crate) fn output(&self, id: &str) -> Option<String> {
         self.sources.iter().find_map(|source| source.output(id))
+    }
+
+    /// Continues item `id`, a sub-agent that stopped before it finished.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `id` is not a sub-agent that can be continued.
+    pub(crate) fn resume(&self, id: &str) -> Result<String> {
+        self.sources
+            .iter()
+            .find_map(|source| source.resume(id))
+            .unwrap_or_else(|| {
+                Err(anyhow::anyhow!(
+                    "only a sub-agent that failed or was stopped can be continued"
+                ))
+            })
     }
 }
 
