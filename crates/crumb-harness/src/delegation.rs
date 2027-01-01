@@ -645,7 +645,6 @@ impl DelegationBoard {
             id: id.clone(),
             session,
             title: status.title.clone(),
-            brief: status.brief.clone(),
             write: status.write,
             inbox: entry.inbox.clone(),
             cancel: entry.cancel.clone(),
@@ -711,7 +710,7 @@ impl DelegationBoard {
         entry.status.changed_files.clone_from(&saved.changed_files);
         let status = entry.status.clone();
         saved.id.clone_from(&id);
-        saved.status = "queued".to_owned();
+        "queued".clone_into(&mut saved.status);
         saved.report = None;
         saved.continued = saved.continued.saturating_add(1);
         let job = Job {
@@ -721,7 +720,6 @@ impl DelegationBoard {
             id: id.clone(),
             session: status.session.clone(),
             title: status.title.clone(),
-            brief: status.brief.clone(),
             write: status.write,
             inbox: entry.inbox.clone(),
             cancel: entry.cancel.clone(),
@@ -1118,7 +1116,6 @@ struct Job {
     /// What is saved on disk as it works.
     record: DelegateRecord,
     title: String,
-    brief: String,
     write: bool,
     inbox: TurnInbox,
     cancel: CancellationToken,
@@ -1164,7 +1161,7 @@ fn run_delegate(board: &DelegationBoard, runner: &Runner, job: &Job) {
         registry.record_activity(*id, state.label());
         registry.finish(*id, state != DelegateState::Done);
     }
-    events.record.status = state.label().to_owned();
+    state.label().clone_into(&mut events.record.status);
     events.record.report = Some(report.text.clone());
     events
         .record
@@ -1192,7 +1189,9 @@ fn run_when_free(
             ),
         );
     }
-    events.record.status = DelegateState::Working.label().to_owned();
+    DelegateState::Working
+        .label()
+        .clone_into(&mut events.record.status);
     events.activity("Reading the brief");
     events.save();
     let outcome = run_turn(board, runner, job, events);
@@ -1316,8 +1315,7 @@ fn brief_message(title: &str, id: &str, brief: &str, write: bool) -> String {
         "You are read-only: investigate and report; do not request changes."
     };
     format!(
-        "You are sub-agent \"{}\" ({}), started by Crumb's main agent to work in the background. {access} The main agent may send you messages while you work; follow them. The user does not see your work until you report, so do not ask the user questions. Finish with a complete report: what you did, what you found with concrete paths and evidence, files changed, how you verified it, and anything left open.\n\nBrief from the main agent:\n{}",
-        title, id, brief
+        "You are sub-agent \"{title}\" ({id}), started by Crumb's main agent to work in the background. {access} The main agent may send you messages while you work; follow them. The user does not see your work until you report, so do not ask the user questions. Finish with a complete report: what you did, what you found with concrete paths and evidence, files changed, how you verified it, and anything left open.\n\nBrief from the main agent:\n{brief}"
     )
 }
 
