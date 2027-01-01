@@ -985,6 +985,39 @@
       }
     },
     {
+      "slug": "python-project-hygiene",
+      "id": "python-project-hygiene",
+      "name": "python-project-hygiene",
+      "summary": "Set up or maintain a Python project with pyproject, ruff, typing, and pytest.",
+      "description": "Set up or maintain a modern Python project with pyproject.toml, uv or pip-tools, ruff, mypy or pyright, and pytest. Use when starting a Python package or adding linting, typing, or tests. Do not use for application feature work, one-off scripts with no project metadata, or migrating an established toolchain unless the user asks for that migration.",
+      "author": "kally-xy (community contribution)",
+      "license": "MIT",
+      "version": null,
+      "source": "community",
+      "type": "skill",
+      "category": "Writing code",
+      "capabilities": [],
+      "contents": {
+        "skills": 1,
+        "commands": 0,
+        "agents": 0,
+        "hooks": 0,
+        "mcp_servers": 0
+      },
+      "install": {
+        "note": "Ships with Crumb. Turn it on to use it.",
+        "commands": [
+          "crumb skill enable python-project-hygiene",
+          "@skill:python-project-hygiene <your request>"
+        ]
+      },
+      "repository_path": "skills/community/python-project-hygiene/SKILL.md",
+      "document": {
+        "path": "SKILL.md",
+        "markdown": "# Python project hygiene\n\nPrefer the toolchain the repository already uses. Detect it before suggesting\nchanges, and do not migrate tools unasked.\n\n## 1. Detect the existing toolchain\n\nInspect the project root and the relevant package directory before editing:\n\n- Metadata and build backend: `pyproject.toml`, `setup.py`, `setup.cfg`,\n  `requirements*.txt`, `Pipfile`, or `poetry.lock`.\n- Environment and dependency manager: `uv.lock`, `requirements.in` plus a\n  compiled requirements file, `pdm.lock`, or `poetry.lock`.\n- Lint and format configuration: `[tool.ruff]`, `ruff.toml`, `.ruff.toml`,\n  `[tool.black]`, `[tool.isort]`, or a pre-commit configuration.\n- Type checker: `[tool.mypy]`, `mypy.ini`, `[tool.pyright]`, or\n  `pyrightconfig.json`.\n- Tests: `[tool.pytest.ini_options]`, `pytest.ini`, `tox.ini`, `noxfile.py`,\n  and the existing test layout.\n- Automation: `Makefile`, `justfile`, `tox.ini`, `noxfile.py`, CI workflows,\n  and documented contributor commands.\n\nReport what is already established. If two tools overlap, preserve the one CI\nactually runs and ask before removing or replacing the other. For a new project\nwith no established choices, prefer `pyproject.toml`, uv, ruff, one type\nchecker (mypy or pyright), and pytest. Do not add both type checkers by\ndefault.\n\n## 2. Keep project metadata in `pyproject.toml`\n\nFor a package, declare the build system, project metadata, runtime\ndependencies, optional dependencies, and supported Python versions in\n`pyproject.toml`. Keep development tools in the dependency group or extra the\nproject already uses. Pin or lock according to the existing manager:\n\n- uv projects commit `uv.lock` and use `uv sync` / `uv run`.\n- pip-tools projects edit the `.in` source files, regenerate the compiled\n  `.txt` files, and commit both.\n- Poetry or PDM projects keep their existing lockfile and commands.\n\nDo not hand-edit a generated lockfile. Do not introduce a second dependency\nmanager beside the existing one.\n\n## 3. Choose the layout deliberately\n\nUse src-layout for a distributable package when starting fresh:\n\n```text\npyproject.toml\nsrc/<package_name>/__init__.py\ntests/test_<feature>.py\n```\n\nSrc-layout prevents tests from importing the package accidentally from the\nrepository root instead of the installed distribution. Configure the build\nbackend's package discovery for `src/` rather than adding path hacks.\n\nUse flat layout when the repository already uses it, or for a small application\nthat is not distributed as a package:\n\n```text\npyproject.toml\n<package_name>/__init__.py\ntests/test_<feature>.py\n```\n\nDo not move an existing package between layouts as part of routine hygiene.\nThat is a migration and needs the user's explicit request.\n\n## 4. Configure checks narrowly\n\n- Ruff: enable the rule sets the project already uses. For a new project,\n  start with `E`, `F`, and `I`; add more only with a reason. Use ruff's\n  formatter only if the project has chosen it or has no formatter yet.\n- Mypy or pyright: set the Python version from project metadata, include the\n  package and tests deliberately, and tighten strictness incrementally.\n  Record unavoidable third-party gaps with targeted ignores, not blanket\n  suppression.\n- Pytest: set `testpaths` when discovery is ambiguous. Keep tests outside the\n  shipped package unless the project already ships them intentionally.\n\nAvoid changing formatting across unrelated files. A hygiene change should not\nturn into a repository-wide rewrite unless the user asked for one.\n\n## 5. Run the exact commands\n\nUse the project's documented commands when they exist. Otherwise, for a uv\nproject, run:\n\n```bash\nuv sync\nuv run ruff check .\nuv run ruff format --check .\nuv run mypy <package_path> tests\nuv run pytest\n```\n\nDerive `<package_path>` from the layout in section 3: `src` for a src-layout\nproject, or the package directory itself (for example `mypackage`) in a flat\nlayout with no `src/`. Replace the mypy line with `uv run pyright` when\npyright is the chosen type checker. Omit the format check when the project\ndoes not use ruff's formatter.\n\nFor a pip-tools project with an activated virtual environment, run:\n\n```bash\npython -m pip install -r requirements-dev.txt\nruff check .\nruff format --check .\nmypy <package_path> tests\npytest\n```\n\nUse the same derived `<package_path>` as above (`src`, or the package\ndirectory in a flat layout), and use `pyright` instead\nof `mypy` when that is the established checker. If a command fails because a\ntool is not installed, fix the development dependency declaration rather than\ninstalling an unrecorded global tool.\n\n## 6. Finish with evidence\n\nSummarize the detected toolchain, files changed, and the exact lint,\ntype-check, and test commands run with their results. Call out any check that\ncould not run and why. If the work exposes a failing test unrelated to the\nhygiene change, report it separately instead of weakening the test or the\nconfiguration to make the run green.\n\nFor repairing an existing failing test suite, use the core `test-repair`\nskill. For a requested toolchain migration, plan it as its own change and use\n`safe-refactor` where relevant."
+      }
+    },
+    {
       "slug": "receiving-code-review",
       "id": "receiving-code-review",
       "name": "receiving-code-review",
