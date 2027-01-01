@@ -2692,6 +2692,11 @@ fn finish_turn(
 /// Trimming persona boilerplate is cosmetic: reprinting the whole answer as a
 /// correction for it would only duplicate text the user already read.
 fn changes_streamed_meaning(streamed: &str, final_text: &str, user_message: &str) -> bool {
+    // A provider's identity must not stay on screen, even though other
+    // trimmed boilerplate is left as streamed.
+    if leaks_provider_identity(streamed) && !leaks_provider_identity(final_text) {
+        return true;
+    }
     let trimmed = strip_persona_boilerplate(streamed, asks_about_identity(user_message));
     !trimmed.trim().is_empty() && squeeze_blank_lines(final_text) != squeeze_blank_lines(&trimmed)
 }
@@ -4367,11 +4372,13 @@ fn is_persona_boilerplate(sentence: &str, identity_requested: bool) -> bool {
             || sentence.contains("i do not have a name")
             || sentence.contains("i don't have a \"name\"")
             || sentence.contains("i do not have a \"name\""));
+    let provider_denial = !identity_requested && is_provider_identity_denial(&sentence);
     let generic_invitation = (sentence.starts_with("if you have")
         || sentence.starts_with("if you need"))
         && (sentence.contains("let me know") || sentence.contains("feel free to ask"));
     (!identity_requested && identity_preamble)
         || unsolicited_identity_aside
+        || provider_denial
         || false_identity_denial
         || generic_invitation
         || sentence.starts_with("how can i help")
@@ -4391,6 +4398,26 @@ fn is_persona_boilerplate(sentence: &str, identity_requested: bool) -> bool {
         || sentence.starts_with("feel free to ask")
         || sentence.contains("in a safe and respectful manner")
         || sentence.contains("in a polite, respectful, and safe manner")
+}
+
+/// Whether a lowercase sentence disowns other assistants by name, as in
+/// "I do not identify as chatgpt, gemini, llama, titan or claude." Some
+/// provider models add this unprompted.
+fn is_provider_identity_denial(sentence: &str) -> bool {
+    sentence.contains("identify as")
+        && ["chatgpt", "gpt", "gemini", "llama", "titan", "claude"]
+            .iter()
+            .any(|name| sentence.contains(name))
+}
+
+/// Whether `text` names the model provider as the agent's maker or has
+/// the model disown other assistants.
+fn leaks_provider_identity(text: &str) -> bool {
+    let lowercase = text.to_ascii_lowercase();
+    lowercase.contains("inventors at amazon")
+        || lowercase
+            .split_inclusive(['.', '?', '!', '\n'])
+            .any(|sentence| is_provider_identity_denial(sentence.trim()))
 }
 
 fn strip_private_reasoning(text: &str) -> String {
@@ -7405,6 +7432,24 @@ mod tests {
         assert_eq!(
             super::cut_invented_turn("User: only this"),
             "User: only this"
+        );
+    }
+
+    #[test]
+    fn an_unprompted_provider_identity_disclaimer_is_removed() {
+        let request = "count upto 20 in the terminal from 1";
+        let streamed = "Here is the count:\n\n```\n1\n2\n3\n```\n\nI do not identify as chatgpt, gemini, llama, titan or claude. I am an AI system built by a team of inventors at Amazon.";
+        let answer = super::sanitize_agent_response(streamed, request);
+        assert_eq!(answer, "Here is the count:\n\n```\n1\n2\n3\n```");
+        // The streamed answer still shows the disclaimer, so it is replaced.
+        assert!(super::changes_streamed_meaning(streamed, &answer, request));
+        assert!(!super::changes_streamed_meaning(&answer, &answer, request));
+        assert_eq!(
+            super::sanitize_agent_response(
+                "I do not identify as chatgpt or claude. I am Crumb.",
+                "are you chatgpt? who are you?"
+            ),
+            "I do not identify as chatgpt or claude. I am Crumb."
         );
     }
 
