@@ -5,7 +5,6 @@
 //! prints the same tree.
 
 use std::cmp::Reverse;
-use std::io::Write;
 
 use anyhow::Result;
 use chrono::{DateTime, Utc};

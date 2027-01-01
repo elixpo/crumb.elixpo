@@ -254,7 +254,7 @@ mod tests {
         save(folder.path(), &[step]).expect("steps");
         let renderer = Renderer::new(UiSettings::from_environment(false));
         let shown = entries(folder.path(), renderer, 100).expect("history");
-        let folded = shown
+        let output_block = shown
             .iter()
             .find_map(|entry| match entry {
                 Entry::Folded {
@@ -263,8 +263,8 @@ mod tests {
                 Entry::Line(_) => None,
             })
             .expect("output block");
-        assert!(folded.0.contains("2 lines"));
-        assert_eq!(folded.1.len(), 2);
+        assert!(output_block.0.contains("2 lines"));
+        assert_eq!(output_block.1.len(), 2);
         assert!(shown.iter().any(|entry| matches!(
             entry,
             Entry::Line(line) if line.contains("cargo test") && line.contains("run the suite")

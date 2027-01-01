@@ -4121,6 +4121,26 @@ fn clear_inline_footer(signal: &Signal, fullscreen: bool) -> io::Result<()> {
     Ok(())
 }
 
+/// Readies the composer for the next prompt: its folder, repaint hooks,
+/// the Discord autostart and any text `/rewind` left for it.
+fn prepare_composer(editor: &mut InteractiveLineEditor, cwd: &Path) {
+    editor.workspace.set(cwd);
+    set_composer_folder(cwd);
+    editor.composer_input_rows.store(1, Ordering::Relaxed);
+    let repaint = editor.editor.repaint_signal();
+    let discord_repaint = repaint.clone();
+    next_reply_model::attach_repaint(Box::new(move || repaint.request_repaint()));
+    discord::shell::attach_repaint(Box::new(move || discord_repaint.request_repaint()));
+    // Starts the Discord job, when enabled, once the first prompt is drawn;
+    // it returns at once and never touches the network on this thread.
+    discord::shell::autostart_once();
+    if let Some(text) = rewind::take_composer_prefill() {
+        editor
+            .editor
+            .run_edit_commands(&[EditCommand::Clear, EditCommand::InsertString(text)]);
+    }
+}
+
 fn read_repl_submission(
     editor: Option<&mut InteractiveLineEditor>,
     stdin: &io::Stdin,
@@ -4139,21 +4159,7 @@ fn read_repl_submission(
                 ReplSubmission::Input(event, None)
             }));
     };
-    editor.workspace.set(cwd);
-    set_composer_folder(cwd);
-    editor.composer_input_rows.store(1, Ordering::Relaxed);
-    let repaint = editor.editor.repaint_signal();
-    let discord_repaint = repaint.clone();
-    next_reply_model::attach_repaint(Box::new(move || repaint.request_repaint()));
-    discord::shell::attach_repaint(Box::new(move || discord_repaint.request_repaint()));
-    // Starts the Discord job, when enabled, once the first prompt is drawn;
-    // it returns at once and never touches the network on this thread.
-    discord::shell::autostart_once();
-    if let Some(text) = rewind::take_composer_prefill() {
-        editor
-            .editor
-            .run_edit_commands(&[EditCommand::Clear, EditCommand::InsertString(text)]);
-    }
+    prepare_composer(editor, cwd);
     let signal = editor.editor.read_line(&CrumbPrompt::new(
         prompt.to_owned(),
         format!("{status}  "),
@@ -9074,6 +9080,38 @@ fn harness_activity_label(activity: &HarnessActivity) -> String {
     }
 }
 
+/// Approval prompts, failures, cancellations and hook notices: lines that
+/// end the activity indicator and stay in the turn's record.
+fn render_turn_notice(
+    activity: &HarnessActivity,
+    indicator: &mut Option<crumb_ui::ActivityIndicator>,
+    state: &mut HarnessRenderState,
+    renderer: Renderer,
+    writer: &mut dyn Write,
+    terminal: &AgentTerminal,
+) -> Result<()> {
+    finish_activity_line(indicator, writer)?;
+    match activity {
+        HarnessActivity::ApprovalRequired { name } => record_turn_line(
+            &renderer.agent_approval_required(name),
+            renderer,
+            writer,
+            terminal,
+        ),
+        HarnessActivity::Notice { text } => {
+            draw_live_preview(state, writer, Vec::new())?;
+            state.transcript_dirty |= !terminal.fullscreen && !state.live_text.is_empty();
+            record_turn_notice(text, renderer, writer, terminal)
+        }
+        _ => {
+            state.active_tool = None;
+            state.active_description = None;
+            let label = renderer.agent_activity(&harness_activity_label(activity));
+            record_turn_line(&label, renderer, writer, terminal)
+        }
+    }
+}
+
 fn render_harness_activity(
     activity: &HarnessActivity,
     indicator: &mut Option<crumb_ui::ActivityIndicator>,
@@ -9147,22 +9185,6 @@ fn render_harness_activity(
             writer,
             fullscreen,
         )?,
-        HarnessActivity::ApprovalRequired { name } => {
-            finish_activity_line(indicator, writer)?;
-            record_turn_line(
-                &renderer.agent_approval_required(name),
-                renderer,
-                writer,
-                terminal,
-            )?;
-        }
-        HarnessActivity::Failed { .. } | HarnessActivity::Cancelled => {
-            state.active_tool = None;
-            state.active_description = None;
-            finish_activity_line(indicator, writer)?;
-            let label = renderer.agent_activity(&harness_activity_label(activity));
-            record_turn_line(&label, renderer, writer, terminal)?;
-        }
         HarnessActivity::Completed { .. } => {
             if !state.streamed_response {
                 replace_activity(indicator, renderer, "Thinking", fullscreen);
@@ -9174,14 +9196,14 @@ fn render_harness_activity(
         HarnessActivity::Status { state } => {
             replace_activity(indicator, renderer, state, fullscreen);
         }
-        HarnessActivity::Notice { text } => {
-            finish_activity_line(indicator, writer)?;
-            draw_live_preview(state, writer, Vec::new())?;
-            state.transcript_dirty |= !fullscreen && !state.live_text.is_empty();
-            record_turn_notice(text, renderer, writer, terminal)?;
-        }
         HarnessActivity::RequestAccepted => {
             replace_activity(indicator, renderer, "Request accepted", fullscreen);
+        }
+        HarnessActivity::ApprovalRequired { .. }
+        | HarnessActivity::Failed { .. }
+        | HarnessActivity::Cancelled
+        | HarnessActivity::Notice { .. } => {
+            render_turn_notice(activity, indicator, state, renderer, writer, terminal)?;
         }
         HarnessActivity::Usage { .. }
         | HarnessActivity::ResponseDelta { .. }
