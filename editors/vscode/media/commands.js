@@ -145,7 +145,7 @@
         : [];
       refresh();
     } else if (message.type === "reset") {
-      commands = [];
+      // The built-in commands stay; the next session sends its own list.
       close();
       ghost.hidden = true;
     } else if (message.type === "user") {

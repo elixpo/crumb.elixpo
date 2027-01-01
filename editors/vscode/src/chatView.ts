@@ -2249,8 +2249,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         if (this.usage) {
           this.post({ type: "usage", ...this.usage });
         }
+        // The built-in commands work before a session starts, so `/` opens
+        // its menu on a fresh chat as `@` does.
+        this.postCommands();
         if (this.sessionId) {
-          this.postCommands();
           void this.showLastSession();
         } else {
           this.post({ type: "auth", state: "checking" });
@@ -2808,7 +2810,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     this.approvals.cancelAll();
     this.resetPickers();
     this.commandLists.clear();
-    this.post({ type: "commands", commands: [] });
+    this.postCommands();
     this.sessionChanged.fire();
     this.agentChanged.fire(undefined);
     this.sessionCwd = undefined;
