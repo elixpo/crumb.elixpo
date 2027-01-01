@@ -308,7 +308,7 @@ mod tests {
         );
         assert_eq!(
             scroll_frame_wait(Some(Duration::from_millis(6))),
-            SCROLL_FRAME - Duration::from_millis(6)
+            SCROLL_FRAME.saturating_sub(Duration::from_millis(6))
         );
     }
 

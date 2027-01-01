@@ -3115,7 +3115,7 @@ impl AgentRuntime {
         // Settings the agent changes during this turn are held back until
         // the user applies them; see `config_guard`.
         let _settings_guard = crate::config_guard::TurnScope::begin(&workspace, config);
-        let selected = self.with_session_models(config, &workspace)?;
+        let selected = self.with_session_models(config, &workspace);
         let application = self
             .turn_profile(&selected, &workspace)
             .context("selected persona profile could not be applied")?;
@@ -3214,7 +3214,7 @@ impl AgentRuntime {
     }
 
     /// This session's model selection applied over `config`.
-    fn with_session_models(&self, config: &AgentConfig, workspace: &Path) -> Result<AgentConfig> {
+    fn with_session_models(&self, config: &AgentConfig, workspace: &Path) -> AgentConfig {
         let mut selected = config.clone();
         // A selection saved by another Crumb version can name models this
         // config lacks; the project's models then run instead of failing
@@ -3222,9 +3222,9 @@ impl AgentRuntime {
         if let Some(models) = self.session_models(workspace)
             && models.apply(&mut selected).is_err()
         {
-            return Ok(config.clone());
+            return config.clone();
         }
-        Ok(selected)
+        selected
     }
 
     // A persona's model is not pinned, so leaving the persona drops it.
