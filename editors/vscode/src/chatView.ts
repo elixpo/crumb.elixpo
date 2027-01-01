@@ -2979,6 +2979,7 @@ ${styles}
 <header id="chatHeader" hidden>
 <button type="button" class="icon" id="back" title="Back to start" aria-label="Back to start">${icon('<path d="M13 8H3M7 4 3 8l4 4"/>')}</button>
 <button type="button" id="chatName" title="Rename chat"></button>
+<span id="chatLines" title="Lines added and removed in this chat" hidden></span>
 </header>
 <main id="log" aria-live="polite"></main>
 <form id="composer">
