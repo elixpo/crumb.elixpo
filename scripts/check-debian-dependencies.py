@@ -9,12 +9,9 @@ import sys
 
 # Crates Debian unstable lacks, or has only at an older, incompatible
 # version. Each entry is (crate, Cargo.lock version) and says why.
-EXPECTED_MISSING: set[tuple[str, str]] = {
-    # The Discord Gateway client, until rust-tungstenite /
-    # rust-tokio-tungstenite 0.30 are in Debian (unstable has 0.28).
-    ("tokio-tungstenite", "0.30.0"),
-    ("tungstenite", "0.30.0"),
-}
+# The Discord WebSocket (tokio-tungstenite 0.30; unstable has 0.28) is behind
+# the default `discord-gateway` feature, which the Debian build leaves out.
+EXPECTED_MISSING: set[tuple[str, str]] = set()
 
 
 def main() -> int:
