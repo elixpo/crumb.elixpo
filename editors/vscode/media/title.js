@@ -35,6 +35,15 @@
     bar.hidden = false;
   };
 
+  const pin = document.getElementById("chatPin");
+  const showPinned = (pinned) => {
+    pin.classList.toggle("on", pinned);
+    pin.setAttribute("aria-pressed", String(pinned));
+    pin.title = pinned ? "Unpin chat" : "Pin chat";
+    pin.setAttribute("aria-label", pin.title);
+  };
+  pin.addEventListener("click", () => window.crumbPost({ type: "pinChat" }));
+
   document.getElementById("back").addEventListener("click", () => window.crumbPost({ type: "back" }));
   name.addEventListener("click", () => window.crumbPost({ type: "renameChat", title: name.textContent }));
 
@@ -44,6 +53,8 @@
       bar.hidden = true;
       totals = { added: 0, removed: 0 };
       drawLines();
+    } else if (message.type === "pinned") {
+      showPinned(message.pinned === true);
     } else if (message.type === "title") {
       show(message.text);
     } else if (message.type === "user" && bar.hidden) {

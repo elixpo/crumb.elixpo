@@ -138,6 +138,19 @@
 #chatLines[hidden] {
   display: none;
 }
+#chatPin {
+  flex: none;
+  color: var(--vscode-descriptionForeground);
+}
+#chatLines[hidden] + #chatPin {
+  margin-left: auto;
+}
+#chatPin.on {
+  color: var(--vscode-foreground);
+}
+#chatPin.on svg {
+  fill: currentColor;
+}
 #chatLines .plus {
   color: var(--vscode-gitDecoration-addedResourceForeground, #4caf78);
 }

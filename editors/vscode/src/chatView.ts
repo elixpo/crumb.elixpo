@@ -129,6 +129,7 @@ type ToWebview =
   | { type: "history"; folders: HistoryFolder[]; canEdit: boolean }
   | { type: "openHistory" }
   | { type: "title"; text: string }
+  | { type: "pinned"; pinned: boolean }
   | { type: "ask"; askId: number; tabs: AskedQuestion[] }
   | { type: "askClose"; askId: number }
   | { type: "welcome"; firstTime: boolean }
@@ -177,6 +178,7 @@ type FromWebview =
   | { type: "back" }
   | { type: "answered"; askId: number; answers: Answer[] | null }
   | { type: "renameChat"; title: string }
+  | { type: "pinChat" }
   | { type: "manageModels" }
   | { type: "newSession" }
   | { type: "recovery"; action: "continue" | "new" | "dismiss" }
@@ -259,6 +261,8 @@ const PERMISSION_LEVEL = "crumb.permissionLevel";
 const KEPT_LEVELS = new Set(["always-ask", "sensitive-only", "auto"]);
 /** Models the user keeps out of the picker. */
 const HIDDEN_MODELS = "crumb.hiddenModels";
+/** Chats the user pinned, by session id; listed first in history. */
+const PINNED_CHATS = "crumb.pinnedChats";
 const TOOLS_CAPABILITY = "com.elixpo.crumb/tools";
 const MAX_IMAGE_BASE64 = 14_000_000;
 const IN_EDITOR = "<p>The chat is open in an editor tab. Close that tab to bring it back.</p>";
@@ -490,7 +494,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   private async sendHistory(): Promise<void> {
     try {
       const agent = await this.agent();
-      const folders = await loadHistory(agent, this.agentMeta, this.sessionId);
+      const pinned = new Set(this.pinnedChats());
+      const folders = (await loadHistory(agent, this.agentMeta, this.sessionId)).map((folder) => ({
+        ...folder,
+        sessions: folder.sessions.map((session) => ({ ...session, pinned: pinned.has(session.id) })),
+      }));
       this.post({ type: "history", folders, canEdit: canEditHistory(this.agentMeta) });
     } catch (error) {
       this.notice(withHint(describe(error)), "error");
@@ -528,6 +536,27 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       this.notice(describe(error), "error");
     }
     await this.sendHistory();
+  }
+
+  private pinnedChats(): string[] {
+    return this.context.globalState.get<string[]>(PINNED_CHATS, []);
+  }
+
+  /** Tells the header whether the open chat is pinned. */
+  private showPin(): void {
+    const id = this.sessionId;
+    this.post({ type: "pinned", pinned: id !== undefined && this.pinnedChats().includes(id) });
+  }
+
+  private async togglePin(): Promise<void> {
+    const id = this.sessionId;
+    if (!id) {
+      return;
+    }
+    const pinned = this.pinnedChats();
+    const next = pinned.includes(id) ? pinned.filter((other) => other !== id) : [...pinned, id];
+    await this.context.globalState.update(PINNED_CHATS, next);
+    this.showPin();
   }
 
   private setName(id: string, text: string): void {
@@ -898,6 +927,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     }
     this.sessionId = created.sessionId;
     this.sessionCwd = cwd;
+    this.showPin();
     this.sessionRecord.opened(created.sessionId, cwd);
     await this.restoreTools(agent, created.sessionId);
     this.resetPickers(created);
@@ -1708,6 +1738,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       this.sessionCwd = cwd;
       this.approvals.reset();
       this.post({ type: "reset" });
+      this.showPin();
       this.resetPickers();
       this.setBusy(true);
       if (previous && previous !== sessionId) {
@@ -2360,6 +2391,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       case "renameChat":
         void this.renameChat(message.title);
         break;
+      case "pinChat":
+        void this.togglePin();
+        break;
       case "approve":
       case "reviewDiff":
       case "viewDiff":
@@ -2980,6 +3014,7 @@ ${styles}
 <button type="button" class="icon" id="back" title="Back to start" aria-label="Back to start">${icon('<path d="M13 8H3M7 4 3 8l4 4"/>')}</button>
 <button type="button" id="chatName" title="Rename chat"></button>
 <span id="chatLines" title="Lines added and removed in this chat" hidden></span>
+<button type="button" class="icon" id="chatPin" title="Pin chat" aria-label="Pin chat" aria-pressed="false">${icon('<path d="M9.500 2 14 6.500M10.500 3 7 6.500 4 7l5 5 .5-3L13 5.500M6.500 9.500 2 14"/>')}</button>
 </header>
 <main id="log" aria-live="polite"></main>
 <form id="composer">
