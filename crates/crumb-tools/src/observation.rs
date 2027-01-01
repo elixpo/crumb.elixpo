@@ -206,13 +206,14 @@ mod tests {
     const BUDGETS: (usize, usize) = (1_048_576, 200);
 
     fn long_output() -> String {
+        use std::fmt::Write as _;
         let mut text = String::from("exit: 101\nstderr:\n");
         for line in 0..200 {
-            text.push_str(&format!("   Compiling crate{line}\n"));
+            let _ = writeln!(text, "   Compiling crate{line}");
         }
         text.push_str("error[E0308]: mismatched types at src/lib.rs:42\n");
         for line in 0..200 {
-            text.push_str(&format!("note: filler {line}\n"));
+            let _ = writeln!(text, "note: filler {line}");
         }
         text
     }
