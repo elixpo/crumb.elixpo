@@ -89,3 +89,10 @@ test("Up and Down walk through sent prompts and back to the draft", () => {
   assert.equal(historyStep([], state, -1, ""), null);
   assert.equal(historyStep(sent, { index: 0, draft: "" }, -1, "first"), null);
 });
+
+test("a selection in the open file names its line count on the chip", () => {
+  const file = { name: "agent_runtime.rs", path: "crates/agent_runtime.rs" };
+  assert.equal(fileChipState({ ...file, selection: 12 }, []).label, "12 lines selected");
+  assert.equal(fileChipState({ ...file, selection: 1 }, []).label, "1 line selected");
+  assert.equal(fileChipState(file, []).label, "agent_runtime.rs");
+});

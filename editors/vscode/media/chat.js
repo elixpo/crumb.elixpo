@@ -1507,7 +1507,7 @@
         setChips(message.items);
         break;
       case "activeFile":
-        activeFile = message.name ? { name: message.name, path: message.path } : null;
+        activeFile = message.name ? { name: message.name, path: message.path, selection: message.selection } : null;
         setChips(chipItems);
         break;
       case "lastSession":

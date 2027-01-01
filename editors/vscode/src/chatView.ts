@@ -158,7 +158,7 @@ type ToWebview =
   | ApprovalToWebview
   | { type: "context"; items: ContextChip[] }
   /** The file in the active editor, for the composer's chip; neither field when there is none. */
-  | { type: "activeFile"; name?: string; path?: string }
+  | { type: "activeFile"; name?: string; path?: string; selection?: number }
   | { type: "contextPicked"; picked: boolean }
   /** The `@` popup's rows for the request with the same `id`. */
   | { type: "fileSuggestions"; id: number; items: FileSuggestion[] }
@@ -430,6 +430,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   readonly attachments = new ContextStore();
   /** The file in the active editor, which the open-file chip attaches. */
   private activeFile?: vscode.Uri;
+  /** Lines selected in the active file's editor; 0 when nothing is. */
+  private selectedLines = 0;
   /** The workspace's files for the `@` popup, by relative path, and when they were listed. */
   private suggestCache?: { at: number; files: Promise<Map<string, vscode.Uri>> };
   /** The session "Resume last session" opens. */
@@ -466,6 +468,18 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         const file = editorFile(editor);
         if (file || !editor) {
           this.activeFile = file;
+          this.selectedLines = selectedLineCount(editor);
+          this.showActiveFile();
+        }
+      }),
+      vscode.window.onDidChangeTextEditorSelection((event) => {
+        if (event.textEditor.document.uri.toString() !== this.activeFile?.toString()) {
+          return;
+        }
+        // Selecting fires often; the chip changes only when the count does.
+        const lines = selectedLineCount(event.textEditor);
+        if (lines !== this.selectedLines) {
+          this.selectedLines = lines;
           this.showActiveFile();
         }
       }),
@@ -2501,7 +2515,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     }
     const file = this.activeFile;
     const name = file && (file.path.slice(file.path.lastIndexOf("/") + 1) || "Untitled");
-    const message: ToWebview = file ? { type: "activeFile", name, path: displayPath(file) } : { type: "activeFile" };
+    const selection = this.selectedLines || undefined;
+    const message: ToWebview = file
+      ? { type: "activeFile", name, path: displayPath(file), selection }
+      : { type: "activeFile" };
     void this.webview.postMessage(message);
   }
 
@@ -3115,4 +3132,14 @@ function makeNonce(): string {
 function stepDescription(update: SessionUpdate): string | undefined {
   const value = update._meta?.[STEP_DESCRIPTION];
   return typeof value === "string" && value.trim() ? value.trim().replace(/\s+/g, " ") : undefined;
+}
+
+/** Lines the editor's main selection covers; a selection ending at a line's start leaves that line out. */
+function selectedLineCount(editor: vscode.TextEditor | undefined): number {
+  const selection = editor?.selection;
+  if (!selection || selection.isEmpty) {
+    return 0;
+  }
+  const last = selection.end.character === 0 && selection.end.line > selection.start.line ? selection.end.line - 1 : selection.end.line;
+  return last - selection.start.line + 1;
 }

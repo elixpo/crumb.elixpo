@@ -38,11 +38,13 @@
     const path = typeof active.path === "string" && active.path ? active.path : active.name;
     const attached = list.find((item) => item && item.kind === "file" && item.detail === path);
     const included = Boolean(attached);
+    // With text selected, the chip names the selection instead of the file.
+    const selected = Number.isInteger(active.selection) && active.selection > 0 ? active.selection : 0;
     return {
       hidden: false,
       included,
       attachedId: attached ? String(attached.id) : "",
-      label: middleTruncate(active.name, FILE_CHARS),
+      label: selected ? `${selected} ${selected === 1 ? "line" : "lines"} selected` : middleTruncate(active.name, FILE_CHARS),
       title: included
         ? `${path}\nAttached to the next message. Click to take it off.`
         : `${path}\nCrumb knows this file is open. Click to attach its contents too.`,
