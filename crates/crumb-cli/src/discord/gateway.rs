@@ -693,7 +693,9 @@ pub(crate) async fn open_socket(
 pub(crate) enum OpenError {
     /// The server answered the upgrade with this HTTP status.
     Status(u16),
-    /// This Crumb was built without the `discord-gateway` feature.
+    /// This Crumb was built without the `discord-gateway` feature. Only the
+    /// stand-in `open_socket` of such a build returns it.
+    #[cfg_attr(feature = "discord-gateway", allow(dead_code))]
     Unsupported,
     /// Anything else; short and without secrets.
     Other(String),
