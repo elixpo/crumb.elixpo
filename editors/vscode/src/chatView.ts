@@ -253,6 +253,10 @@ const SKIP_SIGN_IN = "crumb.skipSignIn";
 const WELCOMED = "crumb.welcomed";
 /** Tools the user switched off in this workspace. */
 const DISABLED_TOOLS = "crumb.disabledTools";
+/** The permission level last picked in this workspace, set again on every session. */
+const PERMISSION_LEVEL = "crumb.permissionLevel";
+/** Picked levels that come back by themselves. Unrestricted turns the sandbox off, so it is picked again each time. */
+const KEPT_LEVELS = new Set(["always-ask", "sensitive-only", "auto"]);
 /** Models the user keeps out of the picker. */
 const HIDDEN_MODELS = "crumb.hiddenModels";
 const TOOLS_CAPABILITY = "com.elixpo.crumb/tools";
@@ -2038,6 +2042,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     }
     const sessionId = this.sessionId;
     const connection = this.connection;
+    if (id === "permissions") {
+      await this.context.workspaceState.update(PERMISSION_LEVEL, KEPT_LEVELS.has(value) ? value : undefined);
+    }
     if (sessionId && connection && !connection.isClosed) {
       try {
         await this.pickers.choose(connection, sessionId, id, value);
@@ -2074,6 +2081,37 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   private resetPickers(setup?: SessionSetup): void {
     this.pickers.reset(setup);
     this.showPickers();
+    if (setup) {
+      void this.restoreLevel();
+    }
+  }
+
+  /** Sets the permission level picked last in this workspace on a new or reloaded session. */
+  private async restoreLevel(): Promise<void> {
+    const saved = this.context.workspaceState.get<string>(PERMISSION_LEVEL);
+    const picker = this.pickers.view().find((candidate) => candidate.id === "permissions");
+    const sessionId = this.sessionId;
+    const connection = this.connection;
+    if (
+      !saved ||
+      !KEPT_LEVELS.has(saved) ||
+      !picker ||
+      picker.value === saved ||
+      !picker.choices.some((choice) => choice.value === saved) ||
+      !sessionId ||
+      !connection ||
+      connection.isClosed
+    ) {
+      return;
+    }
+    try {
+      await this.pickers.choose(connection, sessionId, "permissions", saved);
+    } catch {
+      return;
+    }
+    if (sessionId === this.sessionId) {
+      this.showPickers();
+    }
   }
 
   private showPickers(): void {
