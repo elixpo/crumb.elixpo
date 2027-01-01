@@ -259,6 +259,7 @@
     filters: { text: "", type: "", scope: "", tag: "", show: "" },
     sort: "recent",
     view: "list",
+    tab: "memory",
     selected: "",
     editing: false,
     status: "",
@@ -703,10 +704,31 @@
     }
   }
 
+  /** Memory or Tasks: the tab bar's labels and which half of the panel shows. */
+  function renderTab() {
+    const tasks = state.tab === "tasks";
+    parts.memoryTab.setAttribute("aria-selected", String(!tasks));
+    parts.tasksTab.setAttribute("aria-selected", String(tasks));
+    const plan = root.crumbPlan?.entries() || [];
+    const done = plan.filter((entry) => entry.status === "completed").length;
+    parts.tasksTab.textContent = plan.length ? `Tasks ${done}/${plan.length}` : "Tasks";
+    for (const part of [parts.top, parts.body, parts.status]) {
+      part.hidden = tasks;
+    }
+    parts.tasks.hidden = !tasks;
+  }
+
+  function showTab(tab) {
+    state.tab = tab;
+    renderTab();
+    (tab === "tasks" ? parts.tasksTab : parts.memoryTab).focus();
+  }
+
   function render() {
     if (!parts) {
       return;
     }
+    renderTab();
     renderStatus();
     if (!state.data) {
       parts.top.replaceChildren(node("p", "mm-hint", state.failure || "Loading…"));
@@ -730,7 +752,8 @@
     opener.focus();
   }
 
-  function open() {
+  function open(tab) {
+    state.tab = tab === "tasks" ? "tasks" : "memory";
     modal = node("div", "preview-modal");
     const panel = node("div", "preview-panel mm-panel");
     panel.setAttribute("role", "dialog");
@@ -744,11 +767,28 @@
     shut.appendChild(icon("close"));
     shut.addEventListener("click", close);
     head.append(icon("brain"), node("span", "preview-name", "Memory map"), shut);
-    parts = { top: node("div", "mm-top"), results: node("div", "mm-results"), detail: node("div", "mm-side"), status: node("p", "mm-status") };
+    parts = {
+      top: node("div", "mm-top"),
+      results: node("div", "mm-results"),
+      detail: node("div", "mm-side"),
+      status: node("p", "mm-status"),
+      body: node("div", "mm-body-grid"),
+      tasks: node("div", "mm-tasks"),
+      memoryTab: button("mm-tab", "Memory", () => showTab("memory")),
+      tasksTab: button("mm-tab", "Tasks", () => showTab("tasks")),
+    };
     parts.status.setAttribute("role", "status");
-    const body = node("div", "mm-body-grid");
-    body.append(parts.results, parts.detail);
-    panel.append(head, parts.top, body, parts.status);
+    parts.body.append(parts.results, parts.detail);
+    const tabs = node("div", "mm-tabs");
+    tabs.setAttribute("role", "tablist");
+    for (const tab of [parts.memoryTab, parts.tasksTab]) {
+      tab.setAttribute("role", "tab");
+      tabs.appendChild(tab);
+    }
+    if (root.crumbPlan) {
+      parts.tasks.appendChild(root.crumbPlan.view());
+    }
+    panel.append(head, tabs, parts.top, parts.body, parts.tasks, parts.status);
     modal.appendChild(panel);
     modal.addEventListener("click", (event) => {
       if (event.target === modal) {
@@ -762,7 +802,12 @@
     post({ type: "panel", name: "memory" });
   }
 
-  opener.addEventListener("click", open);
+  opener.addEventListener("click", () => open(root.crumbPlan?.entries().length && opener.classList.contains("task-flash") ? "tasks" : "memory"));
+  root.crumbPlan?.onChange(() => {
+    if (parts) {
+      renderTab();
+    }
+  });
   root.crumbPopups.push(() => {
     if (!modal) {
       return false;
@@ -792,6 +837,12 @@
       render();
     } else if (message?.type === "reset" && modal) {
       close();
+    } else if (message?.type === "showPlan") {
+      if (modal) {
+        showTab("tasks");
+      } else {
+        open("tasks");
+      }
     }
   });
 })(typeof window !== "undefined" ? window : globalThis);

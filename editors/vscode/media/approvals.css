@@ -41,7 +41,7 @@
   overflow-wrap: anywhere;
   background: var(--vscode-textCodeBlock-background);
   font-family: var(--vscode-editor-font-family);
-  font-size: var(--vscode-editor-font-size);
+  font-size: var(--crumb-mono-size);
 }
 
 .approval-files {

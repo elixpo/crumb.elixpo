@@ -67,7 +67,7 @@ details.thought {
   overflow: auto;
   max-height: 320px;
   font-family: var(--vscode-editor-font-family);
-  font-size: var(--vscode-editor-font-size);
+  font-size: var(--crumb-mono-size);
 }
 .diff > div {
   padding: 0 8px;

@@ -409,3 +409,53 @@
     transition: background-color 0.12s;
   }
 }
+
+/* Memory and Tasks tabs under the panel's title. */
+.mm-tabs {
+  display: flex;
+  gap: 2px;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--line);
+}
+.mm-tab {
+  padding: 6px 10px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--vscode-descriptionForeground);
+  font: inherit;
+  cursor: pointer;
+}
+.mm-tab:hover {
+  color: var(--vscode-foreground);
+}
+.mm-tab[aria-selected="true"] {
+  border-bottom-color: var(--crumb-brand, #e5402e);
+  color: var(--vscode-foreground);
+  font-weight: 600;
+}
+.mm-panel [hidden] {
+  display: none !important;
+}
+.mm-tasks {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 10px 14px;
+}
+
+/* A new task lights the Memory button in Crumb's colour for a moment. */
+#composer #memoryMap.task-flash {
+  color: var(--crumb-brand, #e5402e);
+  animation: task-flash 0.8s ease-in-out 3;
+}
+@keyframes task-flash {
+  50% {
+    background: color-mix(in srgb, var(--crumb-brand, #e5402e) 18%, transparent);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  #composer #memoryMap.task-flash {
+    animation: none;
+  }
+}

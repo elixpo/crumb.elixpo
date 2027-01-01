@@ -988,7 +988,7 @@
   const SHORT_OUTPUT = 4;
 
   /** Command output this short opens without a click. */
-  const SHORT_SHELL_LINES = 8;
+  const SHORT_SHELL_LINES = 6;
 
   function showOutput(tool, raw) {
     const shell = tool.kind === "execute" ? steps.shellOutput(raw) : null;

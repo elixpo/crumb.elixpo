@@ -1069,7 +1069,7 @@
 }
 #log details.tool > summary .title {
   font-family: var(--vscode-editor-font-family);
-  font-size: 0.92em;
+  font-size: var(--crumb-mono-size);
 }
 #log details.tool.described > summary .title {
   font-family: inherit;
@@ -1107,7 +1107,7 @@
 #log .command-block .command code,
 #log details.tool[data-kind="execute"] .command-block > details.tool-output .output {
   font-family: var(--vscode-editor-font-family);
-  font-size: 0.9em;
+  font-size: var(--crumb-mono-size);
   line-height: 1.55;
 }
 #log .command-block .command code {
@@ -1253,4 +1253,18 @@
   text-decoration: underline dotted;
   text-underline-offset: 2px;
   cursor: help;
+}
+
+/* One type scale: every monospace block (diffs, command output, code, the
+   Open diff button) sits 1px under the chat text instead of following the
+   editor's own, usually larger, font size. */
+:root {
+  --crumb-mono-size: calc(var(--vscode-font-size, 13px) - 1px);
+}
+.markdown pre,
+.markdown pre code,
+.diff-links,
+.diff-links button.diff-button,
+.diff-file {
+  font-size: var(--crumb-mono-size);
 }

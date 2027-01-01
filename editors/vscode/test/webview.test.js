@@ -269,3 +269,14 @@ test("Markdown tables, quotes, nested and task lists render; unsafe links do not
   assert.match(renderMarkdown("~~old~~ __new__ _em_ snake_case_name"), /<del>old<\/del> <strong>new<\/strong> <em>em<\/em> snake_case_name/);
   assert.doesNotMatch(renderMarkdown("<img src=x onerror=alert(1)>"), /<img/);
 });
+
+test("tasks: a new task is noticed by its text, and progress counts done ones", () => {
+  const plan = require("../media/plan.js");
+  const one = [{ content: "Read the README", status: "completed" }];
+  const two = [...one, { content: "Write the summary", status: "in_progress" }];
+  assert.deepEqual(plan.added([], one).map((entry) => entry.content), ["Read the README"]);
+  assert.deepEqual(plan.added(one, two).map((entry) => entry.content), ["Write the summary"]);
+  assert.equal(plan.added(two, two).length, 0);
+  assert.equal(plan.progress(two), "1 of 2 done");
+  assert.equal(plan.progress([]), "");
+});

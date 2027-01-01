@@ -1,43 +1,11 @@
-/* The task list above the message box and the slash-command hint. */
+/* The task list in the memory map's Tasks tab, and the slash-command hint. */
 
 .plan {
-  flex: none;
-  max-height: 30vh;
-  overflow-y: auto;
-  padding: 4px 12px;
-  border-top: 1px solid var(--vscode-panel-border);
-}
-
-.plan summary {
-  display: flex;
-  gap: 8px;
-  align-items: baseline;
-  padding: 2px 0;
-  cursor: pointer;
-}
-
-.plan details[open] .plan-active {
-  display: none;
-}
-
-.plan-active {
-  min-width: 0;
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-}
-
-.plan-toggle {
-  margin-left: auto;
-  color: var(--vscode-textLink-foreground);
-  font-size: 0.9em;
-}
-
-.plan-title {
-  font-weight: 600;
+  padding: 4px 2px;
 }
 
 .plan-count {
+  margin: 0 0 6px;
   color: var(--vscode-descriptionForeground);
   font-size: 0.9em;
 }
