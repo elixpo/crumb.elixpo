@@ -260,7 +260,7 @@ impl Renderer {
                 if self.settings.output == OutputMode::ScreenReader {
                     line.to_owned()
                 } else {
-                    format!("  {}    {line}", self.paint("│", Role::Accent))
+                    format!("      {line}")
                 }
             })
             .collect()
@@ -275,8 +275,13 @@ impl Renderer {
         additions: u64,
         deletions: u64,
     ) -> String {
-        let marker = if expanded { "▼" } else { "▶" };
-        self.agent_change_activity(&format!("{marker} Edited · {path}"), additions, deletions)
+        let action = if expanded { "hide" } else { "show" };
+        let mut header =
+            self.agent_change_activity(&format!("Edited · {path}"), additions, deletions);
+        if self.settings.output != OutputMode::ScreenReader {
+            header.push_str(&self.paint(&format!(" · ctrl+o to {action} the diff"), Role::Muted));
+        }
+        header
     }
 }
 

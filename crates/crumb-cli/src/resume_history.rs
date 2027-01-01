@@ -109,25 +109,9 @@ fn clock_time(unix_ms: u64) -> Option<String> {
         .map(|time| time.format("%H:%M").to_string())
 }
 
-/// A finished step as the live view prints it: its output block, the
-/// finished line with the model's description, then each file it changed.
+/// A finished step as the live view prints it: the finished line with the
+/// model's description, its output block, then each file it changed.
 fn step_entries(step: &Step, renderer: Renderer, width: u16) -> Vec<Entry> {
-    let mut entries = Vec::new();
-    // An edit shows its change on the file line, not as output.
-    if let Some(output) = step
-        .output
-        .as_deref()
-        .filter(|output| !output.trim().is_empty())
-        && step.kind != "edit"
-        && step.tool != "spawn_agents"
-    {
-        let lines = output.trim_end().lines().count();
-        entries.push(Entry::Folded {
-            collapsed: renderer.agent_tool_output_toggle(false, lines, output.len()),
-            expanded: renderer.agent_tool_output_toggle(true, lines, output.len()),
-            body: renderer.agent_tool_output_body_for_width(output, width),
-        });
-    }
     let first = if step.tool == "spawn_agents" {
         renderer.agent_tool_result(&step.tool, step.success)
     } else {
@@ -147,7 +131,22 @@ fn step_entries(step: &Step, renderer: Renderer, width: u16) -> Vec<Entry> {
             step.success,
         )
     };
-    entries.push(Entry::Line(first));
+    let mut entries = vec![Entry::Line(first)];
+    // An edit shows its change on the file line, not as output.
+    if let Some(output) = step
+        .output
+        .as_deref()
+        .filter(|output| !output.trim().is_empty())
+        && step.kind != "edit"
+        && step.tool != "spawn_agents"
+    {
+        let lines = output.trim_end().lines().count();
+        entries.push(Entry::Folded {
+            collapsed: renderer.agent_tool_output_toggle(false, lines, output.len()),
+            expanded: renderer.agent_tool_output_toggle(true, lines, output.len()),
+            body: renderer.agent_tool_output_body_for_width(output, width),
+        });
+    }
     entries.extend(step.files.iter().map(|file| {
         Entry::Line(renderer.agent_file_change(&file.path, file.additions, file.deletions))
     }));

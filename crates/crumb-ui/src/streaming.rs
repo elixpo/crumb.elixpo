@@ -7,7 +7,7 @@
 //! fence for display. The result is always identical to rendering the whole
 //! answer with [`Renderer::agent_response_for_width`].
 
-use crate::{MarkdownState, OutputMode, Renderer};
+use crate::{ANSWER_INDENT, MarkdownState, OutputMode, Renderer, answer_content_width};
 
 /// The rendered lines of a streaming answer, kept between deltas.
 #[derive(Debug, Default)]
@@ -38,7 +38,7 @@ impl StreamingResponse {
     /// added since the last call plus the unfinished last line, unless the
     /// text was rewritten or the width changed, which renders it afresh.
     pub fn update(&mut self, renderer: Renderer, visible: &str, terminal_width: u16) -> LiveUpdate {
-        let content_width = usize::from(terminal_width.saturating_sub(10)).max(1);
+        let content_width = answer_content_width(terminal_width);
         let restart = self.width != Some(terminal_width) || !visible.starts_with(&self.source);
         if restart {
             *self = Self {
@@ -126,17 +126,14 @@ impl StreamingResponse {
     }
 }
 
-/// The answer's left margin: an arrow on the first line, an indent after.
+/// The answer's left margin: a marker on the first line, an indent after.
 fn frame(renderer: Renderer, framed: bool, index: usize, line: &str) -> String {
     if !framed {
         line.to_owned()
     } else if index == 0 {
-        format!(
-            "  {} {line}",
-            renderer.paint("╰──▶", crate::Role::AccentStrong)
-        )
+        format!("  {} {line}", renderer.answer_marker())
     } else {
-        format!("        {line}")
+        format!("{ANSWER_INDENT}{line}")
     }
 }
 

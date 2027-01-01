@@ -6,12 +6,16 @@
 //!   on every frame;
 //! - a frame painter that lets the terminal shift rows that only moved and
 //!   writes just the rows that changed;
-//! - a wheel counter that folds a burst of wheel notches into one redraw.
+//! - a wheel counter that folds a burst of wheel notches into one redraw,
+//!   and a frame pacer that draws at most one scroll frame per display
+//!   refresh while always drawing where a burst ends.
 
 use std::cell::RefCell;
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
+use std::io;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 /// Lines one wheel notch moves.
 pub(crate) const WHEEL_LINES: isize = 3;
@@ -31,9 +35,70 @@ pub(crate) fn take_wheel_notches() -> isize {
     PENDING_WHEEL.swap(0, Ordering::Relaxed)
 }
 
+/// Whether wheel notches are counted but not drawn yet.
+pub(crate) fn has_pending_wheel() -> bool {
+    PENDING_WHEEL.load(Ordering::Relaxed) != 0
+}
+
 /// How many lines `notches` move the view; positive is toward older output.
 pub(crate) const fn wheel_lines(notches: isize) -> isize {
     notches.saturating_mul(WHEEL_LINES)
+}
+
+/// Shortest time between two scroll frames: about one display refresh.
+pub(crate) const SCROLL_FRAME: Duration = Duration::from_millis(16);
+
+static LAST_SCROLL_FRAME: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// How long to wait before the next scroll frame, `since_last` after the
+/// previous one.
+pub(crate) fn scroll_frame_wait(since_last: Option<Duration>) -> Duration {
+    since_last.map_or(Duration::ZERO, |elapsed| {
+        SCROLL_FRAME.saturating_sub(elapsed)
+    })
+}
+
+/// Waits until a scroll frame is due. Returns `false` when more input
+/// arrives first: the counted notches then stay for that input, which draws
+/// them, so a fast burst paints at most one frame per [`SCROLL_FRAME`] and
+/// its last position is always painted.
+pub(crate) fn wait_for_scroll_frame() -> io::Result<bool> {
+    let last = *LAST_SCROLL_FRAME
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let wait = scroll_frame_wait(last.map(|last| last.elapsed()));
+    Ok(!crossterm::event::poll(wait)?)
+}
+
+/// Records that a scroll frame was just painted.
+pub(crate) fn mark_scroll_frame() {
+    *LAST_SCROLL_FRAME
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+}
+
+/// Turns on mouse reports for clicks and the wheel only. Crossterm's
+/// `EnableMouseCapture` also asks for every pointer movement, which floods
+/// the input queue while scrolling; Crumb reads no movement.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ClickAndWheelCapture;
+
+impl crossterm::Command for ClickAndWheelCapture {
+    fn write_ansi(&self, f: &mut impl fmt::Write) -> fmt::Result {
+        // Press and release reports (the wheel is a button), then the
+        // extended encodings for columns past 223.
+        f.write_str("\x1b[?1000h\x1b[?1015h\x1b[?1006h")
+    }
+
+    #[cfg(windows)]
+    fn execute_winapi(&self) -> io::Result<()> {
+        crossterm::Command::execute_winapi(&crossterm::event::EnableMouseCapture)
+    }
+
+    #[cfg(windows)]
+    fn is_ansi_code_supported(&self) -> bool {
+        false
+    }
 }
 
 /// The rows one transcript line wraps to, kept for the width they were
@@ -199,7 +264,12 @@ pub(crate) fn full_redraw_bytes(area: FrameArea, rows: &[String]) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{FrameArea, WrapCache, apply_shift, best_shift, wheel_lines, write_frame};
+    use std::time::Duration;
+
+    use super::{
+        ClickAndWheelCapture, FrameArea, SCROLL_FRAME, WrapCache, apply_shift, best_shift,
+        scroll_frame_wait, wheel_lines, write_frame,
+    };
 
     fn rows(range: std::ops::Range<usize>) -> Vec<String> {
         range.map(|index| format!("line {index}")).collect()
@@ -227,6 +297,28 @@ mod tests {
         assert_eq!(wheel_lines(2), 6);
         assert_eq!(wheel_lines(-2), -6);
         assert_eq!(wheel_lines(0), 0);
+    }
+
+    #[test]
+    fn scroll_frames_are_paced_to_the_display() {
+        assert_eq!(scroll_frame_wait(None), Duration::ZERO);
+        assert_eq!(
+            scroll_frame_wait(Some(Duration::from_millis(40))),
+            Duration::ZERO
+        );
+        assert_eq!(
+            scroll_frame_wait(Some(Duration::from_millis(6))),
+            SCROLL_FRAME - Duration::from_millis(6)
+        );
+    }
+
+    #[test]
+    fn mouse_capture_asks_for_clicks_and_the_wheel_but_not_movement() {
+        let mut sequence = String::new();
+        crossterm::Command::write_ansi(&ClickAndWheelCapture, &mut sequence)
+            .expect("writes to a string");
+        assert!(sequence.contains("?1000h") && sequence.contains("?1006h"));
+        assert!(!sequence.contains("?1003h") && !sequence.contains("?1002h"));
     }
 
     #[test]
