@@ -37,6 +37,19 @@ releases is described in [SUPPORT.md](SUPPORT.md#compatibility).
   `/reports continue <id>` or `c` in the running view, and a resumed session
   lists the ones left unfinished. Editors see them as failed or stopped,
   with a `continuable` flag.
+- Grok 4.7, DeepSeek V4.1 Flash, Mistral Large 4 and MiniMax M3 join the
+  bundled Pollinations models, all free with tool calling.
+
+### Fixed
+
+- A project whose `.crumb/agent.json` was written by Crumb 2.0 or earlier
+  stayed on Amazon Nova with the footer showing `pack Custom`. Crumb now
+  adds the current Pollinations models to it and, when its text routes are
+  still the old built-in default, moves it to the Balanced pack
+  (`openai/gpt-6.2-sol` for agent turns). Routes you picked are kept.
+- An unprompted "I do not identify as …" or "built by a team of inventors
+  at Amazon" from a provider model is removed from the answer, including
+  the text already streamed to the screen.
 
 ## 2.10.1 - 2027-01-01
 

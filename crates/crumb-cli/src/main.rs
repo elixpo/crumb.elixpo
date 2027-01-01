@@ -13452,6 +13452,7 @@ fn load_graph_settings(workspace: &Path) -> Result<crumb_graph::GraphSettings> {
 }
 
 fn apply_builtin_model_packs(config: &mut AgentConfig) {
+    model_policy::refresh_bundled_models(config);
     let policy = &*model_policy::MODEL_POLICY;
     let has_model = |model: &str| {
         config

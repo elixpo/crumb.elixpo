@@ -189,13 +189,85 @@
           }
         },
         {
+          "id": "x-ai/grok-4.7",
+          "display_name": null,
+          "input": [
+            "text",
+            "image"
+          ],
+          "tool_calling": true,
+          "context_window": 500000,
+          "max_output_tokens": 8192,
+          "reasoning_efforts": {},
+          "compatibility": {
+            "flags": {},
+            "max_tokens_field": null,
+            "thinking_format": null,
+            "cache_control_format": null
+          }
+        },
+        {
+          "id": "deepseek/deepseek-v4.1-flash-1017",
+          "display_name": null,
+          "input": [
+            "text",
+            "image"
+          ],
+          "tool_calling": true,
+          "context_window": 1048576,
+          "max_output_tokens": 8192,
+          "reasoning_efforts": {},
+          "compatibility": {
+            "flags": {},
+            "max_tokens_field": null,
+            "thinking_format": null,
+            "cache_control_format": null
+          }
+        },
+        {
+          "id": "mistralai/mistral-large-4",
+          "display_name": null,
+          "input": [
+            "text",
+            "image"
+          ],
+          "tool_calling": true,
+          "context_window": 524288,
+          "max_output_tokens": 8192,
+          "reasoning_efforts": {},
+          "compatibility": {
+            "flags": {},
+            "max_tokens_field": null,
+            "thinking_format": null,
+            "cache_control_format": null
+          }
+        },
+        {
+          "id": "minimax/minimax-m3",
+          "display_name": null,
+          "input": [
+            "text",
+            "image"
+          ],
+          "tool_calling": true,
+          "context_window": 524288,
+          "max_output_tokens": 8192,
+          "reasoning_efforts": {},
+          "compatibility": {
+            "flags": {},
+            "max_tokens_field": null,
+            "thinking_format": null,
+            "cache_control_format": null
+          }
+        },
+        {
           "id": "perplexity",
           "display_name": null,
           "input": [
             "text"
           ],
           "tool_calling": false,
-          "context_window": 200000,
+          "context_window": 128000,
           "max_output_tokens": 8192,
           "reasoning_efforts": {},
           "compatibility": {

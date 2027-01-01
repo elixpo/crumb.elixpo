@@ -38,6 +38,10 @@
     "embeddings": ["openai-3-small"]
   },
   "text_to_speech": "openai/tts-1",
+  "retired": {
+    "text_routes": [["nova-fast", "qwen-coder"]],
+    "models": ["nova-fast", "nova", "qwen-coder", "Circuit-Overtime/OreoLook"]
+  },
   "step_limits": {
     "max_steps": 60,
     "max_tool_calls": 120,
