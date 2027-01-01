@@ -2055,14 +2055,6 @@ impl Renderer {
             text.to_owned()
         }
     }
-
-    fn paint_panda(self, panda: &str) -> String {
-        panda
-            .lines()
-            .map(|line| paint_panda_line(self, line))
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
 }
 
 fn panda_mood(agent_configured: Option<bool>) -> PandaMood {

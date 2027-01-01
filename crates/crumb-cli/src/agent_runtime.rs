@@ -3751,14 +3751,14 @@ impl AgentRuntime {
         let turn_tokens = estimated.max(reported);
         self.session_tokens_estimate = self.session_tokens_estimate.saturating_add(turn_tokens);
         let reported_context = result.map_or(0, |result| result.context_tokens);
-        // The conversation only grows between compactions, which reset the
-        // count themselves. A request can report less than the whole
-        // conversation (a router sees a trimmed copy), so the count keeps
-        // the larger of the provider's figure and the running total.
-        self.context_tokens_estimate = self
-            .context_tokens_estimate
-            .saturating_add(estimated)
-            .max(reported_context);
+        // The turn's last request carries the whole conversation, so the
+        // provider's count for it is the conversation's size now, also when
+        // a compaction made it smaller.
+        self.context_tokens_estimate = if reported_context > 0 {
+            reported_context
+        } else {
+            self.context_tokens_estimate.saturating_add(estimated)
+        };
         let threshold = limit.saturating_mul(4) / 5;
         if auto_compaction && threshold > 0 && self.context_tokens_estimate >= threshold {
             // A native compaction replaces this with what the summary holds.
