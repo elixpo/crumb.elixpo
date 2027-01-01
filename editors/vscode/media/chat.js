@@ -1341,8 +1341,41 @@
     } else if (event.key === "Escape" && busy) {
       event.preventDefault();
       vscode.postMessage({ type: "cancel" });
+    } else if ((event.key === "ArrowUp" || event.key === "ArrowDown") && browseHistory(event)) {
+      event.preventDefault();
     }
   });
+
+  /** Up and Down in the message box walk through the prompts sent in this chat. */
+  let historyState = { index: -1, draft: "" };
+
+  function browseHistory(event) {
+    if (event.defaultPrevented || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey || event.isComposing) {
+      return false;
+    }
+    if (input.selectionStart !== input.selectionEnd || document.querySelector("#composer [role=listbox]:not([hidden])")) {
+      return false;
+    }
+    const up = event.key === "ArrowUp";
+    const onEdge = up
+      ? !input.value.slice(0, input.selectionStart).includes("\n")
+      : !input.value.slice(input.selectionEnd).includes("\n");
+    if (!onEdge) {
+      return false;
+    }
+    const sent = [...log.querySelectorAll(".message.user .user-text")]
+      .map((node) => node.textContent)
+      .filter((text, index, all) => text && text !== all[index - 1]);
+    const next = window.crumbComposer.historyStep(sent, historyState, up ? -1 : 1, input.value);
+    if (!next) {
+      return false;
+    }
+    historyState = next.state;
+    input.value = next.text;
+    input.setSelectionRange(input.value.length, input.value.length);
+    grow();
+    return true;
+  }
   stop.addEventListener("click", () => vscode.postMessage({ type: "cancel" }));
   // Esc stops Crumb from anywhere in the view, unless a menu or popup used it first.
   document.addEventListener("keydown", (event) => {
@@ -1356,6 +1389,8 @@
     vscode.postMessage({ type: "cancel" });
   });
   input.addEventListener("input", () => {
+    // Typing leaves the history; the edited text becomes the draft.
+    historyState = { index: -1, draft: "" };
     grow();
     // What the user types replaces the suggestion.
     if (input.value && suggestion) {

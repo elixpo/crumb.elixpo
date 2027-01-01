@@ -106,7 +106,31 @@
     return busy ? words : words || attached > 0;
   }
 
-  const api = { middleTruncate, fileChipState, packLabel, usageLevel, resumeStarter, canSend, FILE_CHARS, COMPACT_AT };
+  /**
+   * One step through sent prompts with the arrow keys. `state` is
+   * `{ index, draft }`: `index` is -1 while not browsing. Returns the next
+   * state and the text to show, or `null` when the key should move the caret.
+   */
+  function historyStep(entries, state, direction, current) {
+    const list = Array.isArray(entries) ? entries.filter((entry) => typeof entry === "string" && entry.trim()) : [];
+    if (direction < 0) {
+      if (!list.length || state.index === 0) {
+        return null;
+      }
+      const index = state.index === -1 ? list.length - 1 : state.index - 1;
+      const draft = state.index === -1 ? current : state.draft;
+      return { state: { index, draft }, text: list[index] };
+    }
+    if (state.index === -1) {
+      return null;
+    }
+    if (state.index + 1 >= list.length) {
+      return { state: { index: -1, draft: "" }, text: state.draft };
+    }
+    return { state: { index: state.index + 1, draft: state.draft }, text: list[state.index + 1] };
+  }
+
+  const api = { historyStep, middleTruncate, fileChipState, packLabel, usageLevel, resumeStarter, canSend, FILE_CHARS, COMPACT_AT };
   if (typeof module !== "undefined" && module.exports) {
     module.exports = api;
     return;

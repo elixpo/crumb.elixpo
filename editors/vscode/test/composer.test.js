@@ -71,3 +71,21 @@ test("pack names drop the trailing Crumb", () => {
   assert.equal(packLabel("gpt-6"), "gpt-6");
   assert.equal(packLabel("Crumb"), "Crumb");
 });
+
+test("Up and Down walk through sent prompts and back to the draft", () => {
+  const { historyStep } = require("../media/composer.js");
+  const sent = ["first", "second", "third"];
+  let state = { index: -1, draft: "" };
+  let step = historyStep(sent, state, -1, "half typed");
+  assert.equal(step.text, "third");
+  step = historyStep(sent, step.state, -1, "third");
+  assert.equal(step.text, "second");
+  step = historyStep(sent, step.state, 1, "second");
+  assert.equal(step.text, "third");
+  step = historyStep(sent, step.state, 1, "third");
+  assert.equal(step.text, "half typed");
+  assert.equal(step.state.index, -1);
+  assert.equal(historyStep(sent, step.state, 1, ""), null);
+  assert.equal(historyStep([], state, -1, ""), null);
+  assert.equal(historyStep(sent, { index: 0, draft: "" }, -1, "first"), null);
+});
