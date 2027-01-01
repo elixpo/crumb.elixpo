@@ -4009,7 +4009,6 @@ fn tool_request_detail(name: &str, arguments: &serde_json::Value) -> Option<Stri
     }
     let field = match name {
         "run_shell" | "run_shell_outside_sandbox" | "start_background" => "command",
-        "run_disposable" => "script",
         "github_issue" => "target",
         "github" => "repo",
         "web_search" => "query",
@@ -5907,11 +5906,6 @@ mod tests {
         assert_eq!(
             super::tool_request_detail("start_background", &job).as_deref(),
             Some("npm run dev")
-        );
-        let script = serde_json::json!({"script": "python3 try.py"});
-        assert_eq!(
-            super::tool_request_detail("run_disposable", &script).as_deref(),
-            Some("python3 try.py")
         );
     }
 
