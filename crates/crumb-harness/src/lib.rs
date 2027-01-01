@@ -3057,6 +3057,7 @@ fn closest_tool_identifier<'a>(token: &str, candidates: &'a [String]) -> Option<
     let token_lower = token.to_ascii_lowercase();
     let mut matches = candidates
         .iter()
+        .filter(|candidate| !unit_after_number(token, candidate))
         .filter_map(|candidate| {
             let candidate_lower = candidate.to_ascii_lowercase();
             if candidate_lower == token_lower {
@@ -3087,6 +3088,18 @@ fn closest_tool_identifier<'a>(token: &str, candidates: &'a [String]) -> Option<
         return None;
     }
     Some(best.1)
+}
+
+/// True when `candidate` is the number `token` with a unit glued on, such
+/// as `2.0` and `2.0Gi` from `free -h`. The answer wrote the unit apart, so
+/// swapping in the tool's spelling would print it twice.
+fn unit_after_number(token: &str, candidate: &str) -> bool {
+    token
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || byte == b'.')
+        && candidate
+            .strip_prefix(token)
+            .is_some_and(|unit| !unit.is_empty() && unit.bytes().all(|b| b.is_ascii_alphabetic()))
 }
 
 fn adjacent_transposition(left: &str, right: &str) -> bool {
@@ -5884,6 +5897,21 @@ mod tests {
             event,
             HarnessEvent::ToolFinished { name, success: true, .. } if name == super::VERIFY_TOOL_NAME
         )));
+    }
+
+    #[test]
+    fn numbers_keep_their_own_unit_when_the_tool_glued_one_on() {
+        let outputs = vec!["Mem: 6.9Gi 5.9Gi 988Mi 2.0Gi\nSwap: 4.0Gi 3.5Gi".to_owned()];
+        let answer = "RAM: 2.0 GiB available out of 6.9 GiB. Swap 3.5 GiB of 4.0 GiB.";
+        assert_eq!(
+            super::repair_tool_identifier_drift(answer, &outputs),
+            answer
+        );
+        let versions = vec!["crumb 1.7.2+ds-1".to_owned()];
+        assert_eq!(
+            super::repair_tool_identifier_drift("crumb 1.7.2+ds-l", &versions),
+            "crumb 1.7.2+ds-1"
+        );
     }
 
     #[test]

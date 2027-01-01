@@ -1279,23 +1279,23 @@ summary.live .ico {
   width: 2ch;
   user-select: none;
 }
-.working {
+div.working {
   display: flex;
   align-items: baseline;
   gap: 8px;
   margin: 12px 0 4px;
 }
-.working .glyph {
+div.working .glyph {
   width: 14px;
   text-align: center;
   font-size: 1.15em;
   color: var(--vscode-charts-orange, #d18a4a);
 }
-.working .word {
+div.working .word {
   font-weight: 600;
   color: var(--icon);
 }
-.working .time {
+div.working .time {
   color: var(--vscode-foreground);
   font-size: 0.85em;
   font-variant-numeric: tabular-nums;
@@ -1501,7 +1501,7 @@ body.vscode-high-contrast:not(.vscode-high-contrast-light) {
 .icon svg,
 .tool[data-status] .tool-icon .ico,
 summary.live .ico,
-.working .glyph {
+div.working .glyph {
   color: var(--icon);
 }
 /* On a filled button, or to show a pressed one, the icon follows its button. */
@@ -1553,7 +1553,7 @@ details.thought > .markdown {
   margin-left: 0.5em;
   padding-left: calc(0.5em + 7px);
 }
-.working .glyph {
+div.working .glyph {
   width: 1em;
   font-size: inherit;
 }

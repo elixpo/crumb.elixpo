@@ -16,3 +16,8 @@ test("every stylesheet closes each block it opens", () => {
     assert.equal(depth, 0, `${name} leaves ${depth} block(s) open`);
   }
 });
+
+test("the status line's rules never reach the message box, which is also .working", () => {
+  const css = fs.readFileSync(path.join(__dirname, "..", "media", "theme.css"), "utf8");
+  assert.doesNotMatch(css, /(^|[\s,}])\.working[\s{.]/m);
+});
