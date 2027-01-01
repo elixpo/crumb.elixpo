@@ -4307,7 +4307,7 @@ fn render_startup(
     let cwd = current_process_dir()?;
     let config = read_agent_config(&cwd).unwrap_or_default();
     let instance = instance_store(&cwd).load().ok();
-    let text_route = selected_text_route(&config);
+    let text_route = answering_route(&config);
     let model_label = text_route.map(|route| footer_model_label(&config, route));
     let pack = model_label.as_deref();
     let mode = mode_label(&config);
@@ -4524,7 +4524,7 @@ fn context_footer_items(
 ) -> Vec<(FooterItem, String)> {
     let config = read_session_config(cwd).unwrap_or_default();
     let instance = instance_store(cwd).load().ok();
-    let text_route = selected_text_route(&config);
+    let text_route = answering_route(&config);
     let model_label = text_route.map(|route| footer_model_label(&config, route));
     let pack = model_label.as_deref();
     let mode = mode_label(&config);
@@ -10002,7 +10002,7 @@ fn show_context(runtime: Option<&AgentRuntime>, cwd: &Path, writer: &mut dyn Wri
     let usage = context_breakdown::Usage {
         last: runtime.and_then(AgentRuntime::last_request),
         meter: footer.context_tokens,
-        budget: context_token_budget(&config, selected_text_route(&config)),
+        budget: context_token_budget(&config, answering_route(&config)),
         cached_percent: footer.cached_percent,
     };
     // Narrower than the terminal: the full-screen transcript has side gutters.
@@ -18642,6 +18642,17 @@ fn footer_model_label(config: &AgentConfig, route: &ModelRoute) -> String {
     } else {
         name.to_owned()
     }
+}
+
+/// The model that writes the answers, whose window the conversation fills:
+/// a pack's coder, since its router only picks where a request goes.
+fn answering_route(config: &AgentConfig) -> Option<&ModelRoute> {
+    config
+        .active_model_pack
+        .as_ref()
+        .and_then(|id| config.model_packs.get(id))
+        .map(|pack| &pack.coder)
+        .or_else(|| selected_text_route(config))
 }
 
 pub(crate) fn selected_text_route(config: &AgentConfig) -> Option<&ModelRoute> {
