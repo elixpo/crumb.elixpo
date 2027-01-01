@@ -15,11 +15,10 @@ use anyhow::{Context, Result, anyhow, bail};
 use chrono::Local;
 use crossterm::cursor::{MoveTo, Show, position as cursor_position};
 use crossterm::event::{
-    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    Event as TerminalEvent, KeyCode as TerminalKeyCode, KeyEventKind,
-    KeyModifiers as TerminalModifiers, KeyboardEnhancementFlags, MouseButton, MouseEventKind,
-    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags, poll as poll_terminal_event,
-    read as read_terminal_event,
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, Event as TerminalEvent,
+    KeyCode as TerminalKeyCode, KeyEventKind, KeyModifiers as TerminalModifiers,
+    KeyboardEnhancementFlags, MouseButton, MouseEventKind, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags, poll as poll_terminal_event, read as read_terminal_event,
 };
 use crossterm::terminal::{
     Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
@@ -144,6 +143,7 @@ mod media;
 mod memory_command;
 mod memory_commands;
 mod memory_import;
+mod memory_map;
 mod memory_migration;
 mod memory_proposals;
 mod memory_recall;
@@ -184,9 +184,11 @@ mod shell_completion;
 mod skill_discovery;
 mod status_line;
 mod steering_line;
+mod step_view;
 mod table;
 mod terminal_setup;
 mod theme_command;
+mod transcript_view;
 mod unsandboxed_scripts;
 mod usage_cost;
 mod user_settings;
@@ -2297,12 +2299,12 @@ fn sandbox_launcher(config: &AgentConfig) -> Option<PathBuf> {
     wanted.then(std::env::current_exe).and_then(Result::ok)
 }
 
-/// Crumb runs inline by default, so the terminal's own scrolling, search and
-/// selection work. `CRUMB_FULLSCREEN=1` opts into the full-screen view, and
-/// `CRUMB_INLINE` (any value) wins over it.
+/// Crumb runs in its own full-screen view by default, with scrolling,
+/// search and selection of its own. `CRUMB_INLINE` (any value) or
+/// `CRUMB_FULLSCREEN=0` keeps it inline in the terminal's scrollback.
 fn fullscreen_requested(env: &dyn Fn(&str) -> Option<String>) -> bool {
     env("CRUMB_INLINE").is_none()
-        && crumb_ui::env_flag_enabled(env("CRUMB_FULLSCREEN").as_deref(), false)
+        && crumb_ui::env_flag_enabled(env("CRUMB_FULLSCREEN").as_deref(), true)
 }
 
 /// The session's renderer, and whether it uses the alternate screen. Screen
@@ -3154,6 +3156,9 @@ enum TranscriptScroll {
     /// The oldest line, and back to the latest output.
     Top,
     Bottom,
+    /// A burst of wheel notches folded into one step: lines toward older
+    /// output when positive, toward the latest when negative.
+    Lines(isize),
 }
 
 /// Host command for Ctrl+O at the prompt.
@@ -3184,7 +3189,7 @@ fn selecting_text() -> bool {
 /// Switches selection mode and, with it, mouse capture.
 fn toggle_selection_mode() -> io::Result<()> {
     if SELECTING_TEXT.fetch_xor(true, Ordering::Relaxed) {
-        crossterm::execute!(io::stdout(), EnableMouseCapture)
+        crossterm::execute!(io::stdout(), transcript_view::ClickAndWheelCapture)
     } else {
         crossterm::execute!(io::stdout(), DisableMouseCapture)
     }
@@ -3378,6 +3383,7 @@ impl FullscreenTranscript {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             state.append(&output);
+            append_resumed_entries(&mut state, resume_history::take_staged());
             render_transcript_view(&state, self.renderer, self.header_rows)?;
         }
         Ok(())
@@ -3392,7 +3398,7 @@ impl FullscreenTranscript {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.scroll(direction, self.header_rows);
-        render_transcript_view(&state, self.renderer, self.header_rows)
+        render_transcript_scrolled(&state, self.renderer, self.header_rows)
     }
 
     fn toggle_tool_output(&mut self, row: u16) -> io::Result<()> {
@@ -3511,6 +3517,8 @@ struct TranscriptSearchState {
 struct TranscriptLine {
     text: String,
     tool_output: Option<ToolOutputLine>,
+    /// `text` wrapped to the last width it was drawn at.
+    wrap: transcript_view::WrapCache,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -3531,12 +3539,15 @@ impl TranscriptLine {
         Self {
             text,
             tool_output: None,
+            wrap: transcript_view::WrapCache::default(),
         }
     }
 }
 
 impl TranscriptState {
-    const MAX_LINES: usize = 4_096;
+    /// Lines kept for scrolling back. Wrapped rows are cached per line, so
+    /// a long transcript costs no more per frame than a short one.
+    const MAX_LINES: usize = 20_000;
     /// Lines one mouse wheel notch moves.
     const WHEEL_STEP: usize = 3;
 
@@ -3550,21 +3561,21 @@ impl TranscriptState {
             if rows.len() >= height {
                 break;
             }
-            let rendered_line = if self.search.active && !self.search.query.is_empty() {
+            let line = &self.lines[index];
+            let wrapped = if self.search.active && !self.search.query.is_empty() {
                 let active_range = self
                     .search
                     .matches
                     .get(self.search.current)
                     .filter(|matched| matched.line_index == index)
                     .map(|matched| (matched.start, matched.end));
-                highlight_line_matches(&self.lines[index].text, &self.search.query, active_range)
+                let highlighted =
+                    highlight_line_matches(&line.text, &self.search.query, active_range);
+                crumb_ui::wrap_styled_line(&highlighted, width)
             } else {
-                self.lines[index].text.clone()
+                line.wrap.rows(&line.text, width)
             };
-            for row in crumb_ui::wrap_styled_line(&rendered_line, width)
-                .into_iter()
-                .rev()
-            {
+            for row in wrapped.into_iter().rev() {
                 rows.push_front((index, row));
             }
         }
@@ -3579,7 +3590,7 @@ impl TranscriptState {
     fn max_scroll_offset(&self, height: usize, width: usize) -> usize {
         let mut rows = 0;
         for (index, line) in self.lines.iter().enumerate() {
-            rows += crumb_ui::wrap_styled_line(&line.text, width).len();
+            rows += line.wrap.row_count(&line.text, width);
             if rows >= height {
                 return self.lines.len().saturating_sub(index + 1);
             }
@@ -3615,6 +3626,7 @@ impl TranscriptState {
         self.append_lines(vec![TranscriptLine {
             text: collapsed_header,
             tool_output: Some(ToolOutputLine::Header(id)),
+            wrap: transcript_view::WrapCache::default(),
         }])
     }
 
@@ -3741,6 +3753,7 @@ impl TranscriptState {
         } else {
             block.collapsed_header.clone()
         };
+        self.lines[index].wrap.clear();
         if block.expanded {
             for (offset, text) in block.body.iter().cloned().enumerate() {
                 self.lines.insert(
@@ -3748,6 +3761,7 @@ impl TranscriptState {
                     TranscriptLine {
                         text,
                         tool_output: Some(ToolOutputLine::Body(id)),
+                        wrap: transcript_view::WrapCache::default(),
                     },
                 );
             }
@@ -3852,12 +3866,13 @@ impl TranscriptState {
         };
         self.search.current = match_index;
         let line_index = matched.line_index;
-        let match_rows = crumb_ui::wrap_styled_line(&self.lines[line_index].text, width).len();
+        let match_line = &self.lines[line_index];
+        let match_rows = match_line.wrap.row_count(&match_line.text, width);
         let below_budget = height.saturating_sub(match_rows) / 2;
         let mut rows_below = 0_usize;
         let mut end = line_index + 1;
         for (index, line) in self.lines.iter().enumerate().skip(line_index + 1) {
-            let wrapped = crumb_ui::wrap_styled_line(&line.text, width).len();
+            let wrapped = line.wrap.row_count(&line.text, width);
             if rows_below.saturating_add(wrapped) > below_budget {
                 break;
             }
@@ -3901,6 +3916,10 @@ impl TranscriptState {
             TranscriptScroll::PageDown => current.saturating_sub(page),
             TranscriptScroll::Top => maximum,
             TranscriptScroll::Bottom => 0,
+            TranscriptScroll::Lines(lines) if lines >= 0 => {
+                current.saturating_add(lines.unsigned_abs()).min(maximum)
+            }
+            TranscriptScroll::Lines(lines) => current.saturating_sub(lines.unsigned_abs()),
         };
         if self.scroll_offset == 0 {
             self.unseen_lines = 0;
@@ -4101,6 +4120,26 @@ fn clear_inline_footer(signal: &Signal, fullscreen: bool) -> io::Result<()> {
     Ok(())
 }
 
+/// Readies the composer for the next prompt: its folder, repaint hooks,
+/// the Discord autostart and any text `/rewind` left for it.
+fn prepare_composer(editor: &mut InteractiveLineEditor, cwd: &Path) {
+    editor.workspace.set(cwd);
+    set_composer_folder(cwd);
+    editor.composer_input_rows.store(1, Ordering::Relaxed);
+    let repaint = editor.editor.repaint_signal();
+    let discord_repaint = repaint.clone();
+    next_reply_model::attach_repaint(Box::new(move || repaint.request_repaint()));
+    discord::shell::attach_repaint(Box::new(move || discord_repaint.request_repaint()));
+    // Starts the Discord job, when enabled, once the first prompt is drawn;
+    // it returns at once and never touches the network on this thread.
+    discord::shell::autostart_once();
+    if let Some(text) = rewind::take_composer_prefill() {
+        editor
+            .editor
+            .run_edit_commands(&[EditCommand::Clear, EditCommand::InsertString(text)]);
+    }
+}
+
 fn read_repl_submission(
     editor: Option<&mut InteractiveLineEditor>,
     stdin: &io::Stdin,
@@ -4119,21 +4158,7 @@ fn read_repl_submission(
                 ReplSubmission::Input(event, None)
             }));
     };
-    editor.workspace.set(cwd);
-    set_composer_folder(cwd);
-    editor.composer_input_rows.store(1, Ordering::Relaxed);
-    let repaint = editor.editor.repaint_signal();
-    let discord_repaint = repaint.clone();
-    next_reply_model::attach_repaint(Box::new(move || repaint.request_repaint()));
-    discord::shell::attach_repaint(Box::new(move || discord_repaint.request_repaint()));
-    // Starts the Discord job, when enabled, once the first prompt is drawn;
-    // it returns at once and never touches the network on this thread.
-    discord::shell::autostart_once();
-    if let Some(text) = rewind::take_composer_prefill() {
-        editor
-            .editor
-            .run_edit_commands(&[EditCommand::Clear, EditCommand::InsertString(text)]);
-    }
+    prepare_composer(editor, cwd);
     let signal = editor.editor.read_line(&CrumbPrompt::new(
         prompt.to_owned(),
         format!("{status}  "),
@@ -4172,6 +4197,14 @@ fn read_repl_submission(
                 )
             } else {
                 ReplSubmission::Retry
+            }
+        }
+        Signal::HostCommand(command) if command == transcript_view::WHEEL_HOST_COMMAND => {
+            match transcript_view::wheel_lines(transcript_view::take_wheel_notches()) {
+                0 => ReplSubmission::Retry,
+                lines => ReplSubmission::Transcript(TranscriptAction::Scroll(
+                    TranscriptScroll::Lines(lines),
+                )),
             }
         }
         Signal::HostCommand(command) if TranscriptScroll::from_host_command(&command).is_some() => {
@@ -4274,7 +4307,7 @@ fn render_startup(
     let cwd = current_process_dir()?;
     let config = read_agent_config(&cwd).unwrap_or_default();
     let instance = instance_store(&cwd).load().ok();
-    let text_route = selected_text_route(&config);
+    let text_route = answering_route(&config);
     let model_label = text_route.map(|route| footer_model_label(&config, route));
     let pack = model_label.as_deref();
     let mode = mode_label(&config);
@@ -4342,21 +4375,54 @@ fn show_resumed_history(
     (fullscreen, header_rows): (bool, u16),
     transcript: &Arc<Mutex<TranscriptState>>,
 ) -> Result<()> {
-    let width = size().map_or(80, |(columns, _)| columns);
-    let Some(history) = runtime.and_then(|runtime| runtime.resume_history(cwd, renderer, width))
-    else {
+    let Some(runtime) = runtime else {
         return Ok(());
     };
+    let width = size().map_or(80, |(columns, _)| columns);
+    // Sub-agents the earlier run left unfinished, with how to continue them.
+    let stopped = delegation::stopped_lines(&runtime.stopped_sub_agents(cwd));
     if fullscreen {
         let mut state = transcript
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.append(&history);
+        let entries = runtime.resume_entries(cwd, renderer, width);
+        if entries.is_none() && stopped.is_empty() {
+            return Ok(());
+        }
+        append_resumed_entries(&mut state, entries.unwrap_or_default());
+        for line in &stopped {
+            state.append(&renderer.agent_notice(line));
+        }
         render_transcript_view(&state, renderer, header_rows)?;
-    } else {
-        writeln!(io::stdout(), "{history}")?;
+        return Ok(());
+    }
+    let mut stdout = io::stdout();
+    if let Some(history) = runtime.resume_history(cwd, renderer, width) {
+        writeln!(stdout, "{history}")?;
+    }
+    for line in &stopped {
+        writeln!(stdout, "{}", renderer.agent_notice(line))?;
     }
     Ok(())
+}
+
+/// Adds a resumed session's turns to the full-screen transcript with the
+/// same blocks the live view used, so tool output opens and closes again.
+fn append_resumed_entries(state: &mut TranscriptState, entries: Vec<resume_history::Entry>) {
+    for entry in entries {
+        match entry {
+            resume_history::Entry::Line(line) => {
+                state.append(&line);
+            }
+            resume_history::Entry::Folded {
+                collapsed,
+                expanded,
+                body,
+            } => {
+                state.append_tool_output(collapsed, expanded, body);
+            }
+        }
+    }
 }
 
 fn initialize_transcript(
@@ -4458,7 +4524,7 @@ fn context_footer_items(
 ) -> Vec<(FooterItem, String)> {
     let config = read_session_config(cwd).unwrap_or_default();
     let instance = instance_store(cwd).load().ok();
-    let text_route = selected_text_route(&config);
+    let text_route = answering_route(&config);
     let model_label = text_route.map(|route| footer_model_label(&config, route));
     let pack = model_label.as_deref();
     let mode = mode_label(&config);
@@ -5596,6 +5662,24 @@ fn warn_if_instance_unavailable(cwd: &Path, writer: &mut dyn Write) -> Result<()
     Ok(())
 }
 
+/// The pack, mode and effort line last shown above a turn.
+static LAST_AGENT_HEADER: Mutex<String> = Mutex::new(String::new());
+
+/// The turn's context line followed by a blank line when it differs from
+/// the last one shown, and only the blank line when it is the same, so
+/// every turn does not repeat it.
+fn header_when_changed(header: String) -> String {
+    let mut last = LAST_AGENT_HEADER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if *last == header {
+        return String::new();
+    }
+    let shown = format!("{header}\n");
+    *last = header;
+    shown
+}
+
 fn handle_agent_boundary(
     decision: &RouteDecision,
     config: &AgentConfig,
@@ -5616,13 +5700,13 @@ fn handle_agent_boundary(
             .map_or("default", effort_display_name),
     );
     write!(writer, "\r\x1b[2K")?;
-    let header = renderer.agent_header_for_width(
+    let header = header_when_changed(renderer.agent_header_for_width(
         pack,
         effort,
         &mode_label(config),
         None,
         size().map_or(80, |(columns, _)| columns),
-    );
+    ));
     if terminal.fullscreen {
         // The turn streams into the transcript as it runs; captured output is
         // only appended when the turn ends, which would put the header below
@@ -6125,6 +6209,10 @@ struct HarnessRenderState {
     /// The transcript changed and needs one repaint for the current batch.
     transcript_dirty: bool,
     active_tool: Option<(String, Option<String>)>,
+    /// What the running tool call is for, in the model's words.
+    active_description: Option<String>,
+    /// How the tool call that just finished ended, such as `exit 1`.
+    finished_outcome: Option<String>,
     file_edits: BTreeMap<String, (u64, u64)>,
     /// The rendered lines of `live_text`, kept between deltas so each one
     /// re-renders only the unfinished tail.
@@ -6135,6 +6223,8 @@ struct HarnessRenderState {
     /// The diff of the edit whose tool output just arrived; its
     /// `FileChanged` line shows it as a collapsible block.
     pending_edit_diff: Option<Vec<String>>,
+    /// Inline: tool output printed under the step's line when it finishes.
+    pending_output: Option<String>,
     /// The current step's reasoning, when `/reasoning` is on.
     reasoning: reasoning::Reasoning,
     /// Inline: preview lines now on screen, above the activity line.
@@ -6142,6 +6232,9 @@ struct HarnessRenderState {
     writing_since: Option<Instant>,
     /// Changed files and the check verdict, for the next-reply suggestion.
     facts: next_prompt::TurnFacts,
+    /// Full screen: the rewrite of a draft that failed a check, gathered
+    /// while the draft stays on screen; `Some` until it is swapped in.
+    revision: Option<String>,
 }
 
 /// Replaces the preview, rewriting only from the first changed line. The
@@ -6640,8 +6733,31 @@ fn handle_pending_terminal_events(
     writer: &mut dyn Write,
     terminal: &AgentTerminal,
 ) -> Result<bool> {
+    let mut carried = None;
     loop {
-        let event = read_terminal_event()?;
+        let event = match carried.take() {
+            Some(event) => event,
+            None => read_terminal_event()?,
+        };
+        if terminal.fullscreen
+            && let Some(older) = wheel_notch(&event)
+        {
+            transcript_view::add_wheel_notch(older);
+            carried = drain_wheel_burst()?;
+            // At most one scroll frame per display refresh; input that
+            // arrives meanwhile is read first and painted with this notch.
+            if carried.is_none() && !transcript_view::wait_for_scroll_frame()? {
+                continue;
+            }
+            scroll_active_wheel(input, activity, writer, terminal)?;
+            if carried.is_none() && !poll_terminal_event(Duration::ZERO)? {
+                return Ok(false);
+            }
+            continue;
+        }
+        if terminal.fullscreen && transcript_view::has_pending_wheel() {
+            scroll_active_wheel(input, activity, writer, terminal)?;
+        }
         if may_print_during_turn(&event) {
             clear_live_preview(render_state, input, activity, writer)?;
         }
@@ -6666,6 +6782,56 @@ fn handle_pending_terminal_events(
             return Ok(false);
         }
     }
+}
+
+/// Which way a wheel event scrolls: `Some(true)` toward older output.
+fn wheel_notch(event: &TerminalEvent) -> Option<bool> {
+    match event {
+        TerminalEvent::Mouse(mouse) if mouse.kind == MouseEventKind::ScrollUp => Some(true),
+        TerminalEvent::Mouse(mouse) if mouse.kind == MouseEventKind::ScrollDown => Some(false),
+        _ => None,
+    }
+}
+
+/// Counts the wheel notches already waiting, so a burst becomes one redraw.
+/// Returns the first other event, which the caller handles next.
+fn drain_wheel_burst() -> io::Result<Option<TerminalEvent>> {
+    while poll_terminal_event(Duration::ZERO)? {
+        let event = read_terminal_event()?;
+        match wheel_notch(&event) {
+            Some(older) => transcript_view::add_wheel_notch(older),
+            None => return Ok(Some(event)),
+        }
+    }
+    Ok(None)
+}
+
+/// Scrolls the transcript by the wheel notches counted so far.
+fn scroll_active_wheel(
+    input: &mut SteeringInput,
+    activity: &mut Option<crumb_ui::ActivityIndicator>,
+    writer: &mut dyn Write,
+    terminal: &AgentTerminal,
+) -> Result<()> {
+    let lines = transcript_view::wheel_lines(transcript_view::take_wheel_notches());
+    // Scrolling down at the latest output changes nothing; skipping it keeps
+    // the activity line from restarting on every notch.
+    let at_latest = lines < 0
+        && terminal
+            .transcript
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .scroll_offset
+            == 0;
+    if lines != 0 && !at_latest {
+        let action = TranscriptAction::Scroll(TranscriptScroll::Lines(lines));
+        apply_active_transcript_action(action, input, activity, terminal)?;
+        transcript_view::mark_scroll_frame();
+    }
+    if input.docked() {
+        input.redraw(writer)?;
+    }
+    Ok(())
 }
 
 /// Whether handling `event` can write above the steering line; plain typing
@@ -6746,11 +6912,16 @@ fn render_observed_activity(
             )?;
         }
     } else if terminal.fullscreen
-        && let HarnessActivity::ToolFinished { name, success, .. } = event
+        && let HarnessActivity::ToolFinished {
+            name,
+            success,
+            detail,
+            ..
+        } = event
     {
         add_read_range(render_state, event);
         render_fullscreen_finished_tool(
-            (name, *success),
+            (name, *success, detail.as_deref()),
             activity,
             render_state,
             renderer,
@@ -6811,14 +6982,22 @@ fn render_fullscreen_response(
     renderer: Renderer,
     terminal: &AgentTerminal,
 ) -> bool {
+    // A correction rewrites the answer still on screen, so it keeps the
+    // live block open.
     let continues = matches!(
         event,
-        HarnessActivity::ResponseDelta { .. } | HarnessActivity::Usage { .. }
+        HarnessActivity::ResponseDelta { .. }
+            | HarnessActivity::Usage { .. }
+            | HarnessActivity::ResponseCorrected { .. }
     );
     let mut transcript = terminal
         .transcript
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if fullscreen_revision(event, activity, state, renderer, &mut transcript) {
+        state.transcript_dirty = true;
+        return true;
+    }
     if !continues && !state.live_text.is_empty() {
         state.live_text.clear();
         state.live_stream = crumb_ui::StreamingResponse::default();
@@ -6836,9 +7015,13 @@ fn render_fullscreen_response(
             let update = state.live_stream.update(renderer, &visible, width);
             transcript.update_live_block(update.keep, &update.lines);
         }
-        HarnessActivity::ResponseRevised => {
-            transcript
-                .append(&renderer.agent_activity("↻ revising the draft against the tool results"));
+        HarnessActivity::ResponseCorrected { text } if !state.live_text.is_empty() => {
+            // Replaces the streamed answer in place, as the editors do.
+            state.live_text.clone_from(text);
+            let visible = crumb_ui::visible_agent_text(&state.live_text);
+            let width = size().map_or(80, |(columns, _)| columns);
+            let update = state.live_stream.update(renderer, &visible, width);
+            transcript.update_live_block(update.keep, &update.lines);
         }
         HarnessActivity::ResponseCorrected { text } => {
             transcript.append(&renderer.agent_activity("Corrected answer"));
@@ -6860,6 +7043,73 @@ fn render_fullscreen_response(
     true
 }
 
+/// Full screen keeps a draft that failed a check on screen while the model
+/// rewrites it, then swaps the rewrite in at once, so the answer is never
+/// erased and streamed a second time. Returns whether `event` was used up.
+fn fullscreen_revision(
+    event: &HarnessActivity,
+    activity: &mut Option<crumb_ui::ActivityIndicator>,
+    state: &mut HarnessRenderState,
+    renderer: Renderer,
+    transcript: &mut TranscriptState,
+) -> bool {
+    match (event, state.revision.as_mut()) {
+        (HarnessActivity::ResponseRevised, None) if !state.live_text.is_empty() => {
+            state.revision = Some(String::new());
+            replace_activity(activity, renderer, "Revising the answer", true);
+            true
+        }
+        // Another check sent the rewrite back too; the next one replaces it.
+        (HarnessActivity::ResponseRevised, Some(revision)) => {
+            revision.clear();
+            true
+        }
+        (HarnessActivity::ResponseDelta { text }, Some(revision)) => {
+            revision.push_str(text);
+            true
+        }
+        (HarnessActivity::ResponseCorrected { text }, Some(revision)) => {
+            revision.clone_from(text);
+            true
+        }
+        (HarnessActivity::ReasoningDelta { .. }, Some(_)) => true,
+        (HarnessActivity::Usage { .. }, _) | (_, None) => false,
+        (_, Some(_)) => {
+            // The rewrite is complete, or the model went back to its tools,
+            // which leaves the draft nothing to stand for.
+            let tools = matches!(event, HarnessActivity::ToolStarted { .. });
+            settle_revision(state, renderer, transcript, tools);
+            false
+        }
+    }
+}
+
+/// Puts a finished rewrite in the draft's place; with `drop_draft` and no
+/// rewrite, the draft leaves the screen.
+fn settle_revision(
+    state: &mut HarnessRenderState,
+    renderer: Renderer,
+    transcript: &mut TranscriptState,
+    drop_draft: bool,
+) {
+    let Some(revision) = state.revision.take() else {
+        return;
+    };
+    if crumb_ui::visible_agent_text(&revision).trim().is_empty() {
+        if drop_draft {
+            transcript.update_live_block(0, &[]);
+        }
+        return;
+    }
+    state.live_text = revision;
+    state.live_stream = crumb_ui::StreamingResponse::default();
+    let visible = crumb_ui::visible_agent_text(&state.live_text);
+    let width = size().map_or(80, |(columns, _)| columns);
+    let update = state.live_stream.update(renderer, &visible, width);
+    transcript.update_live_block(update.keep, &update.lines);
+    state.transcript_dirty = true;
+}
+
 /// Draws the turn's final frame, which the repaint throttle never skips,
 /// and ends the streaming block.
 fn finish_live_transcript(
@@ -6874,6 +7124,9 @@ fn finish_live_transcript(
         clear_live_preview(state, input, activity, writer)?;
         // The settled result prints the answer; nothing is left to preview.
         state.transcript_dirty = false;
+    }
+    if let Ok(mut transcript) = terminal.transcript.lock() {
+        settle_revision(state, renderer, &mut transcript, false);
     }
     flush_reasoning(state, input, activity, renderer, writer, terminal)?;
     flush_live_transcript(state, input, activity, renderer, writer, terminal, true)?;
@@ -6912,7 +7165,10 @@ fn flush_reasoning(
         finish_activity_line(activity, writer)?;
         let mut lines = vec![block.expanded];
         lines.extend(block.body);
-        write_turn_block(writer, &folded_output::fold(renderer, &lines.join("\n")))?;
+        write_turn_block(
+            writer,
+            &folded_output::collapse(renderer, &lines.join("\n")),
+        )?;
         writer.flush()?;
     }
     Ok(())
@@ -7002,14 +7258,14 @@ fn render_fullscreen_tool_output(
 }
 
 fn render_fullscreen_finished_tool(
-    tool: (&str, bool),
+    tool: (&str, bool, Option<&str>),
     indicator: &mut Option<crumb_ui::ActivityIndicator>,
     render_state: &mut HarnessRenderState,
     renderer: Renderer,
     transcript: &Arc<Mutex<TranscriptState>>,
     header_rows: u16,
 ) -> io::Result<()> {
-    let (name, success) = tool;
+    let (name, success, outcome) = tool;
     let elapsed = indicator
         .as_ref()
         .map_or(Duration::ZERO, crumb_ui::ActivityIndicator::elapsed);
@@ -7021,11 +7277,16 @@ fn render_fullscreen_finished_tool(
         .take()
         .filter(|(active_name, _)| active_name == name)
         .and_then(|(_, detail)| detail);
+    let description = render_state.active_description.take();
     let line = if name == "spawn_agents" {
         renderer.agent_tool_result(name, success)
     } else {
         renderer.agent_tool_finished(
-            &finished_tool_activity(name, detail.as_deref(), success, elapsed),
+            &step_view::finished_label(
+                finished_tool_activity(name, detail.as_deref(), success, elapsed),
+                outcome.map(step_view::outcome).as_deref(),
+                description.as_deref(),
+            ),
             success,
         )
     };
@@ -7386,7 +7647,9 @@ fn apply_active_transcript_action(
             true
         }
     };
-    if changed {
+    if changed && matches!(action, TranscriptAction::Scroll(_)) {
+        render_transcript_scrolled(&state, input.renderer, terminal.header_rows)?;
+    } else if changed {
         render_transcript_view(&state, input.renderer, terminal.header_rows)?;
     }
     if state.scroll_offset == 0
@@ -7665,7 +7928,7 @@ fn scroll_during_approval(
         return Ok(());
     }
     state.scroll(direction, terminal.header_rows);
-    render_transcript_view(&state, renderer, terminal.header_rows)?;
+    render_transcript_scrolled(&state, renderer, terminal.header_rows)?;
     if state.scroll_offset == 0 {
         position_after_transcript(&state, terminal.header_rows)?;
     }
@@ -8930,6 +9193,39 @@ fn harness_activity_label(activity: &HarnessActivity) -> String {
     }
 }
 
+/// Approval prompts, failures, cancellations and hook notices: lines that
+/// end the activity indicator and stay in the turn's record.
+fn render_turn_notice(
+    activity: &HarnessActivity,
+    indicator: &mut Option<crumb_ui::ActivityIndicator>,
+    state: &mut HarnessRenderState,
+    renderer: Renderer,
+    writer: &mut dyn Write,
+    terminal: &AgentTerminal,
+) -> Result<()> {
+    finish_activity_line(indicator, writer)?;
+    flush_pending_output(state, writer)?;
+    match activity {
+        HarnessActivity::ApprovalRequired { name } => record_turn_line(
+            &renderer.agent_approval_required(name),
+            renderer,
+            writer,
+            terminal,
+        ),
+        HarnessActivity::Notice { text } => {
+            draw_live_preview(state, writer, Vec::new())?;
+            state.transcript_dirty |= !terminal.fullscreen && !state.live_text.is_empty();
+            record_turn_notice(text, renderer, writer, terminal)
+        }
+        _ => {
+            state.active_tool = None;
+            state.active_description = None;
+            let label = renderer.agent_activity(&harness_activity_label(activity));
+            record_turn_line(&label, renderer, writer, terminal)
+        }
+    }
+}
+
 fn render_harness_activity(
     activity: &HarnessActivity,
     indicator: &mut Option<crumb_ui::ActivityIndicator>,
@@ -8943,14 +9239,22 @@ fn render_harness_activity(
         return Ok(());
     }
     match activity {
-        HarnessActivity::ToolStarted { name, detail, .. } => render_tool_started(
+        HarnessActivity::ToolStarted {
             name,
-            detail.as_deref(),
-            indicator,
-            state,
-            renderer,
-            fullscreen,
-        ),
+            detail,
+            description,
+            ..
+        } => {
+            state.active_description.clone_from(description);
+            render_tool_started(
+                name,
+                detail.as_deref(),
+                indicator,
+                state,
+                renderer,
+                fullscreen,
+            );
+        }
         HarnessActivity::ToolOutput { name, .. } if name == "spawn_agents" => {
             replace_activity(
                 indicator,
@@ -8966,13 +9270,17 @@ fn render_harness_activity(
             ..
         } => render_tool_output_activity(
             (name, *bytes, content.as_deref()),
-            indicator,
-            renderer,
+            (indicator, state, renderer, fullscreen),
             writer,
-            fullscreen,
         )?,
-        HarnessActivity::ToolFinished { name, success, .. } => {
+        HarnessActivity::ToolFinished {
+            name,
+            success,
+            detail,
+            ..
+        } => {
             add_read_range(state, activity);
+            state.finished_outcome = detail.as_deref().map(step_view::outcome);
             render_finished_tool(
                 name, *success, indicator, state, renderer, writer, fullscreen,
             )?;
@@ -8989,21 +9297,6 @@ fn render_harness_activity(
             writer,
             fullscreen,
         )?,
-        HarnessActivity::ApprovalRequired { name } => {
-            finish_activity_line(indicator, writer)?;
-            record_turn_line(
-                &renderer.agent_approval_required(name),
-                renderer,
-                writer,
-                terminal,
-            )?;
-        }
-        HarnessActivity::Failed { .. } | HarnessActivity::Cancelled => {
-            state.active_tool = None;
-            finish_activity_line(indicator, writer)?;
-            let label = renderer.agent_activity(&harness_activity_label(activity));
-            record_turn_line(&label, renderer, writer, terminal)?;
-        }
         HarnessActivity::Completed { .. } => {
             if !state.streamed_response {
                 replace_activity(indicator, renderer, "Thinking", fullscreen);
@@ -9015,14 +9308,14 @@ fn render_harness_activity(
         HarnessActivity::Status { state } => {
             replace_activity(indicator, renderer, state, fullscreen);
         }
-        HarnessActivity::Notice { text } => {
-            finish_activity_line(indicator, writer)?;
-            draw_live_preview(state, writer, Vec::new())?;
-            state.transcript_dirty |= !fullscreen && !state.live_text.is_empty();
-            record_turn_notice(text, renderer, writer, terminal)?;
-        }
         HarnessActivity::RequestAccepted => {
             replace_activity(indicator, renderer, "Request accepted", fullscreen);
+        }
+        HarnessActivity::ApprovalRequired { .. }
+        | HarnessActivity::Failed { .. }
+        | HarnessActivity::Cancelled
+        | HarnessActivity::Notice { .. } => {
+            render_turn_notice(activity, indicator, state, renderer, writer, terminal)?;
         }
         HarnessActivity::Usage { .. }
         | HarnessActivity::ResponseDelta { .. }
@@ -9046,7 +9339,6 @@ fn render_response_activity(
         activity,
         HarnessActivity::ToolStarted { .. }
             | HarnessActivity::ApprovalRequired { .. }
-            | HarnessActivity::ResponseRevised
             | HarnessActivity::Failed { .. }
             | HarnessActivity::Cancelled
     );
@@ -9074,15 +9366,14 @@ fn render_response_activity(
         }
         HarnessActivity::ResponseRevised => {
             if !fullscreen {
+                // The draft never reaches the scrollback: the rewrite is the
+                // answer, and it prints once when the turn settles.
+                state.live_text.clear();
+                state.writing_since = None;
                 finish_activity_line(indicator, writer)?;
-                turn_line!(
-                    writer,
-                    "{}",
-                    renderer.agent_activity("↻ revising the draft against the tool results")
-                )?;
-                writer.flush()?;
+                draw_live_preview(state, writer, Vec::new())?;
             }
-            replace_activity(indicator, renderer, "Revising", fullscreen);
+            replace_activity(indicator, renderer, "Revising the answer", fullscreen);
         }
         HarnessActivity::ResponseCorrected { .. } => {
             // The settled result carries the correction, so drop the draft.
@@ -9142,26 +9433,44 @@ fn record_file_change(state: &mut HarnessRenderState, path: &str, additions: u64
     totals.1 = totals.1.saturating_add(deletions);
 }
 
+/// Prints a tool's output under its step. The harness reports a tool
+/// finished before its output, so the step's line is already on screen.
 fn render_tool_output_activity(
     tool: (&str, Option<u64>, Option<&str>),
-    indicator: &mut Option<crumb_ui::ActivityIndicator>,
-    renderer: Renderer,
+    (indicator, state, renderer, fullscreen): (
+        &mut Option<crumb_ui::ActivityIndicator>,
+        &mut HarnessRenderState,
+        Renderer,
+        bool,
+    ),
     writer: &mut dyn Write,
-    fullscreen: bool,
 ) -> Result<()> {
     let (name, bytes, content) = tool;
     if let Some(content) = content {
-        finish_activity_line(indicator, writer)?;
         let output = terminal_tool_output(renderer, content);
-        write_turn_block(writer, &folded_output::fold(renderer, &output))?;
-        writer.flush()?;
-        replace_activity(indicator, renderer, "Thinking", fullscreen);
+        let block = folded_output::collapse(renderer, &output);
+        match &mut state.pending_output {
+            Some(pending) => {
+                pending.push('\n');
+                pending.push_str(&block);
+            }
+            None => state.pending_output = Some(block),
+        }
     } else {
         let label = bytes.map_or_else(
             || tool_activity_label(name),
             |bytes| format!("{} · {bytes} bytes", tool_activity_label(name)),
         );
         replace_activity(indicator, renderer, &label, fullscreen);
+    }
+    flush_pending_output(state, writer)
+}
+
+/// Prints tool output kept by [`render_tool_output_activity`].
+fn flush_pending_output(state: &mut HarnessRenderState, writer: &mut dyn Write) -> Result<()> {
+    if let Some(output) = state.pending_output.take() {
+        write_turn_block(writer, &output)?;
+        writer.flush()?;
     }
     Ok(())
 }
@@ -9201,6 +9510,7 @@ fn render_finished_tool(
         .take()
         .filter(|(active_name, _)| active_name == name)
         .and_then(|(_, detail)| detail);
+    let description = state.active_description.take();
     if name == "spawn_agents" {
         turn_line!(writer, "{}", renderer.agent_tool_result(name, success))?;
     } else {
@@ -9208,11 +9518,16 @@ fn render_finished_tool(
             writer,
             "{}",
             renderer.agent_tool_finished(
-                &finished_tool_activity(name, detail.as_deref(), success, elapsed),
+                &step_view::finished_label(
+                    finished_tool_activity(name, detail.as_deref(), success, elapsed),
+                    state.finished_outcome.take().as_deref(),
+                    description.as_deref(),
+                ),
                 success,
             )
         )?;
     }
+    flush_pending_output(state, writer)?;
     writer.flush()?;
     if success {
         replace_activity(indicator, renderer, "Thinking", fullscreen);
@@ -9753,7 +10068,7 @@ fn show_context(runtime: Option<&AgentRuntime>, cwd: &Path, writer: &mut dyn Wri
     let usage = context_breakdown::Usage {
         last: runtime.and_then(AgentRuntime::last_request),
         meter: footer.context_tokens,
-        budget: context_token_budget(&config, selected_text_route(&config)),
+        budget: context_token_budget(&config, answering_route(&config)),
         cached_percent: footer.cached_percent,
     };
     // Narrower than the terminal: the full-screen transcript has side gutters.
@@ -13266,6 +13581,7 @@ fn load_graph_settings(workspace: &Path) -> Result<crumb_graph::GraphSettings> {
 }
 
 fn apply_builtin_model_packs(config: &mut AgentConfig) {
+    model_policy::refresh_bundled_models(config);
     let policy = &*model_policy::MODEL_POLICY;
     let has_model = |model: &str| {
         config
@@ -13813,6 +14129,11 @@ fn write_interrupted_note(
             "  Interrupted while working on: {request}\n  Type continue or /continue to pick it up where it stopped."
         )?;
     }
+    if let Some(runtime) = runtime {
+        for line in delegation::stopped_lines(&runtime.stopped_sub_agents(&workspace)) {
+            writeln!(writer, "  {line}")?;
+        }
+    }
     Ok(())
 }
 
@@ -13821,7 +14142,12 @@ fn write_interrupted_note(
 fn write_resume_recap(runtime: &AgentRuntime, cwd: &Path, writer: &mut dyn Write) -> Result<()> {
     let renderer = Renderer::new(UiSettings::from_environment(io::stdout().is_terminal()));
     let width = size().map_or(80, |(columns, _)| columns);
-    if let Some(history) = runtime.resume_history(cwd, renderer, width) {
+    // Full screen adds the turns itself, with blocks that open and close.
+    if status_line::full_screen()
+        && let Some(entries) = runtime.resume_entries(cwd, renderer, width)
+    {
+        resume_history::stage(entries);
+    } else if let Some(history) = runtime.resume_history(cwd, renderer, width) {
         writeln!(writer, "{history}")?;
     } else if let Some(recap) = runtime.resume_recap(cwd) {
         writeln!(writer, "  {recap}")?;
@@ -17311,6 +17637,22 @@ impl CrumbEditMode {
         }
     }
 
+    /// Closes a footer tip on the next key press or click, and remembers
+    /// whether the last key was Backspace.
+    fn note_event(&mut self, event: &TerminalEvent) {
+        if matches!(event, TerminalEvent::Key(_))
+            || matches!(event, TerminalEvent::Mouse(mouse) if matches!(mouse.kind, MouseEventKind::Down(_)))
+        {
+            self.close_footer_tip();
+        }
+        if let TerminalEvent::Key(key) = event
+            && key.kind != KeyEventKind::Release
+        {
+            self.backspaced
+                .store(key.code == TerminalKeyCode::Backspace, Ordering::Relaxed);
+        }
+    }
+
     fn is_new_content_marker_row(&self, row: u16) -> bool {
         self.dock.as_ref().is_some_and(|dock| {
             let rows = size().map_or(24, |(_, rows)| rows);
@@ -17336,17 +17678,11 @@ impl EditMode for CrumbEditMode {
         if self.preview_modal.is_some() {
             return self.handle_preview_modal_event(&event);
         }
-        // A footer tip closes on the next key press or click.
-        if matches!(&event, TerminalEvent::Key(_))
-            || matches!(&event, TerminalEvent::Mouse(mouse) if matches!(mouse.kind, MouseEventKind::Down(_)))
+        self.note_event(&event);
+        if let Some(dock) = &self.dock
+            && dock.scroll_in_place(&event)
         {
-            self.close_footer_tip();
-        }
-        if let TerminalEvent::Key(key) = &event
-            && key.kind != KeyEventKind::Release
-        {
-            self.backspaced
-                .store(key.code == TerminalKeyCode::Backspace, Ordering::Relaxed);
+            return ReedlineEvent::None;
         }
         match event {
             // The first Enter accepts the bare command, the second submits it.
@@ -17384,11 +17720,16 @@ impl EditMode for CrumbEditMode {
                     .remove_latest();
                 ReedlineEvent::Repaint
             }
-            TerminalEvent::Mouse(mouse) if mouse.kind == MouseEventKind::ScrollUp => {
-                ReedlineEvent::ExecuteHostCommand("crumb:transcript-up".to_owned())
-            }
-            TerminalEvent::Mouse(mouse) if mouse.kind == MouseEventKind::ScrollDown => {
-                ReedlineEvent::ExecuteHostCommand("crumb:transcript-down".to_owned())
+            // Every notch of a burst is counted here; reedline stops at the
+            // first host command, so the burst becomes one redraw.
+            TerminalEvent::Mouse(mouse)
+                if matches!(
+                    mouse.kind,
+                    MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                ) =>
+            {
+                transcript_view::add_wheel_notch(mouse.kind == MouseEventKind::ScrollUp);
+                ReedlineEvent::ExecuteHostCommand(transcript_view::WHEEL_HOST_COMMAND.to_owned())
             }
             TerminalEvent::Mouse(mouse)
                 if mouse.kind == MouseEventKind::Down(MouseButton::Left)
@@ -17851,14 +18192,14 @@ fn composer_placeholder_hint(
         .map(|placeholder| truncate_chars(&placeholder, available))
 }
 
-/// The shell-style prompt that opens the composer line: `~/project $`.
+/// The shell-style prompt that opens the composer line: `~/project ❯`.
 fn composer_prompt() -> String {
     let folder = composer_folder();
     if folder.is_empty() {
         return String::new();
     }
     let columns = size().map_or(80, |(columns, _)| columns);
-    format!("{} $", compact_folder(&folder, usize::from(columns / 3)))
+    format!("{} ❯", compact_folder(&folder, usize::from(columns / 3)))
 }
 
 /// Keeps the trailing folders of `folder` that fit in `width`: `…/e2e/ws`.
@@ -17985,6 +18326,53 @@ struct ComposerDock {
     renderer: Renderer,
     transcript: Arc<Mutex<TranscriptState>>,
     header_rows: u16,
+}
+
+impl ComposerDock {
+    /// Scrolls the transcript for a wheel notch or a scrolling key without
+    /// leaving the composer, so the prompt is not rebuilt for every notch.
+    /// Returns whether `event` was such an input. Any other input first
+    /// paints notches that are still waiting for a frame.
+    fn scroll_in_place(&self, event: &TerminalEvent) -> bool {
+        if let Some(older) = wheel_notch(event) {
+            transcript_view::add_wheel_notch(older);
+            // Later input paints these notches together with its own.
+            if matches!(transcript_view::wait_for_scroll_frame(), Ok(true)) {
+                self.paint_wheel();
+            }
+            return true;
+        }
+        self.paint_wheel();
+        let key_scroll = if matches!(event, TerminalEvent::Key(_)) {
+            active_scroll_direction(event)
+        } else {
+            None
+        };
+        let Some(direction) = key_scroll else {
+            return false;
+        };
+        self.scroll_now(direction);
+        true
+    }
+
+    /// Paints the wheel notches counted so far, if any.
+    fn paint_wheel(&self) {
+        if transcript_view::has_pending_wheel() {
+            let lines = transcript_view::wheel_lines(transcript_view::take_wheel_notches());
+            self.scroll_now(TranscriptScroll::Lines(lines));
+        }
+    }
+
+    fn scroll_now(&self, direction: TranscriptScroll) {
+        let mut state = self
+            .transcript
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.scroll(direction, self.header_rows);
+        // A failed frame is redrawn by the next one.
+        let _ = render_transcript_scrolled(&state, self.renderer, self.header_rows);
+        transcript_view::mark_scroll_frame();
+    }
 }
 
 impl CrumbHinter {
@@ -18320,6 +18708,17 @@ fn footer_model_label(config: &AgentConfig, route: &ModelRoute) -> String {
     } else {
         name.to_owned()
     }
+}
+
+/// The model that writes the answers, whose window the conversation fills:
+/// a pack's coder, since its router only picks where a request goes.
+fn answering_route(config: &AgentConfig) -> Option<&ModelRoute> {
+    config
+        .active_model_pack
+        .as_ref()
+        .and_then(|id| config.model_packs.get(id))
+        .map(|pack| &pack.coder)
+        .or_else(|| selected_text_route(config))
 }
 
 pub(crate) fn selected_text_route(config: &AgentConfig) -> Option<&ModelRoute> {
@@ -18748,39 +19147,73 @@ fn show_tasks_command(runtime: Option<&AgentRuntime>, writer: &mut dyn Write) ->
     Ok(())
 }
 
+/// Draws the transcript in full, for example after new output or a resize.
 fn render_transcript_view(
     state: &TranscriptState,
     renderer: Renderer,
     header_rows: u16,
+) -> io::Result<()> {
+    render_transcript_frame(state, renderer, header_rows, false)
+}
+
+/// Draws the transcript after a scroll: rows already on screen are shifted
+/// by the terminal and only the rows that scrolled into view are written.
+fn render_transcript_scrolled(
+    state: &TranscriptState,
+    renderer: Renderer,
+    header_rows: u16,
+) -> io::Result<()> {
+    render_transcript_frame(state, renderer, header_rows, true)
+}
+
+/// The rows of the transcript area, top to bottom: the visible transcript,
+/// padded to `height`, then the task panel when it is open.
+fn transcript_frame_rows(
+    state: &TranscriptState,
+    height: usize,
+    full_height: usize,
+    width: usize,
+) -> Vec<String> {
+    let mut rows = state
+        .visible_rows(height, width)
+        .into_iter()
+        .map(|(_, text)| text)
+        .collect::<Vec<_>>();
+    rows.resize(height, String::new());
+    if height < full_height {
+        rows.extend(render_task_panel_rows(
+            &state.tasks,
+            width,
+            full_height - height,
+        ));
+    }
+    rows.resize(full_height, String::new());
+    rows
+}
+
+fn render_transcript_frame(
+    state: &TranscriptState,
+    renderer: Renderer,
+    header_rows: u16,
+    reuse: bool,
 ) -> io::Result<()> {
     TASK_PANEL_SHOWN.store(state.task_panel_open, Ordering::Relaxed);
     let (top, bottom, _, _) = fullscreen_rows(header_rows)?;
     let full_height = bottom.saturating_sub(top) as usize + 1;
     let height = state.rows_above_panel(full_height);
     let width = transcript_width();
-    let visible = state.visible_rows(height, width);
-    let mut frame = Vec::new();
+    let rows = transcript_frame_rows(state, height, full_height, width);
     // Synchronized output lets supporting terminals swap the whole frame at
-    // once instead of showing rows being cleared and redrawn.
-    write!(frame, "\x1b[?2026h\x1b7\x1b[r")?;
-    for row in top..=bottom {
-        crossterm::execute!(frame, MoveTo(0, row), Clear(ClearType::CurrentLine))?;
-    }
-    // Lines arrive wrapped to the current width; autowrap stays off so a
-    // row can never spill into the next one or the composer.
-    write!(frame, "\x1b[?7l")?;
-    for (row, (_, text)) in (top..=bottom).zip(visible) {
-        crossterm::execute!(frame, MoveTo(0, row))?;
-        write!(frame, "{text}")?;
-    }
-    if height < full_height {
-        let panel_top = top.saturating_add(u16::try_from(height).unwrap_or(u16::MAX));
-        let panel = render_task_panel_rows(&state.tasks, width, full_height - height);
-        for (row, text) in (panel_top..=bottom).zip(panel) {
-            crossterm::execute!(frame, MoveTo(0, row))?;
-            write!(frame, "{text}")?;
-        }
-    }
+    // once. Lines arrive wrapped to the current width; autowrap stays off so
+    // a row can never spill into the next one or the composer.
+    let mut painted = String::from("\x1b[?2026h\x1b7\x1b[r\x1b[?7l");
+    let area = transcript_view::FrameArea {
+        top,
+        width,
+        scroll_rows: height,
+    };
+    transcript_view::paint(&mut painted, area, &rows, reuse);
+    let mut frame = painted.into_bytes();
     for (row, text) in (bottom.saturating_add(1)..).zip(queue_stack_lines(renderer)) {
         crossterm::execute!(frame, MoveTo(0, row), Clear(ClearType::CurrentLine))?;
         write!(frame, "{text}")?;
@@ -18795,6 +19228,8 @@ fn render_transcript_view(
 }
 
 fn position_after_transcript(state: &TranscriptState, header_rows: u16) -> io::Result<()> {
+    // Output is written straight into the transcript rows from here on.
+    transcript_view::invalidate();
     let (top, bottom, _, _) = fullscreen_rows(header_rows)?;
     let height = state.rows_above_panel(bottom.saturating_sub(top) as usize + 1);
     // The scroll region stops above the task panel so output cannot run into it.
@@ -19145,6 +19580,7 @@ fn terminal_username() -> String {
 }
 
 fn position_transcript(header_rows: u16, cursor: Option<(u16, u16)>) -> io::Result<()> {
+    transcript_view::invalidate();
     let (transcript_top, transcript_bottom, _, _) = fullscreen_rows(header_rows)?;
     let mut writer = io::stdout();
     set_transcript_scroll_region(&mut writer, transcript_top, transcript_bottom)?;
@@ -19323,7 +19759,7 @@ impl MouseCapturePause {
 impl Drop for MouseCapturePause {
     fn drop(&mut self) {
         if self.restore {
-            let _ = crossterm::execute!(io::stdout(), EnableMouseCapture);
+            let _ = crossterm::execute!(io::stdout(), transcript_view::ClickAndWheelCapture);
         }
     }
 }
@@ -19338,7 +19774,7 @@ impl AlternateScreenGuard {
             crossterm::execute!(
                 io::stdout(),
                 EnterAlternateScreen,
-                EnableMouseCapture,
+                transcript_view::ClickAndWheelCapture,
                 Clear(ClearType::All),
                 MoveTo(0, 0),
                 Show
@@ -19531,7 +19967,7 @@ mod tests {
                     .map(|(_, value)| (*value).to_owned())
             }
         };
-        assert!(!super::fullscreen_requested(&env(&[])));
+        assert!(super::fullscreen_requested(&env(&[])));
         assert!(super::fullscreen_requested(&env(&[(
             "CRUMB_FULLSCREEN",
             "1"
@@ -21037,10 +21473,27 @@ mod tests {
         let renderer = Renderer::new(UiSettings::from_environment(false));
         let transcript = Arc::new(Mutex::new(TranscriptState::default()));
         let (artifacts, dock) = super::composer_artifact_state(true, renderer, transcript, 0);
-        let mut mode = CrumbEditMode::new(reedline::default_emacs_keybindings(), dock, artifacts);
+        // Without a docked transcript the wheel is handed to the host. Full
+        // screen scrolls in place instead, which needs a terminal to paint.
+        let mut inline = CrumbEditMode::new(
+            reedline::default_emacs_keybindings(),
+            None,
+            Arc::clone(&artifacts),
+        );
+        super::transcript_view::take_wheel_notches();
         for (kind, expected) in [
-            (MouseEventKind::ScrollUp, "crumb:transcript-up"),
-            (MouseEventKind::ScrollDown, "crumb:transcript-down"),
+            (
+                MouseEventKind::ScrollUp,
+                super::transcript_view::WHEEL_HOST_COMMAND,
+            ),
+            (
+                MouseEventKind::ScrollUp,
+                super::transcript_view::WHEEL_HOST_COMMAND,
+            ),
+            (
+                MouseEventKind::ScrollDown,
+                super::transcript_view::WHEEL_HOST_COMMAND,
+            ),
         ] {
             let raw = reedline::ReedlineRawEvent::try_from(TerminalEvent::Mouse(MouseEvent {
                 kind,
@@ -21050,10 +21503,16 @@ mod tests {
             }))
             .expect("mouse event is accepted");
             assert_eq!(
-                reedline::EditMode::parse_event(&mut mode, raw),
+                reedline::EditMode::parse_event(&mut inline, raw),
                 reedline::ReedlineEvent::ExecuteHostCommand(expected.to_owned())
             );
         }
+        // Three notches, one of them back down: one step of three lines.
+        assert_eq!(
+            super::transcript_view::wheel_lines(super::transcript_view::take_wheel_notches()),
+            3
+        );
+        let mut mode = CrumbEditMode::new(reedline::default_emacs_keybindings(), dock, artifacts);
         let raw = reedline::ReedlineRawEvent::try_from(TerminalEvent::Mouse(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             column: 8,
@@ -21419,6 +21878,59 @@ mod tests {
         assert_eq!(transcript.visible_rows(20, 80)[0].0, 0);
         transcript.scroll_within(TranscriptScroll::Bottom, 20, 80);
         assert_eq!(transcript.scroll_offset, 0);
+    }
+
+    #[test]
+    fn wheel_bursts_scroll_by_their_net_lines() {
+        let mut transcript = TranscriptState::default();
+        transcript.append(&vec!["line"; 100].join("\n"));
+        transcript.scroll_within(TranscriptScroll::Lines(9), 20, 80);
+        assert_eq!(transcript.scroll_offset, 9);
+        transcript.scroll_within(TranscriptScroll::Lines(-6), 20, 80);
+        assert_eq!(transcript.scroll_offset, 3);
+        transcript.scroll_within(TranscriptScroll::Lines(-60), 20, 80);
+        assert_eq!(transcript.scroll_offset, 0);
+        transcript.scroll_within(TranscriptScroll::Lines(500), 20, 80);
+        assert_eq!(transcript.scroll_offset, 80);
+    }
+
+    /// Bytes written per wheel step in a 10,000-line transcript: the earlier
+    /// renderer cleared and redrew every row; the painter shifts the rows on
+    /// screen and writes only the three that scroll into view. Run with
+    /// `--nocapture` to see the numbers.
+    #[test]
+    fn scrolling_a_long_transcript_writes_only_new_rows() {
+        use super::transcript_view::{FrameArea, full_redraw_bytes, write_frame};
+        let (height, width) = (40, 100);
+        let mut transcript = TranscriptState::default();
+        let lines = (0..10_000)
+            .map(|index| format!("line {index}: compiling crumb-module-{index} (build output)"))
+            .collect::<Vec<_>>();
+        transcript.append(&lines.join("\n"));
+        assert_eq!(transcript.lines.len(), 10_000);
+        let area = FrameArea {
+            top: 1,
+            width,
+            scroll_rows: height,
+        };
+        transcript.scroll_within(TranscriptScroll::PageUp, height, width);
+        let before = super::transcript_frame_rows(&transcript, height, height, width);
+        transcript.scroll_within(TranscriptScroll::Lines(3), height, width);
+        let after = super::transcript_frame_rows(&transcript, height, height, width);
+        let old_bytes = full_redraw_bytes(area, &after);
+        let mut full = String::new();
+        write_frame(&mut full, area, None, &after);
+        let mut step = String::new();
+        write_frame(&mut step, area, Some(before.as_slice()), &after);
+        eprintln!(
+            "10k-line transcript, {height} rows: old redraw {old_bytes} B, full paint {} B, \
+             wheel step {} B",
+            full.len(),
+            step.len()
+        );
+        assert!(step.len() * 5 < old_bytes);
+        assert_eq!(step.matches(";1H").count(), 3);
+        assert!(full.len() < old_bytes);
     }
 
     #[test]

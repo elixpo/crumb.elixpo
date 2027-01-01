@@ -38,7 +38,12 @@
         : hold('<span class="md-link" title="' + tip + '">' + inlineText(label) + "</span>");
     });
     out = inlineText(out);
-    return out.replace(/\u0000(\d+)\u0000/g, (_, index) => codes[Number(index)]);
+    // A link's label can hold code, so a held piece can contain another;
+    // restore until none is left (a few levels are all Markdown nests).
+    for (let pass = 0; pass < 4 && out.includes("\u0000"); pass += 1) {
+      out = out.replace(/\u0000(\d+)\u0000/g, (_, index) => codes[Number(index)] ?? "");
+    }
+    return out.replace(/\u0000/g, "");
   }
 
   /** Emphasis and strikethrough. */

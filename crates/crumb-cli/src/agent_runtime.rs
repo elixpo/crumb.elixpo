@@ -1036,7 +1036,10 @@ impl AgentMapSource {
         );
         let commands: Arc<dyn crate::running::RunningSource> =
             Arc::new(crate::running::CommandSource::new(Arc::clone(&self.jobs)));
-        vec![helpers, commands]
+        let saved: Arc<dyn crate::running::RunningSource> = Arc::new(
+            crate::delegation::SavedAgentSource::new(self.delegation.clone()),
+        );
+        vec![helpers, commands, saved]
     }
 
     #[must_use]
@@ -2244,6 +2247,39 @@ impl AgentRuntime {
         crate::resume_history::render(&session_root(&workspace).join(session), renderer, width)
     }
 
+    /// The active session's saved turns as full-screen transcript entries.
+    #[must_use]
+    pub fn resume_entries(
+        &self,
+        workspace: &Path,
+        renderer: crumb_ui::Renderer,
+        width: u16,
+    ) -> Option<Vec<crate::resume_history::Entry>> {
+        let session = self.active_session_id()?;
+        let workspace = std::fs::canonicalize(workspace).ok()?;
+        crate::resume_history::entries(&session_root(&workspace).join(session), renderer, width)
+    }
+
+    /// Sub-agents of the active session saved on disk that failed, were
+    /// stopped or were cut off, and are not running now; newest first.
+    #[must_use]
+    pub fn stopped_sub_agents(&self, workspace: &Path) -> Vec<crumb_harness::DelegateRecord> {
+        let Some(session) = self.active_session_id() else {
+            return Vec::new();
+        };
+        let running = self
+            .delegation
+            .snapshot()
+            .into_iter()
+            .filter(|status| status.state.is_active())
+            .map(|status| status.session)
+            .collect::<Vec<_>>();
+        crumb_harness::continuable_records(&session_root(workspace).join("agents"), session)
+            .into_iter()
+            .filter(|record| !running.contains(&record.session))
+            .collect()
+    }
+
     /// The user messages of the active session's conversation, oldest first.
     #[must_use]
     pub fn rewind_messages(&self, workspace: &Path) -> Vec<String> {
@@ -2947,12 +2983,13 @@ impl AgentRuntime {
         workspace: &Path,
         config: &AgentConfig,
     ) -> Result<Vec<(String, String)>> {
-        const LATER: [(&str, &str); 11] = [
+        const LATER: [(&str, &str); 12] = [
             ("update_tasks", "Keep the task list for the current work"),
             ("spawn_agents", "Delegate work to parallel helper agents"),
             ("delegate", "Hand a task to a background sub-agent"),
             ("message_agent", "Steer a running sub-agent"),
             ("stop_agent", "Stop a sub-agent"),
+            ("continue_agent", "Continue a failed or stopped sub-agent"),
             ("start_background", "Start a command in the background"),
             ("check_background", "Read background command output"),
             ("stop_background", "Stop a background command"),
@@ -3078,7 +3115,7 @@ impl AgentRuntime {
         // Settings the agent changes during this turn are held back until
         // the user applies them; see `config_guard`.
         let _settings_guard = crate::config_guard::TurnScope::begin(&workspace, config);
-        let selected = self.with_session_models(config, &workspace)?;
+        let selected = self.with_session_models(config, &workspace);
         let application = self
             .turn_profile(&selected, &workspace)
             .context("selected persona profile could not be applied")?;
@@ -3177,12 +3214,17 @@ impl AgentRuntime {
     }
 
     /// This session's model selection applied over `config`.
-    fn with_session_models(&self, config: &AgentConfig, workspace: &Path) -> Result<AgentConfig> {
+    fn with_session_models(&self, config: &AgentConfig, workspace: &Path) -> AgentConfig {
         let mut selected = config.clone();
-        if let Some(models) = self.session_models(workspace) {
-            models.apply(&mut selected)?;
+        // A selection saved by another Crumb version can name models this
+        // config lacks; the project's models then run instead of failing
+        // every turn of the session.
+        if let Some(models) = self.session_models(workspace)
+            && models.apply(&mut selected).is_err()
+        {
+            return config.clone();
         }
-        Ok(selected)
+        selected
     }
 
     // A persona's model is not pinned, so leaving the persona drops it.
@@ -3714,8 +3756,9 @@ impl AgentRuntime {
         let turn_tokens = estimated.max(reported);
         self.session_tokens_estimate = self.session_tokens_estimate.saturating_add(turn_tokens);
         let reported_context = result.map_or(0, |result| result.context_tokens);
-        // The provider's count for the last request is what the context
-        // holds now, also when a compaction made it smaller.
+        // The turn's last request carries the whole conversation, so the
+        // provider's count for it is the conversation's size now, also when
+        // a compaction made it smaller.
         self.context_tokens_estimate = if reported_context > 0 {
             reported_context
         } else {
@@ -4023,6 +4066,8 @@ impl AgentRuntime {
                 registry: Some(self.team.clone()),
                 hooks: crate::hooks::tool_hooks(config, workspace),
                 record_usage: Some(usage_recorder(workspace, &session_id, &route.provider)),
+                parent_session: session_id.clone(),
+                redact: Some(Arc::new(crate::session_resume::redact)),
             },
         )
     }
@@ -6985,6 +7030,7 @@ mod tests {
                 ended_ms: 0,
                 files: Vec::new(),
                 output: None,
+                outcome: None,
             })
             .collect::<Vec<_>>();
         crate::session_steps::save(&folder, &steps).expect("steps");

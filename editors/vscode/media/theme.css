@@ -124,6 +124,40 @@
 #chatName:hover {
   background: var(--vscode-toolbar-hoverBackground);
 }
+/* The chat's edits so far, as "+60k −24k", at the right of the header. */
+#chatLines {
+  margin-left: auto;
+  flex: none;
+  padding: 1px 7px;
+  border: 1px solid var(--vscode-widget-border, color-mix(in srgb, currentColor 20%, transparent));
+  border-radius: 6px;
+  font-size: 0.9em;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+#chatLines[hidden] {
+  display: none;
+}
+#chatPin {
+  flex: none;
+  color: var(--vscode-descriptionForeground);
+}
+#chatLines[hidden] + #chatPin {
+  margin-left: auto;
+}
+#chatPin.on {
+  color: var(--vscode-foreground);
+}
+#chatPin.on svg {
+  fill: currentColor;
+}
+#chatLines .plus {
+  color: var(--vscode-gitDecoration-addedResourceForeground, #4caf78);
+}
+#chatLines .minus {
+  margin-left: 6px;
+  color: var(--vscode-gitDecoration-deletedResourceForeground, #e06c6c);
+}
 body {
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;

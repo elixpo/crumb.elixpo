@@ -280,3 +280,9 @@ test("tasks: a new task is noticed by its text, and progress counts done ones", 
   assert.equal(plan.progress(two), "1 of 2 done");
   assert.equal(plan.progress([]), "");
 });
+
+test("a link whose label is code shows the code, not a placeholder", () => {
+  const html = renderMarkdown("[`agent_runtime.rs`](crates/crumb-cli/src/agent_runtime.rs) is the bridge");
+  assert.match(html, /<code>agent_runtime\.rs<\/code>/);
+  assert.doesNotMatch(html, /\u0000/);
+});

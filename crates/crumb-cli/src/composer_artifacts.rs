@@ -301,13 +301,18 @@ impl PendingComposerArtifacts {
             return String::new();
         }
         let mut plain = folder.clone();
-        let mut styled = if folder.is_empty() {
-            String::new()
-        } else {
-            format!(
+        // The folder in its own colour, the closing `❯` in the accent.
+        let mut styled = match folder.rsplit_once(' ') {
+            _ if folder.is_empty() => String::new(),
+            Some((path, mark)) => format!(
+                "{}{path}{RESET} {}{mark}{RESET}",
+                active_theme().start(Role::ComposerFolder),
+                active_theme().start(Role::AccentStrong)
+            ),
+            None => format!(
                 "{}{folder}{RESET}",
                 active_theme().start(Role::ComposerFolder)
-            )
+            ),
         };
         let mut visible_column = COMPOSER_INPUT_COLUMN
             .saturating_add(u16::try_from(folder.chars().count()).unwrap_or(u16::MAX));
@@ -375,7 +380,9 @@ impl PendingComposerArtifacts {
             if !display.is_empty() {
                 display.push(' ');
             }
-            let _ = write!(display, "[{}]", artifact.chip());
+            // The transcript has no remove button.
+            let chip = artifact.chip();
+            let _ = write!(display, "[{}]", chip.trim_end_matches(" ×"));
         }
         display
     }

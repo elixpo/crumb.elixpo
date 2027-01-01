@@ -3,6 +3,80 @@
 This file records notable public changes to Crumb. What stays compatible between
 releases is described in [SUPPORT.md](SUPPORT.md#compatibility).
 
+## 2.10.2 - 2027-01-01
+
+### Changed
+
+- Crumb opens in its own full-screen view by default, with the composer and
+  footer pinned at the bottom. `CRUMB_INLINE=1` or `CRUMB_FULLSCREEN=0` keeps
+  the inline view, and screen readers always stay inline.
+- Scrolling the full-screen transcript is as quick as the terminal's own
+  scrollback: wrapped lines are cached, rows that only moved are shifted by
+  the terminal and just the rows scrolling into view are written, and a burst
+  of wheel notches is drawn once, three lines per notch. `PgUp`/`PgDn` move
+  half a screen and `Ctrl+Home`/`Ctrl+End` jump to the oldest line and back
+  to the newest. The transcript keeps up to 20,000 lines.
+- A resumed session looks exactly like it did live: the request cards with
+  their time, each step's output as a block that opens and closes, the
+  finished lines and changed files, and every answer in full.
+- A finished step shows what it was for, in the model's words, and how it
+  ended, such as the exit code, both live and after a resume.
+- `/running` and the running view draw helpers, commands and jobs as a tree
+  under the main agent.
+- The terminal has a new look, the same in full screen, inline and resumed
+  sessions: your message after a `❯`, one dot per step coloured by how it
+  ended, each step's output folded to one line under it until you open it,
+  answers after a `◆`, quieter code frames, one accent colour, a rounded
+  composer and a smaller welcome.
+- Wheel scrolling in full screen stays in place and draws at most one frame
+  every 16 ms, and Crumb no longer asks the terminal for mouse movement, so
+  scrolling no longer stalls and jumps.
+- A turn rewrites its answer at most once after a check, and the rewrite
+  replaces the draft on screen in one step instead of printing it again.
+- The footer names the model that writes the answers and measures the
+  context against its window; with a pack, that is its coder.
+
+### Added
+
+- `/memory map` shows global and project memory as a tree of scopes, types
+  and entries, with when each was last recalled, how often, links, pins,
+  taint and stale marks. In a terminal it is a list to move through, and
+  Enter shows an entry in full.
+- A sub-agent that fails, is stopped or is cut off when Crumb or its session
+  ends keeps its brief, steps, changed files, what it was writing and its
+  last state on disk, redacted and readable only by you. The main agent can
+  pick it up where it stopped with `continue_agent`, you can with
+  `/reports continue <id>` or `c` in the running view, and a resumed session
+  lists the ones left unfinished. Editors see them as failed or stopped,
+  with a `continuable` flag.
+- Grok 4.7, DeepSeek V4.1 Flash, Mistral Large 4 and MiniMax M3 join the
+  bundled Pollinations models, all free with tool calling.
+- VS Code: the chat header shows the lines the chat added and removed, and
+  a pin keeps a chat at the top of the history. The open-file chip shows how
+  many lines are selected, and the model picker shows full model names and
+  what each model takes.
+
+### Fixed
+
+- A project whose `.crumb/agent.json` was written by Crumb 2.0 or earlier
+  stayed on Amazon Nova with the footer showing `pack Custom`. Crumb now
+  adds the current Pollinations models to it and, when its text routes are
+  still the old built-in default, moves it to the Balanced pack
+  (`openai/gpt-6.2-sol` for agent turns). Routes you picked are kept.
+- An unprompted "I do not identify as …" or "built by a team of inventors
+  at Amazon" from a provider model is removed from the answer, including
+  the text already streamed to the screen.
+- A model that wrote an invented next "User:" turn after its answer no
+  longer shows it, and a corrected answer replaces the streamed one in full
+  screen instead of appearing twice.
+- Tool output appears under the step that printed it, not the next one.
+- A resumed session shows what you typed, not the `@file` contents Crumb
+  added to it.
+- A session whose saved models are missing from the project config runs on
+  the project's models instead of failing every turn.
+- VS Code: code inside a link's label shows as code instead of "0", and a
+  command's card no longer covers the line joining the steps.
+
 ## 2.10.1 - 2027-01-01
 
 ### Fixed

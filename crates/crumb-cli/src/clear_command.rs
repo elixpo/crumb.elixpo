@@ -56,6 +56,11 @@ pub(crate) fn run(command: &str, context: &mut crate::InputContext<'_>) -> Resul
 /// Empties the full-screen transcript; the footer is redrawn after the command.
 fn reset_transcript(state: &mut crate::TranscriptState) {
     let footer_items = std::mem::take(&mut state.footer_items);
+    // The next turn shows its pack, mode and effort again.
+    crate::LAST_AGENT_HEADER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
     *state = crate::TranscriptState {
         footer_items,
         ..crate::TranscriptState::default()

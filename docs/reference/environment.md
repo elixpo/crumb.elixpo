@@ -13,7 +13,7 @@ processes. You do not set them yourself.
 
 | Variable | What it does | Accepted values | Default | Read in |
 | --- | --- | --- | --- | --- |
-| `CRUMB_FULLSCREEN` | Opts into the alternate-screen (full-screen) view. | `1`, `true` or any other non-empty value turns it on. `0`, `off`, `false`, `no` (case-insensitive, surrounding whitespace ignored), blank or unset run inline. | Off. Screen-reader mode always runs inline. | `crates/crumb-cli/src/main.rs` (`fullscreen_requested`) |
+| `CRUMB_FULLSCREEN` | Turns the alternate-screen (full-screen) view off when set to an off value. | `0`, `off`, `false`, `no` (case-insensitive, surrounding whitespace ignored) run inline. Any other value, blank or unset, uses the full-screen view. | On. Screen-reader mode always runs inline. | `crates/crumb-cli/src/main.rs` (`fullscreen_requested`) |
 | `CRUMB_INLINE` | Forces the inline view, in the terminal's scrollback. When it is set to anything, including an empty value, it wins over `CRUMB_FULLSCREEN`. | Any value. Only whether it is set matters. | Unset. | `crates/crumb-cli/src/main.rs` (`fullscreen_requested`) |
 | `CRUMB_DISCORD` | Keeps the Discord background job from starting in this terminal session. | `0`, `off`, `false` or `no` (case-insensitive, surrounding whitespace ignored) keeps it off. | The job starts when a bot token is stored and `discord.autostart` is on. | `crates/crumb-cli/src/discord/shell.rs` (`disabled_by_environment`) |
 | `CRUMB_DISCORD_RELAY_URL` | Overrides the Discord relay URL (`discord.relay_url`) for per-user routing. | An `https` URL, or `http` to `localhost` for local development. | Unset: `discord.relay_url`, else the built-in placeholder. | `crates/crumb-cli/src/discord_relay/mod.rs` (`RelaySettings::socket_url`) |

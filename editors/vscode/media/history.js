@@ -72,7 +72,10 @@
     const node = element("div", "history-row" + (session.current ? " current" : ""));
     const main = element("button", "history-open");
     main.type = "button";
-    main.append(icon("chat"), element("span", "history-title", session.title));
+    main.append(icon(session.pinned ? "pin" : "chat"), element("span", "history-title", session.title));
+    if (session.pinned) {
+      main.title = "Pinned";
+    }
     main.append(element("span", "history-time", session.current ? "current" : ago(session.updatedAt)));
     main.addEventListener("click", () => {
       close();
@@ -127,9 +130,10 @@
       ...folders.map((folder) =>
         group(
           folder,
-          folder.sessions.filter(
-            (session) => session.archived === showArchived && session.title.toLowerCase().includes(query),
-          ),
+          folder.sessions
+            .filter((session) => session.archived === showArchived && session.title.toLowerCase().includes(query))
+            // Pinned chats first; each part keeps its order.
+            .sort((left, right) => Number(right.pinned === true) - Number(left.pinned === true)),
         ),
       ),
     );

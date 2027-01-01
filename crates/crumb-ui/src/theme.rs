@@ -1,4 +1,10 @@
 //! Colour palettes: every SGR code Crumb emits is defined here, by role.
+//!
+//! Each palette has one accent (magenta in the default) for Crumb's own
+//! marks: the prompt `❯`, the answer `◆`, the spinner and headings. Green,
+//! red and yellow only ever mean success, failure and attention, and
+//! metadata is dim. The transcript's structure uses the basic 16 colours,
+//! so it reads the same on terminals without 256 colours.
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -159,18 +165,17 @@ pub fn set_active_theme(theme: Theme) {
 const fn default_code(role: Role) -> &'static str {
     match role {
         Role::Plain => "",
-        Role::Strong => "1",
+        // The user's message (`InputCard`): bold text in the terminal's own colour.
+        Role::Strong | Role::InputCard => "1",
         Role::Muted => "2",
         Role::Placeholder => "2;1",
         Role::Selection => "30;44;1",
         Role::SessionBadge => "30;46;1",
         Role::Badge => "38;2;255;255;204;48;5;53;1",
         Role::Wordmark => "38;2;255;255;204;1",
-        Role::InputCard => "1;48;2;85;85;85",
-        Role::Prompt => "36;1",
+        Role::Prompt | Role::AccentStrong => "35;1",
         Role::Path => "34;1",
         Role::Accent | Role::CodeKeyword => "35",
-        Role::AccentStrong => "35;1",
         Role::Info | Role::DiffHunk | Role::Code => "36",
         Role::Link => "36;4",
         Role::Success | Role::DiffAdd | Role::CodeString => "32",
@@ -210,9 +215,9 @@ const fn dim_code(role: Role) -> &'static str {
     match role {
         Role::Strong | Role::InputCard => "0",
         Role::Selection | Role::SessionBadge => "7",
-        Role::Prompt | Role::Info | Role::DiffHunk | Role::Code => "2;36",
+        Role::Info | Role::DiffHunk | Role::Code => "2;36",
         Role::Path | Role::CodeKey => "2;34",
-        Role::Accent | Role::AccentStrong | Role::CodeKeyword => "2;35",
+        Role::Prompt | Role::Accent | Role::AccentStrong | Role::CodeKeyword => "2;35",
         Role::Success | Role::SuccessStrong | Role::DiffAdd | Role::CodeString => "2;32",
         Role::Warning | Role::WarningStrong | Role::CodeLiteral => "2;33",
         Role::Error | Role::ErrorStrong | Role::DiffRemove => "2;31",
@@ -236,17 +241,17 @@ const fn high_contrast_code(role: Role) -> &'static str {
         | Role::MenuDescription
         | Role::MenuMatch
         | Role::ArtGray => "39",
+        Role::InputCard => "1",
         Role::Selection
         | Role::SessionBadge
-        | Role::InputCard
         | Role::SearchMatch
         | Role::MenuSelected
         | Role::MenuSelectedMatch => "1;7",
         Role::SearchCurrent => "1;4;7",
         Role::ComposerChip | Role::ComposerChipAlert => "1;4",
-        Role::Prompt | Role::Info | Role::DiffHunk | Role::Code => "1;36",
+        Role::Info | Role::DiffHunk | Role::Code => "1;36",
         Role::Path | Role::CodeKey | Role::ComposerFolder => "1;34",
-        Role::Accent | Role::AccentStrong | Role::CodeKeyword => "1;35",
+        Role::Prompt | Role::Accent | Role::AccentStrong | Role::CodeKeyword => "1;35",
         Role::Success | Role::SuccessStrong | Role::DiffAdd | Role::CodeString => "1;32",
         Role::Warning | Role::WarningStrong | Role::CodeLiteral => "1;33",
         Role::Error | Role::ErrorStrong | Role::DiffRemove => "1;31",

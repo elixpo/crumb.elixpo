@@ -23,7 +23,7 @@ Answer from this reference. Be concise and name the exact command. Never execute
 - Change how hard the model thinks: `/effort use light|medium|high|extra high|default`. Show its reasoning: `/reasoning on`.
 - Change colours: `/theme <name>`. Vim keys: `/vim`.
 - Undo or go back: `/rewind`, or Esc twice on an empty composer. Review edits: `/review`.
-- Full-screen view: start Crumb with `CRUMB_FULLSCREEN=1`.
+- Full-screen view is the default; start Crumb with `CRUMB_INLINE=1` to stay inline.
 
 ## Keyboard
 

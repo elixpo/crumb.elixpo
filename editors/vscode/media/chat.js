@@ -1130,6 +1130,11 @@
       const blocks = update.diffs.map(diffBlock);
       tool.diffs.replaceChildren(...blocks.map((block) => block.node));
       const { added, removed } = steps.diffTotals(update.diffs);
+      // A tool can report its diffs more than once; the header adds the change.
+      const before = tool.details.crumbLines || { added: 0, removed: 0 };
+      window.dispatchEvent(
+        new CustomEvent("crumb-lines", { detail: { added: added - before.added, removed: removed - before.removed } }),
+      );
       tool.details.crumbLines = { added, removed };
       tool.stat.replaceChildren(element("span", "plus", `+${added}`), element("span", "minus", `−${removed}`));
       // Edits show their change without a click.
@@ -1502,7 +1507,7 @@
         setChips(message.items);
         break;
       case "activeFile":
-        activeFile = message.name ? { name: message.name, path: message.path } : null;
+        activeFile = message.name ? { name: message.name, path: message.path, selection: message.selection } : null;
         setChips(chipItems);
         break;
       case "lastSession":

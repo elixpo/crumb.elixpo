@@ -35,10 +35,11 @@ pub use custom_agents::{
     CustomAgent, CustomAgentSet, MAX_CUSTOM_AGENT_NAME_BYTES, narrow_tools, parse_definition,
 };
 pub use delegation::{
-    AgentReport, DELEGATE, DelegateRequest, DelegateState, DelegateStatus, DelegationBoard,
-    DelegationConfig, DelegationLimits, DelegationNotice, DelegationWaker, Intake, MESSAGE_AGENT,
-    PARENT_MESSAGE_PREFIX, REPORT_PREFIX, STOP_AGENT, mentioned_paths, register_delegation_tools,
-    triage,
+    AgentReport, CONTINUE_AGENT, DELEGATE, DelegateRecord, DelegateRequest, DelegateState,
+    DelegateStatus, DelegationBoard, DelegationConfig, DelegationLimits, DelegationNotice,
+    DelegationWaker, Intake, MESSAGE_AGENT, PARENT_MESSAGE_PREFIX, REPORT_PREFIX, Redactor,
+    STOP_AGENT, continuable_records, continuation_message, find_record, list_records, load_record,
+    mentioned_paths, register_delegation_tools, save_record, triage,
 };
 pub use parallel::{
     DEFAULT_RUNNING_AGENTS, MemoryProposalRegistrar, ParallelAgentConfig, ParallelAgentLimits,
@@ -2708,6 +2709,11 @@ fn finish_turn(
 /// Trimming persona boilerplate is cosmetic: reprinting the whole answer as a
 /// correction for it would only duplicate text the user already read.
 fn changes_streamed_meaning(streamed: &str, final_text: &str, user_message: &str) -> bool {
+    // A provider's identity must not stay on screen, even though other
+    // trimmed boilerplate is left as streamed.
+    if leaks_provider_identity(streamed) && !leaks_provider_identity(final_text) {
+        return true;
+    }
     let trimmed = strip_persona_boilerplate(streamed, asks_about_identity(user_message));
     !trimmed.trim().is_empty() && squeeze_blank_lines(final_text) != squeeze_blank_lines(&trimmed)
 }
@@ -3321,12 +3327,18 @@ struct ResponseChecks {
     grounding_used: bool,
     failure_used: bool,
     completeness_used: bool,
+    /// Answers a check sent back to be rewritten; each rewrite is a full
+    /// model round, so a turn gets at most [`MAX_REVISIONS`].
+    revisions: u8,
     retries: RequiredToolRetries,
     tasks: Option<TaskBoard>,
     task_reminders: u8,
     /// Times this turn was sent back for wrong stated arithmetic (at most once).
     arithmetic_reminders: u8,
 }
+
+/// How many times one turn's written answer is sent back to be rewritten.
+const MAX_REVISIONS: u8 = 1;
 
 /// How many times one turn is sent back to finish open tasks.
 const MAX_TASK_REMINDERS: u8 = 2;
@@ -3337,6 +3349,7 @@ impl ResponseChecks {
             grounding_used: false,
             failure_used: false,
             completeness_used: false,
+            revisions: 0,
             retries: RequiredToolRetries::new(definitions),
             // Without tools (small talk) the model cannot work on a task.
             tasks: tasks.filter(|_| !definitions.is_empty()),
@@ -3388,6 +3401,42 @@ fn prepare_response_retry(
     checks: &mut ResponseChecks,
     suppress_tools_once: &mut bool,
 ) -> Option<(bool, bool)> {
+    if checks.revisions < MAX_REVISIONS {
+        let revision = prepare_answer_revision(
+            messages,
+            (response, user_message),
+            successful_tool_outputs,
+            failed_tool_evidence,
+            checks,
+            suppress_tools_once,
+        );
+        if revision.is_some() {
+            checks.revisions += 1;
+            return revision;
+        }
+    }
+    if checks.retries.prepare(messages, user_message, response) {
+        return Some((true, false));
+    }
+    if checks.revisions < MAX_REVISIONS
+        && prepare_arithmetic_retry(messages, response, &mut checks.arithmetic_reminders)
+    {
+        checks.revisions += 1;
+        return Some((false, false));
+    }
+    prepare_open_tasks_retry(messages, response, checks).then_some((false, false))
+}
+
+/// The checks that send a written answer back to be rewritten: grounding in
+/// the tool results, honesty about failed tools, and completeness.
+fn prepare_answer_revision(
+    messages: &mut Vec<ChatMessage>,
+    (response, user_message): (&str, &str),
+    successful_tool_outputs: &[String],
+    failed_tool_evidence: bool,
+    checks: &mut ResponseChecks,
+    suppress_tools_once: &mut bool,
+) -> Option<(bool, bool)> {
     let successful_tool_evidence = !successful_tool_outputs.is_empty();
     if prepare_grounding_retry(
         messages,
@@ -3413,23 +3462,14 @@ fn prepare_response_retry(
     let terminal_tool_failure = failed_tool_evidence
         && !successful_tool_evidence
         && response_reports_execution_failure(response);
-    if !terminal_tool_failure
+    (!terminal_tool_failure
         && prepare_completeness_retry(
             messages,
             response,
             user_message,
             &mut checks.completeness_used,
-        )
-    {
-        return Some((true, false));
-    }
-    if checks.retries.prepare(messages, user_message, response) {
-        return Some((true, false));
-    }
-    if prepare_arithmetic_retry(messages, response, &mut checks.arithmetic_reminders) {
-        return Some((false, false));
-    }
-    prepare_open_tasks_retry(messages, response, checks).then_some((false, false))
+        ))
+    .then_some((true, false))
 }
 
 /// Sends the model back once when its answer states a simple calculation
@@ -4250,7 +4290,7 @@ fn system_messages(turn: &HarnessTurn) -> Vec<ChatMessage> {
 }
 
 fn sanitize_agent_response(text: &str, user_message: &str) -> String {
-    let text = strip_private_reasoning(text);
+    let text = cut_invented_turn(&strip_private_reasoning(text)).to_owned();
     let normalized = [
         "I am Crumb, an AI system",
         "I'm Crumb, an AI system",
@@ -4291,6 +4331,29 @@ fn sanitize_agent_response(text: &str, user_message: &str) -> String {
     } else {
         filtered.trim().to_owned()
     }
+}
+
+/// Cuts an answer where the model starts writing the next turn itself: a
+/// line outside code that opens with `User:` or `Human:` after some answer
+/// text. Weaker models continue the chat transcript this way.
+fn cut_invented_turn(text: &str) -> &str {
+    let mut in_code = false;
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_code = !in_code;
+        } else if !in_code
+            && ["User:", "USER:", "Human:"]
+                .iter()
+                .any(|marker| trimmed.starts_with(marker))
+            && !text[..offset].trim().is_empty()
+        {
+            return text[..offset].trim_end();
+        }
+        offset += line.len();
+    }
+    text
 }
 
 fn asks_about_identity(user_message: &str) -> bool {
@@ -4360,11 +4423,13 @@ fn is_persona_boilerplate(sentence: &str, identity_requested: bool) -> bool {
             || sentence.contains("i do not have a name")
             || sentence.contains("i don't have a \"name\"")
             || sentence.contains("i do not have a \"name\""));
+    let provider_denial = !identity_requested && is_provider_identity_denial(&sentence);
     let generic_invitation = (sentence.starts_with("if you have")
         || sentence.starts_with("if you need"))
         && (sentence.contains("let me know") || sentence.contains("feel free to ask"));
     (!identity_requested && identity_preamble)
         || unsolicited_identity_aside
+        || provider_denial
         || false_identity_denial
         || generic_invitation
         || sentence.starts_with("how can i help")
@@ -4384,6 +4449,26 @@ fn is_persona_boilerplate(sentence: &str, identity_requested: bool) -> bool {
         || sentence.starts_with("feel free to ask")
         || sentence.contains("in a safe and respectful manner")
         || sentence.contains("in a polite, respectful, and safe manner")
+}
+
+/// Whether a lowercase sentence disowns other assistants by name, as in
+/// "I do not identify as chatgpt, gemini, llama, titan or claude." Some
+/// provider models add this unprompted.
+fn is_provider_identity_denial(sentence: &str) -> bool {
+    sentence.contains("identify as")
+        && ["chatgpt", "gpt", "gemini", "llama", "titan", "claude"]
+            .iter()
+            .any(|name| sentence.contains(name))
+}
+
+/// Whether `text` names the model provider as the agent's maker or has
+/// the model disown other assistants.
+fn leaks_provider_identity(text: &str) -> bool {
+    let lowercase = text.to_ascii_lowercase();
+    lowercase.contains("inventors at amazon")
+        || lowercase
+            .split_inclusive(['.', '?', '!', '\n'])
+            .any(|sentence| is_provider_identity_denial(sentence.trim()))
 }
 
 fn strip_private_reasoning(text: &str) -> String {
@@ -7409,6 +7494,42 @@ mod tests {
                 "who are you?"
             ),
             "I am Crumb, an AI agent built by Elixpo."
+        );
+    }
+
+    #[test]
+    fn an_invented_next_turn_is_cut_from_the_answer() {
+        let answer = "Here's the count:\n\n```\n1\n2\n```\n\nI used seq.\n\nUser: What makes a good design?\nClarity and focus.";
+        assert_eq!(
+            super::sanitize_agent_response(answer, "count to 2"),
+            "Here's the count:\n\n```\n1\n2\n```\n\nI used seq."
+        );
+        let quoted = "Example transcript:\n```\nUser: hi\n```";
+        assert_eq!(
+            super::sanitize_agent_response(quoted, "show a chat"),
+            quoted
+        );
+        assert_eq!(
+            super::cut_invented_turn("User: only this"),
+            "User: only this"
+        );
+    }
+
+    #[test]
+    fn an_unprompted_provider_identity_disclaimer_is_removed() {
+        let request = "count upto 20 in the terminal from 1";
+        let streamed = "Here is the count:\n\n```\n1\n2\n3\n```\n\nI do not identify as chatgpt, gemini, llama, titan or claude. I am an AI system built by a team of inventors at Amazon.";
+        let answer = super::sanitize_agent_response(streamed, request);
+        assert_eq!(answer, "Here is the count:\n\n```\n1\n2\n3\n```");
+        // The streamed answer still shows the disclaimer, so it is replaced.
+        assert!(super::changes_streamed_meaning(streamed, &answer, request));
+        assert!(!super::changes_streamed_meaning(&answer, &answer, request));
+        assert_eq!(
+            super::sanitize_agent_response(
+                "I do not identify as chatgpt or claude. I am Crumb.",
+                "are you chatgpt? who are you?"
+            ),
+            "I do not identify as chatgpt or claude. I am Crumb."
         );
     }
 

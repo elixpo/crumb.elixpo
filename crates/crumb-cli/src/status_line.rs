@@ -104,6 +104,12 @@ pub(crate) fn enable() {
     ENABLED.store(true, Ordering::Relaxed);
 }
 
+/// Whether the session runs in the full-screen view, which enables the
+/// status line.
+pub(crate) fn full_screen() -> bool {
+    ENABLED.load(Ordering::Relaxed)
+}
+
 /// Sets how a finished run redraws the footer, and draws any output that
 /// arrived before it was set.
 pub(crate) fn attach(redraw: Redraw) {

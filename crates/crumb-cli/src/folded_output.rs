@@ -39,13 +39,48 @@ pub(crate) fn fold(renderer: Renderer, block: &str) -> String {
     }
     kept.blocks.push(block.to_owned());
     kept.back = 0;
-    let marker = format!("  ▶ {hidden} more lines · Ctrl+O shows all");
+    let marker = format!("      … {hidden} more lines · ctrl+o to show all");
     let marker = if renderer.has_color() {
         active_theme().paint(&marker, Role::Muted)
     } else {
         marker
     };
     format!("{head}\n{marker}")
+}
+
+/// Keeps only a block's first line, its header, and hides the rest until
+/// Ctrl+O prints it; piped output and screen readers get it whole.
+pub(crate) fn collapse(renderer: Renderer, block: &str) -> String {
+    if renderer.is_screen_reader()
+        || !std::io::stdin().is_terminal()
+        || !std::io::stdout().is_terminal()
+    {
+        return block.to_owned();
+    }
+    let Some((header, hidden)) = header_only(block) else {
+        return block.to_owned();
+    };
+    let mut kept = kept();
+    if kept.blocks.len() == MAX_KEPT {
+        kept.blocks.remove(0);
+    }
+    kept.blocks.push(block.to_owned());
+    kept.back = 0;
+    let noun = if hidden == 1 { "line" } else { "lines" };
+    let marker = format!(" · ▸ {hidden} {noun} · ctrl+o to show");
+    let marker = if renderer.has_color() {
+        active_theme().paint(&marker, Role::Muted)
+    } else {
+        marker
+    };
+    format!("{header}{marker}")
+}
+
+/// The header line and how many body lines follow it.
+fn header_only(block: &str) -> Option<(&str, usize)> {
+    let (header, body) = block.split_once('\n')?;
+    let hidden = body.split('\n').count();
+    (!body.trim().is_empty()).then_some((header, hidden))
 }
 
 /// The lines to show and how many are hidden, when folding saves anything.
@@ -69,7 +104,14 @@ pub(crate) fn next_block() -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::split;
+    use super::{header_only, split};
+
+    #[test]
+    fn a_collapsed_block_keeps_only_its_header() {
+        assert_eq!(header_only("output\n1\n2"), Some(("output", 2)));
+        assert_eq!(header_only("output"), None);
+        assert_eq!(header_only("output\n  "), None);
+    }
 
     #[test]
     fn only_long_blocks_fold() {

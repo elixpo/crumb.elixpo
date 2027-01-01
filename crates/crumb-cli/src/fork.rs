@@ -364,6 +364,7 @@ pub(crate) mod tests {
                 ended_ms: 0,
                 files: Vec::new(),
                 output: None,
+                outcome: None,
             })
             .collect::<Vec<_>>();
         save(&root.join("src"), &steps).expect("steps");

@@ -11,6 +11,8 @@ export interface HistorySession {
   updatedAt?: string;
   archived: boolean;
   current: boolean;
+  /** Pinned by the user in this editor; listed first. */
+  pinned?: boolean;
 }
 
 export interface HistoryFolder {

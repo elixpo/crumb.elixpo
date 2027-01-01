@@ -3,7 +3,8 @@
 //!
 //! Keys: ↑/↓ (or j/k) choose, Enter (or o) opens the item's transcript or
 //! output, s stops it after a confirmation, b moves a foreground command to
-//! the background, a goes to the pending approval, Esc (or q) closes. The
+//! the background, c continues a sub-agent that failed or was stopped, a goes
+//! to the pending approval, Esc (or q) closes. The
 //! list refreshes twice a second.
 
 use std::time::Duration;
@@ -18,7 +19,8 @@ use crate::running::{RunningBoard, RunningItem, RunningKind, RunningSnapshot};
 use crate::{InputContext, RawModeGuard};
 
 const REFRESH: Duration = Duration::from_millis(500);
-const HINT: &str = "↑/↓ choose · Enter output · s stop · b background · a approval · Esc close";
+const HINT: &str =
+    "↑/↓ choose · Enter output · s stop · c continue · b background · a approval · Esc close";
 const OUTPUT_HINT: &str = "↑/↓ scroll · PgUp/PgDn page · Esc back";
 
 /// How the panel was left.
@@ -136,6 +138,13 @@ pub(crate) fn run(
             (PanelKey::Background, Some(item)) => {
                 message = Some(move_to_background(board, item));
             }
+            (PanelKey::Continue, Some(item)) => {
+                message = Some(
+                    board
+                        .resume(&item.id)
+                        .unwrap_or_else(|error| format!("{error:#}")),
+                );
+            }
             (PanelKey::Approval, _) if snapshot.waiting() > 0 => {
                 painter.clear()?;
                 return Ok(PanelExit::Approval);
@@ -155,6 +164,7 @@ enum PanelKey {
     Open,
     Stop,
     Background,
+    Continue,
     Approval,
     Close,
     Other,
@@ -169,6 +179,7 @@ impl From<&KeyEvent> for PanelKey {
             KeyCode::Enter | KeyCode::Char('o') => Self::Open,
             KeyCode::Char('s') => Self::Stop,
             KeyCode::Char('b') => Self::Background,
+            KeyCode::Char('c') => Self::Continue,
             KeyCode::Char('a') => Self::Approval,
             KeyCode::Esc | KeyCode::Char('q') => Self::Close,
             _ => Self::Other,
@@ -225,10 +236,19 @@ fn panel_block(
     // The dialog is 56 to 100 columns wide; a row loses its border, padding
     // and cursor.
     let row_width = usize::from(width.clamp(56, 100)).saturating_sub(6);
+    // Each item hangs off the main agent in the notes above, as a tree.
+    let count = snapshot.items.len();
     let labels = snapshot
         .items
         .iter()
-        .map(|item| item_row(item, row_width))
+        .enumerate()
+        .map(|(index, item)| {
+            format!(
+                "{} {}",
+                tree_branch(index, count),
+                item_row(item, row_width.saturating_sub(3))
+            )
+        })
         .collect::<Vec<_>>();
     let rows = labels
         .iter()
@@ -308,10 +328,24 @@ pub(crate) fn plain_list(snapshot: &RunningSnapshot, width: usize) -> String {
         &format!("◆ Running · {}", summary_line(snapshot)),
         width,
     )];
-    for item in &snapshot.items {
-        lines.push(format!("  {}", item_row(item, width.saturating_sub(2))));
+    let count = snapshot.items.len();
+    for (index, item) in snapshot.items.iter().enumerate() {
+        lines.push(format!(
+            "  {} {}",
+            tree_branch(index, count),
+            item_row(item, width.saturating_sub(5))
+        ));
     }
     lines.join("\n")
+}
+
+/// The tree branch for item `index` of `count`: the last one closes it.
+pub(crate) const fn tree_branch(index: usize, count: usize) -> &'static str {
+    if index + 1 >= count {
+        "└─"
+    } else {
+        "├─"
+    }
 }
 
 /// The `visible` lines ending `back` lines before the end; `back` is
@@ -464,7 +498,9 @@ mod tests {
     use crate::running::RunningStatus;
     use crate::running::tests::item;
 
-    use super::{RunningSnapshot, item_row, opens, output_window, plain_list, summary_line};
+    use super::{
+        RunningSnapshot, item_row, opens, output_window, plain_list, summary_line, tree_branch,
+    };
 
     #[test]
     fn b_moves_only_foreground_commands_and_a_stop_reports_how_it_ended() {
@@ -552,6 +588,18 @@ mod tests {
             "{list}"
         );
         assert_eq!(list.lines().count(), 4);
+        assert!(
+            list.lines()
+                .nth(1)
+                .is_some_and(|line| line.starts_with("  ├─ "))
+        );
+        assert!(
+            list.lines()
+                .nth(3)
+                .is_some_and(|line| line.starts_with("  └─ "))
+        );
+        assert_eq!(tree_branch(0, 1), "└─");
+        assert_eq!(tree_branch(0, 2), "├─");
         assert_eq!(
             plain_list(&RunningSnapshot::default(), 40),
             "◆ Nothing is running"

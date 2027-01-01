@@ -49,6 +49,15 @@ Packs are written into the configuration when Crumb first sets them up, so an
 existing install keeps the packs it stored. Run `/pack reset` to get these
 defaults.
 
+A `.crumb/agent.json` from an older Crumb may list only models that are no
+longer bundled, such as `nova-fast`. When its Pollinations provider still uses
+the bundled endpoint, Crumb adds the current bundled models on load, so the
+packs apply again. `retired` in the policy names the old defaults: a
+`models.text` list that is exactly one of `retired.text_routes`, with no pack
+active, becomes the current default, and a model in `retired.models` is
+dropped once no route names it. Any other route was picked by someone and is
+kept.
+
 ## Fallbacks
 
 Crumb does not switch models on its own when one fails. These models are
@@ -58,7 +67,11 @@ bundled so a pack role can be pointed at them by hand:
 | --- | --- | --- |
 | `moonshotai/kimi-k3.1-pro` | `coder` or `vision` from another vendor; tools, reasoning, images, 1M context | 1.725 / 0.1725 / 8.625 |
 | `z-ai/glm-5.3` | cheaper `coder`; tools, reasoning, text only, 1M context | 1.05 / 0.105 / 3.3 |
-| `z-ai/glm-5.3-flash` | `router` and summaries; tools, reasoning, images, 1M context | 0.112 / 0.0225 / 0.375 |
+| `z-ai/glm-5.3-flash` | `router` and summaries; tools, reasoning, images, 1M context | 0.1125 / 0.0225 / 0.375 |
+| `x-ai/grok-4.7` | `coder` for long tool loops; tools, reasoning, images, 500K context | 1.5 / 0.375 / 4.5 |
+| `deepseek/deepseek-v4.1-flash-1017` | cheap `coder` or `router`; tools, reasoning, images, 1M context | 0.225 / 0.0045 / 0.9 |
+| `mistralai/mistral-large-4` | `coder` or `vision`; tools, reasoning, images, 512K context | 0.525 / 0.0525 / 1.575 |
+| `minimax/minimax-m3` | `coder` for large projects; tools, reasoning, images, 512K context | 0.3 / 0.06 / 1.2 |
 
 ```text
 /pack set coder pollinations/moonshotai/kimi-k3.1-pro

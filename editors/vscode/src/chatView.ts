@@ -129,6 +129,7 @@ type ToWebview =
   | { type: "history"; folders: HistoryFolder[]; canEdit: boolean }
   | { type: "openHistory" }
   | { type: "title"; text: string }
+  | { type: "pinned"; pinned: boolean }
   | { type: "ask"; askId: number; tabs: AskedQuestion[] }
   | { type: "askClose"; askId: number }
   | { type: "welcome"; firstTime: boolean }
@@ -157,7 +158,7 @@ type ToWebview =
   | ApprovalToWebview
   | { type: "context"; items: ContextChip[] }
   /** The file in the active editor, for the composer's chip; neither field when there is none. */
-  | { type: "activeFile"; name?: string; path?: string }
+  | { type: "activeFile"; name?: string; path?: string; selection?: number }
   | { type: "contextPicked"; picked: boolean }
   /** The `@` popup's rows for the request with the same `id`. */
   | { type: "fileSuggestions"; id: number; items: FileSuggestion[] }
@@ -177,6 +178,7 @@ type FromWebview =
   | { type: "back" }
   | { type: "answered"; askId: number; answers: Answer[] | null }
   | { type: "renameChat"; title: string }
+  | { type: "pinChat" }
   | { type: "manageModels" }
   | { type: "newSession" }
   | { type: "recovery"; action: "continue" | "new" | "dismiss" }
@@ -259,6 +261,8 @@ const PERMISSION_LEVEL = "crumb.permissionLevel";
 const KEPT_LEVELS = new Set(["always-ask", "sensitive-only", "auto"]);
 /** Models the user keeps out of the picker. */
 const HIDDEN_MODELS = "crumb.hiddenModels";
+/** Chats the user pinned, by session id; listed first in history. */
+const PINNED_CHATS = "crumb.pinnedChats";
 const TOOLS_CAPABILITY = "com.elixpo.crumb/tools";
 const MAX_IMAGE_BASE64 = 14_000_000;
 const IN_EDITOR = "<p>The chat is open in an editor tab. Close that tab to bring it back.</p>";
@@ -426,6 +430,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   readonly attachments = new ContextStore();
   /** The file in the active editor, which the open-file chip attaches. */
   private activeFile?: vscode.Uri;
+  /** Lines selected in the active file's editor; 0 when nothing is. */
+  private selectedLines = 0;
   /** The workspace's files for the `@` popup, by relative path, and when they were listed. */
   private suggestCache?: { at: number; files: Promise<Map<string, vscode.Uri>> };
   /** The session "Resume last session" opens. */
@@ -462,6 +468,18 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         const file = editorFile(editor);
         if (file || !editor) {
           this.activeFile = file;
+          this.selectedLines = selectedLineCount(editor);
+          this.showActiveFile();
+        }
+      }),
+      vscode.window.onDidChangeTextEditorSelection((event) => {
+        if (event.textEditor.document.uri.toString() !== this.activeFile?.toString()) {
+          return;
+        }
+        // Selecting fires often; the chip changes only when the count does.
+        const lines = selectedLineCount(event.textEditor);
+        if (lines !== this.selectedLines) {
+          this.selectedLines = lines;
           this.showActiveFile();
         }
       }),
@@ -490,7 +508,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   private async sendHistory(): Promise<void> {
     try {
       const agent = await this.agent();
-      const folders = await loadHistory(agent, this.agentMeta, this.sessionId);
+      const pinned = new Set(this.pinnedChats());
+      const folders = (await loadHistory(agent, this.agentMeta, this.sessionId)).map((folder) => ({
+        ...folder,
+        sessions: folder.sessions.map((session) => ({ ...session, pinned: pinned.has(session.id) })),
+      }));
       this.post({ type: "history", folders, canEdit: canEditHistory(this.agentMeta) });
     } catch (error) {
       this.notice(withHint(describe(error)), "error");
@@ -528,6 +550,27 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       this.notice(describe(error), "error");
     }
     await this.sendHistory();
+  }
+
+  private pinnedChats(): string[] {
+    return this.context.globalState.get<string[]>(PINNED_CHATS, []);
+  }
+
+  /** Tells the header whether the open chat is pinned. */
+  private showPin(): void {
+    const id = this.sessionId;
+    this.post({ type: "pinned", pinned: id !== undefined && this.pinnedChats().includes(id) });
+  }
+
+  private async togglePin(): Promise<void> {
+    const id = this.sessionId;
+    if (!id) {
+      return;
+    }
+    const pinned = this.pinnedChats();
+    const next = pinned.includes(id) ? pinned.filter((other) => other !== id) : [...pinned, id];
+    await this.context.globalState.update(PINNED_CHATS, next);
+    this.showPin();
   }
 
   private setName(id: string, text: string): void {
@@ -898,6 +941,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     }
     this.sessionId = created.sessionId;
     this.sessionCwd = cwd;
+    this.showPin();
     this.sessionRecord.opened(created.sessionId, cwd);
     await this.restoreTools(agent, created.sessionId);
     this.resetPickers(created);
@@ -1708,6 +1752,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       this.sessionCwd = cwd;
       this.approvals.reset();
       this.post({ type: "reset" });
+      this.showPin();
       this.resetPickers();
       this.setBusy(true);
       if (previous && previous !== sessionId) {
@@ -2360,6 +2405,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       case "renameChat":
         void this.renameChat(message.title);
         break;
+      case "pinChat":
+        void this.togglePin();
+        break;
       case "approve":
       case "reviewDiff":
       case "viewDiff":
@@ -2467,7 +2515,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     }
     const file = this.activeFile;
     const name = file && (file.path.slice(file.path.lastIndexOf("/") + 1) || "Untitled");
-    const message: ToWebview = file ? { type: "activeFile", name, path: displayPath(file) } : { type: "activeFile" };
+    const selection = this.selectedLines || undefined;
+    const message: ToWebview = file
+      ? { type: "activeFile", name, path: displayPath(file), selection }
+      : { type: "activeFile" };
     void this.webview.postMessage(message);
   }
 
@@ -2979,6 +3030,8 @@ ${styles}
 <header id="chatHeader" hidden>
 <button type="button" class="icon" id="back" title="Back to start" aria-label="Back to start">${icon('<path d="M13 8H3M7 4 3 8l4 4"/>')}</button>
 <button type="button" id="chatName" title="Rename chat"></button>
+<span id="chatLines" title="Lines added and removed in this chat" hidden></span>
+<button type="button" class="icon" id="chatPin" title="Pin chat" aria-label="Pin chat" aria-pressed="false">${icon('<path d="M9.500 2 14 6.500M10.500 3 7 6.500 4 7l5 5 .5-3L13 5.500M6.500 9.500 2 14"/>')}</button>
 </header>
 <main id="log" aria-live="polite"></main>
 <form id="composer">
@@ -3079,4 +3132,14 @@ function makeNonce(): string {
 function stepDescription(update: SessionUpdate): string | undefined {
   const value = update._meta?.[STEP_DESCRIPTION];
   return typeof value === "string" && value.trim() ? value.trim().replace(/\s+/g, " ") : undefined;
+}
+
+/** Lines the editor's main selection covers; a selection ending at a line's start leaves that line out. */
+function selectedLineCount(editor: vscode.TextEditor | undefined): number {
+  const selection = editor?.selection;
+  if (!selection || selection.isEmpty) {
+    return 0;
+  }
+  const last = selection.end.character === 0 && selection.end.line > selection.start.line ? selection.end.line - 1 : selection.end.line;
+  return last - selection.start.line + 1;
 }

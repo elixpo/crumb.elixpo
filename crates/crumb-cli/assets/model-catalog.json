@@ -47,18 +47,38 @@
     },
     "moonshotai/kimi-k3.1-pro": {
       "title": "Kimi K3.1 Pro",
-      "description": "Code and reason over images with tools, as a second opinion from another vendor.",
-      "input": 1.725, "output": 8.625, "cache_read": 0.1725
+      "description": "Use screenshots to guide code changes across a large project.",
+      "input": 1.725, "output": 8.625, "cache_read": 0.1725, "cache_write": 1.725
     },
     "z-ai/glm-5.3": {
       "title": "GLM-5.3",
-      "description": "Write and fix code with tools at a lower price, for text only.",
+      "description": "Work through extended software engineering tasks with a model that reasons before every answer.",
       "input": 1.05, "output": 3.3, "cache_read": 0.105
     },
     "z-ai/glm-5.3-flash": {
-      "title": "GLM-5.3 Flash",
-      "description": "Answer, route and summarise quickly and cheaply, with text or images.",
-      "input": 0.112, "output": 0.375, "cache_read": 0.0225
+      "title": "GLM-5.3-Flash",
+      "description": "Analyze images alongside long documents at low cost, with room for a million tokens.",
+      "input": 0.1125, "output": 0.375, "cache_read": 0.0225
+    },
+    "x-ai/grok-4.7": {
+      "title": "Grok 4.7",
+      "description": "Carry out long coding or research tasks that need repeated tool calls.",
+      "input": 1.5, "output": 4.5, "cache_read": 0.375
+    },
+    "deepseek/deepseek-v4.1-flash-1017": {
+      "title": "DeepSeek V4.1 Flash",
+      "description": "Test coding, image analysis, and tool use against a fixed model release.",
+      "input": 0.225, "output": 0.9, "cache_read": 0.0045
+    },
+    "mistralai/mistral-large-4": {
+      "title": "Mistral Large 4",
+      "description": "Combine images, code, and long documents to reason through a task and call tools.",
+      "input": 0.525, "output": 1.575, "cache_read": 0.0525
+    },
+    "minimax/minimax-m3": {
+      "title": "MiniMax M3",
+      "description": "Work on a coding project with room for many files and follow-up instructions at once.",
+      "input": 0.3, "output": 1.2, "cache_read": 0.06
     }
   }
 }

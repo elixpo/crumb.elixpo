@@ -61,6 +61,9 @@ pub(crate) struct Step {
     /// The first and last lines of the output, redacted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<String>,
+    /// How the call ended in a few words, such as `exit 1`. Never output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
 }
 
 /// A file a step changed, with its added and removed line counts.
@@ -112,12 +115,20 @@ impl StepRecorder {
                 description.as_deref(),
             ),
             HarnessActivity::ToolFinished {
-                name, success, id, ..
+                name,
+                success,
+                id,
+                detail,
+                ..
             } => {
                 if let Some(index) = self.find(id.as_deref(), name) {
                     let step = &mut self.steps[index];
                     step.success = *success;
                     step.ended_ms = now_ms();
+                    step.outcome = detail
+                        .as_deref()
+                        .map(crate::step_view::outcome)
+                        .filter(|outcome| !outcome.is_empty());
                 }
             }
             HarnessActivity::ToolOutput {
@@ -173,6 +184,7 @@ impl StepRecorder {
             ended_ms: now,
             files: Vec::new(),
             output: None,
+            outcome: None,
         });
         if let Some(id) = id {
             self.ids.insert(id.to_owned(), self.steps.len() - 1);
@@ -569,6 +581,7 @@ mod tests {
             ended_ms: 0,
             files: Vec::new(),
             output: None,
+            outcome: None,
         };
         let steps = (0..MAX_STEPS + 5).map(step).collect::<Vec<_>>();
         save(folder.path(), &steps).expect("saved");

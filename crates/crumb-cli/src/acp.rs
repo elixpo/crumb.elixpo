@@ -3979,6 +3979,7 @@ mod tests {
             ended_ms: 0,
             files: Vec::new(),
             output: None,
+            outcome: None,
         }
     }
 

@@ -2,7 +2,9 @@
 //!
 //! The board itself lives in [`crumb_harness::DelegationBoard`]. This module
 //! wakes the idle prompt when a report arrives, runs the follow-up turn
-//! (`/reports continue`), shows reports (`/reports`, `/reports <id>`),
+//! (`/reports continue`), continues a sub-agent that failed, was stopped or
+//! was cut off (`/reports continue <id>`, the agent map's `c` key), shows
+//! reports (`/reports`, `/reports <id>`),
 //! routes requests sent while the main agent is busy, and builds the agent
 //! entries editors receive in `_meta["com.elixpo.crumb/agents"]`.
 
@@ -14,8 +16,8 @@ use std::time::Instant;
 use anyhow::Result;
 use crumb_agent::{DelegationSettings, InputRoute, RouteDecision, RouteReason};
 use crumb_harness::{
-    AgentReport, DelegateRequest, DelegateStatus, DelegationBoard, DelegationLimits,
-    DelegationNotice, HelperState, Intake, TeamRegistry, triage,
+    AgentReport, DelegateRecord, DelegateRequest, DelegateStatus, DelegationBoard,
+    DelegationLimits, DelegationNotice, HelperState, Intake, TeamRegistry, triage,
 };
 use serde_json::{Value, json};
 
@@ -187,14 +189,16 @@ pub(crate) fn follow_up_request(reports: &[AgentReport]) -> String {
     request
 }
 
-/// Runs `/reports`, `/reports <id>` and `/reports continue`.
+/// Runs `/reports`, `/reports <id>`, `/reports continue` and
+/// `/reports continue <id>`.
 pub(crate) fn run(command: &str, context: &mut InputContext<'_>) -> Result<()> {
     let argument = command.strip_prefix(COMMAND).unwrap_or_default().trim();
-    let Some(board) = context
-        .agent_runtime
-        .as_ref()
-        .map(|runtime| runtime.delegation().clone())
-    else {
+    let Some((board, stopped)) = context.agent_runtime.as_ref().map(|runtime| {
+        (
+            runtime.delegation().clone(),
+            runtime.stopped_sub_agents(context.cwd),
+        )
+    }) else {
         writeln!(
             context.writer,
             "◆ No sub-agents have run in this session yet."
@@ -202,16 +206,105 @@ pub(crate) fn run(command: &str, context: &mut InputContext<'_>) -> Result<()> {
         return Ok(());
     };
     match argument {
-        "" => list(&board, context.writer),
+        "" => list(&board, &stopped, context.writer),
         "continue" => continue_with_reports(&board, context),
-        id => show(&board, id, context.writer),
+        other => match other.strip_prefix("continue ") {
+            Some(key) => continue_stopped(&board, key.trim(), context),
+            None => show(&board, &stopped, other, context.writer),
+        },
     }
 }
 
-fn list(board: &DelegationBoard, writer: &mut dyn Write) -> Result<()> {
+/// `✕ d1 "Audit parser" · failed · … › /reports continue d1` lines for
+/// sub-agents that stopped before they finished.
+pub(crate) fn stopped_lines(records: &[DelegateRecord]) -> Vec<String> {
+    if records.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = vec![format!(
+        "◆ {} sub-agent{} stopped before finishing; each can pick up where it stopped:",
+        records.len(),
+        if records.len() == 1 { "" } else { "s" }
+    )];
+    lines.extend(records.iter().map(|record| {
+        let last = if record.activity.is_empty() {
+            format!("{} steps", record.steps.len())
+        } else {
+            clip(&record.activity, 50)
+        };
+        format!(
+            "  ✕ {} \"{}\" · {} · {last} › /reports continue {}",
+            record.id,
+            record.title,
+            record.shown_status(),
+            record.id
+        )
+    }));
+    lines
+}
+
+/// Continues a stopped sub-agent: at once when this session has set up
+/// sub-agents, otherwise through the main agent, which sets them up first.
+fn continue_stopped(
+    board: &DelegationBoard,
+    key: &str,
+    context: &mut InputContext<'_>,
+) -> Result<()> {
+    if board.is_ready() {
+        match board.continue_agent(key, None) {
+            Ok(status) => writeln!(
+                context.writer,
+                "● Continuing \"{}\" ({}) where it stopped · its report arrives when it finishes",
+                status.title, status.id
+            )?,
+            Err(error) => writeln!(context.writer, "◆ {error:#}")?,
+        }
+        return Ok(());
+    }
+    let config = load_effective_agent_config(context.cwd, context.writer)?;
+    let mut decision = RouteDecision {
+        route: InputRoute::Agent,
+        reason: RouteReason::ExplicitAgentPrefix,
+        payload: continue_request(key),
+        suggestion: None,
+    };
+    prepare_agent_context(&mut decision, "", context, &config)?;
+    let decision = context.command_context.attach_to(decision, &config);
+    let terminal = AgentTerminal::from_input(context);
+    handle_agent_boundary(
+        &decision,
+        &config,
+        context.cwd,
+        context.agent_runtime,
+        context.renderer,
+        context.writer,
+        &terminal,
+    )
+}
+
+/// The main agent's request to continue sub-agent `key`.
+fn continue_request(key: &str) -> String {
+    format!(
+        "The user asked to continue the sub-agent `{key}`, which stopped before it finished. Call continue_agent with id `{key}` now, then tell the user in one line that it is running again. Do not redo its work yourself."
+    )
+}
+
+fn list(board: &DelegationBoard, stopped: &[DelegateRecord], writer: &mut dyn Write) -> Result<()> {
     let agents = board.snapshot();
-    if agents.is_empty() {
+    if agents.is_empty() && stopped.is_empty() {
         writeln!(writer, "◆ No sub-agents have run in this session yet.")?;
+    }
+    let live = agents
+        .iter()
+        .map(|agent| agent.session.as_str())
+        .collect::<Vec<_>>();
+    let earlier = stopped
+        .iter()
+        .filter(|record| !live.contains(&record.session.as_str()))
+        .cloned()
+        .collect::<Vec<_>>();
+    for line in stopped_lines(&earlier) {
+        writeln!(writer, "{line}")?;
     }
     for agent in agents {
         let first = agent
@@ -243,9 +336,20 @@ fn state_dot(agent: &DelegateStatus) -> &'static str {
     }
 }
 
-fn show(board: &DelegationBoard, id: &str, writer: &mut dyn Write) -> Result<()> {
+fn show(
+    board: &DelegationBoard,
+    stopped: &[DelegateRecord],
+    id: &str,
+    writer: &mut dyn Write,
+) -> Result<()> {
     let Some(agent) = board.status(id) else {
-        writeln!(writer, "◆ No sub-agent `{id}`; /reports lists them.")?;
+        match stopped
+            .iter()
+            .find(|record| record.id == id || record.session == id)
+        {
+            Some(record) => writeln!(writer, "{}", record_text(record))?,
+            None => writeln!(writer, "◆ No sub-agent `{id}`; /reports lists them.")?,
+        }
         return Ok(());
     };
     writeln!(
@@ -267,7 +371,145 @@ fn show(board: &DelegationBoard, id: &str, writer: &mut dyn Write) -> Result<()>
         Some(report) => writeln!(writer, "\nReport:\n{report}")?,
         None => writeln!(writer, "\nLatest: {}", agent.activity)?,
     }
+    if matches!(
+        agent.state,
+        crumb_harness::DelegateState::Failed | crumb_harness::DelegateState::Stopped
+    ) {
+        writeln!(
+            writer,
+            "\n/reports continue {} picks it up where it stopped.",
+            agent.id
+        )?;
+    }
     Ok(())
+}
+
+/// A saved sub-agent in full: its brief, steps, changed files, what it was
+/// writing and how to continue it.
+pub(crate) fn record_text(record: &DelegateRecord) -> String {
+    let mut text = format!(
+        "✕ Agent \"{}\" ({}) · {} · {} · {} tokens\nSession: {}\nPrompt:\n{}",
+        record.title,
+        record.id,
+        if record.write { "write" } else { "read" },
+        record.shown_status(),
+        record.tokens,
+        record.session,
+        record.brief
+    );
+    if !record.steps.is_empty() {
+        text.push_str("\n\nSteps:");
+        for step in &record.steps {
+            text.push_str("\n  · ");
+            text.push_str(step);
+        }
+    }
+    if !record.changed_files.is_empty() {
+        text.push_str("\n\nChanged files: ");
+        text.push_str(&record.changed_files.join(", "));
+    }
+    if let Some(report) = &record.report {
+        text.push_str("\n\nReport:\n");
+        text.push_str(report);
+    } else if !record.partial.trim().is_empty() {
+        text.push_str("\n\nWriting when it stopped:\n");
+        text.push_str(record.partial.trim());
+    }
+    text.push_str("\n\n/reports continue ");
+    text.push_str(&record.id);
+    text.push_str(" picks it up where it stopped.");
+    text
+}
+
+/// Sub-agents saved on disk that stopped before they finished, for the
+/// agent map; `c` continues one. Sub-agents still on the board show as
+/// helpers, and `c` continues those too once they failed or were stopped.
+pub(crate) struct SavedAgentSource {
+    board: DelegationBoard,
+}
+
+const SAVED_PREFIX: &str = "saved-agent:";
+
+impl SavedAgentSource {
+    pub(crate) const fn new(board: DelegationBoard) -> Self {
+        Self { board }
+    }
+
+    fn saved(&self, session: &str) -> Option<DelegateRecord> {
+        self.board
+            .continuable()
+            .into_iter()
+            .find(|record| record.session == session)
+    }
+}
+
+impl crate::running::RunningSource for SavedAgentSource {
+    fn items(&self) -> Vec<crate::running::RunningItem> {
+        let known = self
+            .board
+            .snapshot()
+            .into_iter()
+            .map(|status| status.session)
+            .collect::<Vec<_>>();
+        self.board
+            .continuable()
+            .into_iter()
+            .filter(|record| !known.contains(&record.session))
+            .map(|record| saved_item(&record))
+            .collect()
+    }
+
+    fn stop(&self, _id: &str) -> Option<Result<()>> {
+        None
+    }
+
+    fn output(&self, id: &str) -> Option<String> {
+        let session = id.strip_prefix(SAVED_PREFIX)?;
+        self.saved(session).map(|record| record_text(&record))
+    }
+
+    fn resume(&self, id: &str) -> Option<Result<String>> {
+        let session = id
+            .strip_prefix(SAVED_PREFIX)
+            .or_else(|| id.strip_prefix("agent:"))?;
+        let on_board = self
+            .board
+            .snapshot()
+            .into_iter()
+            .any(|status| status.session == session);
+        if !on_board && self.saved(session).is_none() {
+            return None;
+        }
+        Some(self.board.continue_agent(session, None).map(|status| {
+            format!(
+                "Continuing \"{}\" ({}) where it stopped",
+                status.title, status.id
+            )
+        }))
+    }
+}
+
+fn saved_item(record: &DelegateRecord) -> crate::running::RunningItem {
+    use crate::running::{RunningItem, RunningKind, RunningStatus};
+    RunningItem {
+        id: format!("{SAVED_PREFIX}{}", record.session),
+        kind: RunningKind::Agent,
+        name: format!("◇ {} ({})", record.title, record.id),
+        status: if record.status == "failed" {
+            RunningStatus::Failed
+        } else {
+            RunningStatus::Cancelled
+        },
+        activity: format!("{} · c continues it", record.shown_status()),
+        elapsed_ms: 0,
+        tokens: Some(record.tokens),
+        session_id: Some(record.parent_session.clone()),
+        approval: None,
+        title: Some(record.title.clone()),
+        brief: Some(record.brief.clone()),
+        model: Some(record.model.clone()).filter(|model| !model.is_empty()),
+        backgroundable: false,
+    }
 }
 
 /// Hands the waiting reports to the main agent as a new turn.
@@ -321,8 +563,10 @@ pub(crate) fn agents_meta(team: &TeamRegistry, since: Instant) -> Vec<Value> {
                     HelperState::Working if helper.activity == "Queued" => "queued",
                     HelperState::Working => "working",
                     HelperState::Done => "done",
+                    HelperState::Failed if helper.activity == "stopped" => "stopped",
                     HelperState::Failed => "failed",
                 },
+                "continuable": helper.delegate.is_some() && helper.state == HelperState::Failed,
                 "activity": helper.activity,
                 "tokens": helper.tokens,
                 "model": helper.model,
@@ -338,7 +582,12 @@ mod tests {
 
     use crumb_harness::{AgentReport, DelegateState};
 
-    use super::{follow_up_request, is_command, on_break, report_line};
+    use crumb_harness::DelegateRecord;
+
+    use super::{
+        continue_request, follow_up_request, is_command, on_break, record_text, report_line,
+        stopped_lines,
+    };
 
     fn report() -> AgentReport {
         AgentReport {
@@ -375,5 +624,32 @@ mod tests {
         assert_eq!(on_break("half typed"), None, "the user's text is kept");
         assert_eq!(on_break(""), Some("/reports continue"));
         assert_eq!(on_break(""), None, "one follow-up per wake");
+    }
+
+    #[test]
+    fn stopped_sub_agents_are_listed_with_how_to_continue_them() {
+        let record = DelegateRecord {
+            id: "d4".to_owned(),
+            session: "agent-1-1-d4".to_owned(),
+            title: "Fix lexer".to_owned(),
+            brief: "Fix the lexer's line counting.".to_owned(),
+            status: "working".to_owned(),
+            steps: vec!["Edited file · src/lexer.rs".to_owned()],
+            partial: "Half way".to_owned(),
+            ..DelegateRecord::default()
+        };
+        let lines = stopped_lines(std::slice::from_ref(&record));
+        assert_eq!(lines.len(), 2);
+        assert!(
+            lines[1].contains("d4 \"Fix lexer\" · interrupted"),
+            "{}",
+            lines[1]
+        );
+        assert!(lines[1].ends_with("/reports continue d4"));
+        let text = record_text(&record);
+        assert!(text.contains("Edited file · src/lexer.rs"));
+        assert!(text.contains("Half way"));
+        assert!(continue_request("d4").contains("continue_agent with id `d4`"));
+        assert_eq!(stopped_lines(&[]).len(), 0);
     }
 }
