@@ -10,6 +10,7 @@ pub mod config;
 pub mod harness;
 pub mod jobs;
 pub mod network;
+pub mod observation;
 pub mod permission_mode;
 pub mod questions;
 pub mod routing;
@@ -37,6 +38,7 @@ pub use jobs::{
     JobDefinition, JobId, JobSchedule, JobState, JobStore, JobSummary, NewJob, ScheduledRun,
 };
 pub use network::{HostPattern, NetworkMode, NetworkPermissions, NetworkRule};
+pub use observation::{Compression, ObservationPolicy};
 pub use permission_mode::{ModeApprovals, PermissionMode, PermissionModeCell};
 pub use questions::{
     PendingQuestion, QuestionAnswer, QuestionAsker, QuestionInbox, QuestionKind, QuestionOption,

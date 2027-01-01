@@ -12,8 +12,8 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use crumb_agent::{
-    AgentSession, ApprovalBroker, ApprovalDecision, ApprovalRequest, CancellationToken, RiskClass,
-    TaskBoard, ToolCallErrorKind, ToolHost, TurnInbox, TurnStatus,
+    AgentSession, ApprovalBroker, ApprovalDecision, ApprovalRequest, CancellationToken,
+    ObservationPolicy, RiskClass, TaskBoard, ToolCallErrorKind, ToolHost, TurnInbox, TurnStatus,
 };
 use crumb_llm::{
     ChatEvent, ChatMessage, ChatRequest, ChatRole, FinishReason, ImageInput, LlmProvider,
@@ -24,6 +24,7 @@ use tokio::time::Instant;
 mod composition;
 mod custom_agents;
 mod delegation;
+mod observation_log;
 mod parallel;
 mod team;
 mod tool_report;
@@ -317,6 +318,19 @@ fn unless_repeated(messages: &[ChatMessage], shown: String) -> String {
         return REPEATED_RESULT.to_owned();
     }
     shown
+}
+
+/// One tool result as the model is sent it under the experiment `policy`.
+/// In compression conditions other than `diagnostic`, a `run_shell` result
+/// gets the plain head and tail every other tool gets, at the hard cap, so no
+/// problem lines are added back to what the condition removed.
+fn shown_result(policy: &ObservationPolicy, tool: &str, content: &str) -> String {
+    if policy.keeps_default_shell_shaping()
+        || !matches!(tool, "run_shell" | "run_shell_outside_sandbox")
+    {
+        return model_result(tool, content);
+    }
+    elide_middle(content, MAX_TOOL_RESULT_BYTES, TOOL_RESULT_MARKER)
 }
 
 /// One tool result as the model is sent it.
@@ -1664,7 +1678,10 @@ impl NativeHarness {
                 failed_tools.push(call.name.clone());
             }
             pictures.extend(tool_pictures(&call.name, &result));
-            let shown = unless_repeated(messages, model_result(&call.name, &result.content));
+            let policy = ObservationPolicy::current_or_default();
+            let shown = shown_result(policy, &call.name, &result.content);
+            let shown = unless_repeated(messages, shown);
+            observation_log::record(policy, &call, &result, &shown);
             messages.push(ChatMessage::tool_result(call.id, shown));
         }
         if metrics.seen.len() > known {
@@ -6522,6 +6539,35 @@ mod tests {
         let shown = super::model_result("run_shell", &output);
         assert!(shown.len() <= super::MAX_SHELL_RESULT_BYTES);
         assert!(shown.contains("ERROR ledger.py: checksum mismatch"));
+    }
+
+    #[test]
+    fn compression_conditions_get_no_problem_lines_added_back() {
+        use crumb_agent::{Compression, ObservationPolicy};
+
+        let noise = "ok module\n".repeat(2_000);
+        let output = format!("{noise}ERROR ledger.py: checksum mismatch\n{noise}");
+        let default = ObservationPolicy::default();
+        assert_eq!(
+            super::shown_result(&default, "run_shell", &output),
+            super::model_result("run_shell", &output)
+        );
+        let diagnostic = ObservationPolicy {
+            compression: Some(Compression::Diagnostic),
+            ..ObservationPolicy::default()
+        };
+        assert!(super::shown_result(&diagnostic, "run_shell", &output).contains("ERROR ledger.py"));
+        let truncate = ObservationPolicy {
+            compression: Some(Compression::Truncate),
+            ..ObservationPolicy::default()
+        };
+        let shown = super::shown_result(&truncate, "run_shell", &output);
+        assert!(shown.len() <= super::MAX_TOOL_RESULT_BYTES);
+        assert!(!shown.contains("ERROR ledger.py"));
+        assert_eq!(
+            super::shown_result(&truncate, "check_background", &output),
+            super::model_result("check_background", &output)
+        );
     }
 
     #[tokio::test]

@@ -766,6 +766,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "crumb-agent",
+ "crumb-core",
  "crumb-llm",
  "dunce",
  "serde",

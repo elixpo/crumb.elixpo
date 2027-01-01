@@ -16,6 +16,7 @@ mod legacy;
 mod long_running;
 mod network_proxy;
 mod notebook;
+mod observation;
 mod outside;
 mod rewind;
 mod sandbox;
@@ -61,6 +62,7 @@ pub use network_proxy::{
     session_refusals,
 };
 pub use notebook::{NotebookEdit, edit_notebook, notebook_view};
+pub use observation::{ObservationSummarizer, set_observation_summarizer};
 pub use outside::{OutsideAccess, ask_before_outside_access};
 pub use rewind::{
     BeforeState, FileCheckpoint, FilePreview, PreviewAction, REWIND_MAX_FILE_BYTES, RestoreReport,
