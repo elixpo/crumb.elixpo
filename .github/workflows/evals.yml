@@ -17,6 +17,17 @@ on:
         required: false
         default: "3"
         type: string
+      compression:
+        description: How shell output is reduced before the model sees it (see evals/README.md)
+        required: false
+        default: default
+        type: choice
+        options: [default, none, truncate, rtk, summary, diagnostic]
+      recoverable:
+        description: Whether the agent may get raw shell output back
+        required: false
+        default: true
+        type: boolean
 
 concurrency:
   group: agent-evals
@@ -62,9 +73,13 @@ jobs:
           # Set the CRUMB_EVAL_MAX_TOKENS repository variable to change the cap;
           # unset, run.py allows the scenarios' own budgets, per repeat.
           MAX_TOKENS: ${{ vars.CRUMB_EVAL_MAX_TOKENS }}
+          COMPRESSION: ${{ inputs.compression || 'default' }}
+          # Scheduled runs have no inputs (and null == false in expressions),
+          # so only a manual run can withhold the raw output.
+          NOT_RECOVERABLE: ${{ github.event_name == 'workflow_dispatch' && !inputs.recoverable && 'yes' || '' }}
         run: |
           # shellcheck disable=SC2086
-          python3 evals/run.py --crumb target/release/crumb --repeat "$REPEAT" ${MAX_TOKENS:+--max-total-tokens "$MAX_TOKENS"} ${ONLY:+--only $ONLY} | tee evals/summary.txt
+          python3 evals/run.py --crumb target/release/crumb --repeat "$REPEAT" --compression "$COMPRESSION" ${NOT_RECOVERABLE:+--not-recoverable} ${MAX_TOKENS:+--max-total-tokens "$MAX_TOKENS"} ${ONLY:+--only $ONLY} | tee evals/summary.txt
       - name: Summary
         if: always()
         run: |
