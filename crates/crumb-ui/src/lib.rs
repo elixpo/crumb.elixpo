@@ -926,7 +926,7 @@ impl Renderer {
     ///
     /// The message sits after an accent `❯`, with continuation rows under
     /// its text and the time dimmed at the right edge. Long messages stop
-    /// after [`TRANSCRIPT_INPUT_MAX_ROWS`] rows with a count of the rest.
+    /// after `TRANSCRIPT_INPUT_MAX_ROWS` rows with a count of the rest.
     #[must_use]
     pub fn transcript_input_at(
         &self,
