@@ -5907,10 +5907,10 @@ mod tests {
             super::repair_tool_identifier_drift(answer, &outputs),
             answer
         );
-        let versions = vec!["crumb 1.7.2+ds-1".to_owned()];
+        let tags = vec!["latest tag v1.7.2-rc1".to_owned()];
         assert_eq!(
-            super::repair_tool_identifier_drift("crumb 1.7.2+ds-l", &versions),
-            "crumb 1.7.2+ds-1"
+            super::repair_tool_identifier_drift("The tag is v1.7.2-rcl.", &tags),
+            "The tag is v1.7.2-rc1."
         );
     }
 
