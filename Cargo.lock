@@ -593,7 +593,7 @@ dependencies = [
 
 [[package]]
 name = "crumb-a2a"
-version = "2.9.2"
+version = "2.10.0"
 dependencies = [
  "chrono",
  "serde",
@@ -603,7 +603,7 @@ dependencies = [
 
 [[package]]
 name = "crumb-a2a-exchanges"
-version = "2.9.2"
+version = "2.10.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -614,7 +614,7 @@ dependencies = [
 
 [[package]]
 name = "crumb-a2a-inbound"
-version = "2.9.2"
+version = "2.10.0"
 dependencies = [
  "anyhow",
  "crumb-a2a",
@@ -630,7 +630,7 @@ dependencies = [
 
 [[package]]
 name = "crumb-a2a-local"
-version = "2.9.2"
+version = "2.10.0"
 dependencies = [
  "anyhow",
  "crumb-a2a",
@@ -644,7 +644,7 @@ dependencies = [
 
 [[package]]
 name = "crumb-a2a-runtime"
-version = "2.9.2"
+version = "2.10.0"
 dependencies = [
  "anyhow",
  "crumb-a2a",
@@ -659,7 +659,7 @@ dependencies = [
 
 [[package]]
 name = "crumb-a2a-tasks"
-version = "2.9.2"
+version = "2.10.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -670,7 +670,7 @@ dependencies = [
 
 [[package]]
 name = "crumb-agent"
-version = "2.9.2"
+version = "2.10.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -682,7 +682,7 @@ dependencies = [
 
 [[package]]
 name = "crumb-auth"
-version = "2.9.2"
+version = "2.10.0"
 dependencies = [
  "keyring",
  "zeroize",
@@ -690,7 +690,7 @@ dependencies = [
 
 [[package]]
 name = "crumb-cli"
-version = "2.9.2"
+version = "2.10.0"
 dependencies = [
  "anyhow",
  "arboard",
@@ -747,11 +747,11 @@ dependencies = [
 
 [[package]]
 name = "crumb-core"
-version = "2.9.2"
+version = "2.10.0"
 
 [[package]]
 name = "crumb-graph"
-version = "2.9.2"
+version = "2.10.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -761,7 +761,7 @@ dependencies = [
 
 [[package]]
 name = "crumb-harness"
-version = "2.9.2"
+version = "2.10.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -776,7 +776,7 @@ dependencies = [
 
 [[package]]
 name = "crumb-harness-cli"
-version = "2.9.2"
+version = "2.10.0"
 dependencies = [
  "anyhow",
  "crumb-agent",
@@ -788,7 +788,7 @@ dependencies = [
 
 [[package]]
 name = "crumb-harness-dsh"
-version = "2.9.2"
+version = "2.10.0"
 dependencies = [
  "anyhow",
  "crumb-agent",
@@ -800,7 +800,7 @@ dependencies = [
 
 [[package]]
 name = "crumb-history"
-version = "2.9.2"
+version = "2.10.0"
 dependencies = [
  "anyhow",
  "crumb-platform",
@@ -810,7 +810,7 @@ dependencies = [
 
 [[package]]
 name = "crumb-instance"
-version = "2.9.2"
+version = "2.10.0"
 dependencies = [
  "anyhow",
  "getrandom 0.4.4",
@@ -821,14 +821,14 @@ dependencies = [
 
 [[package]]
 name = "crumb-llm"
-version = "2.9.2"
+version = "2.10.0"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "crumb-marketplace"
-version = "2.9.2"
+version = "2.10.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -845,7 +845,7 @@ dependencies = [
 
 [[package]]
 name = "crumb-mcp"
-version = "2.9.2"
+version = "2.10.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -862,7 +862,7 @@ dependencies = [
 
 [[package]]
 name = "crumb-memory"
-version = "2.9.2"
+version = "2.10.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -876,7 +876,7 @@ dependencies = [
 
 [[package]]
 name = "crumb-native"
-version = "2.9.2"
+version = "2.10.0"
 dependencies = [
  "anyhow",
  "crumb-platform",
@@ -885,7 +885,7 @@ dependencies = [
 
 [[package]]
 name = "crumb-optimize"
-version = "2.9.2"
+version = "2.10.0"
 dependencies = [
  "anyhow",
  "crumb-agent",
@@ -894,11 +894,11 @@ dependencies = [
 
 [[package]]
 name = "crumb-platform"
-version = "2.9.2"
+version = "2.10.0"
 
 [[package]]
 name = "crumb-pollinations"
-version = "2.9.2"
+version = "2.10.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -914,7 +914,7 @@ dependencies = [
 
 [[package]]
 name = "crumb-profile"
-version = "2.9.2"
+version = "2.10.0"
 dependencies = [
  "anyhow",
  "directories",
@@ -925,7 +925,7 @@ dependencies = [
 
 [[package]]
 name = "crumb-pty"
-version = "2.9.2"
+version = "2.10.0"
 dependencies = [
  "anyhow",
  "portable-pty",
@@ -933,7 +933,7 @@ dependencies = [
 
 [[package]]
 name = "crumb-repl"
-version = "2.9.2"
+version = "2.10.0"
 dependencies = [
  "crumb-core",
  "crumb-platform",
@@ -941,7 +941,7 @@ dependencies = [
 
 [[package]]
 name = "crumb-tools"
-version = "2.9.2"
+version = "2.10.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -970,7 +970,7 @@ dependencies = [
 
 [[package]]
 name = "crumb-ui"
-version = "2.9.2"
+version = "2.10.0"
 dependencies = [
  "crumb-platform",
 ]

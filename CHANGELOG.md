@@ -3,15 +3,38 @@
 This file records notable public changes to Crumb. What stays compatible between
 releases is described in [SUPPORT.md](SUPPORT.md#compatibility).
 
-## Unreleased
+## 2.10.0 - 2027-01-01
 
 ### Fixed
 
 - Crumb follows rtk's documented host contract for `rtk rewrite`: it passes
   `--` before the command, runs a rewrite only on exit 0 or 3, gives up after
   2 seconds, and skips rewriting when `RTK_DISABLED` is set.
+- An answer is no longer sent twice because a check "corrected" a number or
+  a word: `2.0 GiB` stays as written when a tool printed `2.0Gi`, and a
+  plain word such as "None" is not changed to a tool's "none". Case alone
+  is fixed only in names with a digit or symbol, such as `v1.7.2`.
+- Crumb stops trying `gh` and authenticated `git` inside the sandbox again
+  and again. When one fails there or works outside it, the program name
+  (never its arguments) is kept for later turns, and the sandbox note says
+  that `git push` or `fetch` needing a login fails there too. The agent is
+  also told to reuse results it already verified instead of checking them
+  again.
 
 ### Added
+
+- A permission level picked in an editor while a turn runs applies from the
+  next action, whether it asks more or less. The sandbox still changes at
+  the next turn.
+- A corrected answer reaches editors as a revision with the new text in
+  `_meta.crumb.corrected`, so they can replace the first answer instead of
+  showing both. Other editors still see the labelled corrected answer.
+- Steps name what they act on: `search_code` shows its pattern and file
+  filter ("TODO in *.rs"), and background jobs, commands outside the
+  sandbox and GitHub calls show their command or repository.
+- Between tool rounds the agent writes at most one to three short sentences
+  on progress, and after a literal answer it mentions a near match (another
+  spelling or form of the word) in one line.
 
 - Editors can follow Crumb's retries of an unreachable model. An ACP client
   that sets `_meta["com.elixpo.crumb/retry"]` gets up to ten attempts with a
