@@ -6936,9 +6936,13 @@ fn render_fullscreen_response(
     renderer: Renderer,
     terminal: &AgentTerminal,
 ) -> bool {
+    // A correction rewrites the answer still on screen, so it keeps the
+    // live block open.
     let continues = matches!(
         event,
-        HarnessActivity::ResponseDelta { .. } | HarnessActivity::Usage { .. }
+        HarnessActivity::ResponseDelta { .. }
+            | HarnessActivity::Usage { .. }
+            | HarnessActivity::ResponseCorrected { .. }
     );
     let mut transcript = terminal
         .transcript
@@ -6964,6 +6968,14 @@ fn render_fullscreen_response(
         HarnessActivity::ResponseRevised => {
             transcript
                 .append(&renderer.agent_activity("↻ revising the draft against the tool results"));
+        }
+        HarnessActivity::ResponseCorrected { text } if !state.live_text.is_empty() => {
+            // Replaces the streamed answer in place, as the editors do.
+            state.live_text.clone_from(text);
+            let visible = crumb_ui::visible_agent_text(&state.live_text);
+            let width = size().map_or(80, |(columns, _)| columns);
+            let update = state.live_stream.update(renderer, &visible, width);
+            transcript.update_live_block(update.keep, &update.lines);
         }
         HarnessActivity::ResponseCorrected { text } => {
             transcript.append(&renderer.agent_activity("Corrected answer"));

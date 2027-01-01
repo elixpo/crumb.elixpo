@@ -4234,7 +4234,7 @@ fn system_messages(turn: &HarnessTurn) -> Vec<ChatMessage> {
 }
 
 fn sanitize_agent_response(text: &str, user_message: &str) -> String {
-    let text = strip_private_reasoning(text);
+    let text = cut_invented_turn(&strip_private_reasoning(text)).to_owned();
     let normalized = [
         "I am Crumb, an AI system",
         "I'm Crumb, an AI system",
@@ -4275,6 +4275,29 @@ fn sanitize_agent_response(text: &str, user_message: &str) -> String {
     } else {
         filtered.trim().to_owned()
     }
+}
+
+/// Cuts an answer where the model starts writing the next turn itself: a
+/// line outside code that opens with `User:` or `Human:` after some answer
+/// text. Weaker models continue the chat transcript this way.
+fn cut_invented_turn(text: &str) -> &str {
+    let mut in_code = false;
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_code = !in_code;
+        } else if !in_code
+            && ["User:", "USER:", "Human:"]
+                .iter()
+                .any(|marker| trimmed.starts_with(marker))
+            && !text[..offset].trim().is_empty()
+        {
+            return text[..offset].trim_end();
+        }
+        offset += line.len();
+    }
+    text
 }
 
 fn asks_about_identity(user_message: &str) -> bool {
@@ -7364,6 +7387,24 @@ mod tests {
                 "who are you?"
             ),
             "I am Crumb, an AI agent built by Elixpo."
+        );
+    }
+
+    #[test]
+    fn an_invented_next_turn_is_cut_from_the_answer() {
+        let answer = "Here's the count:\n\n```\n1\n2\n```\n\nI used seq.\n\nUser: What makes a good design?\nClarity and focus.";
+        assert_eq!(
+            super::sanitize_agent_response(answer, "count to 2"),
+            "Here's the count:\n\n```\n1\n2\n```\n\nI used seq."
+        );
+        let quoted = "Example transcript:\n```\nUser: hi\n```";
+        assert_eq!(
+            super::sanitize_agent_response(quoted, "show a chat"),
+            quoted
+        );
+        assert_eq!(
+            super::cut_invented_turn("User: only this"),
+            "User: only this"
         );
     }
 
