@@ -94,7 +94,8 @@ as other tools, so it adds no problem lines back.
 
 Hard caps hold in every condition: each stream's capture and the rendered
 output are bounded by `limits.max_output_bytes` (1 MiB by default), one tool
-result sent to the model by 32 KiB, and results older than the last two tool
+result sent to the model by 32 KiB (256 KiB for shell results in `none`, the
+unreduced baseline), and results older than the last two tool
 rounds shrink to 1 KiB. A result identical to an earlier one is replaced by a
 short note. Only `run_shell` and `run_shell_outside_sandbox` output is
 compressed by condition; other tools are unchanged.

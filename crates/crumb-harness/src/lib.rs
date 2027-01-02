@@ -293,6 +293,10 @@ const TRUNCATION_MARKER: &str = "\n[... earlier turn content compacted ...]\n";
 /// tail. Every later round resends it, so one huge result costs many times.
 const MAX_TOOL_RESULT_BYTES: usize = 32 * 1024;
 const MAX_SHELL_RESULT_BYTES: usize = 12 * 1024;
+/// The safety ceiling of a shell result in the `none` compression
+/// condition, which otherwise shows the whole output: large enough for the
+/// long-output evaluation tasks, small enough to bound one result.
+const MAX_UNREDUCED_SHELL_BYTES: usize = 256 * 1024;
 const SHELL_RESULT_MARKER: &str =
     "\n[... middle cut to save tokens; narrow the command with grep, head or sed -n ...]\n";
 /// Refused out-of-workspace calls after which a turn stops using tools.
@@ -323,14 +327,21 @@ fn unless_repeated(messages: &[ChatMessage], shown: String) -> String {
 /// One tool result as the model is sent it under the experiment `policy`.
 /// In compression conditions other than `diagnostic`, a `run_shell` result
 /// gets the plain head and tail every other tool gets, at the hard cap, so no
-/// problem lines are added back to what the condition removed.
+/// problem lines are added back to what the condition removed. The `none`
+/// condition is the unreduced baseline, so its shell results are cut only at
+/// a much higher safety ceiling.
 fn shown_result(policy: &ObservationPolicy, tool: &str, content: &str) -> String {
     if policy.keeps_default_shell_shaping()
         || !matches!(tool, "run_shell" | "run_shell_outside_sandbox")
     {
         return model_result(tool, content);
     }
-    elide_middle(content, MAX_TOOL_RESULT_BYTES, TOOL_RESULT_MARKER)
+    let cap = if policy.compression == Some(crumb_agent::Compression::None) {
+        MAX_UNREDUCED_SHELL_BYTES
+    } else {
+        MAX_TOOL_RESULT_BYTES
+    };
+    elide_middle(content, cap, TOOL_RESULT_MARKER)
 }
 
 /// One tool result as the model is sent it.
@@ -6567,6 +6578,22 @@ mod tests {
         assert_eq!(
             super::shown_result(&truncate, "check_background", &output),
             super::model_result("check_background", &output)
+        );
+        let none = ObservationPolicy {
+            compression: Some(Compression::None),
+            ..ObservationPolicy::default()
+        };
+        let long = format!("{}{output}", "ok module\n".repeat(4_000));
+        assert!(long.len() > super::MAX_TOOL_RESULT_BYTES);
+        assert_eq!(
+            super::shown_result(&none, "run_shell", &long),
+            long,
+            "the unreduced baseline shows long output whole"
+        );
+        let huge = "x".repeat(super::MAX_UNREDUCED_SHELL_BYTES * 2);
+        assert!(
+            super::shown_result(&none, "run_shell", &huge).len()
+                <= super::MAX_UNREDUCED_SHELL_BYTES
         );
     }
 
