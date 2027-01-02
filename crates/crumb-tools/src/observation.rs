@@ -119,7 +119,7 @@ fn redact(text: &str) -> String {
 }
 
 /// In a recoverable run, keeps the redacted raw output of a command whose
-/// shown output lost part of it, and returns the line that tells the agent
+/// shown output is shorter than it, and returns the line that tells the agent
 /// where the copy is. `rtk` keeps its own tee file instead, and a run that is
 /// not recoverable keeps nothing.
 pub(crate) fn keep_raw_copy(
@@ -132,7 +132,9 @@ pub(crate) fn keep_raw_copy(
         return None;
     }
     let raw = redact(raw);
-    if shown == raw {
+    // Only output the condition made shorter lost anything; `diagnostic`
+    // can reformat output it kept whole.
+    if shown.len() >= raw.len() {
         return None;
     }
     let path = save_raw(policy.raw_dir.as_deref(), &raw)?;
@@ -459,7 +461,12 @@ mod tests {
         assert!(path.starts_with(folder.path()));
         assert_eq!(std::fs::read_to_string(&path).expect("copy"), raw);
         assert_eq!(
-            keep_raw_copy(&policy, Compression::Truncate, "short", "short"),
+            keep_raw_copy(
+                &policy,
+                Compression::Truncate,
+                "exit: 0\nok\n",
+                "exit: 0\nok\n"
+            ),
             None,
             "output shown in full needs no copy"
         );
