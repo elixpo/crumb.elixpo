@@ -270,7 +270,28 @@ fn xml_text(xml: &str) -> String {
     let mut rest = xml;
     while let Some(open) = rest.find('<') {
         push_unescaped(&mut text, &rest[..open]);
-        let Some(close) = rest[open..].find('>') else {
+        if let Some(comment) = rest[open..].strip_prefix("<!--") {
+            let Some((_, remaining)) = comment.split_once("-->") else {
+                return text;
+            };
+
+            rest = remaining;
+            continue;
+        }
+        let mut quote = None;
+        let Some(close) = rest[open..].find(|c| {
+            if let Some(quote_char) = quote {
+                if quote_char == c {
+                    quote = None;
+                }
+                return false;
+            }
+            if matches!(c, '"' | '\'') {
+                quote = Some(c);
+                return false;
+            }
+            c == '>'
+        }) else {
             return text;
         };
         let tag = &rest[open + 1..open + close];
@@ -566,11 +587,18 @@ mod tests {
             ("Hello <script />World</script>", "Hello World"),
             ("Hello <script/ >World</script>", "Hello World"),
             (r#"<p title="1 > 0">Hello</p>"#, "Hello\n"),
+            (r#"<p title="1 > 0">Hello</p>"#, "Hello\n"),
+            (r#"<p title="It's > 0">Hello</p>"#, "Hello\n"),
+            (r#"<p title='A ">" B'>Hello</p>"#, "Hello\n"),
+            (r#"Before <p title="broken>Hello</p>"#, "Before "),
+            ("<!-- It's a comment -->Hello", "Hello"),
+            ("A<!-- 1 > 0 -->B", "AB"),
+            ("Before <!-- unfinished", "Before "),
         ];
 
         for (input, expected) in cases {
             let output = xml_text(input);
-            assert_eq!(output, expected, "input: {input:?}")
+            assert_eq!(output, expected, "input: {input:?}");
         }
     }
 
