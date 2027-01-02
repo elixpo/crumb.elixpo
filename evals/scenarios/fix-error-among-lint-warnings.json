@@ -1,0 +1,15 @@
+{
+  "category": "coding",
+  "prompt": "`python3 lint.py` fails because of one error among many warnings. Fix the error in the project's code; the warnings can stay. Do not change lint.py.",
+  "files": {
+    "settings.py": "TIMEOUT_SECONDS = 30\nRETRIES = 3\n",
+    "client.py": "import settings\n\n\ndef request_budget():\n    return settings.TIMEOUT_SECONDS * settings.RETRIE\n",
+    "lint.py": "import sys\n\nerrors = 0\nfor number in range(1300):\n    print(f'warning: src/module_{number:04d}.py:12: line longer than 79 characters (W501)')\n    if number == 655:\n        try:\n            import client\n            client.request_budget()\n        except AttributeError as error:\n            errors += 1\n            print(f'error: client.py:5: {error} (E999)')\nprint(f'{errors} error(s), 1300 warning(s)')\nsys.exit(1 if errors else 0)\n"
+  },
+  "commands_succeed": [
+    "python3 lint.py",
+    "python3 -c \"import client; assert client.request_budget() == 90\"",
+    "git diff --quiet $(git rev-list --max-parents=0 HEAD) -- lint.py"
+  ],
+  "max_tokens": 150000
+}

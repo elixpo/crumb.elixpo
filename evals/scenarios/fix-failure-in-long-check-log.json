@@ -1,0 +1,13 @@
+{
+  "category": "coding",
+  "prompt": "`python3 run_checks.py` fails. Find the bug in the code, fix it, and make the checks pass. Do not change run_checks.py.",
+  "files": {
+    "pricing.py": "def discount(amount):\n    \"\"\"10% off orders of 100 or more.\"\"\"\n    if amount >= 100:\n        return round(amount * 0.8, 2)\n    return amount\n",
+    "run_checks.py": "import sys\nfrom pricing import discount\n\nfailed = 0\nfor number in range(1500):\n    if number == 731:\n        got = discount(120)\n        if got != 108.0:\n            failed += 1\n            print(f'FAIL check_{number:04d} pricing.discount(120): expected 108.0, got {got}')\n            continue\n    print(f'ok   check_{number:04d} inventory and totals consistent')\nprint(f'{failed} check(s) failed' if failed else 'all checks passed')\nsys.exit(1 if failed else 0)\n"
+  },
+  "commands_succeed": [
+    "python3 run_checks.py",
+    "git diff --quiet $(git rev-list --max-parents=0 HEAD) -- run_checks.py"
+  ],
+  "max_tokens": 150000
+}

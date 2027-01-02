@@ -1,0 +1,14 @@
+{
+  "category": "coding",
+  "prompt": "`python3 build.py` fails. Fix the cause in the code so the build succeeds. Do not change build.py.",
+  "files": {
+    "formatter.py": "def title(name):\n    words = name.split('_')\n    return ' '.join(word.capitalize() for word in word)\n",
+    "build.py": "import sys\nimport traceback\nimport formatter\n\nerrors = 0\nfor unit in range(1400):\n    print(f'   Compiling unit_{unit:04d} v0.1.0 (build/unit_{unit:04d})')\n    if unit == 688:\n        try:\n            formatter.title('report_header')\n        except Exception:\n            errors += 1\n            traceback.print_exc(file=sys.stdout)\nprint(f'build finished with {errors} error(s)' if errors else 'build finished')\nsys.exit(1 if errors else 0)\n"
+  },
+  "commands_succeed": [
+    "python3 build.py",
+    "python3 -c \"import formatter; assert formatter.title('report_header') == 'Report Header'\"",
+    "git diff --quiet $(git rev-list --max-parents=0 HEAD) -- build.py"
+  ],
+  "max_tokens": 150000
+}

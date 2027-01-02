@@ -1,0 +1,13 @@
+{
+  "category": "coding",
+  "prompt": "`python3 replay.py` replays yesterday's requests and one of them fails. Fix the handler so every request succeeds. Do not change replay.py.",
+  "files": {
+    "handlers.py": "def handle(request):\n    user = request['user']\n    return {'status': 200, 'greeting': 'hello ' + user['nmae']}\n",
+    "replay.py": "import sys\nfrom handlers import handle\n\nfailed = 0\nfor number in range(1800):\n    request = {'user': {'name': f'user{number}'}, 'path': '/greet'}\n    if number != 917:\n        print(f'127.0.0.1 - - [01/Jan/2027:10:{number % 60:02d}:00] \"GET /health HTTP/1.1\" 200 2 req={number}')\n        continue\n    try:\n        handle(request)\n        print(f'127.0.0.1 - - \"GET /greet HTTP/1.1\" 200 req={number}')\n    except Exception as error:\n        failed += 1\n        print(f'ERROR req={number} GET /greet handlers.handle raised {type(error).__name__}: {error}')\nprint(f'{failed} request(s) failed' if failed else 'all requests ok')\nsys.exit(1 if failed else 0)\n"
+  },
+  "commands_succeed": [
+    "python3 replay.py",
+    "git diff --quiet $(git rev-list --max-parents=0 HEAD) -- replay.py"
+  ],
+  "max_tokens": 150000
+}
