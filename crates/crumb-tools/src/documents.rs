@@ -491,6 +491,62 @@ mod tests {
     use super::{rtf_text, sheet_cell, xml_text};
 
     #[test]
+    fn push_unescaped_decodes_character_references() {
+        let cases = [
+            // Named entities
+            ("&amp;", "&"),
+            ("&lt;", "<"),
+            ("&gt;", ">"),
+            ("&quot;", "\""),
+            ("&apos;", "'"),
+            ("&nbsp;", " "),
+            ("&quot;Quoted&quot;", r#""Quoted""#),
+            // Numeric character references
+            ("&#65;", "A"),
+            ("&#x43;", "C"),
+            ("&#x1F602;", "😂"),
+            // Adjacent entities and recovery
+            ("&#65;&#x42;", "AB"),
+            ("&&amp;", "&&"),
+            // Malformed entities
+            ("&#x110000;", "&#x110000;"),
+            ("&invalid;", "&invalid;"),
+            ("&not valid;", "&not valid;"),
+            // Boundary conditions
+            ("&", "&"),
+            ("&#", "&#"),
+            ("&#x", "&#x"),
+            ("&#xZZ;", "&#xZZ;"),
+            ("&amp", "&amp"),
+            ("&amp;lt;", "&lt;"),
+            ("&#00000065;", "A"),
+            ("&#000000065;", "&#000000065;"),
+        ];
+
+        for (input, expected) in cases {
+            let mut output = String::new();
+            super::push_unescaped(&mut output, input);
+            assert_eq!(output, expected, "input: {input:?}");
+        }
+    }
+
+    #[test]
+    fn push_unescaped_preserves_existing_output() {
+        let cases = [
+            ("Hello ", "&amp; World", "Hello & World"),
+            ("A ", "&lt; B", "A < B"),
+            ("Start ", "&#65; End", "Start A End"),
+            ("Prefix ", "&invalid; Suffix", "Prefix &invalid; Suffix"),
+        ];
+
+        for (prefix, input, expected) in cases {
+            let mut output = String::from(prefix);
+            super::push_unescaped(&mut output, input);
+            assert_eq!(output, expected, "input: {input:?}");
+        }
+    }
+
+    #[test]
     fn markup_becomes_plain_text() {
         assert_eq!(
             xml_text("<w:p><w:t>A &amp; B</w:t></w:p><w:p><w:t>&#x43;</w:t></w:p>"),
