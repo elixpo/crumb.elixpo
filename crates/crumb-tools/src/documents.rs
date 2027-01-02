@@ -270,7 +270,28 @@ fn xml_text(xml: &str) -> String {
     let mut rest = xml;
     while let Some(open) = rest.find('<') {
         push_unescaped(&mut text, &rest[..open]);
-        let Some(close) = rest[open..].find('>') else {
+        if let Some(comment) = rest[open..].strip_prefix("<!--") {
+            let Some((_, remaining)) = comment.split_once("-->") else {
+                return text;
+            };
+
+            rest = remaining;
+            continue;
+        }
+        let mut quote = None;
+        let Some(close) = rest[open..].find(|c| {
+            if let Some(quote_char) = quote {
+                if quote_char == c {
+                    quote = None;
+                }
+                return false;
+            }
+            if matches!(c, '"' | '\'') {
+                quote = Some(c);
+                return false;
+            }
+            c == '>'
+        }) else {
             return text;
         };
         let tag = &rest[open + 1..open + close];
@@ -489,6 +510,97 @@ pub(crate) fn pdf_pages(
 #[cfg(test)]
 mod tests {
     use super::{rtf_text, sheet_cell, xml_text};
+
+    #[test]
+    fn push_unescaped_decodes_character_references() {
+        let cases = [
+            // Named entities
+            ("&amp;", "&"),
+            ("&lt;", "<"),
+            ("&gt;", ">"),
+            ("&quot;", "\""),
+            ("&apos;", "'"),
+            ("&nbsp;", " "),
+            ("&quot;Quoted&quot;", r#""Quoted""#),
+            // Numeric character references
+            ("&#65;", "A"),
+            ("&#x43;", "C"),
+            ("&#x1F602;", "😂"),
+            // Adjacent entities and recovery
+            ("&#65;&#x42;", "AB"),
+            ("&&amp;", "&&"),
+            // Malformed entities
+            ("&#x110000;", "&#x110000;"),
+            ("&invalid;", "&invalid;"),
+            ("&not valid;", "&not valid;"),
+            // Boundary conditions
+            ("&", "&"),
+            ("&#", "&#"),
+            ("&#x", "&#x"),
+            ("&#xZZ;", "&#xZZ;"),
+            ("&amp", "&amp"),
+            ("&amp;lt;", "&lt;"),
+            ("&#00000065;", "A"),
+            ("&#000000065;", "&#000000065;"),
+        ];
+
+        for (input, expected) in cases {
+            let mut output = String::new();
+            super::push_unescaped(&mut output, input);
+            assert_eq!(output, expected, "input: {input:?}");
+        }
+    }
+
+    #[test]
+    fn push_unescaped_preserves_existing_output() {
+        let cases = [
+            ("Hello ", "&amp; World", "Hello & World"),
+            ("A ", "&lt; B", "A < B"),
+            ("Start ", "&#65; End", "Start A End"),
+            ("Prefix ", "&invalid; Suffix", "Prefix &invalid; Suffix"),
+        ];
+
+        for (prefix, input, expected) in cases {
+            let mut output = String::from(prefix);
+            super::push_unescaped(&mut output, input);
+            assert_eq!(output, expected, "input: {input:?}");
+        }
+    }
+
+    #[test]
+    fn xml_text_extracts_readable_text() {
+        let cases = [
+            ("", ""),
+            ("begin <xml>...</xml> end", "begin ... end"),
+            (r#"<script>let html = "<div>some text</div>"</script>"#, ""),
+            ("A<script>alert(1)</script>B", "AB"),
+            ("<style>body { color: red }</style>Hello", "Hello"),
+            ("<p>Hello</p><p>World</p>", "Hello\nWorld\n"),
+            ("Hello<br/>World", "Hello\nWorld"),
+            ("<tr><td>A</td><td>B</td></tr>", "A\tB\t\n"),
+            ("<w:p>Hello<w:tab/>World</w:p>", "Hello\tWorld\n"),
+            (r#"<p class="intro">Hello</p>"#, "Hello\n"),
+            ("<p>A &amp; B</p><p>C</p>", "A & B\nC\n"),
+            ("Hello <broken", "Hello "),
+            ("Hello<script>hidden", "Hello"),
+            ("A<script/>B", "AB"),
+            ("Hello <script />World</script>", "Hello World"),
+            ("Hello <script/ >World</script>", "Hello World"),
+            (r#"<p title="1 > 0">Hello</p>"#, "Hello\n"),
+            (r#"<p title="1 > 0">Hello</p>"#, "Hello\n"),
+            (r#"<p title="It's > 0">Hello</p>"#, "Hello\n"),
+            (r#"<p title='A ">" B'>Hello</p>"#, "Hello\n"),
+            (r#"Before <p title="broken>Hello</p>"#, "Before "),
+            ("<!-- It's a comment -->Hello", "Hello"),
+            ("A<!-- 1 > 0 -->B", "AB"),
+            ("Before <!-- unfinished", "Before "),
+        ];
+
+        for (input, expected) in cases {
+            let output = xml_text(input);
+            assert_eq!(output, expected, "input: {input:?}");
+        }
+    }
 
     #[test]
     fn markup_becomes_plain_text() {
