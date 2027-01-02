@@ -63,6 +63,25 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: sudo apt-get update && sudo apt-get install -y libseccomp-dev
       - run: cargo build --release --locked -p crumb-cli
+      - name: Install a pinned RTK for the rtk condition
+        # Only this condition runs `rtk rewrite`; the others must not change
+        # because RTK happens to be on PATH.
+        if: inputs.compression == 'rtk'
+        env:
+          RTK_VERSION: v1.4.0
+          RTK_ASSET: rtk-oss-x86_64-unknown-linux-musl.tar.gz
+          RTK_SHA256: 73a40ba6c7a1c4d2dc92f59976dfb043203e52d714d20efc906297a254a7a838
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/$RTK_ASSET" "https://github.com/rtk-ai/rtk/releases/download/$RTK_VERSION/$RTK_ASSET"
+          echo "$RTK_SHA256  $RUNNER_TEMP/$RTK_ASSET" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/rtk"
+          tar -xzf "$RUNNER_TEMP/$RTK_ASSET" -C "$RUNNER_TEMP/rtk"
+          rtk_bin=$(find "$RUNNER_TEMP/rtk" -type f -name rtk -perm -u+x | head -n 1)
+          test -n "$rtk_bin"
+          mkdir -p "$HOME/.local/bin"
+          install -m 0755 "$rtk_bin" "$HOME/.local/bin/rtk"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/rtk" --version
       - name: Run evals
         # bash here runs with pipefail, so a failing eval fails the job.
         shell: bash
