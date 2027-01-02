@@ -547,6 +547,34 @@ mod tests {
     }
 
     #[test]
+    fn xml_text_extracts_readable_text() {
+        let cases = [
+            ("", ""),
+            ("begin <xml>...</xml> end", "begin ... end"),
+            (r#"<script>let html = "<div>some text</div>"</script>"#, ""),
+            ("A<script>alert(1)</script>B", "AB"),
+            ("<style>body { color: red }</style>Hello", "Hello"),
+            ("<p>Hello</p><p>World</p>", "Hello\nWorld\n"),
+            ("Hello<br/>World", "Hello\nWorld"),
+            ("<tr><td>A</td><td>B</td></tr>", "A\tB\t\n"),
+            ("<w:p>Hello<w:tab/>World</w:p>", "Hello\tWorld\n"),
+            (r#"<p class="intro">Hello</p>"#, "Hello\n"),
+            ("<p>A &amp; B</p><p>C</p>", "A & B\nC\n"),
+            ("Hello <broken", "Hello "),
+            ("Hello<script>hidden", "Hello"),
+            ("A<script/>B", "AB"),
+            ("Hello <script />World</script>", "Hello World"),
+            ("Hello <script/ >World</script>", "Hello World"),
+            (r#"<p title="1 > 0">Hello</p>"#, "Hello\n"),
+        ];
+
+        for (input, expected) in cases {
+            let output = xml_text(input);
+            assert_eq!(output, expected, "input: {input:?}")
+        }
+    }
+
+    #[test]
     fn markup_becomes_plain_text() {
         assert_eq!(
             xml_text("<w:p><w:t>A &amp; B</w:t></w:p><w:p><w:t>&#x43;</w:t></w:p>"),
