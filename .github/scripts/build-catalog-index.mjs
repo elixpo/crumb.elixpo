@@ -59,6 +59,7 @@ const CATEGORIES = {
   'pr-writer': 'GitHub',
   'multi-stage-dockerfile': 'Operations',
   'observability-and-instrumentation': 'Operations',
+  'flaky-test-hunter': 'Debugging',
   'github-actions-authoring': 'GitHub',
 }
 
@@ -87,6 +88,7 @@ const AUTHORS = {
   'github-actions-hardening': 'GitHub (awesome-copilot)',
   'multi-stage-dockerfile': 'GitHub (awesome-copilot)',
   'domain-modeling': 'Matt Pocock',
+  'flaky-test-hunter': 'kally-xy (community contribution)',
   'github-actions-authoring': 'kally-xy (community contribution)',
 }
 
