@@ -256,7 +256,12 @@ pub(crate) fn build_memory_request(
     )
 }
 
-fn chat_request(model: &str, system: String, prompt: String, max_output: u32) -> ChatRequest {
+pub(crate) fn chat_request(
+    model: &str,
+    system: String,
+    prompt: String,
+    max_output: u32,
+) -> ChatRequest {
     ChatRequest {
         model: model.to_owned(),
         messages: vec![

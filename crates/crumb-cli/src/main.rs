@@ -156,6 +156,7 @@ mod next_prompt;
 mod next_reply;
 mod next_reply_model;
 mod notify;
+mod observation_summary;
 mod output_styles;
 mod permission_mode;
 mod post_edit_check;
@@ -2144,6 +2145,7 @@ fn workspace_read_host(
         },
         Arc::new(configured_optimization_pipeline(config)),
     )?;
+    observation_summary::install(config);
     register_web_fetch_tool(
         &mut host,
         WebFetchLimits {

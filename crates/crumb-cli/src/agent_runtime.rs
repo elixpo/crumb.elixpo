@@ -4352,7 +4352,7 @@ fn execute_isolated_peer_turn(
     Ok(outcome.text)
 }
 
-fn peer_router_route(config: &AgentConfig) -> Option<&crumb_agent::ModelRoute> {
+pub(crate) fn peer_router_route(config: &AgentConfig) -> Option<&crumb_agent::ModelRoute> {
     config
         .active_model_pack
         .as_ref()
