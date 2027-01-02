@@ -16,8 +16,10 @@ use anyhow::{Context, Result, bail};
 /// Picks the compression condition: `none`, `truncate`, `rtk`, `summary`,
 /// `diagnostic`, or `default` (the same as unset).
 pub const COMPRESSION_VARIABLE: &str = "CRUMB_EVAL_COMPRESSION";
-/// `false` (or `0`, `no`, `off`) withholds every way back to the raw output
-/// of a shell command. Unset means `true`.
+/// `true` (the default) keeps a copy of every shell output the condition
+/// reduced and tells the agent where it is; `false` (or `0`, `no`, `off`)
+/// keeps no copy and withholds every other stored way back to the raw
+/// output. Re-running a command is possible in both arms.
 pub const RECOVERABLE_VARIABLE: &str = "CRUMB_EVAL_RECOVERABLE";
 /// The byte budget of the `truncate` condition, and the size above which the
 /// `summary` condition summarizes.
@@ -25,6 +27,9 @@ pub const TRUNCATE_BYTES_VARIABLE: &str = "CRUMB_EVAL_TRUNCATE_BYTES";
 /// A JSON Lines file that gets one record per tool call, with the text the
 /// model was shown. Keep it outside the agent's workspace.
 pub const OBSERVATION_LOG_VARIABLE: &str = "CRUMB_EVAL_OBSERVATION_LOG";
+/// Where a recoverable run keeps the raw copies the agent may read back.
+/// Unset means a folder in the system temporary directory.
+pub const RAW_DIR_VARIABLE: &str = "CRUMB_EVAL_RAW_DIR";
 /// Every experiment variable starts with this; agent commands never see them.
 pub const EVAL_VARIABLE_PREFIX: &str = "CRUMB_EVAL_";
 
@@ -97,11 +102,14 @@ pub struct ObservationPolicy {
     /// `None` keeps today's behaviour: RTK rewrite, Crumb's filter with the
     /// guarded RTK pipe, and the harness's shell result shaping.
     pub compression: Option<Compression>,
-    /// Whether the agent may get raw output back (RTK tee and recall files,
-    /// `rtk bypass`, the raw tails of `diagnose_last_failure`).
+    /// Whether the agent may get raw output back: a saved copy of each
+    /// reduced output (RTK's tee and recall files in the `rtk` condition),
+    /// `rtk bypass`, and the raw tails of `diagnose_last_failure`.
     pub recoverable: bool,
     pub truncate_bytes: usize,
     pub log: Option<PathBuf>,
+    /// Folder for the raw copies of a recoverable run.
+    pub raw_dir: Option<PathBuf>,
 }
 
 impl Default for ObservationPolicy {
@@ -111,6 +119,7 @@ impl Default for ObservationPolicy {
             recoverable: true,
             truncate_bytes: DEFAULT_TRUNCATE_BYTES,
             log: None,
+            raw_dir: None,
         }
     }
 }
@@ -174,6 +183,7 @@ impl ObservationPolicy {
             recoverable,
             truncate_bytes,
             log: set(OBSERVATION_LOG_VARIABLE).map(PathBuf::from),
+            raw_dir: set(RAW_DIR_VARIABLE).map(PathBuf::from),
         })
     }
 

@@ -89,6 +89,7 @@ EVAL_VARIABLES = (
     "CRUMB_EVAL_COMPRESSION",
     "CRUMB_EVAL_RECOVERABLE",
     "CRUMB_EVAL_TRUNCATE_BYTES",
+    "CRUMB_EVAL_RAW_DIR",
     "CRUMB_EVAL_OBSERVATION_LOG",
 )
 
@@ -112,9 +113,12 @@ def logs_observations(options: argparse.Namespace) -> bool:
     )
 
 
-def compression_environment(options: argparse.Namespace, log: Path | None) -> dict[str, str]:
+def compression_environment(
+    options: argparse.Namespace, log: Path | None, raw_dir: Path | None = None
+) -> dict[str, str]:
     """The experiment variables for one run; every other CRUMB_EVAL_ variable
-    is cleared so the caller's environment cannot change the condition."""
+    is cleared so the caller's environment cannot change the condition.
+    `raw_dir` holds the raw copies of a recoverable run."""
     env = {name: "" for name in EVAL_VARIABLES}
     if options.compression != "default":
         env["CRUMB_EVAL_COMPRESSION"] = options.compression
@@ -124,6 +128,8 @@ def compression_environment(options: argparse.Namespace, log: Path | None) -> di
         env["CRUMB_EVAL_TRUNCATE_BYTES"] = str(options.truncate_bytes)
     if log is not None:
         env["CRUMB_EVAL_OBSERVATION_LOG"] = str(log)
+    if raw_dir is not None and not options.not_recoverable:
+        env["CRUMB_EVAL_RAW_DIR"] = str(raw_dir)
     return env
 
 
@@ -143,10 +149,17 @@ def read_observations(log: Path) -> list[dict]:
 
 
 def observation_totals(records: list[dict]) -> dict:
-    """Byte and estimated token totals over one run's tool calls."""
-    totals = {"calls": len(records)}
+    """Byte and estimated token totals over one run's tool calls, plus the
+    tokens the `summary` condition's summarizer spent (its own log lines)."""
+    calls = [record for record in records if "event" not in record]
+    summaries = [record for record in records if record.get("event") == "summarizer_usage"]
+    totals = {"calls": len(calls)}
     for key in ("raw_bytes", "shown_bytes", "raw_tokens_estimate", "shown_tokens_estimate"):
-        totals[key] = sum(int(record.get(key) or 0) for record in records)
+        totals[key] = sum(int(record.get(key) or 0) for record in calls)
+    if summaries:
+        totals["summarizer_requests"] = len(summaries)
+        for key in ("input_tokens", "cached_input_tokens", "output_tokens"):
+            totals[f"summarizer_{key}"] = sum(int(record.get(key) or 0) for record in summaries)
     return totals
 
 
@@ -566,12 +579,14 @@ def main() -> int:
             # Outside the workspace, so the agent cannot read it back.
             log_folder = Path(tempfile.mkdtemp(prefix="crumb-eval-observations-"))
             observation_log = log_folder / "observations.jsonl" if logs_observations(arguments) else None
+            # Apart from the log, since the agent is told where the copies are.
+            raw_folder = Path(tempfile.mkdtemp(prefix="crumb-eval-raw-"))
             try:
                 prepare(scenario, folder, config)
                 result, log, elapsed, model = run_crumb(
                     arguments.crumb, folder, scenario["prompt"], arguments.timeout,
                     forced_model(arguments, config),
-                    compression_environment(arguments, observation_log),
+                    compression_environment(arguments, observation_log, raw_folder),
                 )
                 failures = grade(scenario, folder, result)
                 observations = read_observations(observation_log) if observation_log else []
@@ -579,6 +594,7 @@ def main() -> int:
                 if not arguments.keep:
                     shutil.rmtree(folder, ignore_errors=True)
                 shutil.rmtree(log_folder, ignore_errors=True)
+                shutil.rmtree(raw_folder, ignore_errors=True)
             usage = (result or {}).get("usage", {})
             tokens = usage.get("input_tokens", 0) + usage.get("output_tokens", 0)
             spent += tokens

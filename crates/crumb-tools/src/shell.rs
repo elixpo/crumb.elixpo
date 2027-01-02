@@ -22,7 +22,7 @@ use crate::bounded_text;
 use crate::network_proxy::{CommandNetwork, NetworkProxy, Refusal, proxy_environment};
 use crate::observation::{
     Measured, NO_RECOVERY_ENVIRONMENT, RECOVERY_REFUSED, attach_measurements, compress_output,
-    recovers_raw_output, registered_summarizer, remove_eval_variables,
+    keep_raw_copy, recovers_raw_output, registered_summarizer, remove_eval_variables,
 };
 use crate::sandbox::NetworkAccess;
 
@@ -457,7 +457,11 @@ fn run_shell(
         );
     }
     if policy.log.is_some() {
-        let raw = (rendered.raw_bytes, rendered.note);
+        let raw = (
+            rendered.raw_text.as_str(),
+            rendered.note,
+            rendered.raw_saved,
+        );
         measure_run(&mut output, policy, command, [&stdout, &stderr], raw);
     }
 
@@ -786,15 +790,17 @@ fn measure_run(
     policy: &ObservationPolicy,
     command: &str,
     [stdout, stderr]: [&CapturedStream; 2],
-    (raw_bytes, note): (usize, Option<&'static str>),
+    (raw_text, note, raw_saved): (&str, Option<&'static str>, bool),
 ) {
     let measured = Measured {
         command,
         kind: classify_output(command),
-        raw_bytes,
+        raw_bytes: raw_text.len(),
         stream_bytes: stdout.bytes.len() + stderr.bytes.len(),
         capture_truncated: stdout.truncated || stderr.truncated,
         note,
+        raw_saved,
+        raw_text,
     };
     let shown = output.text.len();
     attach_measurements(&mut output.structured, policy, &measured, shown);
@@ -804,9 +810,11 @@ fn measure_run(
 struct Rendered {
     exit_status: String,
     output: ToolOutput,
-    /// Bytes of the rendered output before compression.
-    raw_bytes: usize,
+    /// The rendered output before compression.
+    raw_text: String,
     note: Option<&'static str>,
+    /// Whether a raw copy was saved for the agent (recoverable runs).
+    raw_saved: bool,
 }
 
 fn finish_shell_output(
@@ -828,12 +836,12 @@ fn finish_shell_output(
         ),
     };
     let text = render_output(&exit_status, stdout, stderr, failed, max_output_bytes);
-    let raw_bytes = text.len();
     let kind = classify_output(command);
-    let (output, note) = match policy.compression {
+    let (output, note, raw_saved) = match policy.compression {
         None => (
-            render_tool_output(text, failed, optimizer, kind, max_output_bytes),
+            render_tool_output(text.clone(), failed, optimizer, kind, max_output_bytes),
             None,
+            false,
         ),
         Some(condition) => {
             let compressed = compress_output(
@@ -843,19 +851,25 @@ fn finish_shell_output(
                 (max_output_bytes, policy.truncate_bytes),
                 registered_summarizer(),
             );
+            let mut shown = compressed.text;
+            let copy = keep_raw_copy(policy, condition, &text, &shown);
+            if let Some(line) = &copy {
+                shown.push_str(line);
+            }
             let output = ToolOutput {
-                text: compressed.text,
+                text: shown,
                 structured: None,
                 is_error: failed,
             };
-            (output, compressed.note)
+            (output, compressed.note, copy.is_some())
         }
     };
     Ok(Rendered {
         exit_status,
         output,
-        raw_bytes,
+        raw_text: text,
         note,
+        raw_saved,
     })
 }
 

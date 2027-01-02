@@ -86,8 +86,9 @@ These are for controlled experiments (see `evals/README.md`), not everyday use. 
 | Variable | What it does | Accepted values | Default | Read in |
 | --- | --- | --- | --- | --- |
 | `CRUMB_EVAL_COMPRESSION` | How `run_shell` output is compressed before the model sees it. | `none`, `truncate`, `rtk`, `summary`, `diagnostic` or `default`, in any case. Anything else stops shell tool registration with an error. | `default`: today's behaviour. | `crates/crumb-agent/src/observation.rs` (`COMPRESSION_VARIABLE`) |
-| `CRUMB_EVAL_RECOVERABLE` | Whether the agent can get the raw output back. `false` turns off RTK's saved copy, refuses `rtk bypass`, `rtk proxy` and `rtk recall`, and limits `diagnose_last_failure` to what the model was shown. | `1`, `true`, `yes`, `on`, or `0`, `false`, `no`, `off`. | `true`. | `crates/crumb-agent/src/observation.rs` (`RECOVERABLE_VARIABLE`) |
-| `CRUMB_EVAL_TRUNCATE_BYTES` | The byte budget for the `truncate` condition, and the fallback of `summary`. | A positive whole number. | `10240`. | `crates/crumb-agent/src/observation.rs` (`TRUNCATE_BYTES_VARIABLE`) |
+| `CRUMB_EVAL_RECOVERABLE` | Whether the agent can get the raw output back. `true` keeps a copy of each reduced output and names its path in the shown output. `false` keeps no copy, turns off RTK's saved copy, refuses `rtk bypass`, `rtk proxy` and `rtk recall`, and limits `diagnose_last_failure` to what the model was shown. | `1`, `true`, `yes`, `on`, or `0`, `false`, `no`, `off`. | `true`. | `crates/crumb-agent/src/observation.rs` (`RECOVERABLE_VARIABLE`) |
+| `CRUMB_EVAL_TRUNCATE_BYTES` | The byte budget for the `truncate` condition, and the size limit of a `summary`. | A positive whole number. | `10240`. | `crates/crumb-agent/src/observation.rs` (`TRUNCATE_BYTES_VARIABLE`) |
+| `CRUMB_EVAL_RAW_DIR` | Where a recoverable run keeps its raw copies. | A folder path. | A `crumb-eval-raw-<pid>` folder in the system temporary directory. | `crates/crumb-agent/src/observation.rs` (`RAW_DIR_VARIABLE`) |
 | `CRUMB_EVAL_OBSERVATION_LOG` | Appends one JSON line per tool call, with sizes and the exact redacted text the model saw. Keep the file outside the workspace. | A file path. | Unset: nothing is logged. | `crates/crumb-agent/src/observation.rs` (`OBSERVATION_LOG_VARIABLE`) |
 
 ## Set by Crumb

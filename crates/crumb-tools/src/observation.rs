@@ -6,7 +6,9 @@
 //! harness applies its own per-result ceiling afterwards. Those hard caps
 //! hold in every condition.
 
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use anyhow::Result;
@@ -116,6 +118,48 @@ fn redact(text: &str) -> String {
     redact_sensitive_text(text).0
 }
 
+/// In a recoverable run, keeps the redacted raw output of a command whose
+/// shown output lost part of it, and returns the line that tells the agent
+/// where the copy is. `rtk` keeps its own tee file instead, and a run that is
+/// not recoverable keeps nothing.
+pub(crate) fn keep_raw_copy(
+    policy: &ObservationPolicy,
+    condition: Compression,
+    raw: &str,
+    shown: &str,
+) -> Option<String> {
+    if !policy.recoverable || condition == Compression::Rtk {
+        return None;
+    }
+    let raw = redact(raw);
+    if shown == raw {
+        return None;
+    }
+    let path = save_raw(policy.raw_dir.as_deref(), &raw)?;
+    Some(format!(
+        "\n[full output: {} ({} bytes); read parts of it with sed -n or grep]",
+        path.display(),
+        raw.len()
+    ))
+}
+
+/// Writes `text` to the next numbered file of the raw copy folder. A copy
+/// that cannot be written is skipped; the run goes on without it.
+fn save_raw(folder: Option<&Path>, text: &str) -> Option<PathBuf> {
+    static NEXT: AtomicUsize = AtomicUsize::new(1);
+    let folder = folder.map_or_else(
+        || std::env::temp_dir().join(format!("crumb-eval-raw-{}", std::process::id())),
+        Path::to_path_buf,
+    );
+    std::fs::create_dir_all(&folder).ok()?;
+    let path = folder.join(format!(
+        "output-{}.txt",
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::write(&path, text).ok()?;
+    Some(path)
+}
+
 /// Variables that stop RTK from keeping the raw output of a command it
 /// filtered (its tee files and recall store), for runs where the raw output
 /// must not be recoverable.
@@ -168,6 +212,11 @@ pub(crate) struct Measured<'a> {
     /// Whether a stream passed the capture limit or was cut off.
     pub capture_truncated: bool,
     pub note: Option<&'static str>,
+    /// Whether a raw copy was saved and its path shown to the agent.
+    pub raw_saved: bool,
+    /// The redacted rendered output before the condition applied, for
+    /// scoring what the agent could have seen. Kept out of the model's view.
+    pub raw_text: &'a str,
 }
 
 /// Adds `measured` to the output's structured data for the harness's
@@ -188,6 +237,8 @@ pub(crate) fn attach_measurements(
         "capture_truncated": measured.capture_truncated,
         "tool_output_bytes": tool_output_bytes,
         "note": measured.note,
+        "raw_saved": measured.raw_saved,
+        "raw_text": redact(measured.raw_text),
     });
     match structured {
         Some(Value::Object(map)) => {
@@ -366,6 +417,8 @@ mod tests {
             stream_bytes: 880,
             capture_truncated: false,
             note: None,
+            raw_saved: false,
+            raw_text: "token ghp_abcdefghijklmnopqrstuvwxyz0123456789\nerror: failed",
         };
         let mut structured = Some(json!({"optimization": {"input_bytes": 1}}));
         attach_measurements(&mut structured, &policy, &measured, 200);
@@ -375,11 +428,54 @@ mod tests {
         assert_eq!(value["observation"]["kind"], "test");
         assert_eq!(value["observation"]["raw_bytes"], 900);
         assert_eq!(value["observation"]["tool_output_bytes"], 200);
+        let logged = value["observation"]["raw_text"].as_str().expect("raw text");
+        assert!(logged.contains("error: failed"));
+        assert!(!logged.contains("ghp_"), "the logged raw text is redacted");
         let mut empty = None;
         attach_measurements(&mut empty, &ObservationPolicy::default(), &measured, 5);
         assert_eq!(
             empty.expect("created")["observation"]["condition"],
             "default"
         );
+    }
+
+    #[test]
+    fn a_recoverable_run_keeps_a_copy_of_reduced_output_only() {
+        let folder = tempfile::tempdir().expect("temp dir");
+        let policy = ObservationPolicy {
+            compression: Some(Compression::Truncate),
+            raw_dir: Some(folder.path().to_path_buf()),
+            ..ObservationPolicy::default()
+        };
+        let raw = long_output();
+        let shown = head_tail(&raw, 200);
+        let line = keep_raw_copy(&policy, Compression::Truncate, &raw, &shown)
+            .expect("a copy of reduced output");
+        let path = line
+            .split_once("[full output: ")
+            .and_then(|(_, rest)| rest.split_once(" ("))
+            .map(|(path, _)| PathBuf::from(path))
+            .expect("the note names the copy");
+        assert!(path.starts_with(folder.path()));
+        assert_eq!(std::fs::read_to_string(&path).expect("copy"), raw);
+        assert_eq!(
+            keep_raw_copy(&policy, Compression::Truncate, "short", "short"),
+            None,
+            "output shown in full needs no copy"
+        );
+        assert_eq!(
+            keep_raw_copy(&policy, Compression::Rtk, &raw, &shown),
+            None,
+            "rtk keeps its own tee file"
+        );
+        let withheld = ObservationPolicy {
+            recoverable: false,
+            ..policy
+        };
+        assert_eq!(
+            keep_raw_copy(&withheld, Compression::Truncate, &raw, &shown),
+            None
+        );
+        assert_eq!(std::fs::read_dir(folder.path()).expect("folder").count(), 1);
     }
 }

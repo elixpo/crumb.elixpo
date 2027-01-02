@@ -85,7 +85,7 @@ python3 evals/run.py --compression truncate --not-recoverable --repeat 5
 | `none` | Redacted only |
 | `truncate` | Redacted, then a plain head and tail within `--truncate-bytes` (`CRUMB_EVAL_TRUNCATE_BYTES`, default 10240) |
 | `rtk` | `rtk rewrite` as RTK's own agent hooks apply it, then redacted only; needs `rtk` on `PATH`, and the run records `rtk --version` |
-| `summary` | Output over the truncate budget is summarized by a registered summarizer; this build registers none, so it falls back to truncation and the log says so |
+| `summary` | Output over the truncate budget is summarized by the active model pack's router model (the model Crumb also compacts with), asked for at most the truncate budget; if it gives no answer the output is truncated and the log says so. Its tokens go to the log as `summarizer_usage` lines |
 | `diagnostic` | Crumb's diagnostics-preserving filter (redaction, duplicate and progress lines removed, kind-aware head and tail) without RTK, plus the harness's default shell shaping |
 
 Only `default` and `rtk` run `rtk rewrite`. Outside `default` and
@@ -99,8 +99,15 @@ rounds shrink to 1 KiB. A result identical to an earlier one is replaced by a
 short note. Only `run_shell` and `run_shell_outside_sandbox` output is
 compressed by condition; other tools are unchanged.
 
-`--not-recoverable` (`CRUMB_EVAL_RECOVERABLE=false`) withholds the ways back
-to raw output that Crumb controls: RTK keeps no tee or recall copy
+Recoverable runs (the default) keep a redacted copy of every output the
+condition reduced, in `CRUMB_EVAL_RAW_DIR` (a fresh folder per attempt,
+deleted afterwards), and end the shown output with
+`[full output: <path> (<n> bytes); read parts of it with sed -n or grep]`.
+In the `rtk` condition RTK's own tee file plays this part.
+
+`--not-recoverable` (`CRUMB_EVAL_RECOVERABLE=false`) keeps no copy and
+withholds the other ways back to raw output that Crumb controls: RTK keeps no
+tee or recall copy
 (`RTK_TEE=0`, `RTK_RECALL=0`), commands that call `rtk bypass`, `rtk proxy` or
 `rtk recall` are refused, and `diagnose_last_failure` returns only what the
 model was shown. Running a narrower command (for example `grep` or `sed -n`
@@ -114,10 +121,13 @@ records) and `observation_totals`. A record holds the condition, whether
 output was recoverable, the call id and tool, `raw_bytes` (shell output before
 its condition; the tool output for other tools), `tool_output_bytes`,
 `shown_bytes`, estimated tokens (bytes / 4), `shell` (the command, output
-kind, capture details and a `note` such as `no_summarizer_truncated`), and
+kind, capture details, a `note` such as `summarized`, `raw_saved`, and
+`raw_text`: the redacted output before its condition, for scoring recall;
+the model never sees this field), and
 `observation`: the exact text the model was shown when the result was first
 sent, except that lines the
-secret scanner flags are replaced. The run itself records `compression`,
+secret scanner flags are replaced. `observation_totals` adds the
+summarizer's requests and tokens when there were any. The run itself records `compression`,
 `recoverable`, `truncate_bytes` and `rtk_version`.
 
 ## Compare two runs

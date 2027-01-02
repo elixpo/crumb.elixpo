@@ -300,6 +300,10 @@ class CompressionTests(unittest.TestCase):
         self.assertEqual(env["CRUMB_EVAL_RECOVERABLE"], "false")
         self.assertEqual(env["CRUMB_EVAL_TRUNCATE_BYTES"], "2048")
         self.assertEqual(env["CRUMB_EVAL_OBSERVATION_LOG"], "/tmp/obs.jsonl")
+        self.assertEqual(env["CRUMB_EVAL_RAW_DIR"], "", "no copies when not recoverable")
+        recoverable = self.options("--compression", "truncate")
+        env = eval_run.compression_environment(recoverable, None, Path("/tmp/raw"))
+        self.assertEqual(env["CRUMB_EVAL_RAW_DIR"], "/tmp/raw")
 
     def test_unknown_condition_is_rejected(self) -> None:
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
@@ -313,13 +317,16 @@ class CompressionTests(unittest.TestCase):
                 json.dumps({"raw_bytes": 400, "shown_bytes": 100, "raw_tokens_estimate": 100,
                             "shown_tokens_estimate": 25, "observation": "x"}) + "\n"
                 + "{torn line\n"
-                + json.dumps({"raw_bytes": 10, "shown_bytes": 10}) + "\n",
+                + json.dumps({"raw_bytes": 10, "shown_bytes": 10}) + "\n"
+                + json.dumps({"event": "summarizer_usage", "input_tokens": 900, "output_tokens": 80}) + "\n",
                 encoding="utf-8",
             )
             records = eval_run.read_observations(log)
-        self.assertEqual(len(records), 2)
+        self.assertEqual(len(records), 3)
         self.assertEqual(
             eval_run.observation_totals(records),
             {"calls": 2, "raw_bytes": 410, "shown_bytes": 110,
-             "raw_tokens_estimate": 100, "shown_tokens_estimate": 25},
+             "raw_tokens_estimate": 100, "shown_tokens_estimate": 25,
+             "summarizer_requests": 1, "summarizer_input_tokens": 900,
+             "summarizer_cached_input_tokens": 0, "summarizer_output_tokens": 80},
         )
