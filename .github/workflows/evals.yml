@@ -29,8 +29,12 @@ on:
         default: true
         type: boolean
 
+# One group per experiment cell. GitHub keeps only one pending run per group
+# and cancels the older pending one, so a shared group would drop all but two
+# of several cells dispatched together; separate groups also run them in
+# parallel.
 concurrency:
-  group: agent-evals
+  group: agent-evals-${{ inputs.compression || 'default' }}-${{ inputs.recoverable }}
   cancel-in-progress: false
 
 permissions:
