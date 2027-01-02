@@ -95,6 +95,8 @@ pub enum HarnessActivity {
         detail: Option<String>,
         /// The tool call's id, when the harness reports one.
         id: Option<String>,
+        /// What the call is for, in the model's words, when it gave one.
+        description: Option<String>,
     },
     ApprovalRequired {
         name: String,
@@ -166,6 +168,7 @@ impl Notification {
                 name,
                 detail: None,
                 id: None,
+                description: None,
             }),
             "approval/requested" | "tool/approval" => {
                 Some(HarnessActivity::ApprovalRequired { name })
@@ -445,6 +448,7 @@ mod tests {
                 name: "shell31m run".to_owned(),
                 detail: None,
                 id: None,
+                description: None,
             })
         );
         assert!(!format!("{:?}", notification.activity()).contains("secret command"));

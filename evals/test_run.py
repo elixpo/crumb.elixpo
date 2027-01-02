@@ -277,3 +277,49 @@ class ListTests(unittest.TestCase):
         self.assertIn("no_checks.json: needs at least one outcome check", err)
         self.assertIn("bad_json.json: cannot parse", err)
         self.assertIn("good", out)
+
+
+class CompressionTests(unittest.TestCase):
+    def options(self, *argv: str):
+        parser = eval_run.argparse.ArgumentParser()
+        eval_run.add_compression_arguments(parser)
+        return parser.parse_args(list(argv))
+
+    def test_default_sets_no_condition_and_clears_inherited_ones(self) -> None:
+        options = self.options()
+        self.assertFalse(eval_run.logs_observations(options))
+        env = eval_run.compression_environment(options, None)
+        self.assertEqual(set(env), set(eval_run.EVAL_VARIABLES))
+        self.assertTrue(all(value == "" for value in env.values()))
+
+    def test_a_condition_sets_the_switches_and_the_log(self) -> None:
+        options = self.options("--compression", "truncate", "--not-recoverable", "--truncate-bytes", "2048")
+        self.assertTrue(eval_run.logs_observations(options))
+        env = eval_run.compression_environment(options, Path("/tmp/obs.jsonl"))
+        self.assertEqual(env["CRUMB_EVAL_COMPRESSION"], "truncate")
+        self.assertEqual(env["CRUMB_EVAL_RECOVERABLE"], "false")
+        self.assertEqual(env["CRUMB_EVAL_TRUNCATE_BYTES"], "2048")
+        self.assertEqual(env["CRUMB_EVAL_OBSERVATION_LOG"], "/tmp/obs.jsonl")
+
+    def test_unknown_condition_is_rejected(self) -> None:
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            self.options("--compression", "gzip")
+
+    def test_observations_are_read_and_totalled(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "observations.jsonl"
+            self.assertEqual(eval_run.read_observations(log), [])
+            log.write_text(
+                json.dumps({"raw_bytes": 400, "shown_bytes": 100, "raw_tokens_estimate": 100,
+                            "shown_tokens_estimate": 25, "observation": "x"}) + "\n"
+                + "{torn line\n"
+                + json.dumps({"raw_bytes": 10, "shown_bytes": 10}) + "\n",
+                encoding="utf-8",
+            )
+            records = eval_run.read_observations(log)
+        self.assertEqual(len(records), 2)
+        self.assertEqual(
+            eval_run.observation_totals(records),
+            {"calls": 2, "raw_bytes": 410, "shown_bytes": 110,
+             "raw_tokens_estimate": 100, "shown_tokens_estimate": 25},
+        )

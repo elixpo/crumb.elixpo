@@ -1,10 +1,7 @@
 // The slash-command menu. When the message starts with `/` and the agent has
-// sent commands, a filtered list opens above the message box. Command names
-// and descriptions are agent text, so they are only ever set with textContent.
-//
-// Keys are read in the capture phase on the form, so they are seen before the
-// message box's own Enter handler. They are taken only while the menu is
-// open; with it closed, Enter, Tab and Esc keep their usual jobs.
+// sent commands, a filtered list opens above the message box in the shared
+// suggestion popup (suggest.js). Command names and descriptions are agent
+// text; the popup only ever sets them with textContent.
 (function () {
   "use strict";
 
@@ -21,19 +18,21 @@
     commit: "check", init: "spark",
   };
 
-  /** The commands of the current session. */
+  /** The commands of the current session, and the ones the menu shows. */
   let commands = [];
-  /** The commands the menu shows, and which one is selected. */
   let shown = [];
-  let selected = 0;
 
-  const menu = document.createElement("ul");
-  menu.className = "slash-menu";
-  menu.id = "slash-menu";
-  menu.hidden = true;
-  menu.setAttribute("role", "listbox");
-  menu.setAttribute("aria-label", "Commands");
-  form.appendChild(menu);
+  const menu = window.crumbSuggest.createPopup({
+    id: "slash-menu",
+    label: "Commands",
+    heading: "Commands",
+    form,
+    input,
+    onPick: (row) => complete(row.command),
+    onClose: () => {
+      shown = [];
+    },
+  });
 
   /** The input hint, drawn just after the completed command. */
   const ghost = document.createElement("div");
@@ -72,13 +71,7 @@
   }
 
   function close() {
-    if (!menu.hidden) {
-      menu.hidden = true;
-      menu.replaceChildren();
-      input.removeAttribute("aria-activedescendant");
-      input.setAttribute("aria-expanded", "false");
-    }
-    shown = [];
+    menu.close();
   }
 
   function refresh() {
@@ -88,50 +81,17 @@
       close();
       return;
     }
-    const previous = shown[selected];
+    const previous = menu.isOpen() ? menu.selected()?.command : undefined;
     shown = filter(text);
-    if (!shown.length) {
-      close();
-      return;
-    }
-    selected = Math.max(0, shown.indexOf(previous));
-    menu.replaceChildren(
-      ...shown.map((command, index) => {
-        const item = document.createElement("li");
-        item.id = "slash-item-" + index;
-        item.className = "slash-item";
-        item.setAttribute("role", "option");
-        item.dataset.index = String(index);
-        const name = document.createElement("span");
-        name.className = "slash-name";
-        name.textContent = "/" + command.name;
-        item.append(window.crumbIcon(Object.hasOwn(ICONS, command.name) ? ICONS[command.name] : "code"), name);
-        if (command.description) {
-          const description = document.createElement("span");
-          description.className = "slash-description";
-          description.textContent = command.description;
-          item.appendChild(description);
-        }
-        return item;
-      }),
+    menu.show(
+      shown.map((command) => ({
+        icon: Object.hasOwn(ICONS, command.name) ? ICONS[command.name] : "code",
+        name: "/" + command.name,
+        detail: command.description || "",
+        command,
+      })),
+      Math.max(0, shown.indexOf(previous)),
     );
-    menu.hidden = false;
-    input.setAttribute("aria-controls", menu.id);
-    input.setAttribute("aria-expanded", "true");
-    select(selected);
-  }
-
-  function select(index) {
-    selected = (index + shown.length) % shown.length;
-    for (const item of menu.children) {
-      const on = Number(item.dataset.index) === selected;
-      item.classList.toggle("selected", on);
-      item.setAttribute("aria-selected", String(on));
-      if (on) {
-        item.scrollIntoView({ block: "nearest" });
-        input.setAttribute("aria-activedescendant", item.id);
-      }
-    }
   }
 
   function complete(command) {
@@ -161,47 +121,18 @@
     ghost.hidden = false;
   }
 
-  window.crumbPopups.push(() => {
-    if (menu.hidden) {
-      return false;
+  // The `/` button: starts a command in the message box, which opens the menu.
+  document.getElementById("slash")?.addEventListener("click", () => {
+    // Typed words stay after the command a pick puts in front of them.
+    if (input.value[0] !== "/") {
+      input.value = input.value ? "/ " + input.value : "/";
     }
-    close();
-    return true;
+    input.focus();
+    input.setSelectionRange(1, 1);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
   });
-  form.addEventListener(
-    "keydown",
-    (event) => {
-      if (event.target !== input || menu.hidden || event.isComposing) {
-        return;
-      }
-      let handled = true;
-      if (event.key === "ArrowDown") {
-        select(selected + 1);
-      } else if (event.key === "ArrowUp") {
-        select(selected - 1);
-      } else if ((event.key === "Enter" && !event.shiftKey) || (event.key === "Tab" && !event.shiftKey)) {
-        complete(shown[selected]);
-      } else {
-        handled = false;
-      }
-      if (handled) {
-        event.preventDefault();
-        event.stopPropagation();
-      }
-    },
-    true,
-  );
   input.addEventListener("input", refresh);
   input.addEventListener("click", refresh);
-  input.addEventListener("blur", close);
-  // Keep the focus in the message box while an item is clicked.
-  menu.addEventListener("mousedown", (event) => event.preventDefault());
-  menu.addEventListener("click", (event) => {
-    const item = event.target.closest(".slash-item");
-    if (item) {
-      complete(shown[Number(item.dataset.index)]);
-    }
-  });
 
   window.addEventListener("message", (event) => {
     const message = event.data;
@@ -214,7 +145,7 @@
         : [];
       refresh();
     } else if (message.type === "reset") {
-      commands = [];
+      // The built-in commands stay; the next session sends its own list.
       close();
       ghost.hidden = true;
     } else if (message.type === "user") {

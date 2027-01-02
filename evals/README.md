@@ -68,6 +68,58 @@ Permissions in `--config` are replaced with full access.
 python3 evals/run.py --model pollinations/openai/gpt-5.4-nano --effort high --repeat 3
 ```
 
+## Compression experiments
+
+Switches for studies of how shell output is reduced before the model sees it.
+Crumb reads them from its own environment at startup; neither a tool call nor
+the model can set them, and agent commands never see them. With none set,
+Crumb behaves as it always does.
+
+```sh
+python3 evals/run.py --compression truncate --not-recoverable --repeat 5
+```
+
+| `--compression` (`CRUMB_EVAL_COMPRESSION`) | What `run_shell` output becomes |
+|---|---|
+| `default` (unset) | Today's behaviour: `rtk rewrite`, Crumb's filter with the guarded `rtk pipe`, and the harness's 12 KiB cut with problem lines from the cut part |
+| `none` | Redacted only |
+| `truncate` | Redacted, then a plain head and tail within `--truncate-bytes` (`CRUMB_EVAL_TRUNCATE_BYTES`, default 10240) |
+| `rtk` | `rtk rewrite` as RTK's own agent hooks apply it, then redacted only; needs `rtk` on `PATH`, and the run records `rtk --version` |
+| `summary` | Output over the truncate budget is summarized by a registered summarizer; this build registers none, so it falls back to truncation and the log says so |
+| `diagnostic` | Crumb's diagnostics-preserving filter (redaction, duplicate and progress lines removed, kind-aware head and tail) without RTK, plus the harness's default shell shaping |
+
+Only `default` and `rtk` run `rtk rewrite`. Outside `default` and
+`diagnostic`, the harness gives a shell result the same plain head and tail
+as other tools, so it adds no problem lines back.
+
+Hard caps hold in every condition: each stream's capture and the rendered
+output are bounded by `limits.max_output_bytes` (1 MiB by default), one tool
+result sent to the model by 32 KiB, and results older than the last two tool
+rounds shrink to 1 KiB. A result identical to an earlier one is replaced by a
+short note. Only `run_shell` and `run_shell_outside_sandbox` output is
+compressed by condition; other tools are unchanged.
+
+`--not-recoverable` (`CRUMB_EVAL_RECOVERABLE=false`) withholds the ways back
+to raw output that Crumb controls: RTK keeps no tee or recall copy
+(`RTK_TEE=0`, `RTK_RECALL=0`), commands that call `rtk bypass`, `rtk proxy` or
+`rtk recall` are refused, and `diagnose_last_failure` returns only what the
+model was shown. Running a narrower command (for example `grep` or `sed -n`
+over the output) is still possible, and so is a background job's log through
+`check_background`.
+
+With any of these options (or `--log-observations`), Crumb appends one JSON
+line per tool call to `CRUMB_EVAL_OBSERVATION_LOG`, a file outside the
+workspace. Each attempt in the result file then has `observations` (the
+records) and `observation_totals`. A record holds the condition, whether
+output was recoverable, the call id and tool, `raw_bytes` (shell output before
+its condition; the tool output for other tools), `tool_output_bytes`,
+`shown_bytes`, estimated tokens (bytes / 4), `shell` (the command, output
+kind, capture details and a `note` such as `no_summarizer_truncated`), and
+`observation`: the exact text the model was shown when the result was first
+sent, except that lines the
+secret scanner flags are replaced. The run itself records `compression`,
+`recoverable`, `truncate_bytes` and `rtk_version`.
+
 ## Compare two runs
 
 ```sh

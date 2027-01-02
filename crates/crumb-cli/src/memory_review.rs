@@ -7,6 +7,10 @@
 //!   `/memory review edit <id> <summary>` do the same work.
 //! - `/memory list`, `/memory show <id>` and `/memory forget <id>` read and
 //!   forget entries in the global area and the current project.
+//! - `/memory stale` lists active entries not recalled or changed for the
+//!   stale threshold (30 days unless `/memory stale after <days>` says
+//!   otherwise); `/memory list` shows when each entry was last recalled,
+//!   most recently used first.
 //! - `/memory auto-accept [off | <types>]` and `/memory distill on|off`
 //!   change the user's settings. No tool can change them.
 //!
@@ -15,12 +19,14 @@
 //! store: this module only takes a command whose single argument is an
 //! entry id.
 
+use std::cmp::Reverse;
 use std::io::Write;
 
 use anyhow::{Context, Result, anyhow, bail};
+use chrono::{DateTime, Utc};
 use crumb_memory::store::{
-    AUTO_ACCEPT_TYPES, Entry, EntryScope, EntryStatus, EntryStore, EntryType, ProjectId, Surface,
-    Writer, is_valid_entry_id, needs_second_confirmation,
+    AUTO_ACCEPT_TYPES, Entry, EntryScope, EntryStatus, EntryStore, EntryType, MemoryUsage,
+    ProjectId, Surface, Writer, is_valid_entry_id, needs_second_confirmation,
 };
 
 use crate::InputContext;
@@ -28,7 +34,7 @@ use crate::choice_dialog::{
     ChoiceDialog, DialogOutcome, DialogRow, run_choice_dialog, run_text_prompt,
 };
 
-const USAGE: &str = "usage: /memory review [accept|reject <id> | edit <id> <summary>] | /memory list | /memory show <id> | /memory forget <id> | /memory auto-accept [off | reference thread fact] | /memory distill on|off";
+const USAGE: &str = "usage: /memory review [accept|reject <id> | edit <id> <summary>] | /memory list | /memory map | /memory stale [after <days>] | /memory show <id> | /memory forget <id> | /memory auto-accept [off | reference thread fact] | /memory distill on|off";
 
 /// Whether `command` belongs to the unified store rather than the legacy
 /// `/memory` commands.
@@ -41,7 +47,7 @@ pub(crate) fn handles(command: &str) -> bool {
         return false;
     };
     match verb {
-        "review" | "list" | "auto-accept" | "distill" => true,
+        "review" | "list" | "stale" | "auto-accept" | "distill" | "map" => true,
         "show" | "forget" => arguments.len() == 1 && is_valid_entry_id(arguments[0]),
         _ => false,
     }
@@ -58,6 +64,12 @@ pub(crate) fn handle_command(command: &str, context: &mut InputContext<'_>) -> R
         .and_then(|place| crate::memory_migration::migrate_for_command(&place))
         .map(|notice| format!("◇ {notice}"));
     let rest = command.strip_prefix("/memory ").unwrap_or_default().trim();
+    if rest == "map" {
+        if let Some(notice) = notice {
+            writeln!(context.writer, "{notice}")?;
+        }
+        return crate::memory_map::run(&store, &project, context);
+    }
     if rest == "review" && context.interactive && !context.renderer.is_screen_reader() {
         let messages = run_review_panel(&store, &project, context)?;
         repaint(context)?;
@@ -84,6 +96,12 @@ pub(crate) fn run_text_command(
     match verb {
         "review" => review_text(arguments, store, project, writer),
         "list" => list_entries(store, project, writer),
+        "map" => {
+            let data = crate::memory_map::MapData::load(store, project)?;
+            writeln!(writer, "{}", crate::memory_map::map_text(&data, Utc::now()))?;
+            write_broken(&data.broken, writer)
+        }
+        "stale" => stale(arguments, store, project, writer),
         "show" => show_entry(store, project, arguments, writer),
         "forget" => {
             let entry = visible(store, project, arguments)?;
@@ -196,7 +214,8 @@ fn list_proposals(store: &EntryStore, project: &ProjectId, writer: &mut dyn Writ
     write_broken(&listing.broken, writer)
 }
 
-fn list_entries(store: &EntryStore, project: &ProjectId, writer: &mut dyn Write) -> Result<()> {
+/// Active entries of global memory and `project`, plus unreadable files.
+fn active_in_view(store: &EntryStore, project: &ProjectId) -> Result<(Vec<Entry>, Vec<String>)> {
     let mut broken = Vec::new();
     let mut entries = Vec::new();
     for scope in [EntryScope::Global, EntryScope::Project(project.clone())] {
@@ -209,19 +228,145 @@ fn list_entries(store: &EntryStore, project: &ProjectId, writer: &mut dyn Write)
                 .filter(|entry| entry.status == EntryStatus::Active),
         );
     }
+    Ok((entries, broken))
+}
+
+/// The stale threshold from the user's settings, or the default.
+fn stale_after_days(store: &EntryStore) -> u32 {
+    store.settings().unwrap_or_default().stale_after_days
+}
+
+fn list_entries(store: &EntryStore, project: &ProjectId, writer: &mut dyn Write) -> Result<()> {
+    let (mut entries, broken) = active_in_view(store, project)?;
+    let usage = store.usage();
+    let now = Utc::now();
+    let days = stale_after_days(store);
+    entries.sort_by_key(|entry| (Reverse(usage.last_used(entry)), entry.id.clone()));
     if entries.is_empty() {
         writeln!(writer, "◆ No active memory for this project yet")?;
     } else {
         writeln!(
             writer,
-            "◆ Memory · {} active entries (global and this project)",
+            "◆ Memory · {} active entries (global and this project), recently used first",
             entries.len()
         )?;
         for entry in &entries {
-            writeln!(writer, "  {}", entry_line(entry))?;
+            writeln!(
+                writer,
+                "  {}  ({})",
+                entry_line(entry),
+                usage_note(&usage, entry, now, days)
+            )?;
         }
     }
     write_broken(&broken, writer)
+}
+
+/// `/memory stale [after <days>]`.
+fn stale(
+    arguments: &str,
+    store: &EntryStore,
+    project: &ProjectId,
+    writer: &mut dyn Write,
+) -> Result<()> {
+    if !arguments.is_empty() {
+        let days = arguments
+            .strip_prefix("after")
+            .map(str::trim)
+            .and_then(|days| days.parse::<u32>().ok())
+            .context("usage: /memory stale [after <days>]")?;
+        let mut settings = store.settings().unwrap_or_default();
+        settings.set_stale_after_days(days)?;
+        store.save_settings(&settings)?;
+        writeln!(
+            writer,
+            "◆ Memory stale hint · after {days} days without a recall"
+        )?;
+        return Ok(());
+    }
+    let days = stale_after_days(store);
+    let usage = store.usage();
+    let now = Utc::now();
+    let (entries, broken) = active_in_view(store, project)?;
+    let mut stale = entries
+        .iter()
+        .filter(|entry| usage.is_stale(entry, now, days))
+        .collect::<Vec<_>>();
+    stale.sort_by_key(|entry| (usage.last_used(entry), entry.id.clone()));
+    if stale.is_empty() {
+        writeln!(
+            writer,
+            "◆ No stale memory · every entry was recalled or changed in the last {days} days"
+        )?;
+    } else {
+        writeln!(
+            writer,
+            "◆ {} stale memory entries · not recalled or changed in {days} days, oldest first",
+            stale.len()
+        )?;
+        for entry in &stale {
+            writeln!(
+                writer,
+                "  {}  ({})",
+                entry_line(entry),
+                usage_label(&usage, entry, now)
+            )?;
+        }
+        writeln!(
+            writer,
+            "  Still true? Keep it. Otherwise /memory replace <id> <text> or /memory forget <id>. /memory stale after <days> changes the threshold."
+        )?;
+    }
+    write_broken(&broken, writer)
+}
+
+/// `active · proposals · stale` for global memory and `project`.
+pub(crate) fn counts_line(store: &EntryStore, project: &ProjectId) -> Result<String> {
+    let days = stale_after_days(store);
+    let usage = store.usage();
+    let now = Utc::now();
+    let (entries, _) = active_in_view(store, project)?;
+    let proposals = store.pending(Some(project))?.entries.len();
+    let stale = entries
+        .iter()
+        .filter(|entry| usage.is_stale(entry, now, days))
+        .count();
+    Ok(format!(
+        "{} active · {proposals} proposals · {stale} stale (not recalled in {days} d · /memory stale)",
+        entries.len()
+    ))
+}
+
+/// `recalled 3 d ago · 5×` or `never recalled`.
+pub(crate) fn usage_label(usage: &MemoryUsage, entry: &Entry, now: DateTime<Utc>) -> String {
+    usage
+        .get(&entry.id)
+        .and_then(|used| Some((used.last_recalled()?, used.recalls)))
+        .map_or_else(
+            || "never recalled".to_owned(),
+            |(at, recalls)| format!("recalled {} · {recalls}×", ago(now, at)),
+        )
+}
+
+/// [`usage_label`], with `stale?` when the entry looks stale.
+fn usage_note(usage: &MemoryUsage, entry: &Entry, now: DateTime<Utc>, days: u32) -> String {
+    let label = usage_label(usage, entry, now);
+    if usage.is_stale(entry, now, days) {
+        format!("{label} · stale?")
+    } else {
+        label
+    }
+}
+
+/// `4 d ago`, `3 h ago`, `12 min ago` or `just now`.
+pub(crate) fn ago(now: DateTime<Utc>, at: DateTime<Utc>) -> String {
+    let age = now.signed_duration_since(at);
+    match (age.num_days(), age.num_hours(), age.num_minutes()) {
+        (days @ 1.., ..) => format!("{days} d ago"),
+        (_, hours @ 1.., _) => format!("{hours} h ago"),
+        (.., minutes @ 1..) => format!("{minutes} min ago"),
+        _ => "just now".to_owned(),
+    }
 }
 
 fn show_entry(
@@ -389,7 +534,7 @@ fn origin_label(entry: &Entry) -> String {
     parts.join(" · ")
 }
 
-fn repaint(context: &InputContext<'_>) -> Result<()> {
+pub(crate) fn repaint(context: &InputContext<'_>) -> Result<()> {
     if context.fullscreen {
         // The panel drew over the bottom of the screen.
         let state = context
@@ -637,6 +782,8 @@ mod tests {
         assert!(handles("/memory show m_0123456789ab"));
         assert!(handles("/memory forget m_0123456789ab"));
         assert!(handles("/memory auto-accept fact"));
+        assert!(handles("/memory stale"));
+        assert!(handles("/memory stale after 14"));
         assert!(!handles("/memory"));
         assert!(!handles("/memory show project"));
         assert!(!handles("/memory forget project 2"));
@@ -690,6 +837,67 @@ mod tests {
             store.list(&scope).expect("list").entries,
             Vec::<Entry>::new()
         );
+    }
+
+    #[test]
+    fn list_and_stale_show_when_entries_were_recalled() {
+        let (_directory, store) = store();
+        let mut ids = Vec::new();
+        for summary in ["Docs live in docs/", "CI runs on Linux"] {
+            let id = store
+                .create(EntryDraft::new(
+                    EntryType::Fact,
+                    EntryScope::Project(project()),
+                    summary,
+                    "",
+                    Provenance::user(Surface::Terminal),
+                ))
+                .expect("create")
+                .id;
+            ids.push(id);
+        }
+        let fresh = run(&store, "stale").expect("stale");
+        assert!(fresh.contains("No stale memory"));
+        // Both entries were last changed long ago; only one was recalled since.
+        for id in &ids {
+            let path = store
+                .root()
+                .join("projects")
+                .join(project().as_str())
+                .join(format!("{id}.md"));
+            let text = std::fs::read_to_string(&path).expect("entry file");
+            let old = text
+                .lines()
+                .map(|line| {
+                    if line.starts_with("created: ") || line.starts_with("updated: ") {
+                        format!("{}: 2020-01-01T00:00:00Z", &line[..7])
+                    } else {
+                        line.to_owned()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            std::fs::write(&path, old + "\n").expect("backdate");
+        }
+        store
+            .record_recall(std::slice::from_ref(&ids[1]))
+            .expect("recall");
+        let listed = run(&store, "list").expect("list");
+        let recalled = listed.find("CI runs on Linux").expect("recalled entry");
+        assert!(recalled < listed.find("Docs live in docs/").expect("other entry"));
+        assert!(listed.contains("recalled just now · 1×"));
+        assert!(listed.contains("never recalled · stale?"));
+
+        let stale = run(&store, "stale").expect("stale");
+        assert!(stale.starts_with("◆ 1 stale memory entries"));
+        assert!(stale.contains("Docs live in docs/"));
+        assert!(!stale.contains("CI runs on Linux"));
+        assert!(run(&store, "stale after 0").is_err());
+        assert!(run(&store, "stale soon").is_err());
+        run(&store, "stale after 7").expect("threshold");
+        assert_eq!(store.settings().expect("settings").stale_after_days, 7);
+        let counts = super::counts_line(&store, &project()).expect("counts");
+        assert!(counts.starts_with("2 active · 0 proposals · 1 stale (not recalled in 7 d"));
     }
 
     #[test]

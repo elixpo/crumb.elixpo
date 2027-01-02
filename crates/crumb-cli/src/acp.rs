@@ -16,18 +16,23 @@
 //! The protocol loop is written against [`AcpBackend`] so that it can be
 //! tested without a model; [`RuntimeBackend`] runs real Crumb turns.
 
+mod agents;
 pub(crate) mod diff;
 pub(crate) mod discord;
 mod extras;
+mod lifecycle;
 pub(crate) mod memory;
+mod retry;
 pub(crate) mod running;
+
+pub(crate) use lifecycle::parse_parent_pid;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -42,6 +47,7 @@ use crumb_harness_dsh::HarnessActivity;
 use serde_json::{Map, Value, json};
 
 use crate::agent_runtime::{AgentRuntime, AgentTurnTask, ToolSet};
+use crate::session_steps::Step;
 
 mod rewind;
 
@@ -81,6 +87,8 @@ pub(crate) enum Incoming {
     },
     /// A line that is not a valid JSON-RPC message; the error is answered.
     Invalid(Value),
+    /// The editor is gone: its input ended or its process exited.
+    Hangup,
 }
 
 pub(crate) fn parse_incoming(line: &str) -> Incoming {
@@ -258,6 +266,11 @@ pub(crate) trait AcpBackend {
     /// The redacted conversation saved for an open session, which
     /// `session/load` replays to the editor.
     fn saved_conversation(&self, session: &str) -> Option<ConversationSnapshot>;
+    /// The step log saved for an open session; `session/load` replays each
+    /// turn's steps between its message and its answer.
+    fn saved_steps(&self, _session: &str) -> Vec<Step> {
+        Vec::new()
+    }
     /// The workspace a session's tools run in, for edit paths and diffs.
     fn session_cwd(&self, session: &str) -> Option<PathBuf>;
     /// The settings the editor can change for a session; empty when there
@@ -291,17 +304,34 @@ pub(crate) trait AcpBackend {
         Ok(())
     }
     fn finish_turn(&mut self, session: &str, turn: Self::Turn, cancelled: bool) -> TurnEnd;
-    /// Summarises earlier turns now, as `/compact` does, and says what was
-    /// done.
-    fn compact(&mut self, _session: &str, _focus: Option<&str>) -> Result<String> {
+    /// How the session's last turn checked its work, once, for the turn's
+    /// `_meta` (see [`crate::verification`]).
+    fn take_verification(&mut self, _session: &str) -> Option<Value> {
+        None
+    }
+    /// Summarises earlier turns now, as `/compact` does: `{message}`, with
+    /// `tokensBefore`, `tokensAfter` and `summary` when known.
+    fn compact(&mut self, _session: &str, _focus: Option<&str>) -> Result<Value> {
         bail!("this agent cannot compact a conversation")
     }
-    /// Drops the turns from the first of these sent messages on.
-    fn drop_messages(&mut self, _session: &str, _sent: &[String]) -> Result<()> {
+    /// Drops the turns from the first of these sent messages on. With
+    /// `restore_files` it first puts back the files Crumb's write tools
+    /// changed in those turns and returns what it did.
+    fn drop_messages(
+        &mut self,
+        _session: &str,
+        _sent: &[String],
+        _restore_files: bool,
+    ) -> Result<Option<Value>> {
         bail!("this agent cannot edit a sent message")
     }
     /// Context used and available, in estimated tokens, between turns.
     fn context_usage(&self, _session: &str) -> Option<(u64, u64)> {
+        None
+    }
+    /// The prompt cache the session's latest turn wrote, as the
+    /// `_meta["com.elixpo.crumb/cache"]` of its usage updates.
+    fn prompt_cache(&self, _session: &str) -> Option<Value> {
         None
     }
     /// What this connection's sessions are running, for `_crumb/running`.
@@ -316,9 +346,33 @@ pub(crate) trait AcpBackend {
     fn discord_drafts(&mut self) -> Option<&mut dyn discord::DraftStore> {
         None
     }
+    /// The user's likely next prompt after a finished turn, if any.
+    fn next_prompt(
+        &mut self,
+        _session: &str,
+        _record: &crate::next_prompt::TurnRecord,
+    ) -> Option<crate::next_prompt::Suggestion> {
+        None
+    }
+    /// Sub-agent starts and reports not yet sent, as `(method, params)`.
+    fn agent_notices(&mut self) -> Vec<(&'static str, Value)> {
+        Vec::new()
+    }
+    /// An idle session with sub-agent reports waiting, and the prompt that
+    /// hands them to its main agent.
+    fn take_wake(&mut self) -> Option<(String, String)> {
+        None
+    }
+    /// `_meta["com.elixpo.crumb/agents"]` entries for helpers and
+    /// sub-agents a session started since `since`.
+    fn agents_since(&self, _session: &str, _since: std::time::Instant) -> Vec<Value> {
+        Vec::new()
+    }
 }
 
 /// The protocol side of `crumb acp`: one editor connection.
+// Independent per-connection flags, not states of one machine.
+#[allow(clippy::struct_excessive_bools)]
 pub(crate) struct AcpServer<B: AcpBackend, W: Write> {
     backend: B,
     out: W,
@@ -328,6 +382,13 @@ pub(crate) struct AcpServer<B: AcpBackend, W: Write> {
     discord_notify: bool,
     /// Whether the editor can show the agent's questions.
     can_ask: bool,
+    /// Next-prompt suggestions still being made, by session.
+    late: Vec<(String, crate::next_prompt::Pending)>,
+    /// Whether the editor shows turns the agent starts itself, when a
+    /// sub-agent reports to an idle session.
+    auto_wake: bool,
+    /// The editor is gone; the server stops once the current turn ends.
+    hung_up: bool,
 }
 
 impl<B: AcpBackend, W: Write> AcpServer<B, W> {
@@ -339,10 +400,14 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
             running: running::RunningWatch::default(),
             discord_notify: false,
             can_ask: false,
+            late: Vec::new(),
+            auto_wake: false,
+            hung_up: false,
         }
     }
 
-    /// Serves messages until the editor closes the connection.
+    /// Serves messages until the editor closes the connection or its
+    /// process ends. A running turn is cancelled first.
     pub(crate) fn run(&mut self, incoming: &Receiver<Incoming>) -> Result<()> {
         loop {
             // Wakes for whichever of the running view and the Discord drafts
@@ -352,8 +417,14 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return Ok(()),
             }
+            if self.hung_up {
+                return Ok(());
+            }
             self.notify_running()?;
             self.notify_discord_drafts()?;
+            self.notify_next_prompts()?;
+            self.notify_agents()?;
+            self.wake_idle_session(incoming)?;
         }
     }
 
@@ -366,6 +437,10 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
                 self.answer(&id, &method, &params)
             }
             Incoming::Invalid(error) => self.send(&error),
+            Incoming::Hangup => {
+                self.hung_up = true;
+                Ok(())
+            }
             // Notifications outside a turn (a late cancel) and stray
             // responses need no answer.
             Incoming::Notification { .. } | Incoming::Response { .. } => Ok(()),
@@ -388,12 +463,19 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
         result["agentCapabilities"]["_meta"][extras::CONTEXT_CAPABILITY] = Value::Bool(true);
         result["agentCapabilities"]["_meta"][extras::TOOLS_CAPABILITY] = Value::Bool(true);
         result["agentCapabilities"]["_meta"][extras::EDIT_CAPABILITY] = Value::Bool(true);
+        result["agentCapabilities"]["_meta"][extras::REWIND_CODE_CAPABILITY] = Value::Bool(true);
+        result["agentCapabilities"]["_meta"][extras::FORK_CAPABILITY] = Value::Bool(true);
         self.can_ask = extras::can_ask(params);
+        self.auto_wake = agents::advertise(&mut result, params);
+        crate::provider_retry::listen(retry::advertise(&mut result, params));
         result
     }
 
     fn request(&mut self, method: &str, params: &Value) -> Result<Value, (i64, String)> {
-        if let Some(reply) = self.running_request(method, params) {
+        if let Some(reply) = self
+            .running_request(method, params)
+            .or_else(|| retry::request(method))
+        {
             return reply;
         }
         match method {
@@ -426,7 +508,7 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
                 warn_unused_mcp_servers(params);
                 self.backend
                     .resume_session(&session, &cwd)
-                    .map_err(|error| internal(&error))?;
+                    .map_err(|error| open_error(&error))?;
                 Ok(Value::Object(self.session_setup(&session)))
             }
             "session/load" => {
@@ -435,7 +517,7 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
                 warn_unused_mcp_servers(params);
                 self.backend
                     .resume_session(&session, &cwd)
-                    .map_err(|error| internal(&error))?;
+                    .map_err(|error| open_error(&error))?;
                 self.replay_history(&session)
                     .map_err(|error| internal(&error))?;
                 // A loaded session offers the same modes and options as a
@@ -497,18 +579,30 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|focus| !focus.is_empty());
-            let message = self
+            return self
                 .backend
                 .compact(&session, focus)
-                .map_err(|error| internal(&error))?;
-            return Ok(json!({"message": message}));
+                .map_err(|error| internal(&error));
         }
         if method == extras::EDIT_METHOD {
             let sent = extras::sent_messages(params)?;
-            self.backend
-                .drop_messages(&session, &sent)
+            let restore = extras::restore_files(params)?;
+            let files = self
+                .backend
+                .drop_messages(&session, &sent, restore)
                 .map_err(|error| internal(&error))?;
-            return Ok(json!({}));
+            return Ok(files.map_or_else(|| json!({}), |files| json!({"files": files})));
+        }
+        if method == extras::FORK_METHOD {
+            let after = extras::fork_messages(params)?;
+            let cwd = self
+                .backend
+                .session_cwd(&session)
+                .ok_or_else(|| (INVALID_PARAMS, format!("unknown session `{session}`")))?;
+            let forked = crate::fork::messages_back(&cwd, &session, &after)
+                .and_then(|back| crate::fork::fork_session(&cwd, &session, back))
+                .map_err(|error| internal(&error))?;
+            return Ok(json!({"sessionId": forked}));
         }
         if method == extras::CONTEXT_METHOD {
             return self
@@ -613,7 +707,10 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
 
     fn notify_context(&mut self, session: &str) -> Result<()> {
         match self.backend.context_usage(session) {
-            Some((used, size)) => self.update(session, &usage_update(used, size)),
+            Some((used, size)) => {
+                let cache = self.backend.prompt_cache(session);
+                self.update(session, &usage_update(used, size, cache))
+            }
             None => Ok(()),
         }
     }
@@ -638,6 +735,59 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
             crumb_memory::store::EntryStore::discover().map_err(|error| internal(&error))?;
         let project = crumb_memory::store::ProjectId::for_workspace(&cwd);
         memory::request(&store, &project, method, params)
+    }
+
+    /// Sends next-prompt suggestions that arrived after their turn ended, as
+    /// an empty `agent_message_chunk` carrying the `_meta`; late ones are
+    /// dropped.
+    fn notify_next_prompts(&mut self) -> Result<()> {
+        use crate::next_prompt::Poll;
+        let mut ready = Vec::new();
+        self.late.retain(|(session, pending)| match pending.poll() {
+            Poll::Waiting => true,
+            Poll::Ready(text) => {
+                ready.push((session.clone(), text));
+                false
+            }
+            Poll::Gone => false,
+        });
+        for (session, text) in ready {
+            self.update(&session, &crate::next_prompt::late_update(&text))?;
+        }
+        Ok(())
+    }
+
+    /// Ends a turn, with the next-prompt suggestion when it is ready.
+    fn end_turn(
+        &mut self,
+        session: &str,
+        turn: B::Turn,
+        cancelled: bool,
+        record: &crate::next_prompt::TurnRecord,
+    ) -> Result<Value, (i64, String)> {
+        use crate::next_prompt::Suggestion;
+        match self.backend.finish_turn(session, turn, cancelled) {
+            TurnEnd::Stop(reason) => {
+                let mut result = stop_reply(reason, self.backend.take_verification(session));
+                if reason == "end_turn" {
+                    match self.backend.next_prompt(session, record) {
+                        Some(Suggestion::Ready(text)) => {
+                            if let Value::Object(extra) = crate::next_prompt::meta(&text) {
+                                for (key, value) in extra {
+                                    result["_meta"][key] = value;
+                                }
+                            }
+                        }
+                        Some(Suggestion::Later(pending)) => {
+                            self.late.push((session.to_owned(), pending));
+                        }
+                        None => {}
+                    }
+                }
+                Ok(result)
+            }
+            TurnEnd::Error(message) => Err((INTERNAL_ERROR, message)),
+        }
     }
 
     /// Tells the editor when the pending Discord drafts changed.
@@ -680,7 +830,11 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
 
     /// Turns a prompt's blocks into a request, keeping its images and audio
     /// in the workspace, and starts the turn.
-    fn start_prompt(&mut self, session: &str, params: &Value) -> Result<B::Turn, (i64, String)> {
+    fn start_prompt(
+        &mut self,
+        session: &str,
+        params: &Value,
+    ) -> Result<(B::Turn, String), (i64, String)> {
         let invalid = |error: anyhow::Error| (INVALID_PARAMS, format!("{error:#}"));
         let (text, media) = prompt_text(params.get("prompt").unwrap_or(&Value::Null))?;
         let mut text = self.expand_command(session, text)?;
@@ -695,29 +849,50 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
                 crate::media::append_reference(&mut text, &reference);
             }
         }
-        self.backend.start_turn(session, text).map_err(invalid)
+        let turn = self
+            .backend
+            .start_turn(session, text.clone())
+            .map_err(invalid)?;
+        Ok((turn, text))
     }
 
     fn prompt(&mut self, id: &Value, params: &Value, incoming: &Receiver<Incoming>) -> Result<()> {
         let started = session_param(params).and_then(|session| {
-            let turn = self.start_prompt(&session, params)?;
-            Ok((session, turn))
+            let (turn, request) = self.start_prompt(&session, params)?;
+            Ok((session, turn, request))
         });
-        let (session, mut turn) = match started {
+        let (session, turn, request) = match started {
             Ok(started) => started,
             Err(error) => return self.reply(id, Err(error)),
         };
+        // A new prompt makes the last turn's suggestion moot.
+        self.late.retain(|(waiting, _)| *waiting != session);
+        let record = crate::next_prompt::TurnRecord::new(request);
+        let reply = self.drive_turn(&session, turn, record, incoming)?;
+        self.reply(id, reply)
+    }
+
+    /// Streams one turn to the editor until it ends and returns the
+    /// `session/prompt` reply.
+    fn drive_turn(
+        &mut self,
+        session: &str,
+        mut turn: B::Turn,
+        mut record: crate::next_prompt::TurnRecord,
+        incoming: &Receiver<Incoming>,
+    ) -> Result<Result<Value, (i64, String)>> {
+        let session = session.to_owned();
         let mut tools = ToolCalls::new(self.backend.session_cwd(&session));
+        let mut delegating = agents::DelegatingCalls::default();
         let mut approvals: BTreeMap<u64, ApprovalPrompt> = BTreeMap::new();
         let mut questions: BTreeMap<u64, PendingQuestion> = BTreeMap::new();
         let mut cancelled = false;
         loop {
             loop {
                 let message = match incoming.try_recv() {
-                    Ok(message) => message,
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => {
+                    Ok(Incoming::Hangup) | Err(TryRecvError::Disconnected) => {
                         // The editor went away: stop the turn, deny what waits.
+                        self.hung_up = true;
                         if !cancelled {
                             cancelled = true;
                             turn.cancel();
@@ -726,6 +901,8 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
                         }
                         break;
                     }
+                    Ok(message) => message,
+                    Err(TryRecvError::Empty) => break,
                 };
                 if matches!(&message, Incoming::Notification { method, params }
                     if method == "session/cancel"
@@ -741,8 +918,11 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
             }
             self.notify_running()?;
             self.notify_discord_drafts()?;
+            self.notify_agents()?;
+            self.notify_retries(&session)?;
             match turn.poll(TURN_POLL) {
                 TurnSignal::Activity(activity) => {
+                    record.observe(&activity);
                     if let HarnessActivity::Usage {
                         input_tokens,
                         output_tokens,
@@ -750,9 +930,10 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
                         && let Some(size) = turn.context_window()
                     {
                         let used = input_tokens.saturating_add(*output_tokens);
-                        self.update(&session, &usage_update(used, size))?;
+                        self.update(&session, &usage_update(used, size, None))?;
                     }
-                    for update in tools.updates(&activity) {
+                    for mut update in tools.updates(&activity) {
+                        self.mark_delegating(&session, &activity, &mut delegating, &mut update);
                         self.update(&session, &update)?;
                     }
                 }
@@ -785,12 +966,10 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
         }
         drop(approvals);
         drop(questions);
-        let reply = match self.backend.finish_turn(&session, turn, cancelled) {
-            TurnEnd::Stop(reason) => Ok(json!({"stopReason": reason})),
-            TurnEnd::Error(message) => Err((INTERNAL_ERROR, message)),
-        };
+        crate::provider_retry::clear();
+        let reply = self.end_turn(&session, turn, cancelled, &record);
         self.notify_context(&session)?;
-        self.reply(id, reply)
+        Ok(reply)
     }
 
     /// Handles what the editor sends while a turn runs, other than a cancel.
@@ -829,7 +1008,7 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
                 self.answer(&id, &method, &params)?;
             }
             Incoming::Invalid(error) => self.send(&error)?,
-            Incoming::Notification { .. } => {}
+            Incoming::Notification { .. } | Incoming::Hangup => {}
         }
         Ok(())
     }
@@ -867,7 +1046,9 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
         let Some(saved) = self.backend.saved_conversation(session) else {
             return Ok(());
         };
-        for update in history_updates(&saved) {
+        let steps = crate::session_steps::steps_by_turn(self.backend.saved_steps(session), &saved);
+        let cwd = self.backend.session_cwd(session);
+        for update in history_updates(&saved, &steps, cwd.as_deref()) {
             self.update(session, &update)?;
         }
         Ok(())
@@ -884,11 +1065,27 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
     fn reply(&mut self, id: &Value, reply: Result<Value, (i64, String)>) -> Result<()> {
         match reply {
             Ok(result) => self.send(&json!({"jsonrpc": "2.0", "id": id, "result": result})),
-            Err((code, message)) => self.send(&error_response(id, code, &message)),
+            Err((code, message)) => {
+                let mut error = error_response(id, code, &message);
+                if code == lifecycle::SESSION_BUSY {
+                    error["error"]["data"] = lifecycle::busy_data(busy_pid(&message));
+                }
+                self.send(&error)
+            }
         }
     }
 
     fn send(&mut self, message: &Value) -> Result<()> {
+        let written = self.write_line(message);
+        // Once the editor is gone its pipe may be closed. The turn must
+        // still wind down and save, so a failed write no longer stops it.
+        if self.hung_up {
+            return Ok(());
+        }
+        written
+    }
+
+    fn write_line(&mut self, message: &Value) -> Result<()> {
         serde_json::to_writer(&mut self.out, message)?;
         self.out.write_all(b"\n")?;
         self.out.flush()?;
@@ -896,8 +1093,14 @@ impl<B: AcpBackend, W: Write> AcpServer<B, W> {
     }
 }
 
-fn usage_update(used: u64, size: u64) -> Value {
-    json!({"sessionUpdate": "usage_update", "used": used, "size": size})
+/// A `usage_update`, with the prompt-cache countdown in its `_meta` when
+/// the session has one.
+fn usage_update(used: u64, size: u64, cache: Option<Value>) -> Value {
+    let mut update = json!({"sessionUpdate": "usage_update", "used": used, "size": size});
+    if let Some(cache) = cache {
+        update["_meta"][crate::cache_timer::ACP_META_KEY] = cache;
+    }
+    update
 }
 
 /// `_crumb/steer`: only a plain message joins a running turn, as in the terminal.
@@ -958,11 +1161,30 @@ fn request_title(request: &str) -> Option<String> {
     Some(title)
 }
 
+/// `_crumb/compact`'s answer: the notice, the context estimate before and
+/// after (left out when unknown) and the summary that replaced the turns.
+fn compacted_json(message: &str, before: u64, after: u64, summary: Option<String>) -> Value {
+    let mut result = json!({"message": message});
+    if before > 0 {
+        result["tokensBefore"] = Value::from(before);
+        result["tokensAfter"] = Value::from(after);
+    }
+    if let Some(summary) = summary.filter(|text| !text.trim().is_empty()) {
+        result["summary"] = Value::from(summary);
+    }
+    result
+}
+
 /// The `session/update`s that replay a saved conversation for
 /// `session/load`: the summary of compacted turns first, then each exchange
-/// as a user message and an agent message. Only the saved (redacted) text is
-/// replayed; tool calls, reasoning and plans are not.
-fn history_updates(saved: &ConversationSnapshot) -> Vec<Value> {
+/// as a user message, its saved steps (`steps`, one list for each turn) as
+/// finished tool calls, and an agent message. Only saved (redacted) text is
+/// replayed; reasoning and plans are not.
+fn history_updates(
+    saved: &ConversationSnapshot,
+    steps: &[Vec<Step>],
+    cwd: Option<&Path>,
+) -> Vec<Value> {
     let mut updates = Vec::new();
     if let Some(summary) = saved
         .summary
@@ -974,17 +1196,83 @@ fn history_updates(saved: &ConversationSnapshot) -> Vec<Value> {
             &format!("Summary of earlier turns:\n\n{summary}"),
         ));
     }
-    for turn in &saved.turns {
-        for (kind, text) in [
-            ("user_message_chunk", &turn.user),
-            ("agent_message_chunk", &turn.assistant),
-        ] {
-            if !text.trim().is_empty() {
-                updates.push(chunk(kind, text));
-            }
+    for (index, turn) in saved.turns.iter().enumerate() {
+        if !turn.user.trim().is_empty() {
+            updates.push(chunk("user_message_chunk", &turn.user));
+        }
+        // `replay-` ids never meet the live `call-N` ones.
+        for (number, step) in steps.get(index).into_iter().flatten().enumerate() {
+            updates.push(replayed_step(
+                step,
+                &format!("replay-{index}-{number}"),
+                cwd,
+            ));
+        }
+        if !turn.assistant.trim().is_empty() {
+            updates.push(chunk("agent_message_chunk", &turn.assistant));
         }
     }
     updates
+}
+
+/// A finished step of a saved turn as one `tool_call`, shaped like the live
+/// call: title, kind, outcome, description, output preview and the files it
+/// changed.
+fn replayed_step(step: &Step, id: &str, cwd: Option<&Path>) -> Value {
+    let title = step
+        .detail
+        .as_deref()
+        .filter(|detail| !detail.is_empty())
+        .map_or_else(
+            || step.tool.clone(),
+            |detail| format!("{}: {detail}", step.tool),
+        );
+    let mut update = json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": id,
+        "title": title,
+        "kind": step.kind,
+        "status": if step.success { "completed" } else { "failed" },
+    });
+    if let Some(description) = &step.description {
+        let mut meta = Map::new();
+        meta.insert(DESCRIPTION_META.to_owned(), json!(description));
+        update["_meta"] = Value::Object(meta);
+    }
+    if let Some(output) = &step.output {
+        update["content"] =
+            json!([{"type": "content", "content": {"type": "text", "text": output}}]);
+    }
+    if !step.files.is_empty() {
+        let locations = step
+            .files
+            .iter()
+            .map(|file| {
+                let path = cwd.map_or_else(
+                    || file.path.clone(),
+                    |cwd| cwd.join(&file.path).display().to_string(),
+                );
+                json!({"path": path})
+            })
+            .collect::<Vec<_>>();
+        update["locations"] = Value::Array(locations);
+    }
+    update
+}
+
+/// A failed `session/load` or `session/resume`: [`lifecycle::SESSION_BUSY`]
+/// when another Crumb process has the session open.
+fn open_error(error: &anyhow::Error) -> (i64, String) {
+    match error.downcast_ref::<lifecycle::SessionBusy>() {
+        Some(busy) => (lifecycle::SESSION_BUSY, busy.to_string()),
+        None => internal(error),
+    }
+}
+
+/// The process id in a [`lifecycle::SessionBusy`] message.
+fn busy_pid(message: &str) -> Option<u32> {
+    let (_, rest) = message.rsplit_once("(pid ")?;
+    lifecycle::parse_parent_pid(rest.strip_suffix(')')?)
 }
 
 fn internal(error: &anyhow::Error) -> (i64, String) {
@@ -1007,6 +1295,42 @@ fn string_param(params: &Value, key: &str) -> Result<String, (i64, String)> {
         .filter(|value| !value.is_empty())
         .map(str::to_owned)
         .ok_or_else(|| (INVALID_PARAMS, format!("{key} is required")))
+}
+
+/// A `session/prompt` result, with the turn's verification in `_meta`.
+fn stop_reply(reason: &str, verification: Option<Value>) -> Value {
+    let mut reply = json!({"stopReason": reason});
+    if let Some(verification) = verification {
+        reply["_meta"][crate::verification::ACP_META_KEY] = verification;
+    }
+    reply
+}
+
+/// What a session's recorded tokens cost on the bundled models, summed over
+/// every model its turns used; `None` when none of them is priced.
+fn catalog_session_cost(
+    config: &crumb_agent::AgentConfig,
+    cwd: &std::path::Path,
+    session: &str,
+) -> Option<f64> {
+    let workspace = std::fs::canonicalize(cwd).ok()?;
+    let root = crate::agent_runtime::session_root(&workspace);
+    let usage = crumb_agent::usage::session_usage(&root, session).ok()?;
+    usage
+        .iter()
+        .filter_map(|((provider, model), totals)| {
+            crate::model_catalog::token_cost(
+                config,
+                provider,
+                model,
+                (
+                    totals.input_tokens,
+                    totals.cached_input_tokens,
+                    totals.output_tokens,
+                ),
+            )
+        })
+        .reduce(|total, cost| total + cost)
 }
 
 /// A choice as an ACP mode (`id`) or config option value (`value`).
@@ -1502,12 +1826,23 @@ impl ToolCalls {
                 vec![update]
             }
             HarnessActivity::ResponseCorrected { text } => {
-                vec![chunk(
+                // Crumb's editors replace the answer with `corrected`; others
+                // see the labelled text after it.
+                let mut revised = chunk("agent_message_chunk", "\n\n");
+                revised["_meta"] = json!({"crumb": {"revised": true}});
+                let mut corrected = chunk(
                     "agent_message_chunk",
-                    &format!("\n\n**Corrected answer:**\n\n{text}"),
-                )]
+                    &format!("**Corrected answer:**\n\n{text}"),
+                );
+                corrected["_meta"] = json!({"crumb": {"corrected": text}});
+                vec![revised, corrected]
             }
-            HarnessActivity::ToolStarted { name, detail, .. } => {
+            HarnessActivity::ToolStarted {
+                name,
+                detail,
+                description,
+                ..
+            } => {
                 let (id, kind) = match Self::take(&mut self.announced, name) {
                     Some(id) => (id, "tool_call_update"),
                     None => (self.new_id(), "tool_call"),
@@ -1517,13 +1852,19 @@ impl ToolCalls {
                     .as_deref()
                     .filter(|detail| !detail.is_empty())
                     .map_or_else(|| name.clone(), |detail| format!("{name}: {detail}"));
-                vec![json!({
+                let mut update = json!({
                     "sessionUpdate": kind,
                     "toolCallId": id,
                     "title": title,
                     "kind": tool_kind(name),
                     "status": "in_progress",
-                })]
+                });
+                if let Some(description) = description {
+                    let mut meta = serde_json::Map::new();
+                    meta.insert(DESCRIPTION_META.to_owned(), json!(description));
+                    update["_meta"] = Value::Object(meta);
+                }
+                vec![update]
             }
             HarnessActivity::ToolOutput {
                 name,
@@ -1586,6 +1927,9 @@ fn chunk(kind: &str, text: &str) -> Value {
 }
 
 /// ACP's tool kind for a Crumb tool name, used by editors to pick an icon.
+/// The `_meta` key for a step's description, in the model's words.
+const DESCRIPTION_META: &str = "com.elixpo.crumb/description";
+
 pub(crate) fn tool_kind(name: &str) -> &'static str {
     let name = name.to_ascii_lowercase();
     let has = |words: &[&str]| words.iter().any(|word| name.contains(word));
@@ -1611,9 +1955,9 @@ pub(crate) fn tool_kind(name: &str) -> &'static str {
 }
 
 /// Reads newline-delimited messages from `input` on a separate thread, so a
-/// cancel or a permission answer arrives while a turn is running.
-pub(crate) fn spawn_reader(input: impl BufRead + Send + 'static) -> Receiver<Incoming> {
-    let (sender, receiver) = std::sync::mpsc::channel();
+/// cancel or a permission answer arrives while a turn is running. The end of
+/// `input`, or a read error, sends [`Incoming::Hangup`].
+pub(crate) fn spawn_reader(input: impl BufRead + Send + 'static, sender: Sender<Incoming>) {
     std::thread::spawn(move || {
         for line in input.lines() {
             let Ok(line) = line else { break };
@@ -1621,17 +1965,19 @@ pub(crate) fn spawn_reader(input: impl BufRead + Send + 'static) -> Receiver<Inc
                 continue;
             }
             if sender.send(parse_incoming(&line)).is_err() {
-                break;
+                return;
             }
         }
+        let _ = sender.send(Incoming::Hangup);
     });
-    receiver
 }
 
 /// Real Crumb turns: one runtime per ACP session.
 pub(crate) struct RuntimeBackend {
     approvals: Option<ApprovalMode>,
     sessions: BTreeMap<String, Session>,
+    /// What this process writes into the lock of each session it opens.
+    owner: lifecycle::LockOwner,
 }
 
 struct Session {
@@ -1661,6 +2007,8 @@ struct Session {
     picked: Option<SessionModels>,
     /// The running turn's context window, for the editor's meter.
     window: Arc<AtomicU64>,
+    /// Keeps other Crumb processes off this session while it is open here.
+    lock: Option<lifecycle::SessionLock>,
 }
 
 impl Session {
@@ -1703,11 +2051,27 @@ pub(crate) struct RuntimeTurn {
 }
 
 impl RuntimeBackend {
-    pub(crate) fn new(approvals: Option<ApprovalMode>) -> Self {
+    pub(crate) fn new(approvals: Option<ApprovalMode>, parent_pid: Option<u32>) -> Self {
         Self {
             approvals,
             sessions: BTreeMap::new(),
+            owner: lifecycle::LockOwner::current(parent_pid),
         }
+    }
+
+    /// Locks `session` in `cwd` for this process, waiting up to `wait` for
+    /// another one to let go of it.
+    fn lock(
+        &self,
+        cwd: &Path,
+        session: &str,
+        wait: Duration,
+    ) -> Result<Option<lifecycle::SessionLock>> {
+        let root = crate::agent_runtime::session_root(cwd);
+        let Some(folder) = lifecycle::session_folder(&root, session) else {
+            return Ok(None);
+        };
+        Ok(lifecycle::lock_session(&folder, &self.owner, wait)?)
     }
 
     fn open(&self, cwd: &Path) -> Result<(PathBuf, AgentConfig, AgentRuntime)> {
@@ -1748,6 +2112,7 @@ impl AcpBackend for RuntimeBackend {
             .prepare_local_job(config.mode, &cwd)?
             .as_str()
             .to_owned();
+        let lock = self.lock(&cwd, &session, Duration::ZERO)?;
         self.sessions.insert(
             session.clone(),
             Session {
@@ -1765,6 +2130,7 @@ impl AcpBackend for RuntimeBackend {
                 live: crumb_harness::LiveSettings::default(),
                 picked: None,
                 window: Arc::default(),
+                lock,
             },
         );
         Ok(session)
@@ -1780,9 +2146,25 @@ impl AcpBackend for RuntimeBackend {
 
     fn resume_session(&mut self, session: &str, cwd: &Path) -> Result<()> {
         let (cwd, config, mut runtime) = self.open(cwd)?;
-        runtime
-            .resume(&cwd, session)
-            .with_context(|| format!("session `{session}` could not be resumed"))?;
+        // A session already open here keeps its lock: a second lock from
+        // this same process would conflict with the first.
+        let held = self
+            .sessions
+            .get_mut(session)
+            .filter(|open| open.cwd == cwd)
+            .and_then(|open| open.lock.take());
+        let lock = match held {
+            Some(lock) => Some(lock),
+            None => self.lock(&cwd, session, lifecycle::LOCK_WAIT)?,
+        };
+        if let Err(error) = runtime.resume(&cwd, session) {
+            if let Some(open) = self.sessions.get_mut(session)
+                && open.cwd == cwd
+            {
+                open.lock = lock;
+            }
+            return Err(error).with_context(|| format!("session `{session}` could not be resumed"));
+        }
         self.sessions.insert(
             session.to_owned(),
             Session {
@@ -1800,6 +2182,7 @@ impl AcpBackend for RuntimeBackend {
                 live: crumb_harness::LiveSettings::default(),
                 picked: None,
                 window: Arc::default(),
+                lock,
             },
         );
         Ok(())
@@ -1853,6 +2236,12 @@ impl AcpBackend for RuntimeBackend {
         crate::session_resume::load_conversation(
             &crate::agent_runtime::session_root(&open.cwd).join(session),
         )
+    }
+
+    fn saved_steps(&self, session: &str) -> Vec<Step> {
+        self.sessions.get(session).map_or_else(Vec::new, |open| {
+            crate::session_steps::load(&crate::agent_runtime::session_root(&open.cwd).join(session))
+        })
     }
 
     fn session_cwd(&self, session: &str) -> Option<PathBuf> {
@@ -1950,10 +2339,13 @@ impl AcpBackend for RuntimeBackend {
                 }
             }
             APPROVALS_SETTING => {
-                open.approvals = Some(
-                    crate::parse_approval_flag(value)
-                        .ok_or_else(|| anyhow!("unknown permission level `{value}`"))?,
-                );
+                let level = crate::parse_approval_flag(value)
+                    .ok_or_else(|| anyhow!("unknown permission level `{value}`"))?;
+                open.approvals = Some(level);
+                // A running turn reads the level on every tool call.
+                if open.runtime.is_none() {
+                    crate::approval_level::set(Some(level));
+                }
             }
             MODEL_SETTING => open.pick_model(|config| select_model(config, value))?,
             CONTEXT_SETTING => {
@@ -2028,6 +2420,7 @@ impl AcpBackend for RuntimeBackend {
         }
         // One turn runs at a time, so the process-wide mode is this session's.
         crate::permission_mode::set(open.mode);
+        crate::approval_level::set(None);
         runtime.set_tool_set(open.tools);
         runtime.set_disabled_tools(open.disabled_tools.clone());
         let mut config = open.config.clone();
@@ -2051,6 +2444,21 @@ impl AcpBackend for RuntimeBackend {
         })
     }
 
+    fn next_prompt(
+        &mut self,
+        session: &str,
+        record: &crate::next_prompt::TurnRecord,
+    ) -> Option<crate::next_prompt::Suggestion> {
+        let open = self.sessions.get(session)?;
+        crate::next_prompt::suggest(
+            &open.config,
+            record.request(),
+            record.answer(),
+            &record.facts,
+            &open.cwd,
+        )
+    }
+
     fn finish_turn(&mut self, session: &str, turn: RuntimeTurn, cancelled: bool) -> TurnEnd {
         let (mut runtime, result) = match turn.task.finish() {
             Ok(finished) => finished,
@@ -2067,7 +2475,17 @@ impl AcpBackend for RuntimeBackend {
         turn_end(result.map(|result| result.finish_reason), cancelled)
     }
 
-    fn drop_messages(&mut self, session: &str, sent: &[String]) -> Result<()> {
+    fn take_verification(&mut self, session: &str) -> Option<Value> {
+        let runtime = self.sessions.get_mut(session)?.runtime.as_mut()?;
+        Some(runtime.take_verification()?.to_json())
+    }
+
+    fn drop_messages(
+        &mut self,
+        session: &str,
+        sent: &[String],
+        restore_files: bool,
+    ) -> Result<Option<Value>> {
         let open = self
             .sessions
             .get_mut(session)
@@ -2079,11 +2497,21 @@ impl AcpBackend for RuntimeBackend {
         let saved = runtime.rewind_messages(&open.cwd);
         let back = crate::rewind::turns_since(&saved, sent)
             .ok_or_else(|| anyhow!("Crumb no longer holds that message, so it cannot be edited"))?;
+        // Files first: cutting the conversation changes which checkpoints
+        // count as the newest messages.
+        let files = if restore_files {
+            let folder = runtime
+                .rewind_session_folder(&open.cwd)
+                .context("no active agent session")?;
+            Some(crate::rewind::restore_files(&open.cwd, &folder, back)?)
+        } else {
+            None
+        };
         runtime.rewind_conversation(&open.cwd, back)?;
-        Ok(())
+        Ok(files)
     }
 
-    fn compact(&mut self, session: &str, focus: Option<&str>) -> Result<String> {
+    fn compact(&mut self, session: &str, focus: Option<&str>) -> Result<Value> {
         let open = self
             .sessions
             .get_mut(session)
@@ -2099,9 +2527,15 @@ impl AcpBackend for RuntimeBackend {
         if let Some(reason) = runtime.run_pre_compact_hooks(&config, &open.cwd, focus, false) {
             bail!("compaction cancelled by a pre_compact hook: {reason}");
         }
-        Ok(runtime.compact_now(&config, &open.cwd, focus).map_or_else(
-            || "Nothing was compacted.".to_owned(),
-            crate::compaction::CompactionNotice::text,
+        let before = runtime.token_usage().0;
+        let Some(notice) = runtime.compact_now(&config, &open.cwd, focus) else {
+            return Ok(json!({"message": "Nothing was compacted."}));
+        };
+        Ok(compacted_json(
+            &notice.text(),
+            before,
+            runtime.token_usage().0,
+            runtime.conversation_summary(),
         ))
     }
 
@@ -2115,6 +2549,16 @@ impl AcpBackend for RuntimeBackend {
         let window = context_window(&config)?;
         let size = open.context.map_or(window, |limit| window.min(limit));
         Some((runtime.token_usage().0, size))
+    }
+
+    fn prompt_cache(&self, session: &str) -> Option<Value> {
+        let window = self
+            .sessions
+            .get(session)?
+            .runtime
+            .as_ref()?
+            .cache_window()?;
+        Some(window.acp_meta())
     }
 
     fn context_report(&self, session: &str) -> Result<Value> {
@@ -2145,10 +2589,14 @@ impl AcpBackend for RuntimeBackend {
         let (input, cached, output) = runtime.provider_token_usage();
         let route = crate::selected_text_route(&config);
         let model = route.map(|route| format!("{}/{}", route.provider, route.model));
-        let cost = route
-            .and_then(|route| config.providers.get(&route.provider))
-            .and_then(|provider| crate::usage_cost::split(&provider.pricing, input, cached, output))
-            .map(crate::usage_cost::CostSplit::total);
+        let cost = catalog_session_cost(&config, &open.cwd, session).or_else(|| {
+            route
+                .and_then(|route| config.providers.get(&route.provider))
+                .and_then(|provider| {
+                    crate::usage_cost::split(&provider.pricing, input, cached, output)
+                })
+                .map(crate::usage_cost::CostSplit::total)
+        });
         let last = runtime.last_request();
         let counts = last.map(|last| {
             let (tools, calls, references) = last.counts();
@@ -2197,6 +2645,34 @@ impl AcpBackend for RuntimeBackend {
     fn session_ids(&self) -> Vec<String> {
         self.sessions.keys().cloned().collect()
     }
+
+    fn agent_notices(&mut self) -> Vec<(&'static str, Value)> {
+        self.sessions
+            .iter()
+            .flat_map(|(session, open)| {
+                agents::notices(session, open.map.delegation().take_notices())
+            })
+            .collect()
+    }
+
+    fn take_wake(&mut self) -> Option<(String, String)> {
+        let (session, open) = self
+            .sessions
+            .iter()
+            .find(|(_, open)| open.runtime.is_some() && open.map.delegation().has_reports())?;
+        let reports = open.map.delegation().take_reports();
+        Some((
+            session.clone(),
+            crate::delegation::follow_up_request(&reports),
+        ))
+    }
+
+    fn agents_since(&self, session: &str, since: std::time::Instant) -> Vec<Value> {
+        self.sessions
+            .get(session)
+            .map(|open| open.map.agents_since(since))
+            .unwrap_or_default()
+    }
 }
 
 /// The effort value meaning "the provider's default".
@@ -2230,6 +2706,7 @@ fn mode_setting(current: PermissionMode) -> SessionSetting {
                     PermissionMode::Default => "Default",
                     PermissionMode::AcceptEdits => "Accept edits",
                     PermissionMode::Plan => "Plan",
+                    PermissionMode::Auto => "Auto",
                 };
                 choice(mode.id(), name, Some(mode.description()))
             })
@@ -2251,7 +2728,18 @@ fn approvals_setting(current: ApprovalMode, unconfined: bool) -> SessionSetting 
             "Ask first",
             "Asks before every write, command and network call",
         ),
-        (ApprovalMode::SensitiveOnly, "sensitive-only", "Auto", auto),
+        (
+            ApprovalMode::SensitiveOnly,
+            "sensitive-only",
+            "Ask if risky",
+            auto,
+        ),
+        (
+            ApprovalMode::Auto,
+            "auto",
+            "Auto",
+            "A reviewer model and fixed rules clear safe actions; the rest ask you",
+        ),
         (
             ApprovalMode::FullAccess,
             "full-access",
@@ -2547,12 +3035,29 @@ fn approval_prompt(pending: PendingApproval, cwd: PathBuf) -> ApprovalPrompt {
 }
 
 /// `crumb acp`: serves one editor connection on stdin and stdout.
-pub(crate) fn serve(approvals: Option<ApprovalMode>) -> Result<()> {
+/// `parent_pid` (else [`lifecycle::PARENT_PID_ENV`]) is the editor's
+/// process; the server stops when it ends, as when standard input does.
+pub(crate) fn serve(approvals: Option<ApprovalMode>, parent_pid: Option<u32>) -> Result<()> {
+    let (sender, incoming) = std::sync::mpsc::channel();
     // StdinLock is not Send, so the reader thread needs its own buffer.
     #[allow(unknown_lints, clippy::bufreader_stdin)]
-    let incoming = spawn_reader(std::io::BufReader::new(std::io::stdin()));
-    let mut server = AcpServer::new(RuntimeBackend::new(approvals), std::io::stdout());
-    server.run(&incoming)
+    let stdin = std::io::BufReader::new(std::io::stdin());
+    spawn_reader(stdin, sender.clone());
+    let parent_pid = parent_pid.or_else(lifecycle::parent_from_env);
+    if let Some(pid) = parent_pid {
+        lifecycle::watch_parent(pid, sender);
+    } else {
+        drop(sender);
+    }
+    let mut server = AcpServer::new(
+        RuntimeBackend::new(approvals, parent_pid),
+        std::io::stdout(),
+    );
+    let outcome = server.run(&incoming);
+    // Dropping the server releases every session lock before the process
+    // exits.
+    drop(server);
+    outcome
 }
 
 #[cfg(test)]
@@ -2602,7 +3107,20 @@ mod tests {
         board: crate::running::RunningBoard,
         session_ids: Vec<String>,
         drafts: Option<FakeDrafts>,
+        /// Next-prompt suggestions handed out after turns, in order.
+        suggestions: VecDeque<crate::next_prompt::Suggestion>,
+        /// The request, answer and facts each suggestion was asked for.
+        records: Arc<Mutex<Vec<SeenTurn>>>,
+        /// Sub-agent notices, sent once.
+        notices: Vec<(&'static str, Value)>,
+        /// A wake-up for an idle session, taken once.
+        wake: Option<(String, String)>,
+        /// What a delegating call's `_meta` lists.
+        agents: Vec<Value>,
     }
+
+    /// The request, answer and facts of a turn, as a suggestion saw them.
+    type SeenTurn = (String, String, crate::next_prompt::TurnFacts);
 
     fn fake_setting(
         id: &'static str,
@@ -2677,6 +3195,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn turn_ends_carry_the_verification_in_meta() {
+        assert_eq!(
+            super::stop_reply("end_turn", None),
+            json!({"stopReason": "end_turn"})
+        );
+        let verification = json!({
+            "status": "passed",
+            "checks": [{"command": "cargo check", "ok": true}],
+            "screenshots": [],
+        });
+        let reply = super::stop_reply("end_turn", Some(verification.clone()));
+        assert_eq!(reply["stopReason"], "end_turn");
+        assert_eq!(
+            reply["_meta"]["com.elixpo.crumb/verification"],
+            verification
+        );
+    }
+
     fn draft(id: &str, text: &str, link: Option<&str>) -> discord::DiscordDraft {
         discord::DiscordDraft {
             id: id.to_owned(),
@@ -2704,6 +3241,9 @@ mod tests {
         fn resume_session(&mut self, session: &str, _cwd: &Path) -> Result<()> {
             if session == "missing" {
                 bail!("no such session");
+            }
+            if session == "busy" {
+                return Err(lifecycle::SessionBusy { pid: Some(4242) }.into());
             }
             Ok(())
         }
@@ -2770,6 +3310,19 @@ mod tests {
             turn_end(Ok(None), cancelled)
         }
 
+        fn next_prompt(
+            &mut self,
+            _session: &str,
+            record: &crate::next_prompt::TurnRecord,
+        ) -> Option<crate::next_prompt::Suggestion> {
+            self.records.lock().unwrap().push((
+                record.request().to_owned(),
+                record.answer().to_owned(),
+                record.facts.clone(),
+            ));
+            self.suggestions.pop_front()
+        }
+
         fn running(&self) -> crate::running::RunningBoard {
             self.board.clone()
         }
@@ -2782,6 +3335,18 @@ mod tests {
             self.drafts
                 .as_mut()
                 .map(|drafts| drafts as &mut dyn discord::DraftStore)
+        }
+
+        fn agent_notices(&mut self) -> Vec<(&'static str, Value)> {
+            std::mem::take(&mut self.notices)
+        }
+
+        fn take_wake(&mut self) -> Option<(String, String)> {
+            self.wake.take()
+        }
+
+        fn agents_since(&self, _session: &str, _since: std::time::Instant) -> Vec<Value> {
+            self.agents.clone()
         }
     }
 
@@ -2860,6 +3425,11 @@ mod tests {
         fn close(mut self) {
             self.to_server.take();
             self.server.take().unwrap().join().unwrap();
+        }
+
+        /// Drops the channel after the server has already stopped.
+        fn close_channel(mut self) {
+            self.to_server.take();
         }
     }
 
@@ -2954,6 +3524,7 @@ mod tests {
                     name: "read_file".to_owned(),
                     detail: Some("src/lib.rs".to_owned()),
                     id: None,
+                    description: None,
                 }),
                 TurnSignal::Activity(HarnessActivity::ToolOutput {
                     name: "read_file".to_owned(),
@@ -3005,6 +3576,118 @@ mod tests {
         assert_eq!(updates[3]["status"], "completed");
         assert_eq!(updates[4]["content"]["text"], "done");
         assert_eq!(out.last().unwrap()["result"]["stopReason"], "end_turn");
+    }
+
+    fn answered_turn(suggestion: crate::next_prompt::Suggestion) -> FakeBackend {
+        let mut backend = script(
+            vec![
+                TurnSignal::Activity(HarnessActivity::FileChanged {
+                    path: "src/lib.rs".to_owned(),
+                    additions: 2,
+                    deletions: 1,
+                }),
+                TurnSignal::Activity(HarnessActivity::ResponseDelta {
+                    text: "Fixed the parser.".to_owned(),
+                }),
+            ],
+            false,
+        );
+        backend.suggestions.push_back(suggestion);
+        backend
+    }
+
+    #[test]
+    fn a_ready_next_prompt_rides_on_the_prompt_response() {
+        let backend = answered_turn(crate::next_prompt::Suggestion::Ready(
+            "Run the tests".to_owned(),
+        ));
+        let records = Arc::clone(&backend.records);
+        let editor = Editor::start(backend);
+        editor.request(
+            0,
+            "session/new",
+            json!({"cwd": work_dir(), "mcpServers": []}),
+        );
+        editor.next();
+        editor.request(1, "session/prompt", text_prompt("s1", "fix the parser"));
+        let out = editor.until_response(1);
+        editor.close();
+        let result = &out.last().unwrap()["result"];
+        assert_eq!(result["stopReason"], "end_turn");
+        assert_eq!(
+            result["_meta"][crate::next_prompt::META_KEY],
+            "Run the tests"
+        );
+        let records = records.lock().unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].0, "fix the parser");
+        assert_eq!(records[0].1, "Fixed the parser.");
+        assert_eq!(records[0].2.changed_files, ["src/lib.rs"]);
+    }
+
+    #[test]
+    fn a_late_next_prompt_follows_as_an_empty_message_chunk() {
+        let pending = crate::next_prompt::Pending::spawn(Duration::from_secs(5), || {
+            std::thread::sleep(Duration::from_millis(50));
+            Some("Commit these changes".to_owned())
+        })
+        .expect("thread");
+        let backend = answered_turn(crate::next_prompt::Suggestion::Later(pending));
+        let editor = Editor::start(backend);
+        editor.request(
+            0,
+            "session/new",
+            json!({"cwd": work_dir(), "mcpServers": []}),
+        );
+        editor.next();
+        editor.request(1, "session/prompt", text_prompt("s1", "fix the parser"));
+        let out = editor.until_response(1);
+        assert!(out.last().unwrap()["result"].get("_meta").is_none());
+        let late = loop {
+            let message = editor.next();
+            if message["params"]["update"]["_meta"].is_object() {
+                break message;
+            }
+        };
+        editor.close();
+        assert_eq!(late["method"], "session/update");
+        assert_eq!(late["params"]["sessionId"], "s1");
+        let update = &late["params"]["update"];
+        assert_eq!(update["sessionUpdate"], "agent_message_chunk");
+        assert_eq!(update["content"]["text"], "");
+        assert_eq!(
+            update["_meta"][crate::next_prompt::META_KEY],
+            "Commit these changes"
+        );
+    }
+
+    #[test]
+    fn a_cancelled_turn_asks_for_no_next_prompt() {
+        let mut backend = script(Vec::new(), true);
+        backend
+            .suggestions
+            .push_back(crate::next_prompt::Suggestion::Ready(
+                "Run the tests".to_owned(),
+            ));
+        let records = Arc::clone(&backend.records);
+        let editor = Editor::start(backend);
+        editor.request(
+            0,
+            "session/new",
+            json!({"cwd": work_dir(), "mcpServers": []}),
+        );
+        editor.next();
+        editor.request(1, "session/prompt", text_prompt("s1", "go"));
+        editor.send(Incoming::Notification {
+            method: "session/cancel".to_owned(),
+            params: json!({"sessionId": "s1"}),
+        });
+        let out = editor.until_response(1);
+        editor.close();
+        let result = &out.last().unwrap()["result"];
+        assert_eq!(result["stopReason"], "cancelled");
+        assert!(result.get("_meta").is_none());
+        assert_eq!(records.lock().unwrap().len(), 0);
     }
 
     fn approval_turn(allow: bool) -> (Value, Option<PermissionChoice>) {
@@ -3103,6 +3786,70 @@ mod tests {
         editor.request(1, "session/prompt", text_prompt("s1", "long task"));
         editor.close();
         assert!(*cancelled.lock().unwrap());
+    }
+
+    #[test]
+    fn a_hangup_stops_the_server_while_the_channel_stays_open() {
+        let mut editor = Editor::start(FakeBackend::default());
+        editor.send(Incoming::Hangup);
+        // The sender is still held, as the parent watch and reader hold it.
+        editor.server.take().unwrap().join().unwrap();
+        editor.close_channel();
+    }
+
+    #[test]
+    fn a_hangup_cancels_a_running_turn_and_stops_the_server() {
+        let cancelled = Arc::new(Mutex::new(false));
+        let backend = FakeBackend {
+            scripts: VecDeque::from([(VecDeque::new(), true)]),
+            cancelled: Arc::clone(&cancelled),
+            ..FakeBackend::default()
+        };
+        let mut editor = Editor::start(backend);
+        editor.request(1, "session/prompt", text_prompt("s1", "long task"));
+        editor.send(Incoming::Hangup);
+        let out = editor.until_response(1);
+        assert_eq!(out.last().unwrap()["result"]["stopReason"], "cancelled");
+        editor.server.take().unwrap().join().unwrap();
+        editor.close_channel();
+        assert!(*cancelled.lock().unwrap());
+    }
+
+    #[test]
+    fn the_end_of_input_is_a_hangup() {
+        let (sender, incoming) = channel();
+        let input = std::io::Cursor::new(b"{\"jsonrpc\":\"2.0\",\"method\":\"x\"}\n\n".to_vec());
+        spawn_reader(input, sender);
+        let first = incoming.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(first, Incoming::Notification { .. }));
+        let last = incoming.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(last, Incoming::Hangup);
+    }
+
+    #[test]
+    fn a_session_open_elsewhere_is_refused_with_its_own_code() {
+        let editor = Editor::start(FakeBackend::default());
+        for (id, method) in [(1, "session/load"), (2, "session/resume")] {
+            editor.request(
+                id,
+                method,
+                json!({"sessionId": "busy", "cwd": work_dir(), "mcpServers": []}),
+            );
+            let refused = editor.until_response(id);
+            let error = &refused.last().unwrap()["error"];
+            assert_eq!(error["code"], lifecycle::SESSION_BUSY);
+            assert_eq!(
+                error["message"],
+                "session is open in another Crumb process (pid 4242)"
+            );
+            assert_eq!(
+                error["data"]["_meta"][lifecycle::ERROR_META],
+                "session_busy"
+            );
+            assert_eq!(error["data"]["_meta"]["pid"], 4242);
+        }
+        editor.close();
+        assert_eq!(busy_pid("session is open in another Crumb process"), None);
     }
 
     #[test]
@@ -3219,6 +3966,92 @@ mod tests {
         assert_eq!(refused["error"]["code"], INVALID_PARAMS);
     }
 
+    fn saved_step(tool: &str, detail: &str, success: bool) -> Step {
+        Step {
+            turn: 0,
+            key: String::new(),
+            tool: tool.to_owned(),
+            detail: Some(detail.to_owned()),
+            description: None,
+            kind: tool_kind(tool).to_owned(),
+            success,
+            started_ms: 0,
+            ended_ms: 0,
+            files: Vec::new(),
+            output: None,
+            outcome: None,
+        }
+    }
+
+    #[test]
+    fn loading_replays_each_turns_steps_between_its_message_and_answer() {
+        let saved = ConversationSnapshot {
+            turns: ["fix the tests", "run them"]
+                .into_iter()
+                .map(|user| crumb_harness::SavedTurn {
+                    user: user.to_owned(),
+                    assistant: format!("done: {user}"),
+                })
+                .collect(),
+            ..ConversationSnapshot::default()
+        };
+        let mut failed = saved_step("run_shell", "cargo test", false);
+        failed.description = Some("Run the tests".to_owned());
+        failed.output = Some("error: 2 failed\nexit 1".to_owned());
+        let mut edit = saved_step("edit_file", "src/lib.rs", true);
+        edit.files.push(crate::session_steps::FileChange {
+            path: "src/lib.rs".to_owned(),
+            additions: 3,
+            deletions: 1,
+        });
+        let steps = vec![
+            vec![failed, edit],
+            vec![saved_step("run_shell", "cargo test", true)],
+        ];
+        let work = Path::new("/work");
+        let updates = history_updates(&saved, &steps, Some(work));
+        let shape = updates
+            .iter()
+            .map(|update| {
+                (
+                    update["sessionUpdate"].as_str().unwrap(),
+                    update["toolCallId"].as_str().unwrap_or_default(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            shape,
+            [
+                ("user_message_chunk", ""),
+                ("tool_call", "replay-0-0"),
+                ("tool_call", "replay-0-1"),
+                ("agent_message_chunk", ""),
+                ("user_message_chunk", ""),
+                ("tool_call", "replay-1-0"),
+                ("agent_message_chunk", ""),
+            ]
+        );
+        let failed = &updates[1];
+        assert_eq!(failed["title"], "run_shell: cargo test");
+        assert_eq!(failed["kind"], "execute");
+        assert_eq!(failed["status"], "failed");
+        assert_eq!(failed["_meta"][DESCRIPTION_META], "Run the tests");
+        assert_eq!(
+            failed["content"][0]["content"]["text"],
+            "error: 2 failed\nexit 1"
+        );
+        let edit = &updates[2];
+        assert_eq!(edit["status"], "completed");
+        assert_eq!(edit["kind"], "edit");
+        assert_eq!(
+            edit["locations"],
+            json!([{"path": work.join("src/lib.rs").display().to_string()}])
+        );
+        assert_eq!(updates[3]["content"]["text"], "done: fix the tests");
+        // Without a step log the turns replay as messages only.
+        assert_eq!(history_updates(&saved, &[], None).len(), 4);
+    }
+
     #[test]
     fn untitled_sessions_are_named_by_their_first_request() {
         assert_eq!(
@@ -3326,6 +4159,44 @@ mod tests {
     }
 
     #[test]
+    fn a_correction_replaces_the_answer_in_crumb_editors() {
+        let mut tools = ToolCalls::default();
+        let updates = tools.updates(&HarnessActivity::ResponseCorrected {
+            text: "Fixed.".to_owned(),
+        });
+        assert_eq!(updates.len(), 2);
+        assert_eq!(updates[0]["_meta"]["crumb"]["revised"], true);
+        assert_eq!(updates[1]["_meta"]["crumb"]["corrected"], "Fixed.");
+        assert_eq!(
+            updates[1]["content"]["text"],
+            "**Corrected answer:**\n\nFixed."
+        );
+    }
+
+    #[test]
+    fn a_command_step_carries_its_description() {
+        let mut tools = ToolCalls::default();
+        let started = tools.updates(&HarnessActivity::ToolStarted {
+            name: "run_shell".to_owned(),
+            detail: Some("cargo test".to_owned()),
+            id: None,
+            description: Some("Run the unit tests".to_owned()),
+        });
+        assert_eq!(started[0]["title"], "run_shell: cargo test");
+        assert_eq!(
+            started[0]["_meta"][super::DESCRIPTION_META],
+            "Run the unit tests"
+        );
+        let plain = tools.updates(&HarnessActivity::ToolStarted {
+            name: "run_shell".to_owned(),
+            detail: Some("ls".to_owned()),
+            id: None,
+            description: None,
+        });
+        assert!(plain[0].get("_meta").is_none());
+    }
+
+    #[test]
     fn approval_before_start_keeps_one_call_id() {
         let mut tools = ToolCalls::default();
         let (asked, announce) = tools.permission_call("run_command", &json!({}));
@@ -3334,6 +4205,7 @@ mod tests {
             name: "run_command".to_owned(),
             detail: None,
             id: None,
+            description: None,
         });
         assert_eq!(started[0]["sessionUpdate"], "tool_call_update");
         assert_eq!(started[0]["toolCallId"], asked["toolCallId"]);
@@ -3358,6 +4230,7 @@ mod tests {
             name: "run_shell".to_owned(),
             detail: None,
             id: None,
+            description: None,
         });
         let shell = tools.updates(&HarnessActivity::ToolFinished {
             name: "run_shell".to_owned(),
@@ -3554,6 +4427,7 @@ mod tests {
             name: crumb_agent::UPDATE_TASKS.to_owned(),
             detail: None,
             id: None,
+            description: None,
         });
         tools.updates(&HarnessActivity::ToolFinished {
             name: crumb_agent::UPDATE_TASKS.to_owned(),
@@ -3681,6 +4555,7 @@ mod tests {
             name: "write_file".to_owned(),
             detail: Some("notes.txt".to_owned()),
             id: None,
+            description: None,
         });
         assert_eq!(started[0]["sessionUpdate"], "tool_call");
         assert_eq!(started[0]["kind"], "edit");
@@ -3717,6 +4592,49 @@ mod tests {
         });
         assert_eq!(changed[0]["toolCallId"], "call-1");
         assert_eq!(changed[0]["locations"], json!([{"path": path}]));
+    }
+
+    #[test]
+    fn editors_fork_a_conversation_and_ask_for_files_back() {
+        let (_dir, workspace) = crate::fork::tests::source();
+        let editor = Editor::start(FakeBackend {
+            cwd: Some(workspace.clone()),
+            ..FakeBackend::default()
+        });
+        editor.request(0, "initialize", json!({"protocolVersion": 1}));
+        let meta = editor.next()["result"]["agentCapabilities"]["_meta"].clone();
+        assert_eq!(meta["com.elixpo.crumb/fork"], true);
+        assert_eq!(meta["com.elixpo.crumb/rewind-code"], true);
+        editor.request(
+            1,
+            "_crumb/conversation/fork",
+            json!({"sessionId": "src", "messages": ["three"]}),
+        );
+        let forked = editor.next()["result"]["sessionId"].clone();
+        let forked = forked.as_str().expect("new session id").to_owned();
+        let root = crate::agent_runtime::session_root(&workspace);
+        assert_eq!(
+            crate::fork::tests::users(&root.join(&forked)),
+            ["one", "two"]
+        );
+        assert_eq!(
+            crate::fork::tests::users(&root.join("src")),
+            ["one", "two", "three"]
+        );
+        editor.request(2, "_crumb/conversation/fork", json!({"sessionId": "src"}));
+        let whole = editor.next()["result"]["sessionId"].clone();
+        assert_eq!(
+            crate::fork::tests::users(&root.join(whole.as_str().expect("id"))).len(),
+            3
+        );
+        editor.request(
+            3,
+            "_crumb/conversation/rewind",
+            json!({"sessionId": "src", "messages": ["three"], "restoreFiles": "yes"}),
+        );
+        let refused = editor.next();
+        editor.close();
+        assert_eq!(refused["error"]["code"], INVALID_PARAMS);
     }
 
     #[test]
@@ -3812,7 +4730,12 @@ mod tests {
         assert_eq!(running["version"], 1);
         assert_eq!(
             running["methods"],
-            json!(["_crumb/running", "_crumb/stop", "_crumb/running_output"])
+            json!([
+                "_crumb/running",
+                "_crumb/stop",
+                "_crumb/running_output",
+                "_crumb/background"
+            ])
         );
         assert_eq!(running["notifications"], json!(["_crumb/running_changed"]));
     }
@@ -3862,6 +4785,31 @@ mod tests {
             .clone();
         assert_eq!(mine["status"], "cancelled");
         assert_eq!(changed["params"]["active"], 1);
+        editor.close();
+    }
+
+    #[test]
+    fn only_this_connections_foreground_commands_move_to_the_background() {
+        use crate::running::tests::{fake, shell_item};
+        let source = fake(vec![
+            shell_item("shell:s1:1", "s1"),
+            shell_item("shell:s9:1", "s9"),
+        ]);
+        let mut board = crate::running::RunningBoard::default();
+        board.register(Arc::clone(&source) as Arc<dyn crate::running::RunningSource>);
+        let backend = FakeBackend {
+            board,
+            session_ids: vec!["s1".to_owned()],
+            ..FakeBackend::default()
+        };
+        let editor = Editor::start(backend);
+        editor.request(1, "_crumb/background", json!({"id": "shell:s9:1"}));
+        assert_eq!(editor.next()["error"]["code"], INVALID_PARAMS);
+        editor.request(2, "_crumb/background", json!({}));
+        assert_eq!(editor.next()["error"]["code"], INVALID_PARAMS);
+        editor.request(3, "_crumb/background", json!({"id": "shell:s1:1"}));
+        assert_eq!(editor.next()["result"], json!({}));
+        assert_eq!(*source.backgrounded.lock().unwrap(), ["shell:s1:1"]);
         editor.close();
     }
 
@@ -3987,5 +4935,134 @@ mod tests {
         // One change, one notification.
         assert!(editor.from_server.recv_timeout(IDLE_POLL * 3).is_err());
         editor.close();
+    }
+
+    #[test]
+    fn a_report_to_an_idle_session_starts_a_turn_the_editor_opted_into() {
+        let mut backend = script(
+            vec![TurnSignal::Activity(HarnessActivity::ResponseDelta {
+                text: "merged the findings".to_owned(),
+            })],
+            false,
+        );
+        backend.notices = vec![(
+            agents::AGENT_REPORT,
+            json!({"sessionId": "s1", "report": {"id": "d1", "report": "full text"}}),
+        )];
+        backend.wake = Some(("s1".to_owned(), "Report from sub-agent".to_owned()));
+        let prompts = Arc::clone(&backend.prompts);
+        let editor = Editor::start(backend);
+        editor.request(
+            0,
+            "initialize",
+            json!({"protocolVersion": 1, "clientCapabilities": {"_meta": {"com.elixpo.crumb/delegation": true}}}),
+        );
+        // Notices may come before the reply; the turn only after it.
+        let mut methods = Vec::new();
+        loop {
+            let message = editor.next();
+            if message["id"] == 0 {
+                assert_eq!(
+                    message["result"]["agentCapabilities"]["_meta"]["com.elixpo.crumb/delegation"],
+                    true
+                );
+                methods.push("initialized".to_owned());
+                continue;
+            }
+            let method = message["method"].as_str().unwrap_or_default().to_owned();
+            if method == agents::AGENT_REPORT {
+                assert_eq!(message["params"]["report"]["report"], "full text");
+            }
+            let finished = method == agents::TURN_FINISHED;
+            if finished {
+                assert_eq!(message["params"]["stopReason"], "end_turn");
+            }
+            methods.push(method);
+            if finished {
+                break;
+            }
+        }
+        editor.close();
+        let at = |name: &str| methods.iter().position(|method| method == name);
+        assert!(at(agents::AGENT_REPORT).is_some(), "{methods:?}");
+        assert!(at("initialized") < at(agents::TURN_STARTED), "{methods:?}");
+        assert!(
+            at(agents::TURN_STARTED) < at("session/update"),
+            "{methods:?}"
+        );
+        assert_eq!(*prompts.lock().unwrap(), ["Report from sub-agent"]);
+    }
+
+    #[test]
+    fn a_finished_delegate_call_lists_its_agents_in_meta() {
+        let mut backend = script(
+            vec![
+                TurnSignal::Activity(HarnessActivity::ToolStarted {
+                    name: "delegate".to_owned(),
+                    detail: None,
+                    id: None,
+                    description: None,
+                }),
+                TurnSignal::Activity(HarnessActivity::ToolFinished {
+                    name: "delegate".to_owned(),
+                    success: true,
+                    id: None,
+                    detail: None,
+                    sources: Vec::new(),
+                }),
+            ],
+            false,
+        );
+        backend.agents = vec![json!({"id": "d1", "title": "Audit", "brief": "Read the parser"})];
+        let editor = Editor::start(backend);
+        editor.request(
+            0,
+            "session/new",
+            json!({"cwd": work_dir(), "mcpServers": []}),
+        );
+        assert_eq!(editor.next()["result"]["sessionId"], "s1");
+        editor.request(1, "session/prompt", text_prompt("s1", "audit the parser"));
+        let out = editor.until_response(1);
+        editor.close();
+        let finished = out
+            .iter()
+            .find(|message| message["params"]["update"]["status"] == "completed")
+            .expect("the call finishes");
+        assert_eq!(
+            finished["params"]["update"]["_meta"]["com.elixpo.crumb/agents"][0]["title"],
+            "Audit"
+        );
+    }
+
+    #[test]
+    fn usage_updates_carry_the_prompt_cache_in_meta() {
+        assert_eq!(
+            usage_update(1_200, 200_000, None),
+            json!({"sessionUpdate": "usage_update", "used": 1_200, "size": 200_000})
+        );
+        let cache = json!({
+            "expiresAt": "2027-01-01T00:05:00Z",
+            "ttlSeconds": 300,
+            "estimated": true,
+            "cachedTokens": 900,
+        });
+        let update = usage_update(1_200, 200_000, Some(cache.clone()));
+        assert_eq!(update["_meta"]["com.elixpo.crumb/cache"], cache);
+        assert_eq!(update["used"], 1_200);
+    }
+
+    #[test]
+    fn compaction_reports_tokens_and_summary_when_known() {
+        let full = compacted_json(
+            "Compacted",
+            344_000,
+            12_000,
+            Some("Set up the project.".to_owned()),
+        );
+        assert_eq!(full["tokensBefore"], 344_000);
+        assert_eq!(full["tokensAfter"], 12_000);
+        assert_eq!(full["summary"], "Set up the project.");
+        let bare = compacted_json("Compacted", 0, 0, Some("  ".to_owned()));
+        assert_eq!(bare, json!({"message": "Compacted"}));
     }
 }

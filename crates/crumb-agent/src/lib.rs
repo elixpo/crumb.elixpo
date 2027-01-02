@@ -10,6 +10,7 @@ pub mod config;
 pub mod harness;
 pub mod jobs;
 pub mod network;
+pub mod observation;
 pub mod permission_mode;
 pub mod questions;
 pub mod routing;
@@ -24,11 +25,12 @@ pub mod usage;
 pub use approvals::{ApprovalInbox, InteractiveApprovalBroker, PendingApproval, approval_channel};
 pub use backend::{BackendDiscovery, CodingBackend};
 pub use config::{
-    AgentConfig, AgentLimits, AgentMode, ApprovalMode, CacheRetention, CheckSettings,
-    CompatibilityFlag, CredentialReference, HarnessConfig, HookCommand, HookSettings, LiveConfig,
-    MistakePolicy, Modality, ModelPack, ModelRoute, OptimizerConfig, ProviderCompatibility,
-    ProviderConfig, ProviderHeader, ProviderModel, ProviderProtocol, ProviderRetryPolicy,
-    ProviderTransport, SessionSettings, SkillConfig, StatusLineSettings, StructuredEncoding,
+    AgentConfig, AgentLimits, AgentMode, ApprovalMode, AutoReviewConfig, BackgroundSettings,
+    CacheRetention, CheckSettings, CompatibilityFlag, CredentialReference, DelegationSettings,
+    HardRule, HarnessConfig, HookCommand, HookSettings, LiveConfig, MistakePolicy, Modality,
+    ModelPack, ModelRoute, OptimizerConfig, ProviderCompatibility, ProviderConfig, ProviderHeader,
+    ProviderModel, ProviderProtocol, ProviderRetryPolicy, ProviderTransport, ScreenshotSettings,
+    SessionSettings, SkillConfig, StatusLineSettings, StructuredEncoding, SuggestionSettings,
     ToolPermissions,
 };
 pub use harness::{HarnessTurnRequest, ModelCapabilities};
@@ -36,6 +38,7 @@ pub use jobs::{
     JobDefinition, JobId, JobSchedule, JobState, JobStore, JobSummary, NewJob, ScheduledRun,
 };
 pub use network::{HostPattern, NetworkMode, NetworkPermissions, NetworkRule};
+pub use observation::{Compression, ObservationPolicy};
 pub use permission_mode::{ModeApprovals, PermissionMode, PermissionModeCell};
 pub use questions::{
     PendingQuestion, QuestionAnswer, QuestionAsker, QuestionInbox, QuestionKind, QuestionOption,

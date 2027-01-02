@@ -80,3 +80,29 @@ test("a malformed running snapshot is empty", () => {
     assert.deepEqual(parseSnapshot(value).items, []);
   }
 });
+
+test("helper agents are read defensively from _meta or the raw input", () => {
+  const { toolAgents, AGENTS_META } = require("../out/running");
+  assert.equal(toolAgents({}), undefined);
+  assert.deepEqual(toolAgents({ rawInput: { agents: [{ name: "Scout", task: "look around" }, 7, {}] } }), [
+    {
+      id: undefined,
+      title: "Scout",
+      brief: "look around",
+      status: undefined,
+      activity: undefined,
+      tokens: undefined,
+      model: undefined,
+      elapsedMs: undefined,
+    },
+  ]);
+  const [agent] = toolAgents({
+    _meta: { [AGENTS_META]: [{ id: "a1", title: "Fixer", brief: "fix it", tokens: 5, elapsedMs: -1, model: 3 }] },
+    rawInput: { agents: [{ name: "ignored" }] },
+  });
+  assert.equal(agent.title, "Fixer");
+  assert.equal(agent.tokens, 5);
+  assert.equal(agent.elapsedMs, undefined);
+  assert.equal(agent.model, undefined);
+  assert.equal(toolAgents({ rawInput: { tasks: ["do a thing"] } })[0].title, "Agent 1");
+});

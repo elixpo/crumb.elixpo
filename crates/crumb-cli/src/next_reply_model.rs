@@ -1,9 +1,11 @@
-//! Opt-in model fallback for the predicted next reply.
+//! Model fallback for the predicted next reply.
 //!
-//! With `CRUMB_SUGGESTIONS=model`, an agent turn that finished cleanly and for
-//! which the local rules in [`crate::next_reply`] found nothing sends one tiny
-//! background request to the active provider: the redacted, truncated last
-//! exchange, a fixed system prompt, and a 24-token budget. A usable answer
+//! When next-prompt suggestions are on (`suggestions.next_prompt`, the
+//! default; `CRUMB_SUGGESTIONS=off` turns them off), an agent turn that
+//! finished cleanly and for which the local rules in [`crate::next_reply`]
+//! found nothing sends one tiny background request to the router model: the
+//! redacted, truncated last exchange, the changed files and check verdict, a
+//! fixed system prompt, and a 40-token budget. A usable answer
 //! fills the empty-composer suggestion, but only while no newer event (a
 //! submission, a shell command, a keystroke, another turn) has superseded it.
 //!
@@ -20,27 +22,29 @@ use std::time::Duration;
 
 use crumb_agent::{AgentConfig, ProviderConfig};
 use crumb_harness_dsh::RunResult;
-use crumb_llm::{ChatEvent, ChatMessage, ChatRequest, ChatRole, ToolChoice};
+use crumb_llm::{ChatEvent, ChatMessage, ChatRequest, ChatRole, LlmProvider, ToolChoice};
 
 /// Longest share of the last user message sent, in bytes.
 const MAX_REQUEST_BYTES: usize = 1_500;
 /// Longest share of the last answer sent (its end), in bytes.
-const MAX_ANSWER_BYTES: usize = 2_000;
+const MAX_ANSWER_BYTES: usize = 1_500;
 /// Output budget: one short line.
-const MAX_OUTPUT_TOKENS: u32 = 24;
+const MAX_OUTPUT_TOKENS: u32 = 40;
 /// Longest suggestion accepted, in characters.
 const MAX_SUGGESTION_CHARS: usize = 80;
 /// The whole request, retries included, gives up after this.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
+pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// Requests a composer repaint. Reedline does not export its signal type, so
 /// the handle travels inside this closure; dropping it releases the handle.
 pub(crate) type Repaint = Box<dyn Fn() + Send>;
 
-const SYSTEM_PROMPT: &str = "You predict what a developer will type next to a terminal coding \
-assistant. Given their last message and the assistant's answer, reply with only the single most \
-likely next message from the user: a few words, at most one short sentence, no quotes, no \
-explanation. If no reply is clearly likely, reply NONE.";
+const SYSTEM_PROMPT: &str = "You predict what a developer will type next to a coding \
+assistant. Given their last message, the end of the assistant's answer, the files it changed and \
+whether its checks failed, reply with only ONE short imperative next step the developer would \
+plausibly type, such as: Run the tests / Commit these changes / Fix the remaining clippy warning. \
+A few words, no quotes, no explanation. Never suggest pushing, publishing, merging, releasing, \
+deploying, or granting permissions. If no next step is clearly likely, reply NONE.";
 
 /// Shared between the terminal thread and request threads.
 struct State {
@@ -64,10 +68,6 @@ fn state() -> std::sync::MutexGuard<'static, State> {
     STATE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-fn enabled() -> bool {
-    std::env::var("CRUMB_SUGGESTIONS").is_ok_and(|value| value.trim().eq_ignore_ascii_case("model"))
 }
 
 /// Makes any in-flight answer stale: the user typed, submitted, or something
@@ -102,7 +102,10 @@ pub(crate) fn after_turn(request: &str, result: Option<&RunResult>, config: &Age
     let Some(answer) = result.map(|result| result.final_response.as_str()) else {
         return;
     };
-    if !enabled() || crate::next_reply::has_prediction() || answer.trim().is_empty() {
+    if !crate::next_prompt::enabled(config)
+        || crate::next_reply::has_prediction()
+        || answer.trim().is_empty()
+    {
         return;
     }
     let Some(route) = crate::selected_text_route(config) else {
@@ -114,7 +117,12 @@ pub(crate) fn after_turn(request: &str, result: Option<&RunResult>, config: &Age
     let job = Job {
         provider: route.provider.clone(),
         provider_config,
-        request: build_request(&route.model, request, answer),
+        request: build_request(
+            &route.model,
+            request,
+            answer,
+            &crate::next_reply::last_turn_facts(),
+        ),
         generation: begin(),
     };
     if std::thread::Builder::new()
@@ -135,7 +143,7 @@ struct Job {
 
 impl Job {
     fn run(self) {
-        let suggestion = self.ask().and_then(|text| clean_suggestion(&text));
+        let suggestion = self.ask();
         finish(suggestion, self.generation);
     }
 
@@ -143,42 +151,49 @@ impl Job {
         let provider =
             crate::agent_runtime::native_chat_provider(&self.provider, &self.provider_config)
                 .ok()?;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .ok()?;
-        let prompt_chars = self
-            .request
-            .messages
-            .iter()
-            .map(|message| message.content.len())
-            .sum::<usize>();
-        runtime.block_on(async {
-            let collect = async {
-                let mut stream = provider.chat_stream(self.request.clone()).await.ok()?;
-                let mut text = String::new();
-                let mut reported = None;
-                while let Some(event) = stream.next().await.ok()? {
-                    match event {
-                        ChatEvent::TextDelta(delta) => text.push_str(&delta),
-                        ChatEvent::Usage(usage) => reported = Some(usage),
-                        _ => {}
-                    }
-                }
-                Some((text, reported))
-            };
-            let (text, reported) = tokio::time::timeout(REQUEST_TIMEOUT, collect)
-                .await
-                .ok()??;
-            let (input, output) = reported.map_or_else(
-                || (estimate_tokens(prompt_chars), estimate_tokens(text.len())),
-                |usage| (usage.input_tokens, usage.output_tokens),
-            );
-            INPUT_TOKENS.fetch_add(input, Ordering::Relaxed);
-            OUTPUT_TOKENS.fetch_add(output, Ordering::Relaxed);
-            Some(text)
-        })
+        ask(provider.as_ref(), self.request.clone(), REQUEST_TIMEOUT)
     }
+}
+
+/// Sends one suggestion request and waits up to `timeout` for the whole
+/// reply. Tokens count as side usage (see [`usage`]); any failure is `None`.
+pub(crate) fn ask(
+    provider: &dyn LlmProvider,
+    request: ChatRequest,
+    timeout: Duration,
+) -> Option<String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?;
+    let prompt_chars = request
+        .messages
+        .iter()
+        .map(|message| message.content.len())
+        .sum::<usize>();
+    runtime.block_on(async {
+        let collect = async {
+            let mut stream = provider.chat_stream(request).await.ok()?;
+            let mut text = String::new();
+            let mut reported = None;
+            while let Some(event) = stream.next().await.ok()? {
+                match event {
+                    ChatEvent::TextDelta(delta) => text.push_str(&delta),
+                    ChatEvent::Usage(usage) => reported = Some(usage),
+                    _ => {}
+                }
+            }
+            Some((text, reported))
+        };
+        let (text, reported) = tokio::time::timeout(timeout, collect).await.ok()??;
+        let (input, output) = reported.map_or_else(
+            || (estimate_tokens(prompt_chars), estimate_tokens(text.len())),
+            |usage| (usage.input_tokens, usage.output_tokens),
+        );
+        INPUT_TOKENS.fetch_add(input, Ordering::Relaxed);
+        OUTPUT_TOKENS.fetch_add(output, Ordering::Relaxed);
+        clean_suggestion(&text)
+    })
 }
 
 fn estimate_tokens(bytes: usize) -> u64 {
@@ -215,9 +230,15 @@ fn accepts(state: &State, generation: u64) -> bool {
 }
 
 /// The chat request for one prediction, with secrets redacted.
-fn build_request(model: &str, request: &str, answer: &str) -> ChatRequest {
+pub(crate) fn build_request(
+    model: &str,
+    request: &str,
+    answer: &str,
+    facts: &crate::next_prompt::TurnFacts,
+) -> ChatRequest {
     let request = head(&redact(request), MAX_REQUEST_BYTES);
     let answer = tail(&redact(answer), MAX_ANSWER_BYTES);
+    let facts = redact(&facts.describe());
     ChatRequest {
         model: model.to_owned(),
         messages: vec![
@@ -225,7 +246,7 @@ fn build_request(model: &str, request: &str, answer: &str) -> ChatRequest {
             ChatMessage::text(
                 ChatRole::User,
                 format!(
-                    "My last message:\n<<<\n{request}\n>>>\n\nThe assistant's answer:\n<<<\n{answer}\n>>>\n\nMy most likely next message, or NONE:"
+                    "My last message:\n<<<\n{request}\n>>>\n\nThe end of the assistant's answer:\n<<<\n{answer}\n>>>\n\n{facts}\n\nMy most likely next step, or NONE:"
                 ),
             ),
         ],
@@ -265,7 +286,8 @@ fn tail(text: &str, max: usize) -> String {
 }
 
 /// The model output as a one-line suggestion, or `None` when it declined,
-/// rambled, or produced anything that does not look like a short reply.
+/// rambled, produced anything that does not look like a short reply, or
+/// suggested granting permissions or shipping something.
 fn clean_suggestion(output: &str) -> Option<String> {
     let mut text = output.trim();
     for prefix in ["User:", "user:", "Next message:", "Reply:"] {
@@ -282,6 +304,7 @@ fn clean_suggestion(output: &str) -> Option<String> {
         || text.contains(['\n', '\r'])
         || text.chars().any(char::is_control)
         || text.chars().count() > MAX_SUGGESTION_CHARS
+        || !crate::next_prompt::allowed(text)
     {
         return None;
     }
@@ -293,11 +316,87 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
+    use crumb_llm::{
+        ChatStream, EmbeddingRequest, EmbeddingResponse, MockProvider, ModelInfo, ProviderFuture,
+        TokenUsage,
+    };
+
     use super::*;
+
+    fn scripted(events: Vec<ChatEvent>) -> MockProvider {
+        MockProvider::new(
+            Vec::new(),
+            events,
+            EmbeddingResponse {
+                vectors: Vec::new(),
+                usage: TokenUsage::default(),
+            },
+        )
+    }
+
+    fn small_request() -> ChatRequest {
+        build_request(
+            "router",
+            "fix the parser",
+            "Fixed the parser.",
+            &crate::next_prompt::TurnFacts::default(),
+        )
+    }
+
+    /// A provider whose reply never arrives.
+    struct Silent;
+
+    impl LlmProvider for Silent {
+        fn name(&self) -> &'static str {
+            "silent"
+        }
+
+        fn list_models(&self) -> ProviderFuture<'_, Vec<ModelInfo>> {
+            Box::pin(std::future::ready(Ok(Vec::new())))
+        }
+
+        fn chat_stream(&self, _request: ChatRequest) -> ProviderFuture<'_, Box<dyn ChatStream>> {
+            Box::pin(std::future::pending())
+        }
+
+        fn embeddings(&self, _request: EmbeddingRequest) -> ProviderFuture<'_, EmbeddingResponse> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    #[test]
+    fn the_model_answer_becomes_the_suggestion() {
+        let provider = scripted(vec![
+            ChatEvent::TextDelta("\"Run the".to_owned()),
+            ChatEvent::TextDelta(" tests\"".to_owned()),
+        ]);
+        assert_eq!(
+            ask(&provider, small_request(), REQUEST_TIMEOUT),
+            Some("Run the tests".to_owned())
+        );
+        let declined = scripted(vec![ChatEvent::TextDelta("NONE".to_owned())]);
+        assert_eq!(ask(&declined, small_request(), REQUEST_TIMEOUT), None);
+        let shipping = scripted(vec![ChatEvent::TextDelta("Publish the crate".to_owned())]);
+        assert_eq!(ask(&shipping, small_request(), REQUEST_TIMEOUT), None);
+    }
+
+    #[test]
+    fn a_slow_model_is_dropped() {
+        let started = std::time::Instant::now();
+        assert_eq!(
+            ask(&Silent, small_request(), Duration::from_millis(50)),
+            None
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
 
     #[test]
     fn request_carries_the_exchange_with_a_small_budget() {
-        let request = build_request("openai", "fix the parser", "Fixed. Run the tests?");
+        let facts = crate::next_prompt::TurnFacts {
+            changed_files: vec!["src/parser.rs".to_owned()],
+            checks_failed: false,
+        };
+        let request = build_request("openai", "fix the parser", "Fixed. Run the tests?", &facts);
         assert_eq!(request.model, "openai");
         assert_eq!(request.max_output_tokens, Some(MAX_OUTPUT_TOKENS));
         assert_eq!(request.tools, Vec::new());
@@ -308,12 +407,20 @@ mod tests {
         let user = &request.messages[1].content;
         assert!(user.contains("fix the parser"));
         assert!(user.contains("Fixed. Run the tests?"));
+        assert!(user.contains("Changed files: src/parser.rs"));
+        assert!(user.contains("Automatic checks: passed or not run"));
     }
 
     #[test]
     fn request_redacts_secrets() {
         let secret = "sk-proj-abcdefghijklmnopqrstuvwxyz0123456789ABCD";
-        let request = build_request("m", &format!("use OPENAI_API_KEY={secret}"), "ok");
+        let facts = crate::next_prompt::TurnFacts::default();
+        let request = build_request(
+            "m",
+            &format!("use OPENAI_API_KEY={secret}"),
+            &format!("Saved {secret} to .env"),
+            &facts,
+        );
         assert!(!request.messages[1].content.contains(secret));
     }
 
@@ -334,9 +441,11 @@ mod tests {
     #[test]
     fn output_is_cleaned_or_rejected() {
         assert_eq!(
-            clean_suggestion("  \"commit and push\"  "),
-            Some("commit and push".to_owned())
+            clean_suggestion("  \"run the tests again\"  "),
+            Some("run the tests again".to_owned())
         );
+        // Shipping is never suggested.
+        assert_eq!(clean_suggestion("commit and push"), None);
         assert_eq!(
             clean_suggestion("`cargo test`"),
             Some("cargo test".to_owned())
@@ -352,6 +461,8 @@ mod tests {
             "none.",
             "\"NONE\"",
             "first line\nsecond line",
+            "git push origin main",
+            "Allow network access",
             &"word ".repeat(30),
         ] {
             assert_eq!(clean_suggestion(rejected), None, "{rejected:?}");

@@ -42,6 +42,7 @@ impl Worker {
             name: tool.to_owned(),
             detail: None,
             id: Some(id.to_owned()),
+            description: None,
         });
         let request = ApprovalRequest {
             tool: tool.to_owned(),

@@ -472,6 +472,7 @@ impl MemoryServer {
         }
         let mut out = format!("{NOTICE}\n");
         let mut used = 0;
+        let mut recalled = Vec::new();
         for id in ids {
             // Proposals are never served: only the user makes text memory.
             let found = if id.starts_with("p_") {
@@ -488,6 +489,7 @@ impl MemoryServer {
                     }
                     used += block.len();
                     out.push_str(&block);
+                    recalled.push(entry.id);
                 }
                 Ok(None) => {
                     let _ = writeln!(out, "[{id}: not found in this project or global memory]");
@@ -497,6 +499,8 @@ impl MemoryServer {
                 }
             }
         }
+        // Usage only feeds the stale hint; it never fails a recall.
+        let _ = self.store.record_recall(&recalled);
         Ok(ToolOutput::text(out))
     }
 

@@ -109,7 +109,9 @@
     }
     const foot = element("footer");
     foot.append(element("span", "meta", item.meta));
-    if (item.active) {
+    if (item.backgroundable) {
+      foot.append(button("small", "Move to background", () => post({ type: "backgroundItem", id: item.id })));
+    } else if (item.active) {
       foot.append(button("small danger", "Stop", () => post({ type: "stopItem", id: item.id })));
     }
     card.append(foot);
@@ -191,17 +193,10 @@
 
   function showQueue(items) {
     queue.hidden = !items.length;
+    // Each waits in a dashed box until Crumb takes it; then it shows as a sent message.
+    queue.setAttribute("aria-label", items.length === 1 ? "1 queued message" : `${items.length} queued messages`);
     queue.replaceChildren(
-      ...items.map((item) => {
-        const row = element("li");
-        row.append(
-          badge("queued"),
-          element("span", "text", item.text),
-          button("small", "Send now", () => post({ type: "queue", action: "now", id: item.id })),
-          button("small", "Remove", () => post({ type: "queue", action: "remove", id: item.id })),
-        );
-        return row;
-      }),
+      ...items.map((item) => window.crumbSteps.queuedNode(document, item, post, window.crumbIcon("close"))),
     );
   }
 
@@ -215,8 +210,10 @@
     const label = size
       ? `Context window: about ${short(used)} of ${short(size)} tokens (${percent}%)`
       : "Context window: nothing used yet";
-    usage.title = size ? "" : label;
-    usage.setAttribute("aria-label", label);
+    const level = window.crumbComposer.usageLevel(percent);
+    usage.title = size ? level.text : label;
+    usage.setAttribute("aria-label", size ? `${label}. ${level.text}` : label);
+    usage.dataset.level = size ? level.level : "low";
     usage.querySelector(".ring-fill").setAttribute("stroke-dasharray", `${percent} 100`);
     usage.querySelector("span").textContent = percent + "%";
     usage.classList.toggle("high", percent >= 80);

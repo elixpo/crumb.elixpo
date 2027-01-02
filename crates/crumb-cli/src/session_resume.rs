@@ -248,7 +248,7 @@ fn read_json(path: &Path) -> Option<Value> {
     serde_json::from_slice(&fs::read(path).ok()?).ok()
 }
 
-fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     let folder = path.parent().context("session file has no folder")?;
     fs::create_dir_all(folder).context("failed to create the session folder")?;
     let temporary = path.with_extension("json.tmp");

@@ -49,8 +49,12 @@ const HARD_MAX_AGENTS: usize = 10;
 pub const DEFAULT_RUNNING_AGENTS: usize = 4;
 /// Tools that stay with the parent: helpers cannot spawn helpers, ask the
 /// user directly, edit the parent's task list, or own background jobs.
-const PARENT_ONLY_TOOLS: [&str; 11] = [
+pub(crate) const PARENT_ONLY_TOOLS: [&str; 15] = [
     SPAWN_AGENTS,
+    crate::delegation::DELEGATE,
+    crate::delegation::MESSAGE_AGENT,
+    crate::delegation::STOP_AGENT,
+    crate::delegation::CONTINUE_AGENT,
     // Helpers only get their own review-only version.
     PROPOSE_MEMORY,
     "ask_user",
@@ -279,6 +283,9 @@ fn run_team(
             (team.as_str(), index),
             &stop,
         );
+        if let Some((registry, id)) = &helper {
+            registry.update(*id, |status| status.model = Some(config.model.clone()));
+        }
         let worker = WorkerSpec {
             team: team.clone(),
             objective: request.objective.clone(),

@@ -1,26 +1,32 @@
 use std::ffi::OsString;
 use std::fmt::Write as _;
-use std::io::{self, Read};
+use std::fs::File;
+use std::io::{self, Read, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use crumb_agent::{
-    CancellationToken, OutputKind, RiskClass, ToolDescriptor, ToolHandler, ToolHost, ToolOutput,
-    ToolTransport,
+    CancellationToken, ObservationPolicy, OutputKind, RiskClass, ToolDescriptor, ToolHandler,
+    ToolHost, ToolOutput, ToolTransport,
 };
 use crumb_core::{UndoLedger, redact_sensitive_text};
 use crumb_optimize::{OptimizationPipeline, OptimizationResult};
 use serde_json::{Value, json};
 
+use crate::background::{ForegroundGuard, MoveReason, duration_label, handoff_target, log_tail};
 use crate::bounded_text;
 use crate::network_proxy::{CommandNetwork, NetworkProxy, Refusal, proxy_environment};
+use crate::observation::{
+    Measured, NO_RECOVERY_ENVIRONMENT, RECOVERY_REFUSED, attach_measurements, compress_output,
+    recovers_raw_output, registered_summarizer, remove_eval_variables,
+};
 use crate::sandbox::NetworkAccess;
 
-const RUN_SHELL: &str = "run_shell";
+pub(crate) const RUN_SHELL: &str = "run_shell";
 /// The same shell without the OS sandbox; every call needs the user's
 /// approval, so the model cannot widen its own access.
 pub const RUN_SHELL_OUTSIDE_SANDBOX: &str = "run_shell_outside_sandbox";
@@ -119,6 +125,8 @@ fn register_shell_tool_inner(
     if !workspace.is_dir() {
         bail!("agent shell workspace must be a directory");
     }
+    // Experiment switches come from Crumb's own environment only.
+    let policy = ObservationPolicy::current()?.clone();
     let capacity = std::num::NonZeroUsize::new(UNDO_LEDGER_CAPACITY)
         .expect("UNDO_LEDGER_CAPACITY is a nonzero constant");
     // While the sandbox is on, offer an approval-gated way out of it for
@@ -135,6 +143,7 @@ fn register_shell_tool_inner(
                     ..config.clone()
                 },
                 optimizer: optimizer.clone(),
+                policy: policy.clone(),
                 ledger: Mutex::new(UndoLedger::new(capacity)),
                 last_failure: Mutex::new(None),
             }),
@@ -144,6 +153,7 @@ fn register_shell_tool_inner(
         workspace,
         config,
         optimizer,
+        policy,
         ledger: Mutex::new(UndoLedger::new(capacity)),
         last_failure: Mutex::new(None),
     });
@@ -160,6 +170,7 @@ struct ShellTool {
     workspace: PathBuf,
     config: AgentShellConfig,
     optimizer: Option<Arc<OptimizationPipeline>>,
+    policy: ObservationPolicy,
     ledger: Mutex<UndoLedger>,
     last_failure: Mutex<Option<LastFailure>>,
 }
@@ -171,6 +182,7 @@ impl ToolHandler for ShellTool {
             &self.config,
             arguments,
             cancellation,
+            self.policy.rewrites_commands(),
         ))
     }
 
@@ -179,10 +191,14 @@ impl ToolHandler for ShellTool {
             .get("command")
             .and_then(Value::as_str)
             .map(str::to_owned);
+        if !self.policy.recoverable && command_text.as_deref().is_some_and(recovers_raw_output) {
+            return Ok(ToolOutput::error(RECOVERY_REFUSED.to_owned()));
+        }
         match run_shell(
             &self.workspace,
             &self.config,
             self.optimizer.as_deref(),
+            &self.policy,
             arguments,
             cancellation,
         ) {
@@ -207,6 +223,7 @@ fn rewrite_arguments(
     config: &AgentShellConfig,
     arguments: &Value,
     cancellation: &CancellationToken,
+    rewrite: bool,
 ) -> Value {
     let Some(command) = arguments.get("command").and_then(Value::as_str) else {
         return arguments.clone();
@@ -216,28 +233,76 @@ fn rewrite_arguments(
     if normalized != command {
         prepared["command"] = Value::String(normalized.clone());
     }
-    let Some(rewriter) = config.command_rewriter.as_ref() else {
+    let Some(rewriter) = config.command_rewriter.as_ref().filter(|_| rewrite) else {
         return prepared;
     };
-    if cancellation.is_cancelled() {
+    if cancellation.is_cancelled() || rtk_disabled(std::env::var_os("RTK_DISABLED").as_deref()) {
         return prepared;
     }
     let mut process = Command::new(rewriter);
+    // `--` keeps a command such as `--help` from reading as an option of
+    // `rtk rewrite` itself (rtk's documented host contract).
     process
-        .args(["rewrite", &normalized])
+        .args(["rewrite", "--", &normalized])
         .current_dir(workspace)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     apply_agent_environment(&mut process, config);
-    let Ok(output) = process.output() else {
+    let Some((code, stdout)) = run_rewriter(&mut process, REWRITE_TIMEOUT) else {
         return prepared;
     };
-    let Some(rewritten) = accepted_rewrite(&normalized, &output.stdout) else {
+    if !rewrite_accepted_exit(code) {
+        return prepared;
+    }
+    let Some(rewritten) = accepted_rewrite(&normalized, &stdout) else {
         return prepared;
     };
     prepared["command"] = Value::String(rewritten);
     prepared
+}
+
+/// How long `rtk rewrite` may take before the original command runs; it
+/// normally answers in well under 20 ms.
+const REWRITE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// `RTK_DISABLED` set to anything but empty or `0` turns rewriting off, as
+/// rtk's own hooks honour it.
+fn rtk_disabled(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|value| !value.is_empty() && value != "0")
+}
+
+/// rtk's rewrite exit codes: 0 and 3 carry a rewrite to run; 1 (no
+/// equivalent), 2 (a deny rule from another agent's settings) and anything
+/// else mean the original command runs unchanged.
+fn rewrite_accepted_exit(code: Option<i32>) -> bool {
+    matches!(code, Some(0 | 3))
+}
+
+/// Runs the rewriter, giving up after `timeout`; the exit code and stdout,
+/// or `None` when it could not start, timed out or could not be read.
+fn run_rewriter(process: &mut Command, timeout: Duration) -> Option<(Option<i32>, Vec<u8>)> {
+    let mut child = process.spawn().ok()?;
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().ok()? {
+            break status;
+        }
+        if started.elapsed() >= timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        thread::sleep(POLL_INTERVAL);
+    };
+    let mut stdout = Vec::new();
+    child
+        .stdout
+        .take()?
+        .take(4 * 1024 + 1)
+        .read_to_end(&mut stdout)
+        .ok()?;
+    Some((status.code(), stdout))
 }
 
 fn normalize_shell_command(command: &str) -> String {
@@ -275,12 +340,21 @@ impl ShellTool {
                 }
                 Err(_) => (Vec::new(), false),
             };
+        let (stdout_tail, stderr_tail) = if self.policy.recoverable {
+            (
+                redact_sensitive_text(&result.stdout_text).0,
+                redact_sensitive_text(&result.stderr_text).0,
+            )
+        } else {
+            // The raw tails would give back what the condition withheld.
+            (result.output.text.clone(), String::new())
+        };
         if let Ok(mut last_failure) = self.last_failure.lock() {
             *last_failure = Some(LastFailure {
                 command: redact_sensitive_text(command).0.trim_end().to_owned(),
                 exit_status: result.exit_status.clone(),
-                stdout_tail: redact_sensitive_text(&result.stdout_text).0,
-                stderr_tail: redact_sensitive_text(&result.stderr_text).0,
+                stdout_tail,
+                stderr_tail,
                 modified_files,
                 modified_files_truncated,
             });
@@ -300,6 +374,7 @@ fn run_shell(
     workspace: &Path,
     config: &AgentShellConfig,
     optimizer: Option<&OptimizationPipeline>,
+    policy: &ObservationPolicy,
     arguments: &Value,
     cancellation: &CancellationToken,
 ) -> Result<ShellRunResult> {
@@ -312,19 +387,112 @@ fn run_shell(
         bail!("command cannot be empty");
     }
     let timeout = requested_timeout(arguments, config.timeout)?;
+    let auto_background = requested_auto_background(arguments)?;
     let started_at = SystemTime::now();
     let proxy = command_proxy(config)?;
     let refusal_mark = proxy.as_deref().map(NetworkProxy::refusal_mark);
-    let mut process = shell_command(config, workspace, command, proxy.as_deref());
+    let mut process = agent_process(config, workspace, command, proxy.as_deref());
+    if !policy.recoverable {
+        process.envs(NO_RECOVERY_ENVIRONMENT);
+    }
+    let sandboxed = config.sandbox.is_some();
+    let (child, stdout_reader, stderr_reader) =
+        spawn_captured(&mut process, config.max_output_bytes)?;
+    let started = Instant::now();
+    let foreground =
+        handoff_target().map(|jobs| jobs.register_foreground(command, started, auto_background));
+    let (mut child, outcome, move_note) = match wait_in_foreground(
+        child,
+        [&stdout_reader, &stderr_reader],
+        (started, timeout),
+        cancellation,
+        foreground,
+    )? {
+        Waited::Finished {
+            child,
+            outcome,
+            note,
+        } => (child, outcome, note),
+        Waited::Moved(output) => {
+            return Ok(ShellRunResult {
+                output,
+                exit_status: "background".to_owned(),
+                stdout_text: String::new(),
+                stderr_text: String::new(),
+                started_at,
+            });
+        }
+    };
+
+    let stopped_leftovers =
+        wait_for_output(&mut child, [&stdout_reader, &stderr_reader], cancellation);
+    let stdout = finish_capture(stdout_reader)?;
+    let stderr = finish_capture(stderr_reader)?;
+    let stdout_text = String::from_utf8_lossy(&stdout.bytes).into_owned();
+    let stderr_text = String::from_utf8_lossy(&stderr.bytes).into_owned();
+
+    let rendered = finish_shell_output(
+        &outcome,
+        command,
+        (&stdout, &stderr),
+        optimizer,
+        policy,
+        config.max_output_bytes,
+    )?;
+    let mut output = rendered.output;
+    if stopped_leftovers {
+        output.text.push('\n');
+        output.text.push_str(STOPPED_LEFTOVERS_NOTE);
+    }
+    if let Some(note) = move_note {
+        output.text.push('\n');
+        output.text.push_str(&note);
+    }
+    if sandboxed {
+        append_sandbox_notes(
+            &mut output,
+            config,
+            &stderr_text,
+            proxy.as_deref().zip(refusal_mark),
+        );
+    }
+    if policy.log.is_some() {
+        let raw = (rendered.raw_bytes, rendered.note);
+        measure_run(&mut output, policy, command, [&stdout, &stderr], raw);
+    }
+
+    Ok(ShellRunResult {
+        output,
+        exit_status: rendered.exit_status,
+        stdout_text,
+        stderr_text,
+        started_at,
+    })
+}
+
+/// The agent shell command for `command`, with the agent environment, the
+/// allowlist proxy and its own process group, and both streams piped.
+fn agent_process(
+    config: &AgentShellConfig,
+    workspace: &Path,
+    command: &str,
+    proxy: Option<&NetworkProxy>,
+) -> Command {
+    let mut process = shell_command(config, workspace, command, proxy);
     process
         .current_dir(workspace)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     apply_agent_environment(&mut process, config);
-    apply_proxy_environment(&mut process, proxy.as_deref());
+    apply_proxy_environment(&mut process, proxy);
     configure_process_group(&mut process);
-    let sandboxed = config.sandbox.is_some();
+    process
+}
+
+/// Starts the agent shell with a reader on each output stream: the head of
+/// standard output and the tail of standard error are kept.
+fn spawn_captured(process: &mut Command, limit: usize) -> Result<(Child, Capture, Capture)> {
     let mut child = process
         .spawn()
         .context("failed to start isolated agent shell")?;
@@ -336,69 +504,11 @@ fn run_shell(
         .stderr
         .take()
         .context("agent shell stderr unavailable")?;
-    let stdout_reader = capture(stdout, config.max_output_bytes, CapturePosition::Head);
-    let stderr_reader = capture(stderr, config.max_output_bytes, CapturePosition::Tail);
-    let started = Instant::now();
-
-    let outcome = loop {
-        if cancellation.is_cancelled() {
-            terminate(&mut child);
-            child
-                .wait()
-                .context("failed to reap cancelled agent shell")?;
-            break ProcessOutcome::Cancelled;
-        }
-        if started.elapsed() >= timeout {
-            terminate(&mut child);
-            child
-                .wait()
-                .context("failed to reap timed-out agent shell")?;
-            break ProcessOutcome::TimedOut;
-        }
-        if let Some(status) = child
-            .try_wait()
-            .context("failed to inspect agent shell status")?
-        {
-            break ProcessOutcome::Exited(status);
-        }
-        thread::sleep(POLL_INTERVAL);
-    };
-
-    let stopped_leftovers =
-        wait_for_output(&mut child, [&stdout_reader, &stderr_reader], cancellation);
-    let stdout = finish_capture(stdout_reader)?;
-    let stderr = finish_capture(stderr_reader)?;
-    let stdout_text = String::from_utf8_lossy(&stdout.bytes).into_owned();
-    let stderr_text = String::from_utf8_lossy(&stderr.bytes).into_owned();
-
-    let (exit_status, mut output) = finish_shell_output(
-        &outcome,
-        command,
-        &stdout,
-        &stderr,
-        optimizer,
-        config.max_output_bytes,
-    )?;
-    if stopped_leftovers {
-        output.text.push('\n');
-        output.text.push_str(STOPPED_LEFTOVERS_NOTE);
-    }
-    if sandboxed {
-        append_sandbox_notes(
-            &mut output,
-            config,
-            &stderr_text,
-            proxy.as_deref().zip(refusal_mark),
-        );
-    }
-
-    Ok(ShellRunResult {
-        output,
-        exit_status,
-        stdout_text,
-        stderr_text,
-        started_at,
-    })
+    Ok((
+        child,
+        capture(stdout, limit, CapturePosition::Head),
+        capture(stderr, limit, CapturePosition::Tail),
+    ))
 }
 
 /// How one experiment command ended, for a research loop.
@@ -499,6 +609,7 @@ pub fn run_experiment_command(
 pub(crate) fn apply_agent_environment(process: &mut Command, config: &AgentShellConfig) {
     if config.inherit_environment {
         remove_credential_variables(process);
+        remove_eval_variables(process);
     } else {
         process.env_clear();
     }
@@ -668,43 +779,83 @@ pub(crate) fn shell_command(
     }
 }
 
+/// Records how much the condition reduced one command's output, for the
+/// observation log.
+fn measure_run(
+    output: &mut ToolOutput,
+    policy: &ObservationPolicy,
+    command: &str,
+    [stdout, stderr]: [&CapturedStream; 2],
+    (raw_bytes, note): (usize, Option<&'static str>),
+) {
+    let measured = Measured {
+        command,
+        kind: classify_output(command),
+        raw_bytes,
+        stream_bytes: stdout.bytes.len() + stderr.bytes.len(),
+        capture_truncated: stdout.truncated || stderr.truncated,
+        note,
+    };
+    let shown = output.text.len();
+    attach_measurements(&mut output.structured, policy, &measured, shown);
+}
+
+/// A finished command's result before notes are added.
+struct Rendered {
+    exit_status: String,
+    output: ToolOutput,
+    /// Bytes of the rendered output before compression.
+    raw_bytes: usize,
+    note: Option<&'static str>,
+}
+
 fn finish_shell_output(
     outcome: &ProcessOutcome,
     command: &str,
-    stdout: &CapturedStream,
-    stderr: &CapturedStream,
+    (stdout, stderr): (&CapturedStream, &CapturedStream),
     optimizer: Option<&OptimizationPipeline>,
+    policy: &ObservationPolicy,
     max_output_bytes: usize,
-) -> Result<(String, ToolOutput)> {
-    Ok(match outcome {
+) -> Result<Rendered> {
+    let (exit_status, failed) = match outcome {
         ProcessOutcome::Cancelled => bail!("tool call cancelled"),
-        ProcessOutcome::TimedOut => {
-            let exit_status = "timed_out".to_owned();
-            let text = render_output(&exit_status, stdout, stderr, true, max_output_bytes);
-            let output = render_tool_output(
-                text,
-                true,
-                optimizer,
-                classify_output(command),
-                max_output_bytes,
-            );
-            (exit_status, output)
-        }
-        ProcessOutcome::Exited(status) => {
-            let failed = !status.success();
-            let exit_status = status
+        ProcessOutcome::TimedOut => ("timed_out".to_owned(), true),
+        ProcessOutcome::Exited(status) => (
+            status
                 .code()
-                .map_or_else(|| "signal".to_owned(), |code| code.to_string());
-            let text = render_output(&exit_status, stdout, stderr, failed, max_output_bytes);
-            let output = render_tool_output(
-                text,
-                failed,
-                optimizer,
-                classify_output(command),
-                max_output_bytes,
+                .map_or_else(|| "signal".to_owned(), |code| code.to_string()),
+            !status.success(),
+        ),
+    };
+    let text = render_output(&exit_status, stdout, stderr, failed, max_output_bytes);
+    let raw_bytes = text.len();
+    let kind = classify_output(command);
+    let (output, note) = match policy.compression {
+        None => (
+            render_tool_output(text, failed, optimizer, kind, max_output_bytes),
+            None,
+        ),
+        Some(condition) => {
+            let compressed = compress_output(
+                condition,
+                kind,
+                &text,
+                (max_output_bytes, policy.truncate_bytes),
+                registered_summarizer(),
             );
-            (exit_status, output)
+            let output = ToolOutput {
+                text: compressed.text,
+                structured: None,
+                is_error: failed,
+            };
+            (output, compressed.note)
         }
+    };
+    Ok(Rendered {
+        exit_status,
+        output,
+        raw_bytes,
+        note,
     })
 }
 
@@ -762,6 +913,131 @@ fn classify_output(command: &str) -> OutputKind {
     }
 }
 
+/// How a foreground command's wait ended.
+enum Waited {
+    Finished {
+        child: Child,
+        outcome: ProcessOutcome,
+        /// Why a requested move to the background did not happen.
+        note: Option<String>,
+    },
+    /// It moved to the background; this is the `run_shell` result.
+    Moved(ToolOutput),
+}
+
+/// Waits for the command to end, time out or be cancelled, and moves it to
+/// the background jobs when the user asks or the automatic threshold
+/// passes. A move keeps the process, its process group and its output.
+fn wait_in_foreground(
+    mut child: Child,
+    streams: [&Capture; 2],
+    (started, timeout): (Instant, Duration),
+    cancellation: &CancellationToken,
+    mut foreground: Option<ForegroundGuard>,
+) -> Result<Waited> {
+    let mut note = None;
+    loop {
+        let outcome = if cancellation.is_cancelled() {
+            terminate(&mut child);
+            child
+                .wait()
+                .context("failed to reap cancelled agent shell")?;
+            Some(ProcessOutcome::Cancelled)
+        } else if started.elapsed() >= timeout {
+            terminate(&mut child);
+            child
+                .wait()
+                .context("failed to reap timed-out agent shell")?;
+            Some(ProcessOutcome::TimedOut)
+        } else {
+            child
+                .try_wait()
+                .context("failed to inspect agent shell status")?
+                .map(ProcessOutcome::Exited)
+        };
+        if let Some(outcome) = outcome {
+            return Ok(Waited::Finished {
+                child,
+                outcome,
+                note,
+            });
+        }
+        if let Some(guard) = foreground.as_mut()
+            && let Some(reason) = guard.move_reason()
+        {
+            match guard.adopt(child, &|log| redirect_output(log, streams)) {
+                Ok(record) => {
+                    return Ok(Waited::Moved(moved_output(
+                        record.id,
+                        &record.log,
+                        reason,
+                        started.elapsed(),
+                    )));
+                }
+                Err((returned, error)) => {
+                    child = returned;
+                    guard.decline();
+                    note = Some(format!(
+                        "note: this command could not move to the background ({error:#}), so it kept running here"
+                    ));
+                }
+            }
+        }
+        thread::sleep(POLL_INTERVAL);
+    }
+}
+
+/// Seeds a background job's log with what the command printed so far and
+/// sends the rest of both streams there.
+fn redirect_output(log: &File, streams: [&Capture; 2]) -> Result<()> {
+    let mut stdout = lock_sink(&streams[0].sink);
+    let mut stderr = lock_sink(&streams[1].sink);
+    let mut writer = log;
+    for sink in [&*stdout, &*stderr] {
+        writer.write_all(&sink.captured)?;
+        if sink.truncated {
+            writer.write_all(b"\n[output cut here]\n")?;
+        }
+    }
+    writer.flush()?;
+    stdout.log = Some(log.try_clone()?);
+    stderr.log = Some(log.try_clone()?);
+    Ok(())
+}
+
+/// The `run_shell` result for a command that moved to background job `id`.
+fn moved_output(id: u32, log: &Path, reason: MoveReason, elapsed: Duration) -> ToolOutput {
+    let why = match reason {
+        MoveReason::User => "at the user's request".to_owned(),
+        MoveReason::Auto(after) => format!(
+            "because it passed the {}s limit for foreground commands",
+            after.as_secs()
+        ),
+    };
+    let mut text = format!(
+        "Still running after {}; moved to background {why} as job {id}. Use check_background {id} for output or stop_background {id} to stop it. Do not start it again; keep working and check back.",
+        duration_label(elapsed)
+    );
+    let tail = log_tail(log, 10);
+    if !tail.trim().is_empty() {
+        let _ = write!(text, "\noutput so far (last lines):\n{tail}");
+    }
+    ToolOutput::text(text)
+}
+
+/// `background_after_seconds`: the model may move its command to the
+/// background sooner than the user's threshold, or (with 0) not at all.
+fn requested_auto_background(arguments: &Value) -> Result<Option<u64>> {
+    arguments
+        .get("background_after_seconds")
+        .map(|seconds| {
+            seconds
+                .as_u64()
+                .context("background_after_seconds must be a whole number of seconds")
+        })
+        .transpose()
+}
+
 fn requested_timeout(arguments: &Value, ceiling: Duration) -> Result<Duration> {
     let Some(seconds) = arguments.get("timeout_seconds") else {
         return Ok(ceiling);
@@ -792,39 +1068,70 @@ struct CapturedStream {
     truncated: bool,
 }
 
+/// What one output stream's reader collected, and where the rest goes once
+/// the command moved to the background.
+#[derive(Default)]
+struct OutputSink {
+    captured: Vec<u8>,
+    truncated: bool,
+    /// The background job's log, after a move.
+    log: Option<File>,
+}
+
+impl OutputSink {
+    fn push(&mut self, bytes: &[u8], limit: usize, position: CapturePosition) {
+        match position {
+            CapturePosition::Head => {
+                let remaining = limit.saturating_sub(self.captured.len());
+                self.captured
+                    .extend_from_slice(&bytes[..bytes.len().min(remaining)]);
+                self.truncated |= bytes.len() > remaining;
+            }
+            CapturePosition::Tail => {
+                self.captured.extend_from_slice(bytes);
+                if self.captured.len() > limit {
+                    self.truncated = true;
+                    self.captured.drain(..self.captured.len() - limit);
+                }
+            }
+        }
+    }
+}
+
+/// A stream's reader thread and what it has collected so far.
+struct Capture {
+    reader: JoinHandle<io::Result<()>>,
+    sink: Arc<Mutex<OutputSink>>,
+}
+
+fn lock_sink(sink: &Mutex<OutputSink>) -> MutexGuard<'_, OutputSink> {
+    sink.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 fn capture(
     mut reader: impl Read + Send + 'static,
     limit: usize,
     position: CapturePosition,
-) -> JoinHandle<io::Result<CapturedStream>> {
-    thread::spawn(move || {
-        let mut captured = Vec::new();
-        let mut truncated = false;
+) -> Capture {
+    let sink = Arc::new(Mutex::new(OutputSink::default()));
+    let shared = Arc::clone(&sink);
+    let reader = thread::spawn(move || {
         let mut buffer = [0_u8; 8192];
         loop {
             let read = reader.read(&mut buffer)?;
             if read == 0 {
-                return Ok(CapturedStream {
-                    bytes: captured,
-                    truncated,
-                });
+                return Ok(());
             }
-            match position {
-                CapturePosition::Head => {
-                    let remaining = limit.saturating_sub(captured.len());
-                    captured.extend_from_slice(&buffer[..read.min(remaining)]);
-                    truncated |= read > remaining;
-                }
-                CapturePosition::Tail => {
-                    captured.extend_from_slice(&buffer[..read]);
-                    if captured.len() > limit {
-                        truncated = true;
-                        captured.drain(..captured.len() - limit);
-                    }
-                }
+            let mut sink = lock_sink(&shared);
+            if let Some(log) = sink.log.as_mut() {
+                // The job owns the output now; a full disk must not stop it.
+                let _ = log.write_all(&buffer[..read]);
+            } else {
+                sink.push(&buffer[..read], limit, position);
             }
         }
-    })
+    });
+    Capture { reader, sink }
 }
 
 /// After the shell exits, background processes it started (`server &`) can
@@ -835,12 +1142,12 @@ fn capture(
 /// group) is abandoned. Returns whether leftover processes were stopped.
 fn wait_for_output(
     child: &mut Child,
-    readers: [&JoinHandle<io::Result<CapturedStream>>; 2],
+    readers: [&Capture; 2],
     cancellation: &CancellationToken,
 ) -> bool {
     let started = Instant::now();
     let mut stopped_at: Option<Instant> = None;
-    while !readers.iter().all(|reader| reader.is_finished()) {
+    while !readers.iter().all(|capture| capture.reader.is_finished()) {
         if stopped_at.is_none()
             && (cancellation.is_cancelled() || started.elapsed() >= OUTPUT_DRAIN_GRACE)
         {
@@ -859,24 +1166,22 @@ const OUTPUT_DRAIN_GRACE: Duration = Duration::from_secs(2);
 const ABANDON_GRACE: Duration = Duration::from_millis(500);
 const STOPPED_LEFTOVERS_NOTE: &str = "note: background processes started by this command kept its output open and were stopped; use start_background for long-running processes";
 
-/// Joins a reader that finished; one still blocked is left behind with
-/// whatever it had not yet handed over.
-fn finish_capture(reader: JoinHandle<io::Result<CapturedStream>>) -> Result<CapturedStream> {
-    if reader.is_finished() {
-        join_capture(reader)
-    } else {
-        Ok(CapturedStream {
-            bytes: Vec::new(),
-            truncated: true,
-        })
+/// Joins a reader that finished and takes what it collected; one still
+/// blocked is left behind, and what it had collected counts as truncated.
+fn finish_capture(capture: Capture) -> Result<CapturedStream> {
+    let finished = capture.reader.is_finished();
+    if finished {
+        capture
+            .reader
+            .join()
+            .map_err(|_| anyhow::anyhow!("agent shell output reader panicked"))?
+            .context("failed to read agent shell output")?;
     }
-}
-
-fn join_capture(reader: JoinHandle<io::Result<CapturedStream>>) -> Result<CapturedStream> {
-    reader
-        .join()
-        .map_err(|_| anyhow::anyhow!("agent shell output reader panicked"))?
-        .context("failed to read agent shell output")
+    let mut sink = lock_sink(&capture.sink);
+    Ok(CapturedStream {
+        bytes: std::mem::take(&mut sink.captured),
+        truncated: sink.truncated || !finished,
+    })
 }
 
 fn render_output(
@@ -994,13 +1299,15 @@ pub(crate) fn terminate(child: &mut Child) {
 fn descriptor() -> ToolDescriptor {
     ToolDescriptor {
         name: RUN_SHELL.to_owned(),
-        description: "Run bounded Bash from the workspace. Parent/absolute paths, pipelines, installed programs, authenticated CLIs, builds, tests, Git, system inspection, and bounded wait/watch polling are supported; user policy gates approval."
+        description: "Run bounded Bash from the workspace. Parent/absolute paths, pipelines, installed programs, authenticated CLIs, builds, tests, Git, system inspection, and bounded wait/watch polling are supported; user policy gates approval. A command still running after the user's threshold (or when the user asks) moves to the background as a job and the call returns with its number. For commands that do not end soon on their own (dev servers, watchers, tail -f, sleep of 10 s or more, long builds the user wants in the background) call start_background instead."
             .to_owned(),
         input_schema: json!({
             "type":"object",
             "properties":{
                 "command":{"type":"string","minLength":1},
-                "timeout_seconds":{"type":"integer","minimum":1}
+                "description":{"type":"string","description":DESCRIPTION_HELP},
+                "timeout_seconds":{"type":"integer","minimum":1},
+                "background_after_seconds":{"type":"integer","minimum":0,"description":BACKGROUND_AFTER_HELP}
             },
             "required":["command"],
             "additionalProperties":false
@@ -1009,6 +1316,10 @@ fn descriptor() -> ToolDescriptor {
         transport: ToolTransport::Native,
     }
 }
+/// The optional `description` of a shell command, shown beside the step.
+pub(crate) const DESCRIPTION_HELP: &str = "What the command does in 3 to 8 words, shown to the user beside the step, such as \"Run the unit tests\".";
+const BACKGROUND_AFTER_HELP: &str = "Move the command to the background if it is still running after this many seconds; only shortens the user's threshold. 0 keeps it in the foreground until it ends or times out.";
+
 fn outside_sandbox_descriptor() -> ToolDescriptor {
     ToolDescriptor {
         name: RUN_SHELL_OUTSIDE_SANDBOX.to_owned(),
@@ -1018,7 +1329,9 @@ fn outside_sandbox_descriptor() -> ToolDescriptor {
             "type":"object",
             "properties":{
                 "command":{"type":"string","minLength":1},
-                "timeout_seconds":{"type":"integer","minimum":1}
+                "description":{"type":"string","description":DESCRIPTION_HELP},
+                "timeout_seconds":{"type":"integer","minimum":1},
+                "background_after_seconds":{"type":"integer","minimum":0,"description":BACKGROUND_AFTER_HELP}
             },
             "required":["command"],
             "additionalProperties":false
@@ -1092,6 +1405,8 @@ fn diagnose_descriptor() -> ToolDescriptor {
 mod tests {
     use std::ffi::OsString;
     use std::path::PathBuf;
+    #[cfg(unix)]
+    use std::process::{Command, Stdio};
     use std::sync::Arc;
     use std::thread;
     use std::time::{Duration, Instant};
@@ -1340,6 +1655,40 @@ mod tests {
     }
 
     #[test]
+    fn rtk_rewrite_follows_the_host_contract() {
+        assert!(super::rewrite_accepted_exit(Some(0)));
+        assert!(super::rewrite_accepted_exit(Some(3)));
+        for refused in [Some(1), Some(2), Some(4), None] {
+            assert!(!super::rewrite_accepted_exit(refused));
+        }
+        assert!(super::rtk_disabled(Some(std::ffi::OsStr::new("1"))));
+        assert!(!super::rtk_disabled(Some(std::ffi::OsStr::new("0"))));
+        assert!(!super::rtk_disabled(Some(std::ffi::OsStr::new(""))));
+        assert!(!super::rtk_disabled(None));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_slow_rewriter_gives_up_and_a_quick_one_answers() {
+        let mut slow = Command::new("sh");
+        slow.args(["-c", "sleep 5"]).stdout(Stdio::piped());
+        let started = Instant::now();
+        assert_eq!(
+            super::run_rewriter(&mut slow, Duration::from_millis(100)),
+            None
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let mut quick = Command::new("sh");
+        quick
+            .args(["-c", "printf 'rtk git status'; exit 3"])
+            .stdout(Stdio::piped());
+        assert_eq!(
+            super::run_rewriter(&mut quick, Duration::from_secs(2)),
+            Some((Some(3), b"rtk git status".to_vec()))
+        );
+    }
+
+    #[test]
     fn rtk_rewrites_are_bounded_and_never_nested() {
         assert_eq!(
             accepted_rewrite("find . -name Cargo.toml", b"rtk find . -name Cargo.toml\n"),
@@ -1351,6 +1700,33 @@ mod tests {
             accepted_rewrite("rtk git status", b"rtk git status\n"),
             None
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_rewriter_runs_only_when_the_condition_allows_it() {
+        if super::rtk_disabled(std::env::var_os("RTK_DISABLED").as_deref()) {
+            return;
+        }
+        let workspace = tempfile::tempdir().expect("workspace");
+        // `sh rewrite -- <command>` runs this script, standing in for `rtk rewrite`.
+        std::fs::write(
+            workspace.path().join("rewrite"),
+            "printf 'echo rewritten'\n",
+        )
+        .expect("rewriter script");
+        let shell = AgentShellConfig {
+            command_rewriter: Some(PathBuf::from("/bin/sh")),
+            ..config(Duration::from_secs(5))
+        };
+        let arguments = json!({"command": "echo original"});
+        let cancellation = CancellationToken::default();
+        let rewritten =
+            super::rewrite_arguments(workspace.path(), &shell, &arguments, &cancellation, true);
+        assert_eq!(rewritten["command"], "echo rewritten");
+        let kept =
+            super::rewrite_arguments(workspace.path(), &shell, &arguments, &cancellation, false);
+        assert_eq!(kept["command"], "echo original");
     }
 
     #[test]

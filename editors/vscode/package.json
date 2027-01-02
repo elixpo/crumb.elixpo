@@ -2,7 +2,7 @@
   "name": "crumb-agent",
   "displayName": "Crumb Agent",
   "description": "Chat with Crumb's coding agent in the VS Code sidebar. Runs the crumb CLI you already have installed, with Crumb's own permissions, tools and sessions.",
-  "version": "2.9.2",
+  "version": "2.10.2",
   "publisher": "elixpo",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -217,6 +217,12 @@
         "icon": "$(debug-stop)"
       },
       {
+        "command": "crumb.running.moveToBackground",
+        "title": "Move to Background",
+        "category": "Crumb",
+        "icon": "$(run-below)"
+      },
+      {
         "command": "crumb.running.openOutput",
         "title": "Open Output",
         "category": "Crumb",
@@ -387,6 +393,10 @@
         },
         {
           "command": "crumb.running.stop",
+          "when": "false"
+        },
+        {
+          "command": "crumb.running.moveToBackground",
           "when": "false"
         },
         {
@@ -562,6 +572,11 @@
           "group": "inline@3"
         },
         {
+          "command": "crumb.running.moveToBackground",
+          "when": "view == crumb.running && viewItem == runningItem.foreground",
+          "group": "inline@3"
+        },
+        {
           "command": "crumb.discord.approve",
           "when": "view == crumb.discord && viewItem == discordDraft",
           "group": "inline@1"
@@ -617,6 +632,29 @@
           "type": "boolean",
           "default": false,
           "markdownDescription": "Show the Crumb chat when the window opens."
+        },
+        "crumb.shareOpenFile": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Tell Crumb which file is open in the editor, and which lines are selected, with each message, so \"this file\" works. Only the path and line numbers are sent; attach the file to send its contents."
+        },
+        "crumb.recoverAfterCrash": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "After VS Code, the window or `crumb acp` stops unexpectedly, reopen the Crumb chat on the session that was active and show its conversation, and restart `crumb acp` (up to 3 tries) if it dies. Nothing is sent until you click **Continue** or type a message."
+        },
+        "crumb.chat.showSteps": {
+          "type": "string",
+          "enum": [
+            "all",
+            "collapsed"
+          ],
+          "enumDescriptions": [
+            "Show every step of every turn.",
+            "Fold a finished turn's steps into one line (`N steps · +A −R lines`) above its answer. Click the line to expand it."
+          ],
+          "default": "all",
+          "markdownDescription": "How the chat shows the steps (tool calls) of a finished turn."
         }
       }
     },

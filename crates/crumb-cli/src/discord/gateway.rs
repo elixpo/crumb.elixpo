@@ -1,4 +1,6 @@
-//! A Discord Gateway v10 client over tokio-tungstenite.
+//! A Discord Gateway v10 client. The WebSocket itself (tokio-tungstenite)
+//! is in `socket.rs`, built with the `discord-gateway` feature; without it
+//! the bot stops at once with [`Fatal::Unsupported`].
 //!
 //! [`Session`] is the protocol as a plain state machine: it turns incoming
 //! frames, heartbeat ticks and closes into [`Step`]s, so it can be tested
@@ -13,20 +15,12 @@
 
 use std::collections::VecDeque;
 use std::fmt;
-use std::sync::Arc;
 use std::time::Duration;
 
-use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
 use serde_json::Value;
-use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tokio::time::Instant;
-use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
-use tokio_tungstenite::tungstenite::protocol::frame::CloseFrame;
-use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
-use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
 use zeroize::Zeroizing;
 
 use super::rest::{Rest, RestError};
@@ -41,8 +35,10 @@ const BACKOFF_BASE: Duration = Duration::from_secs(1);
 /// Reconnects never wait longer than this.
 const BACKOFF_CAP: Duration = Duration::from_mins(5);
 /// How long a TLS and WebSocket handshake may take.
+#[cfg(feature = "discord-gateway")]
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a close handshake may take before the socket is dropped.
+#[cfg(feature = "discord-gateway")]
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 /// The close code Crumb sends when it wants to resume: anything but
 /// 1000/1001 keeps the session alive.
@@ -89,6 +85,8 @@ pub(crate) enum Fatal {
     ApiVersion,
     /// The HTTPS client could not be set up.
     Http,
+    /// This Crumb was built without the `discord-gateway` feature.
+    Unsupported,
 }
 
 impl fmt::Display for Fatal {
@@ -103,6 +101,7 @@ impl fmt::Display for Fatal {
             Self::Sharding => "this bot is in too many servers for one connection (sharding is not supported)",
             Self::ApiVersion => "Discord no longer accepts this Gateway version; update Crumb",
             Self::Http => "Crumb could not set up its HTTPS client",
+            Self::Unsupported => UNSUPPORTED,
         })
     }
 }
@@ -649,52 +648,44 @@ pub(crate) async fn drive<T: Transport>(
     }
 }
 
-/// A real Gateway socket.
-pub(crate) struct WebSocket(WebSocketStream<MaybeTlsStream<TcpStream>>);
+/// What a build without the `discord-gateway` feature says when a Discord
+/// connection is asked for.
+pub(crate) const UNSUPPORTED: &str = "this Crumb was built without Discord support (the `discord-gateway` feature), as Debian's build is";
 
+#[cfg(feature = "discord-gateway")]
+mod socket;
+#[cfg(feature = "discord-gateway")]
+pub(crate) use socket::open_socket;
+
+/// Stands in for the socket in a build without the `discord-gateway`
+/// feature. It has no values, so it is never opened.
+#[cfg(not(feature = "discord-gateway"))]
+pub(crate) enum WebSocket {}
+
+#[cfg(not(feature = "discord-gateway"))]
 impl Transport for WebSocket {
-    async fn send(&mut self, text: &str) -> bool {
-        self.0.send(Message::text(text)).await.is_ok()
+    async fn send(&mut self, _text: &str) -> bool {
+        match *self {}
     }
 
     async fn next(&mut self) -> Incoming {
-        loop {
-            match self.0.next().await {
-                Some(Ok(Message::Text(text))) => return Incoming::Text(text.as_str().to_owned()),
-                Some(Ok(Message::Close(frame))) => {
-                    return Incoming::Closed(frame.map(|frame| u16::from(frame.code)));
-                }
-                // Pings are answered by tungstenite; binary frames are not
-                // used with JSON encoding.
-                Some(Ok(_)) => {}
-                Some(Err(_)) | None => return Incoming::Closed(None),
-            }
-        }
+        match *self {}
     }
 
-    async fn close(&mut self, code: u16) {
-        let frame = CloseFrame {
-            code: CloseCode::from(code),
-            reason: "".into(),
-        };
-        let _ = tokio::time::timeout(CLOSE_TIMEOUT, self.0.close(Some(frame))).await;
+    async fn close(&mut self, _code: u16) {
+        match *self {}
     }
 }
 
-/// TLS for the Gateway: rustls on the aws-lc-rs provider reqwest already
-/// uses, trusting the system's root certificates.
-fn tls_config() -> Result<rustls::ClientConfig, String> {
-    let mut roots = rustls::RootCertStore::empty();
-    let _ = roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
-    if roots.is_empty() {
-        return Err("no trusted root certificates were found on this system".to_owned());
-    }
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    Ok(rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|error| error.to_string())?
-        .with_root_certificates(roots)
-        .with_no_client_auth())
+/// Without the `discord-gateway` feature no socket can be opened.
+#[cfg(not(feature = "discord-gateway"))]
+#[allow(clippy::unused_async)]
+pub(crate) async fn open_socket(
+    _url: &str,
+    _bearer: Option<&crumb_auth::SecretString>,
+    _max_bytes: usize,
+) -> Result<WebSocket, OpenError> {
+    Err(OpenError::Unsupported)
 }
 
 /// Why a WebSocket could not be opened.
@@ -702,6 +693,10 @@ fn tls_config() -> Result<rustls::ClientConfig, String> {
 pub(crate) enum OpenError {
     /// The server answered the upgrade with this HTTP status.
     Status(u16),
+    /// This Crumb was built without the `discord-gateway` feature. Only the
+    /// stand-in `open_socket` of such a build returns it.
+    #[cfg_attr(feature = "discord-gateway", allow(dead_code))]
+    Unsupported,
     /// Anything else; short and without secrets.
     Other(String),
 }
@@ -710,48 +705,10 @@ impl fmt::Display for OpenError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Status(status) => write!(formatter, "the server answered HTTP {status}"),
+            Self::Unsupported => formatter.write_str(UNSUPPORTED),
             Self::Other(reason) => formatter.write_str(reason),
         }
     }
-}
-
-/// Opens a WebSocket for `request` over the same rustls setup as the
-/// Gateway, accepting messages of at most `max_bytes`. The Discord relay
-/// client uses it too, with its `Authorization` header on `request`.
-pub(crate) async fn open_socket(
-    request: tokio_tungstenite::tungstenite::handshake::client::Request,
-    max_bytes: usize,
-) -> Result<WebSocket, OpenError> {
-    let config = WebSocketConfig::default()
-        .max_message_size(Some(max_bytes))
-        .max_frame_size(Some(max_bytes));
-    let connector = Connector::Rustls(Arc::new(tls_config().map_err(OpenError::Other)?));
-    let handshake = tokio_tungstenite::connect_async_tls_with_config(
-        request,
-        Some(config),
-        true,
-        Some(connector),
-    );
-    match tokio::time::timeout(CONNECT_TIMEOUT, handshake).await {
-        Ok(Ok((socket, _response))) => Ok(WebSocket(socket)),
-        Ok(Err(tokio_tungstenite::tungstenite::Error::Http(response))) => {
-            Err(OpenError::Status(response.status().as_u16()))
-        }
-        // Errors name the URL at most, never a header.
-        Ok(Err(error)) => Err(OpenError::Other(error.to_string())),
-        Err(_) => Err(OpenError::Other("timed out connecting".to_owned())),
-    }
-}
-
-/// Opens a Gateway socket at `url`.
-async fn connect(url: &str) -> Result<WebSocket, String> {
-    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-    let request = url
-        .into_client_request()
-        .map_err(|error| error.to_string())?;
-    open_socket(request, MAX_FRAME_BYTES)
-        .await
-        .map_err(|error| error.to_string())
 }
 
 /// Sleeps for `delay` unless `stop` fires first; `true` when stopped.
@@ -834,12 +791,13 @@ async fn connect_once(
     observer.status(&Status::Connecting);
     let url = session.connect_url(gateway_url);
     let connected = tokio::select! {
-        connected = connect(&url) => connected,
+        connected = open_socket(&url, None, MAX_FRAME_BYTES) => connected,
         _ = stop.changed() => return Attempt::Stopped,
     };
     let mut socket = match connected {
         Ok(socket) => socket,
-        Err(reason) => return Attempt::Failed(reason),
+        Err(OpenError::Unsupported) => return Attempt::Fatal(Fatal::Unsupported),
+        Err(error) => return Attempt::Failed(error.to_string()),
     };
     let (end, reached_ready) = drive(&mut socket, session, stop, observer).await;
     match end {

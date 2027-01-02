@@ -217,6 +217,10 @@ pub(crate) static ALL: &[BundledSkill] = &[
         "flaky-test-hunter",
         "find and fix flaky tests: rerun, isolate the cause, quarantine last"
     ),
+    community_skill!(
+        "github-actions-authoring",
+        "write GitHub Actions workflows: matrix, caching, concurrency, pinned SHAs"
+    ),
 ];
 
 pub(crate) fn get(id: &str) -> Option<&'static BundledSkill> {

@@ -9,12 +9,9 @@ import sys
 
 # Crates Debian unstable lacks, or has only at an older, incompatible
 # version. Each entry is (crate, Cargo.lock version) and says why.
-EXPECTED_MISSING: set[tuple[str, str]] = {
-    # The Discord Gateway client, until rust-tungstenite /
-    # rust-tokio-tungstenite 0.30 are in Debian (unstable has 0.28).
-    ("tokio-tungstenite", "0.30.0"),
-    ("tungstenite", "0.30.0"),
-}
+# Unstable has tokio-tungstenite 0.30 (forky gets it once it migrates), so the
+# Debian build keeps the Discord WebSocket (`discord-gateway`).
+EXPECTED_MISSING: set[tuple[str, str]] = set()
 
 
 def main() -> int:
@@ -25,7 +22,7 @@ def main() -> int:
         "crumb-cli",
         "--no-default-features",
         "--features",
-        "debian",
+        "debian,discord-gateway",
         "--no-dev-dependencies",
         "--no-indent",
         "--json",

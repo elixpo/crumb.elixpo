@@ -48,6 +48,9 @@ static ACTIVE_CANCELLATION: OnceLock<Arc<Mutex<Option<CancellationToken>>>> = On
 static CANCELLATION_INSTALL_LOCK: Mutex<()> = Mutex::new(());
 static INTERRUPT_HOOK: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 const MAX_WARM_SESSION_STATES: usize = 8;
+/// About what the system prompt and tool definitions add to a request,
+/// for the context estimate of a session restored from disk.
+const RESUMED_FIXED_BYTES: usize = 24 * 1024;
 
 struct TurnApprovals {
     configured: ConfiguredApprovals,
@@ -57,6 +60,8 @@ struct TurnApprovals {
     started: std::time::Instant,
     /// Told when Crumb notifies that an approval is waiting.
     hooks: Option<Arc<crate::hooks::CommandHooks>>,
+    /// Auto mode's check, consulted before the prompt while it is on.
+    auto: Option<Arc<crate::auto_mode::AutoGate>>,
 }
 
 struct TurnResources {
@@ -99,7 +104,17 @@ impl ApprovalBroker for TurnApprovals {
         arguments: &serde_json::Value,
         cancellation: &CancellationToken,
     ) -> ApprovalDecision {
-        let configured = self.configured.decide(request, arguments, cancellation);
+        // A level picked in the editor during the turn replaces the one it
+        // started with, whether it asks more or less.
+        let configured = match crate::approval_level::current() {
+            Some(level) => {
+                self.configured
+                    .clone()
+                    .with_mode(level)
+                    .decide(request, arguments, cancellation)
+            }
+            None => self.configured.decide(request, arguments, cancellation),
+        };
         if configured == ApprovalDecision::AllowOnce {
             return configured;
         }
@@ -113,6 +128,11 @@ impl ApprovalBroker for TurnApprovals {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .contains(&key)
+        {
+            return ApprovalDecision::AllowOnce;
+        }
+        if let Some(auto) = self.auto.as_ref().filter(|auto| auto.active())
+            && auto.review(request, arguments, cancellation) == crate::auto_mode::Outcome::Approved
         {
             return ApprovalDecision::AllowOnce;
         }
@@ -145,7 +165,10 @@ fn with_turn_checks(
         &config.checks,
         crate::sandbox_launcher(config),
     ) {
-        harness = harness.with_verifier(verifier);
+        let rounds = usize::try_from(config.checks.max_rounds).unwrap_or(usize::MAX);
+        harness = harness
+            .with_verifier(verifier)
+            .with_verification_rounds(rounds);
     }
     let hooks = crate::hosted::with_shell_guard(crate::hooks::tool_hooks(config, workspace));
     if let Some(hooks) = hooks {
@@ -185,23 +208,30 @@ fn configured_approvals(config: &AgentConfig) -> ConfiguredApprovals {
         .with_mcp_tools(config.permissions.allow_mcp_tools.clone())
 }
 
-/// The session's permission mode decides first; the configured policy and
-/// the interactive prompt handle whatever it defers.
+/// The session's permission mode decides first; the configured policy,
+/// auto mode's check (`auto`) and the interactive prompt handle whatever it
+/// defers.
 fn turn_approvals(
     config: &AgentConfig,
     interactive: Option<InteractiveApprovalBroker>,
     workspace: &Path,
+    auto: Option<Arc<crate::auto_mode::AutoGate>>,
 ) -> Arc<dyn ApprovalBroker> {
     let configured = configured_approvals(config);
-    let policy: Arc<dyn ApprovalBroker> = match interactive {
-        Some(interactive) => Arc::new(TurnApprovals {
+    let policy: Arc<dyn ApprovalBroker> = match (interactive, auto) {
+        (Some(interactive), auto) => Arc::new(TurnApprovals {
             configured,
             interactive,
             approved: Mutex::new(BTreeSet::new()),
             started: std::time::Instant::now(),
             hooks: crate::hooks::for_config(config, workspace),
+            auto,
         }),
-        None => Arc::new(configured),
+        (None, Some(gate)) => Arc::new(crate::auto_mode::AutoApprovals {
+            policy: Arc::new(configured),
+            gate,
+        }),
+        (None, None) => Arc::new(configured),
     };
     crate::permission_mode::guard(policy, workspace, crate::add_dir::effective(config))
 }
@@ -230,7 +260,7 @@ pub(crate) fn native_chat_provider(
     name: &str,
     provider_config: &crumb_agent::ProviderConfig,
 ) -> Result<Arc<dyn crumb_llm::LlmProvider>> {
-    chat_provider_with_effort(name, provider_config, None)
+    chat_provider_with_effort(name, provider_config, None, false)
 }
 
 /// The chat provider for one route, carrying the route's reasoning effort.
@@ -240,7 +270,19 @@ fn native_route_provider(
     provider_config: &crumb_agent::ProviderConfig,
 ) -> Result<Arc<dyn crumb_llm::LlmProvider>> {
     let effort = wire_reasoning_effort(config, route);
-    chat_provider_with_effort(&route.provider, provider_config, effort)
+    chat_provider_with_effort(&route.provider, provider_config, effort, false)
+}
+
+/// The chat provider for the main turn: like [`native_route_provider`], and
+/// an editor that listens hears about its retries (see
+/// [`crate::provider_retry`]).
+fn native_turn_provider(
+    config: &AgentConfig,
+    route: &crumb_agent::ModelRoute,
+    provider_config: &crumb_agent::ProviderConfig,
+) -> Result<Arc<dyn crumb_llm::LlmProvider>> {
+    let effort = wire_reasoning_effort(config, route);
+    chat_provider_with_effort(&route.provider, provider_config, effort, true)
 }
 
 /// Moves a running turn to `config`'s text model, effort and context limit.
@@ -250,7 +292,7 @@ pub(crate) fn change_live_route(live: &LiveSettings, config: &AgentConfig) -> Re
         .providers
         .get(&route.provider)
         .with_context(|| crate::chat_elixpo::missing_provider(&route.provider))?;
-    let provider = native_route_provider(config, route, provider_config)?;
+    let provider = native_turn_provider(config, route, provider_config)?;
     live.change(
         provider,
         route.model.clone(),
@@ -276,6 +318,7 @@ fn chat_provider_with_effort(
     name: &str,
     provider_config: &crumb_agent::ProviderConfig,
     effort: Option<String>,
+    watched: bool,
 ) -> Result<Arc<dyn crumb_llm::LlmProvider>> {
     let api = match provider_config.protocol {
         crumb_agent::ProviderProtocol::OpenAiCompletions => None,
@@ -321,6 +364,9 @@ fn chat_provider_with_effort(
         )?
         .with_base_url(base_url)?;
     apply_client_settings(&mut client, provider_config);
+    if watched {
+        crate::provider_retry::watch(&mut client, name, provider_config);
+    }
     client.reasoning_effort = effort;
     let provider: Arc<dyn crumb_llm::LlmProvider> = match api {
         Some(api) => Arc::new(crumb_pollinations::ProtocolProvider::new(api, client)?),
@@ -496,13 +542,17 @@ impl EventSink for NativeEventBridge<'_> {
             HarnessEvent::ReasoningDelta(text) => Some(HarnessActivity::ReasoningDelta { text }),
             HarnessEvent::ResponseRevised => Some(HarnessActivity::ResponseRevised),
             HarnessEvent::Correction(text) => Some(HarnessActivity::ResponseCorrected { text }),
-            HarnessEvent::ToolRequested { id, name, detail } => {
-                Some(HarnessActivity::ToolStarted {
-                    name,
-                    detail,
-                    id: Some(id),
-                })
-            }
+            HarnessEvent::ToolRequested {
+                id,
+                name,
+                detail,
+                description,
+            } => Some(HarnessActivity::ToolStarted {
+                name,
+                detail,
+                id: Some(id),
+                description,
+            }),
             HarnessEvent::ToolProgress { id, label, .. } => Some(HarnessActivity::Progress {
                 label,
                 id: Some(id),
@@ -753,8 +803,8 @@ pub struct AgentRuntime {
     provider_input_tokens: u64,
     provider_cached_input_tokens: u64,
     provider_output_tokens: u64,
-    /// When the prompt cache written by the latest native turn goes cold.
-    cache_warm_until: Option<Instant>,
+    /// The prompt cache written by the latest native turn.
+    cache_window: Option<crate::cache_timer::CacheWindow>,
     last_response: Option<String>,
     compactions: u32,
     /// What the last automatic compaction did, until the terminal shows it.
@@ -778,6 +828,8 @@ pub struct AgentRuntime {
     pending_brief: Option<String>,
     /// Helper agents of this runtime, for the agent map.
     team: crumb_harness::TeamRegistry,
+    /// Background sub-agents the main agent delegated to.
+    delegation: crumb_harness::DelegationBoard,
     /// Messages for the running turn.
     inbox: crumb_agent::TurnInbox,
     /// Model changes for the running turn.
@@ -789,6 +841,8 @@ pub struct AgentRuntime {
     outside_access: crumb_tools::OutsideAccess,
     /// What the last native request carried, for `/context`.
     last_request: Option<LastRequest>,
+    /// How the last native turn checked its work.
+    verification: Option<crate::verification::Verification>,
     /// Taint, provenance and notices for memory proposals from this runtime.
     memory: crate::memory_proposals::SessionMemory,
     /// Set for research loop turns: fixed approvals and scoped tools.
@@ -866,15 +920,112 @@ pub struct AgentMapSource {
     main: String,
     team: crumb_harness::TeamRegistry,
     jobs: crate::running::SessionJobsSlot,
+    delegation: crumb_harness::DelegationBoard,
+    /// `run_shell` calls the turn has started and not finished, counting
+    /// those still waiting for approval.
+    shell_calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// Whether `name` is one of the shell tools Ctrl+B can move.
+fn is_shell_tool(name: &str) -> bool {
+    name == "run_shell" || name == crumb_tools::RUN_SHELL_OUTSIDE_SANDBOX
+}
+
+/// Counts the turn's open `run_shell` calls from its activity. When the
+/// last one ends, a Ctrl+B that no command took is dropped, so it cannot
+/// move a later command.
+fn track_shell_call(
+    activity: &HarnessActivity,
+    calls: &std::sync::atomic::AtomicUsize,
+    jobs: &crate::running::SessionJobsSlot,
+) {
+    use std::sync::atomic::Ordering;
+    match activity {
+        HarnessActivity::ToolStarted { name, .. } if is_shell_tool(name) => {
+            calls.fetch_add(1, Ordering::SeqCst);
+        }
+        HarnessActivity::ToolFinished { name, .. } if is_shell_tool(name) => {
+            // A plain compare-exchange loop: `fetch_update` is deprecated on
+            // new toolchains and its replacement is missing on older ones.
+            let mut previous = calls.load(Ordering::SeqCst);
+            while previous > 0 {
+                match calls.compare_exchange(
+                    previous,
+                    previous - 1,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                ) {
+                    Ok(_) => break,
+                    Err(now) => previous = now,
+                }
+            }
+            if previous <= 1
+                && let Some((_, jobs)) = jobs
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_ref()
+            {
+                jobs.cancel_pending_move();
+            }
+        }
+        _ => {}
+    }
 }
 
 impl AgentMapSource {
+    /// The runtime's background sub-agents, readable while a turn runs.
+    pub(crate) const fn delegation(&self) -> &crumb_harness::DelegationBoard {
+        &self.delegation
+    }
+
+    /// The `_meta["com.elixpo.crumb/agents"]` entries for helpers and
+    /// sub-agents registered since `since`.
+    pub(crate) fn agents_since(&self, since: Instant) -> Vec<serde_json::Value> {
+        crate::delegation::agents_meta(&self.team, since)
+    }
+
     fn jobs(&self) -> Option<crumb_tools::BackgroundJobs> {
         self.jobs
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
             .map(|(_, jobs)| jobs.clone())
+    }
+
+    /// Moves the active session's foreground `run_shell` commands to the
+    /// background. Returns the note to show, or `None` when none runs.
+    pub(crate) fn move_shell_to_background(&self) -> Option<String> {
+        let jobs = self.jobs()?;
+        let Some(command) = jobs.foreground_commands().into_iter().next() else {
+            // The command is still waiting for approval or review: it
+            // moves the moment it starts.
+            if self.shell_calls.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                return None;
+            }
+            jobs.move_next_to_background();
+            return Some(
+                "The command moves to the background as soon as it starts · /running shows it"
+                    .to_owned(),
+            );
+        };
+        if jobs.move_to_background(None) == 0 {
+            return None;
+        }
+        Some(format!(
+            "Moving `{}` to the background · it keeps running as a job; /running shows it",
+            crate::running::short_command(&command.command)
+        ))
+    }
+
+    /// One `Background job N · …` line for each background job that ended
+    /// since the last call.
+    pub(crate) fn take_job_notes(&self) -> Vec<String> {
+        self.jobs()
+            .map(|jobs| jobs.take_status_notes())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|line| format!("Background {line}"))
+            .collect()
     }
 
     /// Read-only views of this runtime's helpers and background commands
@@ -885,7 +1036,10 @@ impl AgentMapSource {
         );
         let commands: Arc<dyn crate::running::RunningSource> =
             Arc::new(crate::running::CommandSource::new(Arc::clone(&self.jobs)));
-        vec![helpers, commands]
+        let saved: Arc<dyn crate::running::RunningSource> = Arc::new(
+            crate::delegation::SavedAgentSource::new(self.delegation.clone()),
+        );
+        vec![helpers, commands, saved]
     }
 
     #[must_use]
@@ -933,7 +1087,12 @@ impl AgentMapSource {
                             format!("failed ({code})")
                         }
                         crumb_tools::JobStatus::Exited { code: None } => "ended".to_owned(),
-                        crumb_tools::JobStatus::Stopped { reason } => format!("stopped: {reason}"),
+                        crumb_tools::JobStatus::Stopped { by: Some(_), .. } => {
+                            record.status.describe()
+                        }
+                        crumb_tools::JobStatus::Stopped { reason, by: None } => {
+                            format!("stopped: {reason}")
+                        }
                         crumb_tools::JobStatus::Interrupted => "interrupted".to_owned(),
                     },
                     label: record.label,
@@ -1331,7 +1490,7 @@ impl AgentRuntime {
             provider_input_tokens: 0,
             provider_cached_input_tokens: 0,
             provider_output_tokens: 0,
-            cache_warm_until: None,
+            cache_window: None,
             last_response: None,
             compactions: 0,
             compaction_notice: None,
@@ -1347,12 +1506,14 @@ impl AgentRuntime {
             hooked_session: None,
             pending_brief: None,
             team: crumb_harness::TeamRegistry::default(),
+            delegation: crate::delegation::new_board(),
             inbox: crumb_agent::TurnInbox::default(),
             live: LiveSettings::default(),
             jobs_slot: std::sync::Arc::default(),
             turn_checkpoints: crumb_tools::TurnCheckpoints::default(),
             outside_access: crumb_tools::OutsideAccess::default(),
             last_request: None,
+            verification: None,
             memory: crate::memory_proposals::SessionMemory::default(),
             research: None,
             unattended: None,
@@ -1371,22 +1532,56 @@ impl AgentRuntime {
         self.research = policy;
     }
 
-    /// The approval broker for a turn. An unattended turn's own broker
-    /// (#603) and a research loop's fixed broker come first, untouched; they
-    /// never ask anyone. Otherwise the session mode in front of the
-    /// configured policy and the interactive prompt.
+    /// The approval broker for a turn, and auto mode's check when it can
+    /// run. An unattended turn's own broker (#603) and a research loop's
+    /// fixed broker come first, untouched; they never ask anyone and never
+    /// review. Otherwise the session mode in front of the configured
+    /// policy, auto mode's check and the interactive prompt.
     fn approvals_for_turn(
         &self,
         config: &AgentConfig,
         interactive: Option<InteractiveApprovalBroker>,
-        workspace: &Path,
-    ) -> Arc<dyn ApprovalBroker> {
+        (workspace, request): (&Path, &str),
+    ) -> (
+        Arc<dyn ApprovalBroker>,
+        Option<Arc<crate::auto_mode::AutoGate>>,
+    ) {
         if let Some(unattended) = &self.unattended {
-            return Arc::clone(&unattended.approvals);
+            return (Arc::clone(&unattended.approvals), None);
         }
-        match &self.research {
-            Some(policy) => policy.broker(),
-            None => turn_approvals(config, interactive, workspace),
+        if let Some(policy) = &self.research {
+            return (policy.broker(), None);
+        }
+        let gate =
+            crate::auto_mode::gate_for_turn(config, workspace, request, self.active_session_id());
+        let approvals = turn_approvals(config, interactive, workspace, Some(Arc::clone(&gate)));
+        (approvals, Some(gate))
+    }
+
+    /// Writes the turn's auto-mode decisions to the session journal and
+    /// shows any note not shown yet.
+    fn flush_auto_decisions(
+        &mut self,
+        gate: Option<&crate::auto_mode::AutoGate>,
+        on_activity: &mut impl FnMut(HarnessActivity) -> Result<()>,
+    ) {
+        let Some(gate) = gate else {
+            return;
+        };
+        for text in gate.take_notes() {
+            // A note that cannot be shown is still journaled below.
+            let _ = on_activity(HarnessActivity::Notice { text });
+        }
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        for decision in gate.take_decisions() {
+            // The journal must not fail a finished turn.
+            let _ = session.record_auto_review(
+                (decision.tool, decision.risk, decision.arguments_digest),
+                decision.approved,
+                (decision.decided_by, decision.reason),
+            );
         }
     }
 
@@ -1989,6 +2184,9 @@ impl AgentRuntime {
                 // What the restored turns read is not recorded, so memory
                 // proposals from a restored session are treated as tainted.
                 self.memory.mark_tainted();
+                // The context meter shows the restored conversation, not 0%,
+                // until the next turn's provider report replaces it.
+                self.context_tokens_estimate = self.context_after_compaction(RESUMED_FIXED_BYTES);
                 ResumeContinuity::Restored
             }
             None => ResumeContinuity::MetadataOnly,
@@ -2035,6 +2233,53 @@ impl AgentRuntime {
         crate::session_resume::user_recap(saved.as_ref())
     }
 
+    /// The resumed session's recent turns with their steps, rendered for a
+    /// terminal `width` columns wide.
+    #[must_use]
+    pub fn resume_history(
+        &self,
+        workspace: &Path,
+        renderer: crumb_ui::Renderer,
+        width: u16,
+    ) -> Option<String> {
+        let session = self.active_session_id()?;
+        let workspace = std::fs::canonicalize(workspace).ok()?;
+        crate::resume_history::render(&session_root(&workspace).join(session), renderer, width)
+    }
+
+    /// The active session's saved turns as full-screen transcript entries.
+    #[must_use]
+    pub fn resume_entries(
+        &self,
+        workspace: &Path,
+        renderer: crumb_ui::Renderer,
+        width: u16,
+    ) -> Option<Vec<crate::resume_history::Entry>> {
+        let session = self.active_session_id()?;
+        let workspace = std::fs::canonicalize(workspace).ok()?;
+        crate::resume_history::entries(&session_root(&workspace).join(session), renderer, width)
+    }
+
+    /// Sub-agents of the active session saved on disk that failed, were
+    /// stopped or were cut off, and are not running now; newest first.
+    #[must_use]
+    pub fn stopped_sub_agents(&self, workspace: &Path) -> Vec<crumb_harness::DelegateRecord> {
+        let Some(session) = self.active_session_id() else {
+            return Vec::new();
+        };
+        let running = self
+            .delegation
+            .snapshot()
+            .into_iter()
+            .filter(|status| status.state.is_active())
+            .map(|status| status.session)
+            .collect::<Vec<_>>();
+        crumb_harness::continuable_records(&session_root(workspace).join("agents"), session)
+            .into_iter()
+            .filter(|record| !running.contains(&record.session))
+            .collect()
+    }
+
     /// The user messages of the active session's conversation, oldest first.
     #[must_use]
     pub fn rewind_messages(&self, workspace: &Path) -> Vec<String> {
@@ -2075,6 +2320,9 @@ impl AgentRuntime {
                 Conversation::restore(HarnessLimits::default().max_history_turns, snapshot);
         }
         if let Some(mut saved) = crate::session_resume::load_conversation(&folder) {
+            // Steps are for display: a step log left uncut never stops a rewind.
+            let keep = saved.turns.len().saturating_sub(back);
+            let _ = crate::session_steps::keep_turns(&folder, &saved, keep);
             let saved_message = crate::rewind::truncate_snapshot(&mut saved, back, &facts);
             crate::session_resume::save_conversation(&folder, &saved)?;
             if self.native_conversation.is_none() {
@@ -2337,11 +2585,11 @@ impl AgentRuntime {
         )
     }
 
-    /// When the prompt cache written by the latest native turn goes cold,
-    /// if that turn's model caches prompts.
+    /// The prompt cache written by the latest native turn, if that turn's
+    /// model caches prompts.
     #[must_use]
-    pub const fn cache_warm_until(&self) -> Option<Instant> {
-        self.cache_warm_until
+    pub(crate) const fn cache_window(&self) -> Option<crate::cache_timer::CacheWindow> {
+        self.cache_window
     }
 
     /// Notes the prompt cache a finished native turn wrote or refreshed.
@@ -2353,12 +2601,17 @@ impl AgentRuntime {
         (config, route): (&AgentConfig, &crumb_agent::ModelRoute),
         result: Option<&RunResult>,
     ) {
-        if !native || result.is_none_or(|result| result.input_tokens == 0) {
+        let Some(result) = result.filter(|result| native && result.input_tokens > 0) else {
             return;
-        }
-        self.cache_warm_until = crate::cache_command::route_lifetime(config, route)
-            .and_then(crate::cache_timer::warm_time)
-            .map(|lifetime| Instant::now() + lifetime);
+        };
+        self.cache_window = crate::cache_timer::route_ttl(
+            config,
+            route,
+            result.cached_input_tokens,
+        )
+        .map(|(ttl, source)| {
+            crate::cache_timer::CacheWindow::starting_now(ttl, source, result.cached_input_tokens)
+        });
     }
 
     /// Returns provider-reported input and output tokens for the active session.
@@ -2387,7 +2640,14 @@ impl AgentRuntime {
             main,
             team: self.team.clone(),
             jobs: Arc::clone(&self.jobs_slot),
+            delegation: self.delegation.clone(),
+            shell_calls: Arc::default(),
         }
+    }
+
+    /// The runtime's background sub-agents.
+    pub(crate) const fn delegation(&self) -> &crumb_harness::DelegationBoard {
+        &self.delegation
     }
 
     /// Runs a turn off the terminal input thread and emits only bounded,
@@ -2464,6 +2724,8 @@ impl AgentRuntime {
         };
         let cancellation = spawn.cancellation;
         let worker_cancellation = cancellation.clone();
+        let shell_calls = Arc::clone(&map.shell_calls);
+        let jobs_slot = Arc::clone(&self.jobs_slot);
         let worker = thread::Builder::new()
             .name("crumb-agent-turn".to_owned())
             .spawn(move || {
@@ -2475,6 +2737,7 @@ impl AgentRuntime {
                     interaction,
                     &worker_cancellation,
                     |activity| {
+                        track_shell_call(&activity, &shell_calls, &jobs_slot);
                         activity_sender
                             .send(activity)
                             .map_err(|_| anyhow::anyhow!("agent activity receiver closed"))?;
@@ -2626,6 +2889,7 @@ impl AgentRuntime {
             && self.background_confined == confined
         {
             jobs.set_additional_directories(crate::add_dir::effective(config));
+            jobs.set_auto_background_after(config.background.auto_after_seconds);
             return Ok(jobs.clone());
         }
         let jobs = crumb_tools::BackgroundJobs::new(
@@ -2638,6 +2902,10 @@ impl AgentRuntime {
                 .join(session_id.as_str())
                 .join("jobs"),
         )?;
+        jobs.set_auto_background_after(config.background.auto_after_seconds);
+        // The agent sees turns the user moved to the background next to its jobs.
+        jobs.set_background_turns(Arc::new(crate::background_turns::TurnSource));
+        crate::background_turns::watch(&self.jobs_slot);
         *self
             .jobs_slot
             .lock()
@@ -2646,6 +2914,27 @@ impl AgentRuntime {
         self.background = Some((session_id, jobs.clone()));
         self.background_confined = confined;
         Ok(jobs)
+    }
+
+    /// Gives the turn's tools the session's background jobs (so a long
+    /// `run_shell` command can move there) and tells the user about jobs
+    /// that ended since the last turn.
+    fn attach_background_jobs(
+        &mut self,
+        tools: &mut ToolHost,
+        (workspace, config): (&Path, &AgentConfig),
+        on_activity: &mut impl FnMut(HarnessActivity) -> Result<()>,
+    ) -> Result<crumb_tools::BackgroundJobs> {
+        let background = self.background_jobs(workspace, config)?;
+        // A Ctrl+B from an earlier turn that no command took does not carry over.
+        background.cancel_pending_move();
+        crumb_tools::register_background_tools(tools, background.clone())?;
+        for line in background.take_status_notes() {
+            on_activity(HarnessActivity::Notice {
+                text: format!("Background {line}"),
+            })?;
+        }
+        Ok(background)
     }
 
     /// Makes every later turn of this runtime unattended: its tools are
@@ -2694,9 +2983,13 @@ impl AgentRuntime {
         workspace: &Path,
         config: &AgentConfig,
     ) -> Result<Vec<(String, String)>> {
-        const LATER: [(&str, &str); 8] = [
+        const LATER: [(&str, &str); 12] = [
             ("update_tasks", "Keep the task list for the current work"),
             ("spawn_agents", "Delegate work to parallel helper agents"),
+            ("delegate", "Hand a task to a background sub-agent"),
+            ("message_agent", "Steer a running sub-agent"),
+            ("stop_agent", "Stop a sub-agent"),
+            ("continue_agent", "Continue a failed or stopped sub-agent"),
             ("start_background", "Start a command in the background"),
             ("check_background", "Read background command output"),
             ("stop_background", "Stop a background command"),
@@ -2822,7 +3115,7 @@ impl AgentRuntime {
         // Settings the agent changes during this turn are held back until
         // the user applies them; see `config_guard`.
         let _settings_guard = crate::config_guard::TurnScope::begin(&workspace, config);
-        let selected = self.with_session_models(config, &workspace)?;
+        let selected = self.with_session_models(config, &workspace);
         let application = self
             .turn_profile(&selected, &workspace)
             .context("selected persona profile could not be applied")?;
@@ -2837,11 +3130,13 @@ impl AgentRuntime {
         connect_native_mcp_servers(&mut tools, &workspace, config, &mut on_activity)?;
         let ask = interaction.interactive.is_some();
         tools = self.ask_before_leaving(tools, &workspace, config, ask);
-        let approvals = self.approvals_for_turn(config, interaction.interactive, &workspace);
         self.ensure_session(&workspace, config.mode)?;
+        let (approvals, auto) =
+            self.approvals_for_turn(config, interaction.interactive, (&workspace, request));
+        let mut on_activity = crate::auto_mode::with_notes(on_activity, auto.clone());
         self.pin_session_models(&workspace, application.profile.is_some(), &selected)?;
-        let background = self.background_jobs(&workspace, config)?;
-        crumb_tools::register_background_tools(&mut tools, background.clone())?;
+        let background =
+            self.attach_background_jobs(&mut tools, (&workspace, config), &mut on_activity)?;
         let route = select_request_route(config, request)
             .context("agent config has no text model route")?;
         let effort = config.reasoning_effort_for(route).map(str::to_owned);
@@ -2879,11 +3174,7 @@ impl AgentRuntime {
         );
         trusted_context.extend(self.turn_notes(&background, config));
         trusted_context.extend(self.peer_note(&workspace));
-        let dispatched_request = if native {
-            request
-        } else {
-            prepared_request.as_str()
-        };
+        let dispatched_request: &str = if native { request } else { &prepared_request };
         let cancellation_slot = self.turn_cancellation_slot();
         let _active = ActiveCancellation::new(&cancellation_slot, cancellation.clone())?;
         let result = self.dispatch_harness_turn(
@@ -2903,6 +3194,7 @@ impl AgentRuntime {
             TurnResources { tools, approvals },
             &mut on_activity,
         );
+        self.flush_auto_decisions(auto.as_deref(), &mut on_activity);
         LastRequest::note_memory(&mut self.last_request, memory_bytes);
         self.retain_loaded_skill_receipts();
         self.record_recalled_memory(memory.turn.as_deref());
@@ -2922,12 +3214,17 @@ impl AgentRuntime {
     }
 
     /// This session's model selection applied over `config`.
-    fn with_session_models(&self, config: &AgentConfig, workspace: &Path) -> Result<AgentConfig> {
+    fn with_session_models(&self, config: &AgentConfig, workspace: &Path) -> AgentConfig {
         let mut selected = config.clone();
-        if let Some(models) = self.session_models(workspace) {
-            models.apply(&mut selected)?;
+        // A selection saved by another Crumb version can name models this
+        // config lacks; the project's models then run instead of failing
+        // every turn of the session.
+        if let Some(models) = self.session_models(workspace)
+            && models.apply(&mut selected).is_err()
+        {
+            return config.clone();
         }
-        Ok(selected)
+        selected
     }
 
     // A persona's model is not pinned, so leaving the persona drops it.
@@ -3079,13 +3376,45 @@ impl AgentRuntime {
             label: "Summarising earlier turns".to_owned(),
             id: None,
         });
-        let summariser = self.summariser(config, route, workspace);
+        let summariser = self.summariser(config, summary_route(config, route), workspace);
+        let fixed = self
+            .last_request
+            .as_ref()
+            .map_or(0, LastRequest::fixed_bytes);
         self.compaction_notice = self.compact_conversation(
             summariser.as_ref(),
             (AUTO_KEEP_TURNS, None, true),
             config,
             workspace,
         );
+        self.last_request = None;
+        if self.compaction_notice.is_some() {
+            self.context_tokens_estimate = self.context_after_compaction(fixed);
+        }
+    }
+
+    /// What the next request carries right after a compaction: the summary,
+    /// the kept turns and their facts, plus the fixed prompt (`fixed_bytes`)
+    /// the last request carried. The next provider report replaces it.
+    fn context_after_compaction(&self, fixed_bytes: usize) -> u64 {
+        let held = self.native_conversation.as_ref().map_or(0, |conversation| {
+            let snapshot = conversation.snapshot();
+            snapshot.summary.as_ref().map_or(0, String::len)
+                + snapshot
+                    .turns
+                    .iter()
+                    .map(|turn| turn.user.len() + turn.assistant.len())
+                    .sum::<usize>()
+                + snapshot.action_facts.iter().map(String::len).sum::<usize>()
+                + snapshot
+                    .artifact_references
+                    .iter()
+                    .map(String::len)
+                    .sum::<usize>()
+        });
+        u64::try_from(held.saturating_add(fixed_bytes))
+            .unwrap_or(u64::MAX)
+            .div_ceil(4)
     }
 
     /// Compacts the conversation now, for `/compact`, keeping the newest turn
@@ -3100,6 +3429,10 @@ impl AgentRuntime {
         let workspace = std::fs::canonicalize(workspace).ok()?;
         let route = crate::selected_text_route(config);
         let summariser = route.and_then(|route| self.summariser(config, route, &workspace));
+        let fixed = self
+            .last_request
+            .as_ref()
+            .map_or(0, LastRequest::fixed_bytes);
         let notice = self.compact_conversation(
             summariser.as_ref(),
             (COMMAND_KEEP_TURNS, focus, false),
@@ -3108,10 +3441,7 @@ impl AgentRuntime {
         )?;
         self.compactions = self.compactions.saturating_add(1);
         self.last_request = None;
-        if let Some(route) = route {
-            let reset = context_token_budget(config, route).saturating_mul(16) / 100;
-            self.context_tokens_estimate = self.context_tokens_estimate.min(reset);
-        }
+        self.context_tokens_estimate = self.context_after_compaction(fixed);
         Some(notice)
     }
 
@@ -3139,6 +3469,14 @@ impl AgentRuntime {
         )
     }
 
+    /// The summary that replaced the compacted turns, if one was written.
+    pub(crate) fn conversation_summary(&self) -> Option<String> {
+        self.native_conversation
+            .as_ref()?
+            .summary()
+            .map(str::to_owned)
+    }
+
     /// Completed turns the native conversation holds verbatim.
     pub(crate) fn conversation_turns(&self) -> usize {
         self.native_conversation
@@ -3149,6 +3487,11 @@ impl AgentRuntime {
     /// The notice from the last automatic compaction, once.
     pub(crate) fn take_compaction_notice(&mut self) -> Option<CompactionNotice> {
         self.compaction_notice.take()
+    }
+
+    /// How the last native turn checked its work, once.
+    pub(crate) fn take_verification(&mut self) -> Option<crate::verification::Verification> {
+        self.verification.take()
     }
 
     /// Messages sent during the last turn that it never read.
@@ -3413,15 +3756,18 @@ impl AgentRuntime {
         let turn_tokens = estimated.max(reported);
         self.session_tokens_estimate = self.session_tokens_estimate.saturating_add(turn_tokens);
         let reported_context = result.map_or(0, |result| result.context_tokens);
+        // The turn's last request carries the whole conversation, so the
+        // provider's count for it is the conversation's size now, also when
+        // a compaction made it smaller.
         self.context_tokens_estimate = if reported_context > 0 {
-            self.context_tokens_estimate.max(reported_context)
+            reported_context
         } else {
             self.context_tokens_estimate.saturating_add(estimated)
         };
         let threshold = limit.saturating_mul(4) / 5;
         if auto_compaction && threshold > 0 && self.context_tokens_estimate >= threshold {
+            // A native compaction replaces this with what the summary holds.
             self.context_tokens_estimate = limit.saturating_mul(16) / 100;
-            self.last_request = None;
             self.compactions = self.compactions.saturating_add(1);
             return true;
         }
@@ -3485,7 +3831,7 @@ impl AgentRuntime {
             .providers
             .get(&route.provider)
             .with_context(|| crate::chat_elixpo::missing_provider(&route.provider))?;
-        let provider = native_route_provider(config, route, provider_config)?;
+        let provider = native_turn_provider(config, route, provider_config)?;
         let max_output_tokens = configured_max_output_tokens(config, route);
         let team_limits = ParallelAgentLimits::default();
         let (helper_context, helper_recall) = std::mem::take(&mut self.helper_memory);
@@ -3535,7 +3881,11 @@ impl AgentRuntime {
             },
             helper_context.into_iter().collect(),
         )?;
+        if self.unattended.is_none() && self.research.is_none() && config.delegation.enabled {
+            self.register_delegation(&mut tools, config, route, &workspace, harness_limits)?;
+        }
         self.restrict_tools(&mut tools);
+        let parent_approvals = Arc::clone(&approvals);
         let harness = with_turn_checks(
             NativeHarness::new(provider, tools, approvals, harness_limits)
                 .with_inbox(self.inbox.clone())
@@ -3571,7 +3921,15 @@ impl AgentRuntime {
         }
         // A stopped turn reports no result, so note its context size as it runs.
         let mut peak_context = 0_u64;
+        let mut checks = crate::verification::VerificationLog::default();
+        // Display only: the step log is never sent to the model.
+        let mut steps = crate::session_steps::StepRecorder::new(
+            config.sessions.save_conversation && config.sessions.save_steps,
+            config.sessions.save_step_output,
+        );
         let mut watch = |activity: HarnessActivity| {
+            checks.observe(&activity);
+            steps.observe(&activity);
             if let HarnessActivity::Usage {
                 input_tokens,
                 output_tokens,
@@ -3589,9 +3947,14 @@ impl AgentRuntime {
         if save {
             crate::session_resume::mark_turn_started(&folder, request)?;
         }
+        // Lets the next terminal start notice a turn this run never finished.
+        crate::crash_recovery::turn_started(&workspace, session_id);
         let rewind =
             crate::rewind::begin_turn(&self.turn_checkpoints, &workspace, &folder, conversation);
         let committed = conversation.committed();
+        // Sub-agents report into this turn and ask the user through it.
+        self.delegation
+            .attach_parent(self.inbox.clone(), parent_approvals);
         let outcome = runtime.block_on(
             harness.run_turn(
                 self.session
@@ -3603,7 +3966,9 @@ impl AgentRuntime {
                 &mut events,
             ),
         );
+        self.delegation.detach_parent();
         crate::session_resume::mark_turn_finished(&folder);
+        crate::crash_recovery::turn_finished(session_id);
         let recorded = conversation.committed() > committed;
         rewind.finish(recorded, conversation);
         if save && recorded {
@@ -3615,6 +3980,15 @@ impl AgentRuntime {
         }
         let spent = events.spent;
         let finished = events.finish();
+        let verification = checks.finish();
+        if save {
+            verification.record(&folder);
+        }
+        if save && recorded {
+            // Steps are for display: a lost step log never fails the turn.
+            let _ = steps.finish(&folder, &conversation.snapshot());
+        }
+        self.verification = Some(verification);
         if outcome.is_err() {
             self.context_tokens_estimate = self.context_tokens_estimate.max(peak_context);
             if spent.input_tokens.saturating_add(spent.output_tokens) > 0 {
@@ -3646,6 +4020,56 @@ impl AgentRuntime {
             events: Vec::new(),
             notifications: Vec::new(),
         })
+    }
+
+    /// Offers `delegate`, `message_agent` and `stop_agent`. Sub-agents get a
+    /// provider of their own, the tools registered so far, and the session's
+    /// policy without its prompt for when no turn runs.
+    fn register_delegation(
+        &self,
+        tools: &mut ToolHost,
+        config: &AgentConfig,
+        route: &crumb_agent::ModelRoute,
+        workspace: &Path,
+        harness_limits: HarnessLimits,
+    ) -> Result<()> {
+        let provider_config = config
+            .providers
+            .get(&route.provider)
+            .with_context(|| crate::chat_elixpo::missing_provider(&route.provider))?;
+        self.delegation.configure(
+            crate::delegation::limits(&config.delegation),
+            config.delegation.auto_assign,
+        );
+        let session_id = self
+            .session
+            .as_ref()
+            .map(|session| session.id().as_str().to_owned())
+            .unwrap_or_default();
+        crumb_harness::register_delegation_tools(
+            tools,
+            &self.delegation,
+            crumb_harness::DelegationConfig {
+                provider: native_route_provider(config, route, provider_config)?,
+                idle_approvals: crate::permission_mode::guard(
+                    Arc::new(configured_approvals(config)),
+                    workspace,
+                    crate::add_dir::effective(config),
+                ),
+                workspace: workspace.to_path_buf(),
+                journal_root: session_root(workspace).join("agents"),
+                model: route.model.clone(),
+                max_output_tokens: configured_max_output_tokens(config, route),
+                harness_limits: parallel_harness_limits(harness_limits, &config.limits),
+                project_instructions: crate::project_instructions::load(workspace),
+                trusted_context: Vec::new(),
+                registry: Some(self.team.clone()),
+                hooks: crate::hooks::tool_hooks(config, workspace),
+                record_usage: Some(usage_recorder(workspace, &session_id, &route.provider)),
+                parent_session: session_id.clone(),
+                redact: Some(Arc::new(crate::session_resume::redact)),
+            },
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3788,6 +4212,7 @@ impl EventSink for PeerEventBridge {
                 name,
                 detail: None,
                 id: None,
+                description: None,
             }),
             HarnessEvent::ToolFinished { name, success, .. } => {
                 Some(HarnessActivity::ToolFinished {
@@ -4049,54 +4474,39 @@ fn short_peer_digest(value: &str) -> Option<String> {
         .then(|| format!("sha256:{}", value[..12].to_ascii_lowercase()))
 }
 
+/// The model that writes compaction summaries: the cheap text route
+/// (`router` with a pack active), or the turn's own route when there is none.
+fn summary_route<'a>(
+    config: &'a AgentConfig,
+    turn: &'a crumb_agent::ModelRoute,
+) -> &'a crumb_agent::ModelRoute {
+    crate::selected_text_route(config).unwrap_or(turn)
+}
+
+/// The model for an agent turn.
+///
+/// Every agent turn can use tools, so with a pack active it goes to the
+/// pack's `coder`, or to its `vision` model when a native turn references an
+/// image. The cheaper `router` is kept for work without tools: summaries,
+/// compaction, memory distillation and peer replies. Without a pack the first
+/// text route is used.
 fn select_request_route<'a>(
     config: &'a AgentConfig,
     request: &str,
 ) -> Option<&'a crumb_agent::ModelRoute> {
-    if matches!(config.harness, Some(HarnessConfig::Native))
-        && request_has_image_reference(request)
-        && let Some(pack) = config
-            .active_model_pack
-            .as_ref()
-            .and_then(|id| config.model_packs.get(id))
-    {
-        return Some(&pack.vision);
-    }
     if let Some(pack) = config
         .active_model_pack
         .as_ref()
         .and_then(|id| config.model_packs.get(id))
     {
-        return Some(if request_needs_coder(request) {
-            &pack.coder
-        } else {
-            &pack.router
-        });
+        let vision = matches!(config.harness, Some(HarnessConfig::Native))
+            && request_has_image_reference(request);
+        return Some(if vision { &pack.vision } else { &pack.coder });
     }
     config
         .models
         .get(&Modality::Text)
         .and_then(|routes| routes.first())
-}
-
-fn request_needs_coder(request: &str) -> bool {
-    let request = request.to_ascii_lowercase();
-    [
-        "implement",
-        "refactor",
-        "debug",
-        "fix ",
-        "fix the test",
-        "fix this test",
-        "compile",
-        "write code",
-        "edit code",
-        "patch code",
-        "run the tests",
-        "run tests",
-    ]
-    .iter()
-    .any(|term| request.contains(term))
 }
 
 fn request_has_image_reference(request: &str) -> bool {
@@ -5253,7 +5663,7 @@ mod tests {
         apply_profile_effort, apply_profile_model, apply_profile_selection, apply_profile_skills,
         attach_profile_context, attach_skill_context, ignore_crumb_folder,
         load_enabled_skill_context, load_request_images, peer_task_state_label,
-        request_needs_coder, select_request_route, short_peer_digest, validate_skill_path,
+        select_request_route, short_peer_digest, summary_route, validate_skill_path,
     };
 
     #[test]
@@ -5308,6 +5718,7 @@ mod tests {
             id: "call_1".to_owned(),
             name: "read_file".to_owned(),
             detail: Some("private/path".to_owned()),
+            description: None,
         });
         bridge.emit(HarnessEvent::ToolOutput {
             id: "call_1".to_owned(),
@@ -5331,6 +5742,7 @@ mod tests {
                     name: "read_file".to_owned(),
                     detail: None,
                     id: None,
+                    description: None,
                 },
                 HarnessActivity::ToolFinished {
                     name: "read_file".to_owned(),
@@ -5635,7 +6047,7 @@ mod tests {
             provider_input_tokens: 0,
             provider_cached_input_tokens: 0,
             provider_output_tokens: 0,
-            cache_warm_until: None,
+            cache_window: None,
             last_response: None,
             compactions: 0,
             compaction_notice: None,
@@ -5652,12 +6064,14 @@ mod tests {
             hooked_session: None,
             pending_brief: None,
             team: crumb_harness::TeamRegistry::default(),
+            delegation: crumb_harness::DelegationBoard::default(),
             inbox: crumb_agent::TurnInbox::default(),
             live: LiveSettings::default(),
             jobs_slot: std::sync::Arc::default(),
             turn_checkpoints: crumb_tools::TurnCheckpoints::default(),
             outside_access: crumb_tools::OutsideAccess::default(),
             last_request: None,
+            verification: None,
             memory: crate::memory_proposals::SessionMemory::default(),
             research: None,
             unattended: None,
@@ -5742,7 +6156,7 @@ mod tests {
     }
 
     #[test]
-    fn active_pack_routes_code_and_images_to_specialists() {
+    fn agent_turns_use_the_coder_and_images_use_vision() {
         let mut config = AgentConfig {
             harness: Some(crumb_agent::HarnessConfig::Native),
             active_model_pack: Some("balanced".to_owned()),
@@ -5765,31 +6179,41 @@ mod tests {
             },
         );
 
-        assert_eq!(
-            select_request_route(&config, "hello")
-                .expect("router")
-                .model,
-            "router"
-        );
-        assert_eq!(
-            select_request_route(&config, "explain this Rust code")
-                .expect("cheap router")
-                .model,
-            "router"
-        );
-        assert_eq!(
-            select_request_route(&config, "fix this Rust code")
-                .expect("coder")
-                .model,
-            "coder"
-        );
+        for request in ["hello", "explain this Rust code", "fix this Rust code"] {
+            assert_eq!(
+                select_request_route(&config, request).expect("coder").model,
+                "coder",
+                "{request}"
+            );
+        }
         assert_eq!(
             select_request_route(&config, "describe @file:screenshot.png")
                 .expect("vision")
                 .model,
             "vision"
         );
-        assert!(request_needs_coder("implement the parser"));
+        // Only the native harness sends images, so others keep the coder.
+        config.harness = None;
+        assert_eq!(
+            select_request_route(&config, "describe @file:screenshot.png")
+                .expect("coder")
+                .model,
+            "coder"
+        );
+        assert_eq!(summary_route(&config, &route("coder")).model, "router");
+        config.active_model_pack = None;
+        assert_eq!(summary_route(&config, &route("coder")).model, "fallback");
+        config.models.clear();
+        assert_eq!(summary_route(&config, &route("coder")).model, "coder");
+        config
+            .models
+            .insert(Modality::Text, vec![route("fallback")]);
+        assert_eq!(
+            select_request_route(&config, "fix this Rust code")
+                .expect("first text route")
+                .model,
+            "fallback"
+        );
     }
 
     #[test]
@@ -6550,7 +6974,7 @@ mod tests {
     }
 
     #[test]
-    fn reported_context_never_moves_backwards_without_compaction() {
+    fn reported_context_replaces_the_estimate() {
         let mut runtime = AgentRuntime::new().expect("runtime");
         runtime.context_tokens_estimate = 5_700;
         let result = crumb_harness_dsh::RunResult {
@@ -6567,7 +6991,7 @@ mod tests {
 
         runtime.record_token_estimate("request", Some(&result), 64_000, false);
 
-        assert_eq!(runtime.token_usage().0, 5_700);
+        assert_eq!(runtime.token_usage().0, 4_400);
         assert_eq!(runtime.last_response(), Some("done"));
     }
 
@@ -6591,6 +7015,25 @@ mod tests {
             ..crumb_harness::ConversationSnapshot::default()
         };
         crate::session_resume::save_conversation(&folder, &snapshot).expect("saved");
+        let steps = ["first", "second", "third"]
+            .into_iter()
+            .enumerate()
+            .map(|(turn, user)| crate::session_steps::Step {
+                turn,
+                key: crate::session_steps::turn_key(user),
+                tool: format!("tool_{user}"),
+                detail: None,
+                description: None,
+                kind: "other".to_owned(),
+                success: true,
+                started_ms: 0,
+                ended_ms: 0,
+                files: Vec::new(),
+                output: None,
+                outcome: None,
+            })
+            .collect::<Vec<_>>();
+        crate::session_steps::save(&folder, &steps).expect("steps");
         let mut runtime = isolated_runtime();
         runtime
             .resume(&workspace, "session-rewind")
@@ -6606,6 +7049,11 @@ mod tests {
         let saved = crate::session_resume::load_conversation(&folder).expect("saved file");
         assert_eq!(saved.turns.len(), 1);
         assert_eq!(saved.turns[0].user, "first");
+        let kept = crate::session_steps::load(&folder)
+            .into_iter()
+            .map(|step| step.tool)
+            .collect::<Vec<_>>();
+        assert_eq!(kept, ["tool_first"]);
     }
 
     #[test]

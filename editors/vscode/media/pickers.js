@@ -5,6 +5,7 @@
 
   const container = document.getElementById("pickers");
   const permission = document.getElementById("permission");
+  const tuningSlot = document.getElementById("tuning");
   /** Shown on the first row; permissions sit below, the rest in the tools popup. */
   const NAMED = ["mode", "model", "acp:modes"];
   /** Share one button beside the model. */
@@ -25,10 +26,10 @@
 
   /** Crumb's mode names, shown as agent, edit and plan. */
   const MODE_NAMES = { Default: "Agent", "Accept edits": "Edit", Plan: "Plan" };
-  const MODE_ICONS = { Agent: "agent", Edit: "edit", Plan: "list" };
+  const MODE_ICONS = { Agent: "agent", Edit: "edit", Plan: "list", Auto: "spark" };
   const composer = document.getElementById("composer");
   const ICONS = { mode: "agent", model: "model", effort: "effort", context: "context", permissions: "shield", tools: "tools" };
-  const LEVEL_ICONS = { "always-ask": "shield", "sensitive-only": "bolt", "full-access": "unlock" };
+  const LEVEL_ICONS = { "always-ask": "shield", "sensitive-only": "bolt", auto: "spark", "full-access": "unlock" };
   let sandbox;
   let openMenu = null;
 
@@ -240,8 +241,9 @@
       return { ...choice, name, tag, icon: MODE_ICONS[name] };
     });
     const selected = choices.find((choice) => choice.value === view.value);
-    const label = selected ? (view.id === "model" ? shortName(selected.name) : selected.name) : view.name;
-    const wrapper = dropButton(label, `${view.name}: ${label}`, selected?.icon || iconOf(view), () => {
+    const label = selected ? (view.id === "model" ? modelLabel(selected) : selected.name) : view.name;
+    const full = selected && view.id === "model" ? selected.name : label;
+    const wrapper = dropButton(label, `${view.name}: ${full}`, selected?.icon || iconOf(view), () => {
       if (view.id === "model") {
         showModels(view);
         return;
@@ -271,21 +273,36 @@
       }
       sections.get(group).push({
         value: choice.value,
-        name: shortName(choice.name),
+        name: meta.pack ? shortName(choice.name) : meta.title || shortName(choice.name),
         group,
         tag: meta.default ? "default" : undefined,
-        hint: meta.local ? "local" : meta.price ? `${amount(meta.price.input)} / ${amount(meta.price.output)}` : "",
+        hint: meta.pack ? "" : modalities(meta),
         title: meta.pack ? choice.description : undefined,
         details: meta.pack || !choice.meta ? undefined : () => modelCard(choice),
       });
     }
     const items = [...sections.values()].flat();
-    const priced = view.choices.some((choice) => choice.meta?.price);
     showMenu("model", "", items, view.value, (value) => post({ type: "pick", id: view.id, value }), {
       search: "Search models",
-      note: priced ? "Pollen per 1M tokens, input / output" : "",
       footer: { icon: "tools", name: "Manage Language Models...", run: () => post({ type: "manageModels" }) },
     });
+  }
+
+  /** What a model takes and can do, as "text · image · tools · reasoning"; prices are in its card. */
+  function modalities(meta) {
+    const input = meta.input?.length ? [...meta.input] : ["text"];
+    if (meta.vision && !input.includes("image")) {
+      input.push("image");
+    }
+    const can = [meta.tools && "tools", meta.reasoning && "reasoning", meta.local && "local"].filter(Boolean);
+    return [...input, ...can].join(" · ");
+  }
+
+  /** A pack keeps its first word ("Balanced"), a model its short name; the tooltip keeps the full name. */
+  function modelLabel(choice) {
+    const name = shortName(choice.name);
+    // A model id never ends in " Crumb" or " pack", so only pack names change.
+    return window.crumbComposer.packLabel(name);
   }
 
   /** "openai/gpt-6" reads as "gpt-6"; the tooltip keeps the full name. */
@@ -410,10 +427,8 @@
     container.replaceChildren(...named.map(picker));
     container.hidden = named.length === 0;
     sandbox = views.find((view) => view.id === "sandbox");
-    permission.replaceChildren(
-      ...views.filter((view) => view.id === "permissions").map(picker),
-      ...(tuned.length ? [tuning(tuned)] : []),
-    );
+    permission.replaceChildren(...views.filter((view) => view.id === "permissions").map(picker));
+    tuningSlot.replaceChildren(...(tuned.length ? [tuning(tuned)] : []));
     const placed = [...NAMED, ...Object.keys(TUNING), "permissions", "sandbox"];
     window.crumbExtraPickers = views.filter((view) => !placed.includes(view.id));
     hasMode = views.some((view) => view.isMode);

@@ -3,7 +3,262 @@
 This file records notable public changes to Crumb. What stays compatible between
 releases is described in [SUPPORT.md](SUPPORT.md#compatibility).
 
-## Unreleased
+## 2.10.2 - 2027-01-01
+
+### Changed
+
+- Crumb opens in its own full-screen view by default, with the composer and
+  footer pinned at the bottom. `CRUMB_INLINE=1` or `CRUMB_FULLSCREEN=0` keeps
+  the inline view, and screen readers always stay inline.
+- Scrolling the full-screen transcript is as quick as the terminal's own
+  scrollback: wrapped lines are cached, rows that only moved are shifted by
+  the terminal and just the rows scrolling into view are written, and a burst
+  of wheel notches is drawn once, three lines per notch. `PgUp`/`PgDn` move
+  half a screen and `Ctrl+Home`/`Ctrl+End` jump to the oldest line and back
+  to the newest. The transcript keeps up to 20,000 lines.
+- A resumed session looks exactly like it did live: the request cards with
+  their time, each step's output as a block that opens and closes, the
+  finished lines and changed files, and every answer in full.
+- A finished step shows what it was for, in the model's words, and how it
+  ended, such as the exit code, both live and after a resume.
+- `/running` and the running view draw helpers, commands and jobs as a tree
+  under the main agent.
+- The terminal has a new look, the same in full screen, inline and resumed
+  sessions: your message after a `❯`, one dot per step coloured by how it
+  ended, each step's output folded to one line under it until you open it,
+  answers after a `◆`, quieter code frames, one accent colour, a rounded
+  composer and a smaller welcome.
+- Wheel scrolling in full screen stays in place and draws at most one frame
+  every 16 ms, and Crumb no longer asks the terminal for mouse movement, so
+  scrolling no longer stalls and jumps.
+- A turn rewrites its answer at most once after a check, and the rewrite
+  replaces the draft on screen in one step instead of printing it again.
+- The footer names the model that writes the answers and measures the
+  context against its window; with a pack, that is its coder.
+
+### Added
+
+- `/memory map` shows global and project memory as a tree of scopes, types
+  and entries, with when each was last recalled, how often, links, pins,
+  taint and stale marks. In a terminal it is a list to move through, and
+  Enter shows an entry in full.
+- A sub-agent that fails, is stopped or is cut off when Crumb or its session
+  ends keeps its brief, steps, changed files, what it was writing and its
+  last state on disk, redacted and readable only by you. The main agent can
+  pick it up where it stopped with `continue_agent`, you can with
+  `/reports continue <id>` or `c` in the running view, and a resumed session
+  lists the ones left unfinished. Editors see them as failed or stopped,
+  with a `continuable` flag.
+- Grok 4.7, DeepSeek V4.1 Flash, Mistral Large 4 and MiniMax M3 join the
+  bundled Pollinations models, all free with tool calling.
+- VS Code: the chat header shows the lines the chat added and removed, and
+  a pin keeps a chat at the top of the history. The open-file chip shows how
+  many lines are selected, and the model picker shows full model names and
+  what each model takes.
+
+### Fixed
+
+- A project whose `.crumb/agent.json` was written by Crumb 2.0 or earlier
+  stayed on Amazon Nova with the footer showing `pack Custom`. Crumb now
+  adds the current Pollinations models to it and, when its text routes are
+  still the old built-in default, moves it to the Balanced pack
+  (`openai/gpt-6.2-sol` for agent turns). Routes you picked are kept.
+- An unprompted "I do not identify as …" or "built by a team of inventors
+  at Amazon" from a provider model is removed from the answer, including
+  the text already streamed to the screen.
+- A model that wrote an invented next "User:" turn after its answer no
+  longer shows it, and a corrected answer replaces the streamed one in full
+  screen instead of appearing twice.
+- Tool output appears under the step that printed it, not the next one.
+- A resumed session shows what you typed, not the `@file` contents Crumb
+  added to it.
+- A session whose saved models are missing from the project config runs on
+  the project's models instead of failing every turn.
+- VS Code: code inside a link's label shows as code instead of "0", and a
+  command's card no longer covers the line joining the steps.
+
+## 2.10.1 - 2027-01-01
+
+### Fixed
+
+- Crumb follows rtk's documented host contract for `rtk rewrite`: it passes
+  `--` before the command, runs a rewrite only on exit 0 or 3, gives up after
+  2 seconds, and skips rewriting when `RTK_DISABLED` is set.
+- An answer is no longer sent twice because a check "corrected" a number or
+  a word: `2.0 GiB` stays as written when a tool printed `2.0Gi`, and a
+  plain word such as "None" is not changed to a tool's "none". Case alone
+  is fixed only in names with a digit or symbol, such as `v1.7.2`.
+- Crumb stops trying `gh` and authenticated `git` inside the sandbox again
+  and again. When one fails there or works outside it, the program name
+  (never its arguments) is kept for later turns, and the sandbox note says
+  that `git push` or `fetch` needing a login fails there too. The agent is
+  also told to reuse results it already verified instead of checking them
+  again.
+
+### Changed
+
+- The Discord bot's and relay's WebSocket is behind the `discord-gateway`
+  feature, on by default. A build without it still has the Discord
+  commands, which say the build has no Discord support instead of
+  connecting. CI now checks the Debian feature set.
+
+### Added
+
+- A permission level picked in an editor while a turn runs applies from the
+  next action, whether it asks more or less. The sandbox still changes at
+  the next turn.
+- A corrected answer reaches editors as a revision with the new text in
+  `_meta.crumb.corrected`, so they can replace the first answer instead of
+  showing both. Other editors still see the labelled corrected answer.
+- Steps name what they act on: `search_code` shows its pattern and file
+  filter ("TODO in *.rs"), and background jobs, commands outside the
+  sandbox and GitHub calls show their command or repository.
+- Between tool rounds the agent writes at most one to three short sentences
+  on progress, and after a literal answer it mentions a near match (another
+  spelling or form of the word) in one line.
+
+- Editors can follow Crumb's retries of an unreachable model. An ACP client
+  that sets `_meta["com.elixpo.crumb/retry"]` gets up to ten attempts with a
+  backoff capped at 30 seconds, a `_crumb/retry` notification before each
+  wait and `_crumb/retry_now` to skip one. The terminal keeps its three
+  quick, silent attempts.
+- `_crumb/compact` also answers the context estimate before and after
+  (`tokensBefore`, `tokensAfter`) and the summary that replaced the turns.
+- Resumed sessions show their whole conversation again, steps included.
+  Each saved turn's tool calls go into the session's `steps.jsonl` (tool,
+  one-line detail, description, outcome, timing, changed files with line
+  counts and a redacted preview of the first and last lines of output);
+  `session/load` replays them as completed or failed tool calls between
+  each message and its answer, and resuming in the terminal prints the
+  last 10 turns with one line per step. Turn it off with
+  `sessions.save_steps`, or keep steps without output with
+  `sessions.save_step_output`.
+- Shell commands carry a short description in the model's words ("Run the
+  unit tests"), sent to editors as `_meta["com.elixpo.crumb/description"]`
+  on the tool call. The VS Code chat shows steps as one row each (tool,
+  description, line count) that open to the command and its output, folded
+  to the first and last lines; failed commands show their exit code.
+- The VS Code chat tells Crumb which file is open in the editor, and which
+  lines are selected, with each message, so "what's in this file?" works
+  without attaching it. Only the path and line numbers are sent; turn it off
+  with `crumb.shareOpenFile`.
+- Rewind and fork from any sent message in the VS Code chat: a grey curved
+  arrow beside the message opens "Rewind to here" (the conversation goes
+  back and the message returns to the box to edit), "Rewind conversation and
+  code" (also puts back the files Crumb changed since) and "Fork from here"
+  (continues in a new session from that reply; the original stays as it
+  was).
+- `/fork [N]` in the terminal copies the conversation into a new session,
+  leaving out the newest `N` messages, and switches to it.
+- ACP: `_crumb/conversation/fork` (`com.elixpo.crumb/fork`), and
+  `restoreFiles` on `_crumb/conversation/rewind`
+  (`com.elixpo.crumb/rewind-code`).
+- The agent checks its own work before it answers: after changing files it
+  runs the project's relevant tests, build, type-check or linter, looks at
+  screenshots of web and UI work, and looks up facts it is unsure of. It
+  fixes what the checks find and never reports failing work as done; the
+  answer ends with one short wrap-up of what changed and what was checked.
+- When a request is ambiguous, the agent asks one focused question with
+  concrete options before it builds, and does not ask what it can find out
+  itself.
+- A `screenshot` tool takes a PNG of a local dev server, an allowed web page
+  or a workspace file with a headless browser already on the machine, and
+  shows it to the model. Capturing the whole screen needs
+  `screenshots.screen`.
+- Each turn's checks are saved to `verification.jsonl` in the session folder
+  and sent to editors in the turn's `_meta["com.elixpo.crumb/verification"]`.
+- The automatic project check also finds `npm run typecheck`, `check` or
+  `lint` scripts and a `make check` target, and runs up to
+  `checks.max_rounds` times per turn (3 by default).
+- Auto mode: `/permissions auto`, `--approvals auto`, or the `auto` session
+  mode (Shift+Tab, ACP mode `auto`). Each action that would ask is checked by
+  fixed rules and a separate reviewer model first; cleared actions run with a
+  one-line note, the rest still ask. Settings are in `permissions.auto`;
+  `/permissions auto log` lists recent decisions. See
+  `docs/design/auto-mode.md`.
+- `moonshotai/kimi-k3.1-pro`, `z-ai/glm-5.3` and `z-ai/glm-5.3-flash` are
+  bundled Pollinations models, for use with `/pack set` as fallbacks.
+- A long `run_shell` command can move to the background without being
+  restarted: its process and output carry on as a background job and the
+  agent's turn goes on. It moves after `background.auto_after_seconds` (120
+  by default, 0 turns it off), or when you press Ctrl+B, press `b` in
+  `/running`, or choose Move to background in VS Code. The model can only
+  shorten or turn off the automatic move for one command, with
+  `background_after_seconds`. See `docs/guides/background-commands.md`.
+- ACP method `_crumb/background` moves a running command (an item with
+  `backgroundable: true` in `_crumb/running`) to the background.
+- Background jobs record who stopped them, how they ended, how long they ran
+  and their last lines. You get one status line when a job ends, and the
+  agent's next turn learns that you stopped a job so it does not assume it
+  succeeded.
+
+### Changed
+
+- Ctrl+B during a turn moves the running shell command to the background
+  when there is one; with none it backgrounds the whole turn, as before.
+  `/background` still backgrounds the turn.
+- Stopping a job or command from VS Code shows its final status (who
+  stopped it, how it ended, its last line), and a stopped command in
+  `/running` and `_crumb/running` says the same in its activity.
+- VS Code: the message box controls sit in two rows with every label in
+  full: attach, commands, the open file and attached context with the cache
+  timer and context use, then permission, mode, model, effort, agents,
+  memory, tools and a round send button. A chip names the open editor's file;
+  clicking it attaches that file to the next message.
+- VS Code: typing `@` lists workspace files in a popup above the message box
+  (open editors first, secret files never listed), and `/` commands use the
+  same popup; attached files and the open file have a × to remove them; the
+  agents, memory and tools icons moved to the first row; the context ring is
+  coloured by how close compaction is; Send stays disabled for a blank
+  message; and the welcome screen offers "Resume last session".
+- The `sensitive-only` level is now shown as "Ask if risky" and selected with
+  `/permissions sensitive`; `/permissions auto` selects auto mode.
+- With a model pack active, every agent turn uses the pack's `coder` model, or
+  its `vision` model when the request refers to an image. The cheaper `router`
+  model is kept for work without tools, and now also writes the automatic
+  compaction summaries.
+- The `balanced` pack uses `openai/gpt-6.1-terra` for images, and the text
+  routes without a pack are `openai/gpt-6-luna` then `openai/gpt-6.2-sol`.
+  Existing installs keep their stored packs: run `/pack reset` to get the new
+  defaults.
+
+### Fixed
+
+- Ctrl+B while a shell command waits for approval or auto-mode review now
+  moves that command to the background as soon as it starts, instead of
+  backgrounding the whole turn.
+- Commands that obviously keep running (long `sleep`, dev servers, `cargo
+  watch`, `watch`, `tail -f`) move to the background after 5 seconds instead
+  of 120, unless `background.auto_after_seconds` is 0; the agent is told to
+  start them with `start_background` in the first place.
+- Replies are shorter by default: the answer comes first, with no preamble,
+  restated request or closing offer of more help; greetings and small talk
+  get one short line and no emoji unless you use them. An output style you
+  picked still decides length and tone.
+- A message typed during a turn shows as one compact line, such as
+  `↳ queued · fix the test` or `↳ added to current work · …`, instead of a
+  full-width bar with an empty `◇` line above it. A message the turn did
+  not read before its last step says so and runs next, once, instead of
+  looking like it was answered twice.
+- A turn moved to the background now says when it ends, with its reply (or
+  the first lines and `/jobs reattach <id>`), and a background job that ends
+  while you are at the prompt prints its status line above the prompt right
+  away instead of at the next turn.
+- The agent sees turns you moved to the background, with their ids and
+  states, and `check_background` reads one with `turn`; asking for a job
+  that does not exist lists the jobs and turns that do.
+- The next turn no longer prints a raw `warning: local A2A is unavailable`
+  while a background turn holds the A2A runtime; any A2A notice is one quiet
+  line, once.
+- A revised answer that only says "ready when you are" no longer replaces
+  the draft that answered your question; the draft is kept.
+- Context usage after `/compact` or an automatic compaction shows what the
+  conversation really holds now (summary, kept turns and the fixed prompt)
+  instead of a flat 16%, and the next provider count replaces it rather than
+  keeping the older, higher number.
+- Slash command notices such as `/compact`'s `◇ Summarising earlier turns…`
+  get the same left gutter inline as in full screen, instead of starting at
+  the terminal's edge.
 
 ## 2.9.2 - 2026-12-28
 

@@ -8,6 +8,8 @@ export const RUNNING = "_crumb/running";
 export const CHANGED = "_crumb/running_changed";
 export const STOP = "_crumb/stop";
 export const OUTPUT = "_crumb/running_output";
+/** Moves a foreground `run_shell` command to the background (`{"id"}`). */
+export const BACKGROUND = "_crumb/background";
 
 export type RunningStatus = "running" | "waiting_for_approval" | "done" | "failed" | "cancelled";
 export type RunningKind = "agent" | "command" | "job" | "service";
@@ -27,6 +29,12 @@ export interface RunningItem {
   sessionId?: string;
   /** The tool it waits on the user to approve. */
   approval?: string;
+  /** For a helper agent: its title, full brief and model, when Crumb sends them. */
+  title?: string;
+  brief?: string;
+  model?: string;
+  /** A `run_shell` command running in the foreground, which can move to the background. */
+  backgroundable?: boolean;
 }
 
 export interface RunningSnapshot {
@@ -81,8 +89,83 @@ function parseItem(entry: unknown): RunningItem[] {
       tokens: typeof item.tokens === "number" ? item.tokens : undefined,
       sessionId: typeof item.sessionId === "string" ? item.sessionId : undefined,
       approval: typeof item.approval === "string" ? item.approval : undefined,
+      title: text(item.title),
+      brief: text(item.brief) ?? text(item.prompt),
+      model: text(item.model),
+      backgroundable: item.backgroundable === true,
     },
   ];
+}
+
+/** Whether `item` is a running foreground command that can move to the background. */
+export function canMoveToBackground(item: Pick<RunningItem, "backgroundable" | "status">): boolean {
+  return item.backgroundable === true && isActive(item.status);
+}
+
+function text(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() ? value : undefined;
+}
+
+function count(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+/** A helper agent a tool call started, as the chat draws it. */
+export interface AgentBrief {
+  id?: string;
+  title: string;
+  brief?: string;
+  status?: string;
+  activity?: string;
+  tokens?: number;
+  model?: string;
+  elapsedMs?: number;
+}
+
+/** The `_meta` key a delegating tool call may carry its agents under. */
+export const AGENTS_META = "com.elixpo.crumb/agents";
+
+/**
+ * The helper agents a tool call names, read defensively from
+ * `_meta["com.elixpo.crumb/agents"]`, `_meta.crumb.agents`, or the call's raw
+ * input (`agents` or `tasks`, as `spawn_agents` takes them). Entries without a
+ * title or brief are dropped; unknown fields are ignored.
+ */
+export function toolAgents(update: { _meta?: unknown; rawInput?: unknown }): AgentBrief[] | undefined {
+  const meta = (update._meta ?? {}) as Record<string, unknown>;
+  const crumb = (meta.crumb ?? {}) as Record<string, unknown>;
+  const input = (update.rawInput ?? {}) as Record<string, unknown>;
+  const list = [meta[AGENTS_META], crumb.agents, input.agents, input.tasks].find(Array.isArray) as unknown[] | undefined;
+  if (!list) {
+    return undefined;
+  }
+  const agents = list.slice(0, 32).flatMap((entry, index): AgentBrief[] => {
+    if (typeof entry === "string") {
+      return entry.trim() ? [{ title: `Agent ${index + 1}`, brief: entry }] : [];
+    }
+    if (!entry || typeof entry !== "object") {
+      return [];
+    }
+    const raw = entry as Record<string, unknown>;
+    const brief = text(raw.brief) ?? text(raw.prompt) ?? text(raw.task) ?? text(raw.instructions);
+    const title = text(raw.title) ?? text(raw.name) ?? text(raw.description);
+    if (!title && !brief) {
+      return [];
+    }
+    return [
+      {
+        id: text(raw.id),
+        title: title ?? `Agent ${index + 1}`,
+        brief,
+        status: text(raw.status),
+        activity: text(raw.activity),
+        tokens: count(raw.tokens),
+        model: text(raw.model),
+        elapsedMs: count(raw.elapsedMs),
+      },
+    ];
+  });
+  return agents.length ? agents : undefined;
 }
 
 export function isActive(status: RunningStatus): boolean {
@@ -167,6 +250,32 @@ export function itemDetails(item: RunningItem): string {
     lines.push("", item.activity);
   }
   return lines.join("\n");
+}
+
+/** The final status line of an item that ended: for a command, Crumb's
+ * activity says who stopped it or how it ended, and its last output line
+ * (`npm run dev · stopped by you (signal 9) · last: ready`). */
+export function finalStatus(item: RunningItem): string {
+  return `${item.name} · ${item.activity || statusLabel(item.status)}`;
+}
+
+/**
+ * Status lines for the items the user asked to stop that have now ended;
+ * those are taken out of `stopping`. Items still stopping stay in it, and
+ * items that are gone are dropped.
+ */
+export function stoppedNotes(stopping: Set<string>, items: RunningItem[]): string[] {
+  const notes: string[] = [];
+  for (const id of [...stopping]) {
+    const item = items.find((candidate) => candidate.id === id);
+    if (!item || !isActive(item.status)) {
+      stopping.delete(id);
+    }
+    if (item && !isActive(item.status)) {
+      notes.push(finalStatus(item));
+    }
+  }
+  return notes;
 }
 
 /** What the user should hear about between two snapshots. */

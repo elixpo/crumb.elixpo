@@ -60,6 +60,7 @@ const CATEGORIES = {
   'multi-stage-dockerfile': 'Operations',
   'observability-and-instrumentation': 'Operations',
   'flaky-test-hunter': 'Debugging',
+  'github-actions-authoring': 'GitHub',
 }
 
 // Authors of skills that Crumb did not write. Crumb's own skills are "Elixpo".
@@ -88,6 +89,7 @@ const AUTHORS = {
   'multi-stage-dockerfile': 'GitHub (awesome-copilot)',
   'domain-modeling': 'Matt Pocock',
   'flaky-test-hunter': 'kally-xy (community contribution)',
+  'github-actions-authoring': 'kally-xy (community contribution)',
 }
 
 function frontMatter(text) {

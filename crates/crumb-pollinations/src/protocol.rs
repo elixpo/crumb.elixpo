@@ -139,7 +139,8 @@ impl ProtocolProvider {
         };
         let endpoint = self.config.endpoint(path);
         let client = self.client()?;
-        let response = send_with_retry(self.config.retry, || {
+        let watch = self.config.retry_watch.as_deref();
+        let response = send_with_retry(self.config.retry, watch, || {
             self.authorize(client.post(&endpoint)).json(&body)
         })
         .await
@@ -155,7 +156,7 @@ impl ProtocolProvider {
     async fn list_models_inner(&self) -> ProviderResult<Vec<ModelInfo>> {
         let endpoint = self.config.endpoint("/v1/models");
         let client = self.client()?;
-        let response = send_with_retry(self.config.retry, || {
+        let response = send_with_retry(self.config.retry, None, || {
             self.authorize(client.get(&endpoint))
                 .timeout(self.config.request_timeout)
         })

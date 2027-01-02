@@ -91,6 +91,10 @@ fn restrict(config: &mut AgentConfig, granted: WorkspaceTrust) -> Vec<String> {
         config.additional_directories.clear();
         ignored.push("additional_directories".to_owned());
     }
+    if config.screenshots.screen {
+        config.screenshots.screen = false;
+        ignored.push("screenshots.screen".to_owned());
+    }
 
     let builtin = crate::default_config();
     if config.providers != builtin.providers

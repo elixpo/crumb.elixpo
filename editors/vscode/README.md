@@ -15,7 +15,7 @@ Marketplace does not show relative or SVG images in a README.
 
 ## Requirements
 
-- **Crumb 2.9.2 or later**, installed and on your `PATH`, or the `crumb.path`
+- **Crumb 2.10.1 or later**, installed and on your `PATH`, or the `crumb.path`
   setting pointing at the executable. See
   [crumb.elixpo.com](https://crumb.elixpo.com) for install options. Check
   with `crumb --version`.
@@ -42,6 +42,53 @@ as VSCodium, Cursor and Windsurf.
   reasoning and each tool call appear as collapsible blocks.
 - **You approve changes.** Crumb asks before it edits files or runs
   commands, with an approval card in the chat (see [Approvals](#approvals)).
+- **Steps at a glance.** Each tool call is one row: a status dot (pulsing
+  while it runs, green when done, red when it failed, hollow when stopped),
+  a short name and what it acts on, such as `Bash  cargo fmt --all`,
+  `Edit  src/x.rs  +12 −3` or `Read  README.md`. A command also shows in a
+  read-only block with a **Copy** button that copies it exactly; output of
+  more than a few lines stays folded behind **Output · N lines**.
+- **Messages while Crumb works.** Enter steers the running turn, Alt+Enter
+  queues the message for after it. A queued message waits above the message
+  box in a dashed box, with **Send now** and a remove button, until Crumb
+  picks it up; then it shows as a normal message. A steering message stays
+  dashed until Crumb's next step reads it.
+- **Agent map.** The agent button beside the memory map lists the main agent
+  (its model and the tokens in its context) and its helper agents as a tree:
+  running ones first, finished ones under **N earlier agents**, each with its
+  status, time and tokens. The chevron opens a helper's transcript.
+- **Helper agents.** Each helper a step starts shows as a row: a status
+  dot, `Agent`, its title and what it is doing now, then its brief in a
+  **Prompt** block (two lines, then **N more lines** to expand), with its
+  model, tokens and time when Crumb sends them. Crumb can name them in
+  `_meta["com.elixpo.crumb/agents"]` on the tool call (each entry with
+  `title`, `brief`, `status`, `activity`, `tokens`, `model`, `elapsedMs`);
+  the chat also reads `spawn_agents`' own input and the Running data.
+- **Helper reports.** When helpers finish, each report shows under the
+  delegating step as a chip, `Report from "<helper>": <first line> ›`.
+  Click it for the whole report, again to fold it. The raw team report
+  stays under **Output**.
+- **Background sub-agents.** With a Crumb that delegates work
+  (`agentCapabilities._meta["com.elixpo.crumb/delegation"]`), each
+  sub-agent it starts (`_crumb/agent_started`) shows as a helper row in the
+  running turn, or on its own while Crumb is idle, and joins the agent map.
+  Its report (`_crumb/agent_report`) turns the row done or failed and shows
+  as a `Report from "<title>"` pill with the whole report and links to the
+  files it changed. The extension opts in to turns Crumb starts itself
+  after reports (`clientCapabilities._meta["com.elixpo.crumb/delegation"]`):
+  such a turn opens under **Continued after reports**, streams like any
+  other, and Stop cancels it. Messages sent meanwhile steer it or wait in
+  the queue as usual.
+- **Next prompt.** After a turn, the empty message box may suggest what to
+  send next. Tab takes it, typing replaces it and Esc clears it. Crumb can
+  send the suggestion as `_meta["com.elixpo.crumb/nextPrompt"]` (a short
+  string) on the `session/prompt` response or on the turn's last
+  `agent_message_chunk`; without one the extension falls back to a local
+  guess (no model call), or the usual placeholder. Set
+  `CRUMB_SUGGESTIONS=off` to turn suggestions off.
+- The message box's border takes the theme's focus colour while you type
+  in it, and moves slowly while Crumb works (a still accent border when the
+  system asks for reduced motion).
 - **Stop a turn.** Press **Stop**, or Esc in the message box.
 - **New sessions.** The `+` in the view title starts a fresh conversation.
 - **Logs.** **Crumb: Show Log** shows what `crumb acp` wrote to stderr.
@@ -177,6 +224,34 @@ current step, time and tokens. It updates as they change.
 - The status bar counts what is running. When the Crumb views are hidden,
   a notification says when something needs approval or finishes.
 
+## After a crash
+
+The extension remembers which session the chat had open, and whether a turn
+was running, for each workspace. When the window comes back after an
+unexpected exit (the extension host crashed, VS Code was killed, or the
+window reloaded while Crumb was working), the chat opens on its own,
+reconnects to that session and shows its conversation, with a banner:
+**Recovered your session after an unexpected exit · Continue · New chat**.
+Nothing is sent until you act:
+
+- **Continue** after an interrupted turn asks Crumb to check `git status`,
+  `git diff` and the files it was changing before carrying on, so done work
+  is not redone. Typing `continue` or `resume` does the same.
+- Any other message goes to the recovered session too.
+- **New chat** starts over.
+
+If `crumb acp` dies while the window stays open, the extension restarts it
+(up to 3 tries, waiting 1, 3 and 9 seconds) and reopens the same session:
+**Crumb restarted · session restored**. If the automatic recovery does not
+run or fails, the next message you send reopens the session first. A
+session older than a day, or from a folder no longer open, is not
+recovered; a window closed normally while idle starts a fresh chat. Turn
+this off with `crumb.recoverAfterCrash`.
+
+To try it in the Extension Development Host: send a long request, then run
+**Developer: Reload Window** or **Developer: Restart Extension Host**, or
+kill the agent with `pkill -f "crumb acp"`.
+
 ## Ask about a selection
 
 Select code in an editor and run **Crumb: Ask about Selection**
@@ -252,6 +327,8 @@ the view.
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `crumb.path` | empty | Path to the `crumb` executable. Empty uses `crumb` from `PATH`. |
+| `crumb.recoverAfterCrash` | `true` | After an unexpected exit, reopen the chat on the session that was active, and restart `crumb acp` if it dies. See [After a crash](#after-a-crash). |
+| `crumb.chat.showSteps` | `all` | `collapsed` folds a finished turn's steps into one line, `N steps · +A −R lines`, above its answer; click it to expand. |
 
 ## Privacy
 

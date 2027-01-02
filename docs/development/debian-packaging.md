@@ -26,8 +26,13 @@ does not ship a `debian/` directory, so the two cannot drift apart.
 The Debian build uses this explicit Cargo profile:
 
 ```bash
-cargo build -p crumb-cli --no-default-features --features debian
+cargo build -p crumb-cli --no-default-features --features debian,discord-gateway
 ```
+
+From 2.10.1 the Discord bot's WebSocket is the separate `discord-gateway`
+feature. Debian unstable has the tokio-tungstenite 0.30 it needs, so the
+package enables it; a build without it keeps the Discord commands, which then
+say the build has no Discord support.
 
 The `debian` feature first appears in Crumb 1.0.4; earlier release tarballs
 cannot be built by the Debian package. The normal upstream release still

@@ -13,11 +13,14 @@ mod github_graphql;
 mod github_read;
 mod github_write;
 mod legacy;
+mod long_running;
 mod network_proxy;
 mod notebook;
+mod observation;
 mod outside;
 mod rewind;
 mod sandbox;
+mod screenshot;
 mod shell;
 mod stack_detection;
 mod wait;
@@ -29,8 +32,9 @@ pub use a2a::{
     SendPeerMessageTool, SharePeerFileTool, register_a2a_tools, short_peer_id,
 };
 pub use background::{
-    BackgroundJobs, CHECK_BACKGROUND, JobRecord, JobStatus, SEND_BACKGROUND_INPUT,
-    START_BACKGROUND, STOP_BACKGROUND, register_background_tools,
+    BackgroundJobs, BackgroundTurns, CHECK_BACKGROUND, DEFAULT_AUTO_BACKGROUND_SECONDS,
+    ForegroundShell, JobRecord, JobStatus, SEND_BACKGROUND_INPUT, START_BACKGROUND,
+    STOP_BACKGROUND, StoppedBy, register_background_tools,
 };
 pub use checkpoint::{
     CheckpointDecision, CheckpointFile, CheckpointStatus, CheckpointStore, WorkspaceCheckpoint,
@@ -58,6 +62,7 @@ pub use network_proxy::{
     session_refusals,
 };
 pub use notebook::{NotebookEdit, edit_notebook, notebook_view};
+pub use observation::{ObservationSummarizer, set_observation_summarizer};
 pub use outside::{OutsideAccess, ask_before_outside_access};
 pub use rewind::{
     BeforeState, FileCheckpoint, FilePreview, PreviewAction, REWIND_MAX_FILE_BYTES, RestoreReport,
@@ -73,6 +78,7 @@ pub use sandbox::{
     restrict_current_thread_with, sandbox_available, sandboxed_command, sandboxed_command_with,
     seatbelt_profile, seatbelt_profile_with, writable_paths, writable_paths_with,
 };
+pub use screenshot::{SCREENSHOT, SCREENSHOT_DIR, ScreenshotConfig, register_screenshot_tool};
 pub use shell::{
     AgentShellConfig, ExperimentRun, RUN_SHELL_OUTSIDE_SANDBOX, register_shell_tool,
     register_shell_tool_with_optimizer, remove_credential_variables, run_experiment_command,
